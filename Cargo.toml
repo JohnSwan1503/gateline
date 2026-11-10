@@ -1,0 +1,27 @@
+[package]
+name = "gateline"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+# The tokio driver in `driver::tokio`. Nothing else pulls tokio in.
+tokio = ["dep:tokio"]
+
+[dependencies]
+tokio = { version = "1.54.1", optional = true, features = ["rt", "time"] }
+
+# The lost-wake stress tests run the tokio driver on a multi-thread runtime. Not under loom,
+# whose cfg tokio reads as its own.
+[target.'cfg(not(loom))'.dev-dependencies]
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "time"] }
+
+[[bench]]
+name = "words"
+harness = false
+
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

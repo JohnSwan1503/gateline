@@ -1,0 +1,263 @@
+use std::{
+    task::{
+        Context,
+        Poll,
+        Waker,
+    },
+    thread,
+    time::{
+        Duration,
+        Instant,
+    },
+};
+
+use super::*;
+use crate::{
+    Policy,
+    Submission,
+    Ticket,
+    pool::Outcome,
+    profile::Profile,
+};
+
+/// A pool of `slots` slots driven by a thread. Its runner answers each member with twice its
+/// payload and completes the trip the moment it departs.
+fn serve(slots: u16) -> (Pool<u64, u64>, Handle) {
+    let (pool, scheduler) = Pool::new(slots, 64, Policy::for_slots(slots));
+    let runner = pool.clone();
+    let handle = spawn(pool.clone(), scheduler, move |departure| {
+        for member in runner.members(&departure) {
+            if let Some(payload) = runner.payload(member) {
+                let _ = runner.answer(member, payload * 2);
+            }
+        }
+        runner.complete(&departure);
+    });
+    (pool, handle)
+}
+
+/// The ticket's outcome, or a panic if it has none within a few seconds.
+fn settled<'a>(ticket: &mut Ticket<'a, u64, u64>) -> Outcome<'a, u64, u64> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(outcome) = ticket.poll(&mut cx) {
+            return outcome;
+        }
+        assert!(Instant::now() < deadline, "the request never settled");
+        thread::yield_now();
+    }
+}
+
+/// The answer in `outcome`, by value; a panic if there is none.
+fn answer(outcome: Outcome<'_, u64, u64>) -> u64 {
+    match outcome {
+        Outcome::Done(answer) => *answer,
+        other => panic!("{other:?}: no answer"),
+    }
+}
+
+fn wait_until_parked(pool: &Pool<u64, u64>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pool.bell().is_parked() {
+        assert!(Instant::now() < deadline, "the driver never parked");
+        thread::yield_now();
+    }
+}
+
+#[test]
+fn a_driver_serves_callers_until_stopped() {
+    let (pool, handle) = serve(2);
+    // Identical reads ride one another and share one answer, so a read's payload is its key.
+    let mut tickets: Vec<Ticket<'_, u64, u64>> = (0..20u64)
+        .map(|i| {
+            pool.submit(Submission::new(Profile::read(), i % 4).keyed(i % 4))
+                .unwrap()
+        })
+        .collect();
+    for (i, ticket) in tickets.iter_mut().enumerate() {
+        assert_eq!(answer(settled(ticket)), 2 * (i as u64 % 4));
+    }
+    handle.stop();
+    handle.join().unwrap();
+    assert_eq!(pool.ledger().busy(), 0);
+}
+
+#[test]
+fn callers_on_many_threads_share_one_driver() {
+    let (pool, handle) = serve(4);
+    thread::scope(|scope| {
+        for caller in 0..4u64 {
+            let pool = &pool;
+            scope.spawn(move || {
+                for i in 0..50u64 {
+                    // Identical reads ride one another, so a read's payload is its key.
+                    let (payload, submission) = if i % 2 == 0 {
+                        (i % 4, Submission::new(Profile::read(), i % 4).keyed(i % 4))
+                    } else {
+                        let payload = caller * 1000 + i;
+                        (
+                            payload,
+                            Submission::new(Profile::write(), payload).keyed(caller),
+                        )
+                    };
+                    let mut ticket = pool.submit(submission).unwrap();
+                    assert_eq!(answer(settled(&mut ticket)), 2 * payload);
+                }
+            });
+        }
+    });
+    handle.stop();
+    handle.join().unwrap();
+    assert_eq!(pool.ledger().busy(), 0);
+}
+
+#[test]
+fn a_submission_wakes_a_parked_driver() {
+    let (pool, handle) = serve(1);
+    wait_until_parked(&pool);
+    let mut ticket = pool.submit(Submission::new(Profile::write(), 21)).unwrap();
+    assert_eq!(answer(settled(&mut ticket)), 42);
+    handle.stop();
+    handle.join().unwrap();
+}
+
+#[test]
+fn an_idle_driver_parks_and_a_stop_wakes_it() {
+    let (pool, handle) = serve(1);
+    wait_until_parked(&pool);
+    thread::sleep(Duration::from_millis(5));
+    assert!(pool.bell().is_parked(), "still asleep: nothing to do");
+    let asked = Instant::now();
+    handle.stop();
+    handle.join().unwrap();
+    assert!(
+        asked.elapsed() < Duration::from_secs(1),
+        "a stop unparks it"
+    );
+}
+
+/// Of `requests` requests in a closed loop, how many had to wake the driver. Only a ring that
+/// finds it parked wakes it, and that ring stamps `rung_at` first, so a request across which
+/// the stamp moved had one.
+fn woken_across(pool: &Pool<u64, u64>, handle: &Handle, requests: u64) -> u64 {
+    let stamp = || handle.control.rung_at.load(Ordering::Relaxed);
+    let (mut woken, mut last) = (0, stamp());
+    for i in 0..requests {
+        let mut ticket = pool.submit(Submission::new(Profile::write(), i)).unwrap();
+        assert_eq!(answer(settled(&mut ticket)), 2 * i);
+        drop(ticket);
+        if stamp() != last {
+            woken += 1;
+            last = stamp();
+        }
+    }
+    woken
+}
+
+#[test]
+fn a_closed_loop_keeps_the_driver_awake_and_a_ceiling_of_zero_parks_it() {
+    let (pool, handle) = serve(1);
+    // Spinning, it rings nobody: a caller straight back finds the bell quiet, not parked, and
+    // wakes nothing. A loaded machine may preempt the caller past the spin now and then.
+    let woken = woken_across(&pool, &handle, 1000);
+    assert!(
+        woken < 500,
+        "{woken} of 1000 requests woke a spinning driver"
+    );
+    // Parking at once, as it did before it spun: nearly every request wakes it.
+    handle.spin_up_to(Duration::ZERO);
+    let woken = woken_across(&pool, &handle, 200);
+    assert!(
+        woken > 100,
+        "only {woken} of 200 requests woke a driver that parks at once"
+    );
+    handle.stop();
+    handle.join().unwrap();
+}
+
+#[test]
+fn the_spin_grows_to_catch_a_ring_that_came_soon_and_halves_after_a_lull() {
+    let ceiling = Spin::CEILING;
+    let mut spin = Spin { budget: ceiling };
+    spin.woke(ceiling, ceiling * 4);
+    assert_eq!(spin.budget, ceiling / 2, "a lull halves it");
+    for _ in 0..32 {
+        spin.woke(ceiling, Duration::from_secs(1));
+    }
+    assert_eq!(
+        spin.budget,
+        Spin::FLOOR,
+        "down to the floor, and no further"
+    );
+    spin.woke(ceiling, Duration::from_micros(10));
+    assert_eq!(
+        spin.budget,
+        Duration::from_micros(20),
+        "a ring 10 us after it parked: spin twice that next time"
+    );
+    spin.woke(ceiling, Duration::from_nanos(100));
+    assert_eq!(spin.budget, Spin::FLOOR, "never under the floor");
+    spin.woke(ceiling, ceiling - Duration::from_nanos(1));
+    assert_eq!(spin.budget, ceiling, "never over the ceiling");
+    let lower = Duration::from_micros(5);
+    spin.woke(lower, Duration::from_micros(4));
+    assert_eq!(spin.budget, lower, "nor over a lower one set since");
+    spin.woke(Duration::ZERO, Duration::from_secs(1));
+    assert_eq!(
+        spin.budget,
+        Duration::ZERO,
+        "a ceiling of zero: no spin at all"
+    );
+}
+
+#[test]
+fn a_driver_told_not_to_spin_parks_at_once() {
+    let (pool, handle) = serve(1);
+    handle.spin_up_to(Duration::ZERO);
+    for i in 0..20u64 {
+        let mut ticket = pool.submit(Submission::new(Profile::write(), i)).unwrap();
+        assert_eq!(answer(settled(&mut ticket)), 2 * i);
+        drop(ticket);
+        wait_until_parked(&pool);
+    }
+    handle.spin_up_to(Duration::from_micros(10));
+    let mut ticket = pool.submit(Submission::new(Profile::write(), 7)).unwrap();
+    assert_eq!(answer(settled(&mut ticket)), 14);
+    drop(ticket);
+    // Nothing that long is a spin: it counts as a second, and the thread still serves.
+    handle.spin_up_to(Duration::MAX);
+    let mut ticket = pool.submit(Submission::new(Profile::write(), 8)).unwrap();
+    assert_eq!(answer(settled(&mut ticket)), 16);
+    drop(ticket);
+    handle.stop();
+    handle.join().unwrap();
+}
+
+/// A spin can be long: up to a second, with the ceiling raised, after a ring that came long
+/// after the pass before it. A stop ends it at once, not when it runs out.
+#[test]
+fn a_stop_ends_a_long_spin_at_once() {
+    let (pool, handle) = serve(1);
+    handle.spin_up_to(Duration::from_secs(1));
+    // Its first spin, of the default length, runs out.
+    wait_until_parked(&pool);
+    thread::sleep(Duration::from_millis(300));
+    // A ring 300 ms after it went idle, within the ceiling: its next spin goes to twice that.
+    let mut ticket = pool.submit(Submission::new(Profile::write(), 1)).unwrap();
+    assert_eq!(answer(settled(&mut ticket)), 2);
+    drop(ticket);
+    thread::sleep(Duration::from_millis(100));
+    assert!(
+        !pool.bell().is_parked(),
+        "spinning still, 100 ms into a spin of 600"
+    );
+    let asked = Instant::now();
+    handle.stop();
+    handle.join().unwrap();
+    assert!(
+        asked.elapsed() < Duration::from_millis(100),
+        "a stop ends the spin: it took {:?}",
+        asked.elapsed()
+    );
+}

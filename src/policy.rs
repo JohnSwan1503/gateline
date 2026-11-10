@@ -10,6 +10,19 @@ use crate::profile::{
     Urgency,
 };
 
+/// ## Lost
+///
+/// What becomes of a trip whose leader, a caller running it under
+/// [`Pool::enter`](crate::Pool::enter), went away before finishing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lost {
+    /// The next member still waiting leads it, on the slot it holds.
+    Relead,
+    /// The trip ends, and members the leader had not answered read unanswered: the work may or
+    /// may not have applied.
+    Unanswered,
+}
+
 /// ## Policy
 ///
 /// What the scheduler consults. Build one with [`Policy::for_slots`] and change fields.
@@ -42,6 +55,10 @@ pub struct Policy {
     pub may_take: fn(Profile) -> bool,
     /// May this profile go past a raised fence? The default lets brief critical work past.
     pub passes_fence: fn(Profile) -> bool,
+    /// What becomes of a trip of this profile, the leader's, when a caller leading it goes away
+    /// mid-flight. The default re-leads reads, and ends anything that changes state, since
+    /// running a write again may apply it twice.
+    pub on_lost: fn(Profile) -> Lost,
 }
 
 impl Policy {
@@ -67,6 +84,10 @@ impl Policy {
                 matches!(profile.urgency(), Urgency::Critical)
                     && matches!(profile.hold(), Hold::Brief)
                     && !matches!(profile.effect(), Effect::Exclusive)
+            },
+            on_lost: |profile| match profile.effect() {
+                Effect::ReadOnly => Lost::Relead,
+                _ => Lost::Unanswered,
             },
         }
     }

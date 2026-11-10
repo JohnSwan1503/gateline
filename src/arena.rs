@@ -49,13 +49,16 @@ use crate::line::Line;
 ///
 /// `capacity` entries at indices `1..=capacity`, and a bitmap of which are claimed.
 pub struct Arena<T> {
-    /// One word per 64 entries, each on a cache line of its own, so threads scanning
-    /// different words do not share a line either. Costs a cache line per 64 entries.
+    /// One word per 64 entries, or fewer for a [spread](Arena::spread) arena, each on a cache
+    /// line of its own, so threads scanning different words do not share a line either. Costs
+    /// a cache line per word.
     claimed: Box<[Line<AtomicU64>]>,
     entries: Box<[T]>,
     /// This arena's number, never reused, by which a thread knows the home it kept is this
     /// arena's. Zero is none.
     id: usize,
+    /// How many entries a bitmap word holds, as a power of two: 6 for 64.
+    shift: u32,
 }
 
 const BITS: usize = u64::BITS as usize;
@@ -73,15 +76,26 @@ thread_local! {
 impl<T> Arena<T> {
     /// `capacity` entries, each built by `entry` from its index, `1..=capacity`.
     pub fn new(capacity: u16, entry: impl FnMut(u16) -> T) -> Arena<T> {
+        Arena::spread(capacity, BITS, entry)
+    }
+
+    /// As [`new`](Arena::new), with `per_word` entries to a bitmap word rather than 64, so the
+    /// arena spreads over more cache lines: for a small arena that many threads claim from at
+    /// once, whose homes then fall in words of their own, and whose claims and releases stay on
+    /// lines no other thread is moving. `per_word` is rounded up to a power of two, at most 64.
+    pub fn spread(capacity: u16, per_word: usize, entry: impl FnMut(u16) -> T) -> Arena<T> {
+        let per_word = per_word.clamp(1, BITS).next_power_of_two();
         let entries = (1..=capacity)
             .map(entry)
             .collect::<Vec<T>>()
             .into_boxed_slice();
-        let words = (capacity as usize).div_ceil(BITS);
+        let words = (capacity as usize).div_ceil(per_word);
         let claimed = (0..words)
             .map(|word| {
-                // Bits past the capacity are claimed forever.
-                let first_past = (capacity as usize).saturating_sub(word * BITS).min(BITS);
+                // Bits past the word's share, and past the capacity, are claimed forever.
+                let first_past = (capacity as usize)
+                    .saturating_sub(word * per_word)
+                    .min(per_word);
                 let past = if first_past == BITS {
                     0
                 } else {
@@ -95,6 +109,7 @@ impl<T> Arena<T> {
             claimed,
             entries,
             id: ARENAS.fetch_add(1, Ordering::Relaxed),
+            shift: per_word.trailing_zeros(),
         }
     }
 
@@ -121,6 +136,25 @@ impl<T> Arena<T> {
         self.claim_from(self.home())
     }
 
+    /// Claim a free index, trying this thread's home first with no look: one `fetch_or`, which
+    /// on a word other threads are moving costs less than a load and then a `fetch_or`, since
+    /// the load pulls the line in only for the `fetch_or` to take it away again. Threads keep
+    /// homes apart, so the home is usually free; if not, the word the `fetch_or` returned says
+    /// so, and this scans on as [`claim`](Arena::claim) does.
+    #[inline]
+    pub fn claim_home(&self) -> Option<u16> {
+        let home = self.home();
+        if home == 0 {
+            return None;
+        }
+        let (word, bit) = self.locate(home);
+        let mask = 1 << bit;
+        if self.claimed[word].0.fetch_or(mask, Ordering::AcqRel) & mask == 0 {
+            return Some(home);
+        }
+        self.claim_from(home)
+    }
+
     /// Claim the first free index at or after `near`, wrapping round, or `None` if every one
     /// is taken.
     ///
@@ -133,7 +167,7 @@ impl<T> Arena<T> {
         if words == 0 {
             return None;
         }
-        let (first_word, first_bit) = Self::locate(near.clamp(1, self.capacity()));
+        let (first_word, first_bit) = self.locate(near.clamp(1, self.capacity()));
         let low = (1u64 << first_bit) - 1;
         // One pass per word, then back to the first for the bits before `near`.
         for step in 0..=words {
@@ -154,7 +188,7 @@ impl<T> Arena<T> {
                 let mask = 1 << bit;
                 let prior = claimed.fetch_or(mask, Ordering::AcqRel);
                 if prior & mask == 0 {
-                    return Some((word * BITS + bit + 1) as u16);
+                    return Some(((word << self.shift) + bit + 1) as u16);
                 }
                 seen = prior | skip;
             }
@@ -164,27 +198,44 @@ impl<T> Arena<T> {
 
     /// Where this thread starts its scans: threads number themselves on first use, and
     /// successive threads start 67 indices apart, which is a different word and a different
-    /// bit of it. Worked out once per thread and arena and kept, so a claim pays one
-    /// thread-local read for it, and no division. A thread keeps two, by the low bit of the
-    /// arena's number; one that claims from two arenas of the same bit in turn works its home
-    /// out each time, a division, which is what every claim used to cost.
+    /// bit of it. In a spread arena, successive threads take successive words instead, and the
+    /// next bit of each once every word has one. Worked out once per thread and arena and
+    /// kept, so a claim pays one thread-local read for it, and no division. A thread keeps
+    /// two, by the low bit of the arena's number; one that claims from two arenas of the same
+    /// bit in turn works its home out each time, a division, which is what every claim used to
+    /// cost.
     #[inline]
-    fn home(&self) -> u16 {
+    pub(crate) fn home(&self) -> u16 {
         HOMES.with(|homes| {
             let kept = &homes[self.id & 1];
             match kept.get() {
                 (arena, home) if arena == self.id => home,
                 _ => {
-                    let capacity = self.capacity() as usize;
-                    let home = match capacity {
-                        0 => 0,
-                        _ => (thread_ordinal() * 67 % capacity) as u16 + 1,
-                    };
+                    let home = self.home_of(thread_ordinal());
                     kept.set((self.id, home));
                     home
                 }
             }
         })
+    }
+
+    /// The home of the thread numbered `ordinal`; see [`home`](Arena::home).
+    fn home_of(&self, ordinal: usize) -> u16 {
+        let capacity = self.capacity() as usize;
+        let words = self.claimed.len();
+        match capacity {
+            0 => 0,
+            _ if self.shift < BITS.trailing_zeros() => {
+                let per_word = 1 << self.shift;
+                let spread = ((ordinal % words) << self.shift) + ordinal / words % per_word + 1;
+                if spread <= capacity {
+                    spread as u16
+                } else {
+                    (ordinal % capacity) as u16 + 1
+                }
+            }
+            _ => (ordinal * 67 % capacity) as u16 + 1,
+        }
     }
 
     /// Give `index` back. One `fetch_and`.
@@ -196,7 +247,7 @@ impl<T> Arena<T> {
     #[inline]
     pub fn release(&self, index: u16) {
         assert!(index != 0 && index <= self.capacity(), "no such index");
-        let (word, bit) = Self::locate(index);
+        let (word, bit) = self.locate(index);
         let prior = self.claimed[word]
             .0
             .fetch_and(!(1 << bit), Ordering::AcqRel);
@@ -211,13 +262,14 @@ impl<T> Arena<T> {
     #[cfg(any(test, feature = "internals"))]
     pub fn is_claimed(&self, index: u16) -> bool {
         assert!(index != 0 && index <= self.capacity(), "no such index");
-        let (word, bit) = Self::locate(index);
+        let (word, bit) = self.locate(index);
         self.claimed[word].0.load(Ordering::Acquire) & (1 << bit) != 0
     }
 
-    fn locate(index: u16) -> (usize, usize) {
+    #[inline(always)]
+    fn locate(&self, index: u16) -> (usize, usize) {
         let bit = index as usize - 1;
-        (bit / BITS, bit % BITS)
+        (bit >> self.shift, bit & ((1 << self.shift) - 1))
     }
 }
 

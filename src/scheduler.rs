@@ -24,7 +24,12 @@
 //! refused, for anything but a cancel, is not followed: it is refused, as what it rides was.
 //!
 //! Sending a trip means taking a slot from the ledger, which is optimistic and never loops,
-//! then claiming a slot index, departing the trip, and handing a [`Departure`] to the runner.
+//! then claiming a slot index, departing the trip, and handing a [`Departure`] to the runner:
+//! the dispatch closure, or, for a request whose caller runs it, that caller, through its lease
+//! word (see [`lease`](crate::lease)). A trip that cannot take a slot marks its rank queued in
+//! the ledger before it is left waiting, so a lease taken without the scheduler does not pass
+//! it, and a release from then on rings if it would let that rank's take through; the mark is
+//! cleared once nothing at that rank waits.
 //! An exclusive trip instead raises the fence and goes when the ordinary count has drained,
 //! which the ledger tells the scheduler on its next pass, or when the policy's patience for
 //! the drain runs out, beside whatever is still busy; brief critical work may pass the fence
@@ -55,10 +60,15 @@ use std::{
 use keys::Keys;
 
 use crate::{
-    ledger::Fence,
+    ledger::{
+        Fence,
+        queued_bit,
+    },
     policy::Policy,
     pool::{
+        Ringer,
         Shared,
+        complete,
         leave,
         release,
     },
@@ -210,12 +220,17 @@ struct Standing {
     since: Option<u64>,
     departed: Option<Instant>,
     exclusive: bool,
+    /// The leader's caller runs the trip: its departure is granted to it, not dispatched.
+    leased: bool,
+    /// The departure as it was sent, for a trip that is re-led or ended after its leader went
+    /// away.
+    sent: Option<Departure>,
 }
 
 /// What came of trying to send a trip.
 enum Attempt {
-    /// It departed: hand it over.
-    Sent(Departure),
+    /// It departed: hand it over, to its leader's caller if `leased`.
+    Sent(Departure, bool),
     /// It cannot take a slot now, and waits.
     Blocked,
     /// Opportunistic work with no room: turn it away.
@@ -261,6 +276,10 @@ pub struct Scheduler<P, A> {
     refused: Vec<bool>,
     /// By urgency: the most a pass takes from that ring, its capacity. See `admit`.
     shares: [usize; 4],
+    /// The ranks this scheduler has marked queued in the ledger, which it alone moves.
+    queued: u8,
+    /// The limits and `may_take` last published for leases, to see the policy change.
+    published: ([u16; 4], fn(crate::profile::Profile) -> bool),
 }
 
 impl<P, A> Scheduler<P, A> {
@@ -280,7 +299,6 @@ impl<P, A> Scheduler<P, A> {
         }
         Scheduler {
             shared,
-            policy,
             consumer,
             retired,
             open: Keys::for_trips(capacity),
@@ -290,6 +308,9 @@ impl<P, A> Scheduler<P, A> {
             exclusive: None,
             refused,
             shares,
+            queued: 0,
+            published: (policy.limits, policy.may_take),
+            policy,
         }
     }
 
@@ -322,6 +343,7 @@ impl<P, A> Scheduler<P, A> {
     pub fn pass(&mut self, mut clock: impl Clock, dispatch: &mut dyn FnMut(Departure)) -> Passed {
         let mut now = Now::new(&mut clock);
         self.shared.bell.looking();
+        self.publish_terms();
         self.retire();
         self.admit(&mut now);
         let (departed, next) = self.depart(&mut now, dispatch);
@@ -367,12 +389,34 @@ impl<P, A> Scheduler<P, A> {
         self.waiting.iter().map(VecDeque::capacity).sum::<usize>() + self.scratch.capacity()
     }
 
+    /// Leases taken without the scheduler go by its limits and `may_take`: store them again if
+    /// the policy has changed since. Two compares when it has not.
+    ///
+    /// A give-back decides whether to ring by the limits, read after the ledger word it moved;
+    /// see `lease::wanted`. So once new limits are stored, the marks already in the ledger are
+    /// marked again, one `fetch_or` that changes no bit: a give-back whose word comes after it
+    /// reads the new limits, and one whose word came before is in the word this pass takes by.
+    fn publish_terms(&mut self) {
+        let (limits, may_take) = (self.policy.limits, self.policy.may_take);
+        if limits != self.published.0 || !core::ptr::fn_addr_eq(may_take, self.published.1) {
+            self.shared.terms.publish(limits, may_take);
+            self.published = (limits, may_take);
+            if self.queued != 0 {
+                self.shared.ledger.queue(self.queued);
+            }
+        }
+    }
+
     /// Trips completed by runners: finish the members, forget the trip, free its index.
     fn retire(&mut self) {
         // Bare trip indices, with no serial: a trip's index cannot be claimed again before it
         // is popped here, since only the scheduler frees trip indices, and only after this.
-        while let Some(trip) = self.retired.pop() {
-            let trip = trip as u16;
+        while let Some(entry) = self.retired.pop() {
+            let trip = entry as u16;
+            if entry & crate::pool::LOST != 0 {
+                self.relead(trip);
+                continue;
+            }
             let Some(done) = self.trips[trip as usize].take() else {
                 continue;
             };
@@ -387,6 +431,45 @@ impl<P, A> Scheduler<P, A> {
             }
             self.shared.trips.release(trip);
         }
+    }
+
+    /// The caller leading `trip` went away before finishing it. If the policy re-leads the
+    /// leader's profile, grant the trip, slot and all, to the next member aboard whose caller
+    /// runs its own work and has not gone: one swap on its lease word, which a member giving up
+    /// at that instant finds, and loses the trip again. Otherwise, or with nobody to lead it,
+    /// complete it, so its members read what the leader left them, and the slot comes back.
+    fn relead(&mut self, trip: u16) {
+        let Some(standing) = self.trips[trip as usize].as_ref() else {
+            return;
+        };
+        let Some(mut departure) = standing.sent else {
+            return;
+        };
+        let (head, last) = (standing.leader, standing.last);
+        // Riders that joined in flight are aboard too.
+        departure.last = last;
+        let shared = &self.shared;
+        let profile = shared.requests.get(head).word().load().profile();
+        if (self.policy.on_lost)(profile) == crate::policy::Lost::Relead {
+            let mut member = head;
+            loop {
+                let node = shared.requests.get(member);
+                // Read before the grant: a member that takes it and finishes may free the link.
+                let next = node.next();
+                if node.lease().leased()
+                    && !node.word().load().history().cancelled()
+                    && node.lease().grant(&departure)
+                {
+                    node.wake();
+                    return;
+                }
+                if member == last {
+                    break;
+                }
+                member = next;
+            }
+        }
+        complete(shared, &departure, Ringer::Waits);
     }
 
     /// Requests callers have pushed: seat each on a trip, or act on its promotion, the most
@@ -455,9 +538,15 @@ impl<P, A> Scheduler<P, A> {
     /// it is a batch and the policy holds batches. Nothing else reads the clock here.
     fn seat(&mut self, index: u16, word: Request, now: &mut Now<'_>) {
         let profile = word.profile();
-        let (key, weight, batch_max, target) = {
+        let (key, weight, batch_max, target, leased) = {
             let node = self.shared.requests.get(index);
-            (node.key(), node.weight(), node.batch_max(), node.leader())
+            (
+                node.key(),
+                node.weight(),
+                node.batch_max(),
+                node.leader(),
+                node.lease().leased(),
+            )
         };
         if target != 0 {
             self.seat_ride(index, word, target);
@@ -499,6 +588,8 @@ impl<P, A> Scheduler<P, A> {
             since: timed.then(|| now.nanos(&self.shared)),
             departed: None,
             exclusive: matches!(profile.effect(), Effect::Exclusive),
+            leased,
+            sent: None,
         });
         if open != Sharing::Singular {
             // Keyed, or it would be singular; and the table has room for every trip's key.
@@ -642,9 +733,12 @@ impl<P, A> Scheduler<P, A> {
         now: &mut Now<'_>,
         dispatch: &mut dyn FnMut(Departure),
     ) -> (usize, Option<Instant>) {
-        if self.exclusive.is_none() && self.waiting.iter().all(VecDeque::is_empty) {
-            // Nothing waits for a slot and no exclusive job holds the fence: nothing to send,
-            // and nothing timed.
+        if self.exclusive.is_none()
+            && self.queued == 0
+            && self.waiting.iter().all(VecDeque::is_empty)
+        {
+            // Nothing waits for a slot, no exclusive job holds the fence, and no rank is marked
+            // queued for leases: nothing to send, nothing timed, and no mark to clear.
             return (0, None);
         }
         let mut departed = 0;
@@ -671,8 +765,12 @@ impl<P, A> Scheduler<P, A> {
             ]
         };
         let hold = nanos(self.policy.batch_hold);
+        // The ranks left with a trip waiting for a slot, to mark queued in the ledger.
+        let mut blocked = 0;
         for urgency in order {
             let queue = urgency.index();
+            // An overdue deferred trip goes before interactive work; see `ranks`.
+            let overdue_here = overdue && urgency == Urgency::Deferred;
             // What stays, a batch held back or the first trip that cannot go, is parked in
             // the scratch and put back in front of the rest at the end, in order.
             while let Some(trip) = self.waiting[queue].pop_front() {
@@ -682,6 +780,9 @@ impl<P, A> Scheduler<P, A> {
                 let (exclusive, cap, since) = (standing.exclusive, standing.cap, standing.since);
                 if exclusive {
                     if self.exclusive.is_some() || fenced {
+                        let ranks = self.ranks(urgency, overdue_here);
+                        blocked |= ranks;
+                        self.mark(ranks);
                         self.scratch.push_back(trip);
                         break;
                     }
@@ -697,14 +798,37 @@ impl<P, A> Scheduler<P, A> {
                     self.scratch.push_back(trip);
                     continue;
                 }
-                match self.attempt(trip, urgency, fenced, now) {
-                    Attempt::Sent(departure) => {
-                        dispatch(departure);
+                let mut attempt = self.attempt(trip, urgency, fenced, now);
+                let mut ranks = queued_bit(urgency);
+                let again = match attempt {
+                    // Marked just now. A release before the mark is in the ledger already, and
+                    // one after it rings if the slot could serve this trip; look once more, for
+                    // the first kind.
+                    Attempt::Blocked => {
+                        ranks = self.ranks(urgency, overdue_here);
+                        self.mark(ranks)
+                    }
+                    // Opportunistic work found no room. A lease taken without the scheduler adds
+                    // before it looks and undoes what it should not have taken, so the count may
+                    // have been one over for that moment: look once more before turning the
+                    // work away. A lessee stopped between its add and its undo for longer still
+                    // turns it away.
+                    Attempt::TurnAway => true,
+                    Attempt::Sent(..) => false,
+                };
+                if again {
+                    attempt = self.attempt(trip, urgency, fenced, now);
+                }
+                match attempt {
+                    Attempt::Sent(departure, leased) => {
+                        hand_over(&self.shared, departure, leased, dispatch);
                         departed += 1;
                     }
                     Attempt::TurnAway => self.turn_away(trip),
                     Attempt::Blocked => {
+                        blocked |= ranks;
                         self.scratch.push_back(trip);
+                        self.ring_if_room(urgency, fenced);
                         break;
                     }
                 }
@@ -712,6 +836,13 @@ impl<P, A> Scheduler<P, A> {
             while let Some(trip) = self.scratch.pop_back() {
                 self.waiting[queue].push_front(trip);
             }
+        }
+        // Ranks marked before and with nothing waiting at them now: clear them, so leases at
+        // those ranks may go again, and releases stop ringing for them.
+        let stale = self.queued & !blocked;
+        if stale != 0 {
+            self.shared.ledger.dequeue(stale);
+            self.queued &= !stale;
         }
         // Deferred work still waiting after all that: when its patience runs out is timed.
         if let Some(since) = self.oldest_deferred() {
@@ -751,49 +882,6 @@ impl<P, A> Scheduler<P, A> {
             .then_some(expiry)
     }
 
-    /// Try to send `trip`, waiting at `urgency`: take an ordinary slot, or a passing one past
-    /// a raised fence if the policy lets the leader's profile past, then a slot index.
-    fn attempt(&mut self, trip: u16, urgency: Urgency, fenced: bool, now: &mut Now<'_>) -> Attempt {
-        let leader = self.trips[trip as usize]
-            .as_ref()
-            .expect("a waiting trip stands")
-            .leader;
-        let profile = self.shared.requests.get(leader).word().load().profile();
-        let taken: Result<bool, ()> = if fenced {
-            if self.policy.passes_fence(profile) {
-                self.shared
-                    .ledger
-                    .pass(self.policy.beside)
-                    .map(|_| true)
-                    .map_err(|_| ())
-            } else {
-                Err(())
-            }
-        } else {
-            self.shared
-                .ledger
-                .take(urgency, self.policy.limit(urgency))
-                .map(|_| false)
-                .map_err(|_| ())
-        };
-        match taken {
-            Ok(passing) => match self.send(trip, now, false, passing) {
-                Some(departure) => Attempt::Sent(departure),
-                None => {
-                    // No slot index after all: give the count back and wait.
-                    if passing {
-                        self.shared.ledger.release_passing();
-                    } else {
-                        self.shared.ledger.release();
-                    }
-                    Attempt::Blocked
-                }
-            },
-            Err(()) if urgency == Urgency::Opportunistic && !fenced => Attempt::TurnAway,
-            Err(()) => Attempt::Blocked,
-        }
-    }
-
     /// Send the exclusive trip that holds the fence, if it has not departed, once the
     /// ordinary count has drained or the policy's patience for the drain has run out, in
     /// which case it goes beside the stragglers. Returns how many departed, and notes the
@@ -824,11 +912,112 @@ impl<P, A> Scheduler<P, A> {
         // Drained, out of patience, or held already and short of a slot index last time.
         self.shared.ledger.hold();
         match self.send(trip, now, true, false) {
-            Some(departure) => {
-                dispatch(departure);
+            Some((departure, leased)) => {
+                hand_over(&self.shared, departure, leased, dispatch);
                 1
             }
             None => 0,
+        }
+    }
+
+    /// The ranks a trip waiting at `urgency` marks queued: its own, which a give-back that could
+    /// let its take through rings for, and holds back leases at that rank and below. An
+    /// `overdue` deferred trip goes before interactive work, so it marks the interactive rank
+    /// too, holding back interactive leases as well, but only while it is next in line: while one
+    /// slot given back would let its take through. Otherwise the slot an interactive lease takes
+    /// is one it could not use, as when deferred work's share is full of deferred work, and
+    /// sending interactive leases through the scheduler would cost them two hops each for no
+    /// change in order: the scheduler admits interactive trips past a deferred trip it cannot
+    /// send. One load, for an overdue deferred trip only.
+    fn ranks(&self, urgency: Urgency, overdue: bool) -> u8 {
+        let own = queued_bit(urgency);
+        if !overdue {
+            return own;
+        }
+        let word = self.shared.ledger.load();
+        let next_in_line =
+            word.busy() > 0 && word.released().admits(urgency, self.policy.limit(urgency));
+        if next_in_line {
+            own | queued_bit(Urgency::Interactive)
+        } else {
+            own
+        }
+    }
+
+    /// A trip at `urgency` is left waiting: if the ledger has room for it after all, ring the
+    /// bell, so the driver passes again rather than sleeping. One load.
+    ///
+    /// The take adds before it looks closely and undoes what it should not have taken, as a
+    /// lease does. A give-back that lands between the add and the undo counts the add, may find
+    /// no room this rank could use, and not ring. The undo is then the release that leaves the
+    /// room, and whoever undoes acts on it as a releaser would: a lessee rings, or queues and
+    /// rings; the scheduler rings itself here. A give-back after the undo sees the mark and the
+    /// room, and rings.
+    fn ring_if_room(&self, urgency: Urgency, fenced: bool) {
+        if !fenced
+            && self
+                .shared
+                .ledger
+                .load()
+                .admits(urgency, self.policy.limit(urgency))
+        {
+            self.shared.bell.ring();
+        }
+    }
+
+    /// Mark `ranks`, a mask of [`queued_bit`]s, queued in the ledger, those this scheduler has
+    /// not marked already. `true` if this call marked any, and the caller looks once more for a
+    /// release that came before.
+    fn mark(&mut self, ranks: u8) -> bool {
+        let new = ranks & !self.queued;
+        if new == 0 {
+            return false;
+        }
+        self.shared.ledger.queue(new);
+        self.queued |= new;
+        true
+    }
+
+    /// Try to send `trip`, waiting at `urgency`: take an ordinary slot, or a passing one past
+    /// a raised fence if the policy lets the leader's profile past, then a slot index.
+    fn attempt(&mut self, trip: u16, urgency: Urgency, fenced: bool, now: &mut Now<'_>) -> Attempt {
+        let leader = self.trips[trip as usize]
+            .as_ref()
+            .expect("a waiting trip stands")
+            .leader;
+        let profile = self.shared.requests.get(leader).word().load().profile();
+        let taken: Result<bool, ()> = if fenced {
+            if self.policy.passes_fence(profile) {
+                self.shared
+                    .ledger
+                    .pass(self.policy.beside)
+                    .map(|_| true)
+                    .map_err(|_| ())
+            } else {
+                Err(())
+            }
+        } else {
+            self.shared
+                .ledger
+                .take(urgency, self.policy.limit(urgency))
+                .map(|_| false)
+                .map_err(|_| ())
+        };
+        match taken {
+            Ok(passing) => match self.send(trip, now, false, passing) {
+                Some((departure, leased)) => Attempt::Sent(departure, leased),
+                None => {
+                    // No slot index after all: give the count back and wait.
+                    if passing {
+                        self.shared.ledger.release_passing();
+                    } else {
+                        self.shared.ledger.release();
+                    }
+                    Attempt::Blocked
+                }
+            },
+            Err(()) if urgency == Urgency::Opportunistic && !fenced => Attempt::TurnAway,
+            Err(()) => Attempt::Blocked,
         }
     }
 
@@ -855,7 +1044,7 @@ impl<P, A> Scheduler<P, A> {
         now: &mut Now<'_>,
         exclusive: bool,
         passing: bool,
-    ) -> Option<Departure> {
+    ) -> Option<(Departure, bool)> {
         // When it went is read only for the ride window, which only a request joining by key
         // asks after: an unkeyed trip stamps the pool's epoch rather than read the clock. Read
         // before anything moves, so the trip word and the standing never disagree on whether
@@ -871,14 +1060,18 @@ impl<P, A> Scheduler<P, A> {
         };
         self.shared.trips.get(trip).depart(slot);
         standing.departed = Some(departed);
-        Some(Departure {
+        let departure = Departure {
             trip,
             slot,
             leader: standing.leader,
             last: standing.last,
             exclusive,
             passing,
-        })
+        };
+        standing.sent = Some(departure);
+        self.shared.heads[usize::from(trip)]
+            .store(standing.leader, core::sync::atomic::Ordering::Relaxed);
+        Some((departure, standing.leased))
     }
 
     /// Opportunistic work that found no room: the trip is abandoned and each member taken
@@ -898,6 +1091,30 @@ impl<P, A> Scheduler<P, A> {
             self.open.remove(gone.key, trip);
         }
         self.shared.trips.release(trip);
+    }
+}
+
+/// Hand a departed trip to its runner: the dispatch closure, or the leader's caller, whose
+/// lease word takes the grant and who is woken to run it. A caller that gave up before the
+/// grant left `GONE` there, and nobody will run the trip, so the scheduler completes it here,
+/// as a runner with nothing to do: the slot goes straight back.
+fn hand_over<P, A>(
+    shared: &Shared<P, A>,
+    departure: Departure,
+    leased: bool,
+    dispatch: &mut dyn FnMut(Departure),
+) {
+    if !leased {
+        dispatch(departure);
+        return;
+    }
+    // The leader is on the trip and not finished, so its index is claimed and its lease word
+    // is this claim's.
+    let node = shared.requests.get(departure.leader);
+    if node.lease().grant(&departure) {
+        node.wake();
+    } else {
+        complete(shared, &departure, Ringer::Waits);
     }
 }
 

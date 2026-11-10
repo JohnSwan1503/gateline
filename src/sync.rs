@@ -1,7 +1,9 @@
 //! Atomics and cells from `core`, or from `loom` under `--cfg loom`, so the lock-free parts
 //! can be model-checked as the code they ship as. Only the primitives loom checks go through
-//! here: the bell, the ring, the waker, the handoff, the readers, and the node's serial,
-//! leader and link, which loom checks against the reader word. The words use `core` directly.
+//! here: the bell, the ring, the waker, the handoff, the readers, the node's serial,
+//! leader and link, which loom checks against the reader word, the node's lease word, the
+//! ledger, which loom checks against the bell for leases, and the limits leases go by, which loom
+//! checks against the ledger. The other words use `core` directly.
 //!
 //! Check with:
 //!
@@ -14,6 +16,7 @@ pub(crate) use core::sync::atomic::{
     AtomicU8,
     AtomicU16,
     AtomicU32,
+    AtomicU64,
     AtomicUsize,
     Ordering,
 };
@@ -25,6 +28,7 @@ pub(crate) use loom::{
         AtomicU8,
         AtomicU16,
         AtomicU32,
+        AtomicU64,
         AtomicUsize,
         Ordering,
     },

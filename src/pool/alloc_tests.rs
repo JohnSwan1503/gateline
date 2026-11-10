@@ -165,3 +165,68 @@ fn a_warm_pool_allocates_nothing_per_solo_request_or_per_trip_of_three() {
         "nothing per trip of three"
     );
 }
+
+/// One lease the fast path takes, start to finish: take it, poll it out, drop it.
+fn fast_lease(pool: &Pool<P, A>) {
+    let mut leasing = pool.lease(Profile::write()).unwrap();
+    let Poll::Ready(Some(lease)) = leasing.poll(&mut Context::from_waker(std::task::Waker::noop()))
+    else {
+        panic!("taken at once")
+    };
+    drop(lease);
+}
+
+/// One lease the scheduler grants, start to finish, with every slot held: queue it; a pass,
+/// which finds no room and marks its rank; give a slot back; a pass, which grants it; poll it
+/// out and drop it, which completes the trip; a pass, which retires it.
+fn granted_lease(pool: &Pool<P, A>, scheduler: &mut Scheduler<P, A>, now: Instant) {
+    let cx = &mut Context::from_waker(std::task::Waker::noop());
+    let held = [(); 4].map(|()| {
+        let mut leasing = pool.lease(Profile::write()).unwrap();
+        let Poll::Ready(Some(lease)) = leasing.poll(cx) else {
+            panic!("room")
+        };
+        lease
+    });
+    let mut leasing = pool.lease(Profile::write()).unwrap();
+    assert!(leasing.poll(cx).is_pending());
+    scheduler.pass(now, &mut |_| unreachable!("granted, not dispatched"));
+    drop(held);
+    scheduler.pass(now, &mut |_| unreachable!("granted, not dispatched"));
+    let Poll::Ready(Some(lease)) = leasing.poll(cx) else {
+        panic!("granted")
+    };
+    drop(lease);
+    scheduler.pass(now, &mut |_| unreachable!("nothing else waits"));
+}
+
+/// A lease costs nothing on the heap either way: the fast path touches two words and a slot,
+/// and the scheduler's grant travels in the request's lease word.
+#[test]
+fn a_warm_pool_allocates_nothing_per_lease_taken_at_once_or_granted() {
+    let (pool, mut scheduler) = Pool::<P, A>::new(4, 64, Policy::for_slots(4));
+    let now = Instant::now();
+    for _ in 0..4 {
+        fast_lease(&pool);
+        granted_lease(&pool, &mut scheduler, now);
+    }
+    let before = tally();
+    for _ in 0..16 {
+        fast_lease(&pool);
+    }
+    assert_eq!(
+        tally().since(before),
+        Tally::ZERO,
+        "nothing per lease taken at once"
+    );
+    let before = tally();
+    for _ in 0..8 {
+        granted_lease(&pool, &mut scheduler, now);
+    }
+    assert_eq!(
+        tally().since(before),
+        Tally::ZERO,
+        "nothing per lease granted"
+    );
+    assert_eq!(pool.ledger(), Ledger::new(4));
+}

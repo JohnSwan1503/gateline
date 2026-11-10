@@ -381,3 +381,120 @@ fn debug_shows_the_pool_not_the_word() {
     let pool = AtomicLedger::new(Ledger::new(4));
     assert_eq!(format!("{pool:?}"), format!("{:?}", Ledger::new(4)));
 }
+
+#[test]
+fn the_queue_lane_sits_above_the_floor_and_each_moves_alone() {
+    for floor in Urgency::ALL {
+        for queued in 0..16u8 {
+            let pool = Ledger::new(8).floor_raised(floor).with_queued(queued);
+            assert_eq!((pool.floor(), pool.queued()), (floor, queued));
+            assert_eq!(Ledger::from_bits(pool.to_bits()), Some(pool), "round trips");
+            assert_eq!(
+                pool.to_bits() & 0xff,
+                u64::from(floor.discriminant() | queued << 4)
+            );
+            let atomic = AtomicLedger::new(pool);
+            atomic.raise_floor(Urgency::Critical);
+            assert_eq!(
+                atomic.load().queued(),
+                queued,
+                "raising the floor keeps the queue"
+            );
+            atomic.lower_floor(Urgency::Opportunistic);
+            assert_eq!(atomic.load().queued(), queued, "lowering it too");
+            assert_eq!(atomic.load().floor(), Urgency::Opportunistic);
+            atomic.raise_floor(floor);
+            assert_eq!(
+                atomic.queue(0b1111).queued(),
+                queued,
+                "returns the prior word"
+            );
+            assert_eq!(atomic.load().floor(), floor, "queueing keeps the floor");
+            atomic.dequeue(0b1111);
+            assert_eq!(atomic.load(), pool.with_queued(0), "and so does dequeueing");
+            assert_eq!(
+                pool.floor_raised(Urgency::Critical)
+                    .floor_lowered(floor)
+                    .queued(),
+                queued,
+                "the value moves keep it too"
+            );
+        }
+    }
+    assert_eq!(queue_lane(0b1111), 0xf0, "bits 4..8");
+    assert_eq!(
+        Ledger::from_bits(u64::from_ne_bytes([0b1000, 0, 8, 0, 0, 0, 0, 0])),
+        None,
+        "the floor's spare bit is not an urgency"
+    );
+}
+
+#[test]
+fn a_lease_is_admitted_only_with_nothing_queued_at_or_above_it() {
+    let pool = Ledger::new(8);
+    for urgency in Urgency::ALL {
+        assert!(pool.admits_lease(urgency, 8), "nothing queued");
+        assert_eq!(
+            queued_at_or_above(urgency) & queued_bit(urgency),
+            queued_bit(urgency)
+        );
+    }
+    let deferred = pool.with_queued(queued_bit(Urgency::Deferred));
+    assert!(!deferred.admits_lease(Urgency::Opportunistic, 8));
+    assert!(!deferred.admits_lease(Urgency::Deferred, 8), "its own rank");
+    assert!(deferred.admits_lease(I, 8), "above it");
+    assert!(deferred.admits_lease(Urgency::Critical, 8));
+    assert!(
+        deferred.admits(Urgency::Deferred, 8),
+        "the scheduler's own take ignores it"
+    );
+    let critical = pool.with_queued(queued_bit(Urgency::Critical));
+    assert!(Urgency::ALL.iter().all(|&u| !critical.admits_lease(u, 8)));
+    assert!(!pool.raised().admits_lease(Urgency::Critical, 8), "fenced");
+    assert!(
+        !pool.floor_raised(I).admits_lease(Urgency::Deferred, 8),
+        "below the floor"
+    );
+    assert!(!pool.taken().taken().admits_lease(I, 2), "at the limit");
+
+    let atomic = AtomicLedger::new(Ledger::new(2));
+    assert_eq!(atomic.lease(I, 2).map(|p| p.busy()), Ok(0));
+    atomic.queue(queued_bit(I));
+    let undone = atomic.lease(I, 2).expect_err("marked at its rank");
+    assert_eq!(undone.busy(), 2, "added, then undone");
+    assert!(undone.awaited(), "an undo the scheduler may wait on");
+    assert!(atomic.lease(Urgency::Deferred, 2).is_err());
+    assert_eq!(atomic.load().busy(), 1, "every undo undone");
+    assert_eq!(atomic.lease(Urgency::Critical, 2).map(|p| p.busy()), Ok(1));
+    assert_eq!(atomic.load().busy(), 2);
+    let undone = atomic.lease(Urgency::Critical, 2).expect_err("full");
+    assert_eq!(undone.busy(), 3, "over for a moment, and put back");
+    assert_eq!(atomic.load().busy(), 2);
+}
+
+#[test]
+fn a_release_is_awaited_while_trips_are_queued_or_a_fence_drains() {
+    let pool = Ledger::new(4).taken();
+    assert!(!pool.awaited(), "nobody waits on it");
+    assert!(
+        pool.with_queued(queued_bit(Urgency::Opportunistic))
+            .awaited()
+    );
+    assert!(
+        pool.raised().awaited(),
+        "an exclusive job waits for the drain"
+    );
+    assert!(pool.raised().held().awaited());
+
+    // A lease's add that comes back turned away is undone, and the undo says whether it was
+    // awaited: the scheduler may have been turned away by the add.
+    let atomic = AtomicLedger::new(Ledger::new(2).taken());
+    let seen = atomic.load();
+    assert!(seen.admits_lease(I, 2), "what the lessee saw");
+    atomic.queue(queued_bit(I));
+    let prior = Ledger::from_bits(atomic.0.fetch_add(busy_lane(1), Ordering::AcqRel)).unwrap();
+    assert!(!prior.admits_lease(I, 2), "the add came back marked");
+    let undone = atomic.release();
+    assert!(undone.awaited(), "so the undo rings");
+    assert_eq!(atomic.load().busy(), 1);
+}

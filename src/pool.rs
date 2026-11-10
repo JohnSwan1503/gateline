@@ -119,6 +119,11 @@ use std::{
 
 use crate::{
     arena::Arena,
+    lease::{
+        self,
+        Leasing,
+        Terms,
+    },
     ledger::{
         AtomicLedger,
         Ledger,
@@ -165,7 +170,42 @@ pub struct Shared<P, A> {
     pub(crate) retired: Arc<Ring>,
     pub(crate) bell: Line<AtomicBell>,
     pub(crate) epoch: Instant,
-    wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// The scheduler's limits and `may_take`, for leases taken without it.
+    pub(crate) terms: Terms,
+    /// By trip index: the first member of the trip as it departed, whose cell its riders read.
+    /// Written by the scheduler as the trip departs, before the grant a leader reads it after.
+    pub(crate) heads: Box<[core::sync::atomic::AtomicU16]>,
+    wake: OnceLock<Box<dyn Fn(Ringer) + Send + Sync>>,
+    /// MEASUREMENT PROTOTYPE (flat combining): try the scheduler's lock and run one pass.
+    /// `(ran, timed)`: whether this call ran a pass, and whether that pass named a deadline.
+    combine: OnceLock<Box<dyn Fn() -> (bool, bool) + Send + Sync>>,
+}
+
+/// MEASUREMENT PROTOTYPE: `HUM_POOL_FC=combine:K`: passes a ringer may run in a row. Zero, or
+/// unset, is the dedicated scheduler.
+pub(crate) fn fc_budget() -> u32 {
+    static BUDGET: OnceLock<u32> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("HUM_POOL_FC")
+            .ok()
+            .and_then(|mode| mode.strip_prefix("combine:")?.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// ## Ringer
+///
+/// What the thread that rings does next, which a driver may wake the scheduler by. A tokio
+/// task woken from a worker thread runs on that worker once the task that woke it yields, and
+/// no other worker may take it meanwhile; a ringer that is about to wait yields at once, but
+/// one that runs on may not yield for a long time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ringer {
+    /// The ringer waits next: a submission, a ride, a promotion or a queued lease, whose caller
+    /// awaits what it rang for.
+    Waits,
+    /// The ringer runs on: a lease given back or completed by the caller that ran under it.
+    RunsOn,
 }
 
 impl<P, A> Shared<P, A> {
@@ -196,12 +236,53 @@ impl<P, A> Shared<P, A> {
         self.ring();
     }
 
-    /// Ring the bell, and wake the scheduler if this ring is the one that should.
+    /// Ring the bell, and wake the scheduler if this ring is the one that should. For a ringer
+    /// that waits next.
+    #[inline]
     pub(crate) fn ring(&self) {
-        if self.bell.ring()
-            && let Some(wake) = self.wake.get()
+        self.ring_for(Ringer::Waits);
+    }
+
+    /// Ring the bell, and wake the scheduler if this ring is the one that should, saying what
+    /// the ringer does next.
+    #[inline]
+    pub(crate) fn ring_for(&self, ringer: Ringer) {
+        let parked = self.bell.ring();
+        let budget = fc_budget();
+        if budget != 0
+            && let Some(combine) = self.combine.get()
         {
-            wake();
+            // The ring came first: a holder that keeps the lock from this try looks at the
+            // bell again after its pass.
+            for pass in 0..budget {
+                let (ran, timed) = combine();
+                if !ran {
+                    // Held. A combiner or a passing driver looks at the bell again after its
+                    // pass, and this ring came before. But the driver also takes the lock to
+                    // park, and a ring that lands after its park and before it lets go finds
+                    // the bell parked: that ring owns the wake, as it does without combining.
+                    if pass == 0
+                        && parked
+                        && let Some(wake) = self.wake.get()
+                    {
+                        wake(ringer);
+                    }
+                    return;
+                }
+                if timed {
+                    break;
+                }
+                if !self.bell.is_rung() {
+                    return;
+                }
+            }
+            if let Some(wake) = self.wake.get() {
+                wake(ringer);
+            }
+            return;
+        }
+        if parked && let Some(wake) = self.wake.get() {
+            wake(ringer);
         }
     }
 }
@@ -366,13 +447,20 @@ impl<P, A> Pool<P, A> {
             trips: Arena::new(requests, |_| {
                 AtomicTrip::new(Trip::new(Sharing::Singular, 0))
             }),
-            slots: Arena::new(slots, |_| ()),
+            // Spread over up to sixteen lines, so the threads that lease slots without the
+            // scheduler each claim and release on a line of their own.
+            slots: Arena::spread(slots, usize::from(slots).div_ceil(16), |_| ()),
             ledger: Line(AtomicLedger::new(Ledger::new(slots))),
             queue,
             retired,
             bell: Line(AtomicBell::new()),
             epoch: Instant::now(),
+            terms: Terms::new(policy.limits, policy.may_take),
+            heads: (0..=requests)
+                .map(|_| core::sync::atomic::AtomicU16::new(0))
+                .collect(),
             wake: OnceLock::new(),
+            combine: OnceLock::new(),
         });
         let scheduler = Scheduler::new(Arc::clone(&shared), policy, consumer, retired_head);
         (Pool { shared }, scheduler)
@@ -380,7 +468,52 @@ impl<P, A> Pool<P, A> {
 
     /// How to wake the scheduler thread when it is parked. Set once, before anything is
     /// submitted; `thread::unpark` on the scheduler's handle, say.
+    /// MEASUREMENT PROTOTYPE: how a ringer runs a pass itself; see `fc_budget`.
+    #[cfg_attr(not(feature = "tokio"), allow(dead_code))]
+    pub(crate) fn on_combine(&self, combine: impl Fn() -> (bool, bool) + Send + Sync + 'static) {
+        let _ = self.shared.combine.set(Box::new(combine));
+    }
+
+    /// PROTOTYPE: submit keyed work the callers run themselves. The first caller for a key
+    /// leads: its [`Entering`](crate::enter::Entering) resolves to
+    /// [`Turn::Lead`](crate::enter::Turn::Lead), holding the slot, and it runs the work for
+    /// everyone aboard. The rest resolve to the leader's answer.
+    pub fn enter(
+        &self,
+        submission: Submission<P>,
+    ) -> Result<crate::enter::Entering<'_, P, A>, Full> {
+        let shared = &*self.shared;
+        let index = shared.requests.claim().ok_or(Full)?;
+        let record = shared.requests.record(index);
+        let node = &record.node;
+        let urgency = submission.profile.urgency();
+        node.reset_as(&submission, 0, true);
+        // SAFETY: the claimer of an index is its payload cell's one giver.
+        let put = unsafe { record.payload.put_owned(submission.payload) };
+        debug_assert!(put.is_ok(), "empty, and nobody else has the index");
+        let entry = Entry {
+            index,
+            serial: node.serial(),
+        };
+        shared.queue.push(urgency, entry);
+        shared.ring();
+        Ok(crate::enter::Entering::new(Ticket {
+            pool: self,
+            index,
+            seen: Seen::Live,
+        }))
+    }
+
     pub fn on_ring(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let _ = self.shared.wake.set(Box::new(move |_| wake()));
+    }
+
+    /// As [`on_ring`](Pool::on_ring), for a driver that wakes the scheduler differently by
+    /// what the ringer does next.
+    #[cfg_attr(not(feature = "tokio"), allow(dead_code))]
+    // Unused while the tokio driver is the single-task one: lease's twin-task driver called it.
+    #[allow(dead_code)]
+    pub(crate) fn on_ring_for(&self, wake: impl Fn(Ringer) + Send + Sync + 'static) {
         let _ = self.shared.wake.set(Box::new(wake));
     }
 
@@ -410,6 +543,100 @@ impl<P, A> Pool<P, A> {
             index,
             seen: Seen::Live,
         })
+    }
+
+    /// A slot to run work under in the caller itself, with no runner between.
+    ///
+    /// If the ledger admits `profile`'s urgency under the policy's limit, and the scheduler
+    /// holds no trip waiting at that urgency or above, the slot is taken here and then: one
+    /// `fetch_add` and one `fetch_or`, with no request index, no queue and no wake, and the
+    /// [`Leasing`] is ready at once. Otherwise the request goes to the scheduler, at its
+    /// urgency, like any other, and its departure is granted to this caller rather than handed
+    /// to the dispatch closure. `Full` means that route needed a request index and there was
+    /// none.
+    ///
+    /// The fast path does not jump trips the scheduler is holding at this urgency or above:
+    /// the scheduler marks their ranks in the ledger before it leaves them waiting, in the
+    /// word the lease adds to. What it can pass is what the scheduler has not yet seen: a
+    /// request pushed and not yet popped, for at most the scheduler's next pass; and a batch
+    /// held back to grow, which the scheduler lets the queue behind pass too. An exclusive job
+    /// never takes the fast path, and nothing does while the fence is up.
+    ///
+    /// The fast path goes by the policy as of the scheduler's last pass: a change through
+    /// [`Scheduler::policy_mut`] reaches it at the next pass, which a parked scheduler makes
+    /// only when something rings or its deadline comes.
+    ///
+    /// A lease shares nothing: it carries no key, so it rides and batches with nothing, and
+    /// the fast path never needs the key table.
+    ///
+    /// ```
+    /// use std::{
+    ///     task::{
+    ///         Context,
+    ///         Poll,
+    ///         Waker,
+    ///     },
+    ///     time::Instant,
+    /// };
+    ///
+    /// use gateline::{
+    ///     Policy,
+    ///     Pool,
+    ///     profile::Profile,
+    /// };
+    ///
+    /// let (pool, mut scheduler) = Pool::<(), ()>::new(1, 8, Policy::for_slots(1));
+    /// let mut cx = Context::from_waker(Waker::noop());
+    ///
+    /// // Room: the slot is taken at once, and the caller works under it.
+    /// let Poll::Ready(Some(lease)) = pool.lease(Profile::write()).unwrap().poll(&mut cx) else {
+    ///     panic!("taken at once")
+    /// };
+    /// assert_eq!(lease.slot(), 1);
+    ///
+    /// // No room: the next lease waits for the scheduler, in urgency order with the rest.
+    /// let mut next = pool.lease(Profile::write()).unwrap();
+    /// assert!(next.poll(&mut cx).is_pending());
+    /// scheduler.pass(Instant::now(), &mut |_| {
+    ///     unreachable!("leases are not dispatched")
+    /// });
+    ///
+    /// // The first lease drops, the scheduler grants the slot to the waiting caller.
+    /// drop(lease);
+    /// scheduler.pass(Instant::now(), &mut |_| unreachable!());
+    /// let Poll::Ready(Some(lease)) = next.poll(&mut cx) else {
+    ///     panic!("granted")
+    /// };
+    /// assert_eq!(lease.slot(), 1);
+    /// ```
+    pub fn lease(&self, profile: Profile) -> Result<Leasing<'_, P, A>, Full> {
+        let shared = &*self.shared;
+        let owed = match lease::take(shared, profile) {
+            Ok(slot) => return Ok(Leasing::ready(self, slot)),
+            Err(owed) => owed,
+        };
+        let Some(index) = shared.requests.claim() else {
+            // The ring the fast path's undo owed, with no submission to make it; the caller
+            // runs on with the error.
+            if owed {
+                shared.ring_for(Ringer::RunsOn);
+            }
+            return Err(Full);
+        };
+        let node = shared.requests.get(index);
+        node.reset_as(&Submission::new(profile, ()), 0, true);
+        debug_assert!(
+            !shared.requests.record(index).answer.is_full()
+                && !shared.requests.record(index).payload.is_full(),
+            "a released index leaves its cells empty"
+        );
+        let entry = Entry {
+            index,
+            serial: node.serial(),
+        };
+        shared.queue.push(profile.urgency(), entry);
+        shared.ring();
+        Ok(Leasing::queued(self, index))
     }
 
     /// Another ticket for the answer `of` will get: a rider of it, with no payload and no
@@ -512,20 +739,7 @@ impl<P, A> Pool<P, A> {
     /// Panics if `departure` names a trip or slot index of zero or past the pool's; a slot
     /// after the ledger has moved.
     pub fn complete(&self, departure: &Departure) {
-        let shared = &self.shared;
-        let trip = shared.trips.get(departure.trip);
-        trip.close();
-        trip.finish();
-        if departure.exclusive {
-            shared.ledger.lower();
-        } else if departure.passing {
-            shared.ledger.release_passing();
-        } else {
-            shared.ledger.release();
-        }
-        shared.slots.release(departure.slot);
-        shared.retired.push(u32::from(departure.trip));
-        shared.ring();
+        complete(&self.shared, departure, Ringer::Waits);
     }
 
     /// The pool as it stands: how many slots are busy, the floor, the fence. One load.
@@ -563,13 +777,48 @@ impl<P, A> Pool<P, A> {
         &self.shared.bell
     }
 
-    #[cfg(test)]
     pub(crate) fn shared(&self) -> &Shared<P, A> {
         &self.shared
     }
 }
 
+/// A runner, or a lease's caller, or the scheduler for a lease whose caller gave up, is done
+/// with a trip: close it, record it over, give the slot back, push it for the scheduler to
+/// retire, ring. The slot's index goes back before its count, so a taker the count admits finds
+/// an index, as a lease taken without the scheduler counts on. `ringer` is what the caller does
+/// next: a runner returns, a lease's caller runs on.
+/// A retired-ring entry's mark for a trip whose leader went away before finishing it: the
+/// scheduler re-leads it or ends it, by the policy. Above the trip index's sixteen bits.
+pub(crate) const LOST: u32 = 1 << 16;
+
+/// The caller leading `trip` went away mid-flight. One push and one ring; the scheduler does
+/// the rest on its next pass.
+pub(crate) fn lost<P, A>(shared: &Shared<P, A>, trip: u16, ringer: Ringer) {
+    shared.retired.push(u32::from(trip) | LOST);
+    shared.ring_for(ringer);
+}
+
+pub(crate) fn complete<P, A>(shared: &Shared<P, A>, departure: &Departure, ringer: Ringer) {
+    let trip = shared.trips.get(departure.trip);
+    trip.close();
+    trip.finish();
+    shared.slots.release(departure.slot);
+    if departure.exclusive {
+        shared.ledger.lower();
+    } else if departure.passing {
+        shared.ledger.release_passing();
+    } else {
+        shared.ledger.release();
+    }
+    shared.retired.push(u32::from(departure.trip));
+    shared.ring_for(ringer);
+}
+
 impl<'a, P, A> Ticket<'a, P, A> {
+    pub(crate) fn pool(&self) -> &'a Pool<P, A> {
+        self.pool
+    }
+
     fn shared(&self) -> &'a Shared<P, A> {
         &self.pool.shared
     }

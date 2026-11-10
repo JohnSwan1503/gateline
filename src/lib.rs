@@ -13,8 +13,10 @@
 
 mod arena;
 pub mod driver;
+mod enter;
 mod handoff;
 mod lane;
+mod lease;
 mod ledger;
 mod line;
 mod node;
@@ -30,12 +32,24 @@ mod sync;
 mod trip;
 mod waker;
 
+pub use enter::{
+    Entering,
+    Lead,
+    Turn,
+};
+pub use lease::{
+    Lease,
+    Leasing,
+};
 pub use ledger::{
     Fence,
     Ledger,
 };
 pub use node::Submission;
-pub use policy::Policy;
+pub use policy::{
+    Lost,
+    Policy,
+};
 pub use pool::{
     Answer,
     Full,

@@ -128,7 +128,26 @@ where
     });
     let ring = Arc::clone(&wake);
     pool.on_ring(move || ring.waker.wake());
-    let task = tokio::spawn(serve(scheduler, Arc::clone(&wake), dispatch, timer));
+    let host = Arc::new(std::sync::Mutex::new(Host {
+        scheduler,
+        dispatch: Box::new(dispatch),
+    }));
+    if crate::pool::fc_budget() != 0 {
+        // MEASUREMENT PROTOTYPE: ringers try the scheduler's lock and pass themselves.
+        let shared_host = Arc::clone(&host);
+        pool.on_combine(move || {
+            let Ok(mut held) = shared_host.try_lock() else {
+                return (false, false);
+            };
+            let Host {
+                scheduler,
+                dispatch,
+            } = &mut *held;
+            let passed = scheduler.pass(Instant::now, &mut **dispatch);
+            (true, passed.next.is_some())
+        });
+    }
+    let task = tokio::spawn(serve(host, Arc::clone(&wake), timer));
     Handle { wake, task }
 }
 
@@ -140,10 +159,16 @@ where
 /// in, so its wake finds the waker, or crosses the registration and has the registrar wake
 /// itself; a ring before the park makes the park fail and the task pass again. A stop stores
 /// its flag, then wakes, so the wait either sees the flag or is woken.
+/// The scheduler and its dispatch, behind a lock so that a ringer may pass in the task's
+/// place; see `fc_budget`.
+struct Host<P, A> {
+    scheduler: Scheduler<P, A>,
+    dispatch: Box<dyn FnMut(Departure) + Send>,
+}
+
 async fn serve<P, A>(
-    mut scheduler: Scheduler<P, A>,
+    host: Arc<std::sync::Mutex<Host<P, A>>>,
     wake: Arc<Wake>,
-    mut dispatch: impl FnMut(Departure),
     timer: Option<Sleep>,
 ) {
     let _unregister = Unregister(&wake.waker);
@@ -151,7 +176,15 @@ async fn serve<P, A>(
     // The deadline the timer is set to, so it is reset only when the deadline moves.
     let mut armed: Option<Instant> = None;
     loop {
-        let passed = scheduler.pass(Instant::now, &mut dispatch);
+        let (passed, rung) = {
+            let mut held = host.lock().unwrap();
+            let Host {
+                scheduler,
+                dispatch,
+            } = &mut *held;
+            let passed = scheduler.pass(Instant::now, &mut **dispatch);
+            (passed, scheduler.rung())
+        };
         if wake.stop.load(Ordering::Acquire) && passed.departed == 0 {
             return;
         }
@@ -161,7 +194,7 @@ async fn serve<P, A>(
         for _ in 0..=passed.departed.min(BUDGET) {
             consume_budget().await;
         }
-        if scheduler.rung() {
+        if rung {
             // Rung during the pass, by a caller or by a runner's complete: pass again, with
             // no need to register or park first.
             continue;
@@ -172,7 +205,7 @@ async fn serve<P, A>(
         );
         poll_fn(|cx| {
             wake.waker.register(cx.waker());
-            if wake.stop.load(Ordering::Acquire) || !scheduler.park() {
+            if wake.stop.load(Ordering::Acquire) || !host.lock().unwrap().scheduler.park() {
                 return Poll::Ready(());
             }
             match (passed.next, timer.as_mut().as_pin_mut()) {

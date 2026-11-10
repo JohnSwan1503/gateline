@@ -459,3 +459,155 @@ mod loom_tests {
         });
     }
 }
+
+/// The tokio driver's two tasks, as a protocol: two hosts share one scheduler under a lock,
+/// and a host passes, registers its waker and parks the bell only while it holds the lock, then
+/// lets go; a host that finds the lock held looks again. Loom has no tokio, so the hosts are
+/// threads and the pass is a look at what producers pushed, but the bell and the waker slots are
+/// the shipped ones. See `driver::tokio` for the LIFO slot this protocol is for, which loom
+/// cannot see.
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use std::{
+        sync::{
+            Arc as StdArc,
+            atomic::AtomicBool as StdBool,
+        },
+        task::{
+            Wake,
+            Waker,
+        },
+    };
+
+    use loom::{
+        sync::{
+            Arc,
+            Mutex,
+            atomic::{
+                AtomicUsize,
+                Ordering,
+            },
+        },
+        thread,
+    };
+
+    use crate::{
+        queue::AtomicBell,
+        waker::AtomicWaker,
+    };
+
+    struct Flag(StdBool);
+
+    impl Wake for Flag {
+        fn wake(self: StdArc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    struct Hosts {
+        lock: Mutex<()>,
+        bell: AtomicBell,
+        wakers: [AtomicWaker; 2],
+        keeper: AtomicUsize,
+        /// What producers pushed.
+        pushed: AtomicUsize,
+    }
+
+    impl Hosts {
+        fn wake(&self, which: usize) -> bool {
+            self.wakers[which].take().map(Waker::wake).is_some()
+        }
+    }
+
+    /// One host's turn, as `driver::tokio::step` and the loop around it: with the lock, a pass
+    /// (a look at what was pushed), its waker registered, then the bell parked; without it, a
+    /// yield and another try. Returns what its last pass saw, and whether it went to sleep.
+    fn host(hosts: &Hosts, me: usize, waker: &Waker) -> (usize, bool) {
+        let mut tries = 0;
+        loop {
+            let Ok(held) = hosts.lock.try_lock() else {
+                tries += 1;
+                if tries > 2 {
+                    // The holder passes after this, and parks only if nothing rang since.
+                    return (usize::MAX, false);
+                }
+                thread::yield_now();
+                continue;
+            };
+            hosts.bell.looking();
+            let seen = hosts.pushed.load(Ordering::Acquire);
+            hosts.keeper.store(me, Ordering::Relaxed);
+            hosts.wakers[me].register(waker);
+            let sleep = hosts.bell.park();
+            drop(held);
+            if sleep {
+                return (seen, true);
+            }
+            tries += 1;
+            if tries > 2 {
+                return (seen, false);
+            }
+        }
+    }
+
+    /// A producer pushes and rings while both hosts take a turn; the ring wakes both hosts, as a
+    /// ring from a task that runs on does, or only the keeper, as any other. If every host that
+    /// passed went to sleep without seeing the push, a host was woken.
+    fn model(both: bool) {
+        loom::model(move || {
+            let hosts = Arc::new(Hosts {
+                lock: Mutex::new(()),
+                bell: AtomicBell::new(),
+                wakers: [AtomicWaker::new(), AtomicWaker::new()],
+                keeper: AtomicUsize::new(0),
+                pushed: AtomicUsize::new(0),
+            });
+            let flags = [0, 1].map(|_| StdArc::new(Flag(StdBool::new(false))));
+            let producer = {
+                let hosts = Arc::clone(&hosts);
+                thread::spawn(move || {
+                    hosts.pushed.fetch_add(1, Ordering::Release);
+                    if hosts.bell.ring() {
+                        let keeper = hosts.keeper.load(Ordering::Relaxed);
+                        if both {
+                            hosts.wake(keeper);
+                            hosts.wake(1 - keeper);
+                        } else if !hosts.wake(keeper) {
+                            hosts.wake(1 - keeper);
+                        }
+                    }
+                })
+            };
+            let twin = {
+                let (hosts, waker) = (Arc::clone(&hosts), Waker::from(StdArc::clone(&flags[1])));
+                thread::spawn(move || host(&hosts, 1, &waker))
+            };
+            let first = host(&hosts, 0, &Waker::from(StdArc::clone(&flags[0])));
+            let second = twin.join().unwrap();
+            producer.join().unwrap();
+            let woken = flags
+                .iter()
+                .any(|flag| flag.0.load(std::sync::atomic::Ordering::Acquire));
+            let outcomes = [first, second];
+            // A host that gave up its turn while the other held the lock, or that is still
+            // passing, is not asleep; the protocol is about hosts that sleep.
+            let asleep = outcomes.iter().filter(|(_, sleep)| *sleep).count();
+            let awake = outcomes.iter().any(|(_, sleep)| !*sleep);
+            let saw = outcomes.iter().any(|&(seen, sleep)| sleep && seen == 1);
+            assert!(
+                awake || asleep == 0 || saw || woken,
+                "both hosts asleep, neither saw the push, and nobody was woken: {outcomes:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn loom_two_hosts_never_both_sleep_through_a_ring_that_wakes_both() {
+        model(true);
+    }
+
+    #[test]
+    fn loom_two_hosts_never_both_sleep_through_a_ring_that_wakes_one() {
+        model(false);
+    }
+}

@@ -13,6 +13,7 @@ use core::{
 };
 
 use crate::{
+    lease::AtomicLease,
     profile::Profile,
     readers::{
         AtomicReaders,
@@ -112,6 +113,10 @@ pub struct Node {
     /// Which claim of the index this is, moved on by one at each reset. Through `sync`, so
     /// loom checks it against the reader word.
     serial: sync::AtomicU16,
+    /// Whether the caller runs the request itself, and the departure the scheduler grants it
+    /// if so; see [`lease`](crate::lease). Written by the claimer at reset, read by the
+    /// scheduler as it seats the request, then the handshake between the two.
+    lease: AtomicLease,
 }
 
 impl Node {
@@ -130,6 +135,7 @@ impl Node {
             leader: sync::AtomicU16::new(0),
             next: sync::AtomicU16::new(0),
             serial: sync::AtomicU16::new(0),
+            lease: AtomicLease::new(),
         }
     }
 
@@ -151,6 +157,13 @@ impl Node {
     /// [`Node::state_for`] for what that costs, which is logic only.
     #[inline]
     pub fn reset<P>(&self, submission: &Submission<P>, leader: u16) {
+        self.reset_as(submission, leader, false);
+    }
+
+    /// [`reset`](Node::reset), for a request whose caller runs it, if `leased`: its departure
+    /// is granted to the caller rather than handed to the dispatch closure.
+    #[inline]
+    pub(crate) fn reset_as<P>(&self, submission: &Submission<P>, leader: u16, leased: bool) {
         let serial = self.serial.load(Ordering::Relaxed).wrapping_add(1);
         self.serial.store(serial, Ordering::Relaxed);
         self.word.reset(Request::new(submission.profile));
@@ -160,7 +173,14 @@ impl Node {
             .store(submission.batch_max, Ordering::Relaxed);
         self.leader.store(leader, Ordering::Relaxed);
         self.next.store(0, Ordering::Relaxed);
+        self.lease.reset(leased);
         self.readers.reset(1);
+    }
+
+    /// The lease word: whether the caller runs the request, and its grant.
+    #[inline]
+    pub(crate) fn lease(&self) -> &AtomicLease {
+        &self.lease
     }
 
     #[inline]

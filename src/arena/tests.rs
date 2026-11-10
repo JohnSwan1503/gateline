@@ -167,3 +167,82 @@ fn threads_start_in_different_places() {
         words.len()
     );
 }
+
+#[test]
+fn claim_home_takes_this_threads_home_blind_and_scans_on_if_it_is_taken() {
+    let arena = Arena::new(64, |_| ());
+    let home = arena.claim_home().expect("room");
+    assert_eq!(home, arena.home(), "its home, when free");
+    arena.release(home);
+    assert_eq!(arena.claim_home(), Some(home), "again, once released");
+    let next = arena.claim_home().expect("room");
+    assert_ne!(next, home, "taken: the scan goes on from it");
+    assert_eq!(next, home % 64 + 1, "to the next free index");
+    let mut held = vec![home, next];
+    while let Some(index) = arena.claim_home() {
+        held.push(index);
+    }
+    held.sort_unstable();
+    assert_eq!(held, (1..=64).collect::<Vec<_>>(), "every index, once each");
+    for index in held {
+        arena.release(index);
+    }
+    let empty = Arena::new(0, |_| ());
+    assert_eq!(empty.claim_home(), None);
+}
+
+#[test]
+fn a_spread_arena_hands_out_every_index_once_and_no_bit_past_each_words_share() {
+    for (capacity, per_word) in [(64, 4), (64, 1), (10, 4), (100, 8), (64, 64), (3, 2)] {
+        let arena = Arena::spread(capacity, per_word, |index| index);
+        let mut held: Vec<u16> = std::iter::from_fn(|| arena.claim()).collect();
+        held.sort_unstable();
+        assert_eq!(
+            held,
+            (1..=capacity).collect::<Vec<_>>(),
+            "{capacity}/{per_word}"
+        );
+        for &index in &held {
+            assert!(arena.is_claimed(index));
+            assert_eq!(*arena.get(index), index);
+        }
+        let words = usize::from(capacity).div_ceil(per_word.next_power_of_two());
+        assert_eq!(arena.claimed.len(), words, "a word per {per_word}");
+        for index in held {
+            arena.release(index);
+        }
+        assert_eq!(arena.claim_from(capacity), Some(capacity), "the last one");
+        assert!(arena.claim_home().is_some());
+    }
+    let arena = Arena::spread(64, 4, |_| ());
+    assert_eq!(arena.locate(1), (0, 0));
+    assert_eq!(arena.locate(5), (1, 0), "four to a word");
+    assert_eq!(arena.locate(64), (15, 3));
+}
+
+#[test]
+fn threads_take_words_of_their_own_in_a_spread_arena() {
+    let arena = Arena::spread(64, 4, |_| ());
+    let words: HashSet<usize> = (0..16)
+        .map(|ordinal| arena.locate(arena.home_of(ordinal)).0)
+        .collect();
+    assert_eq!(words.len(), 16, "sixteen threads in turn, sixteen words");
+    let second: Vec<usize> = (16..32)
+        .map(|ordinal| arena.locate(arena.home_of(ordinal)).1)
+        .collect();
+    assert!(
+        second.iter().all(|&bit| bit == 1),
+        "then the next bit of each"
+    );
+    let small = Arena::spread(10, 4, |_| ());
+    assert!(
+        (0..64).all(|ordinal| (1..=10).contains(&small.home_of(ordinal))),
+        "a home is always an index, even where the last word is short"
+    );
+    let packed = Arena::new(64, |_| ());
+    assert_eq!(
+        packed.home_of(1),
+        68 % 64,
+        "a packed arena keeps the old homes"
+    );
+}

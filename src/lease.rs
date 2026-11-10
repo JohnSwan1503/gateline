@@ -1,0 +1,626 @@
+//! Leases: the caller runs its own work under a slot, with no runner between.
+//!
+//! [`Pool::lease`](crate::Pool::lease) asks for a slot at a [`Profile`]. If the ledger admits
+//! the profile's urgency and nothing at that urgency or above is queued, the caller takes the
+//! slot there and then: one `fetch_add` on the ledger and one `fetch_or` on the slot arena, at
+//! the caller's home, on a line other threads seldom touch, with no load before either, no
+//! request index, no queue, no scheduler pass and no wake. That is the fast path. The
+//! [`Lease`] it gets gives the slot back when it drops: one `fetch_and` and one `fetch_sub`,
+//! and a ring only if the scheduler waits for a slot this one could fill: a fence draining, or
+//! a rank it has marked whose take the slot would let through.
+//!
+//! Otherwise the request goes through the scheduler as any other does: it queues at its
+//! urgency, is seated on a trip of its own, and departs when the scheduler finds it a slot, in
+//! urgency order with everything else that waits. The departure is handed to the caller rather
+//! than to the dispatch closure: the scheduler writes it into the request's lease word and
+//! wakes the caller, whose [`Leasing`] future resolves to a [`Lease`] that completes the trip
+//! when it drops.
+//!
+//! ## The lease word
+//!
+//! One word per request, beside its node: zero for a request whose departure goes to the
+//! dispatch closure, `WANTED` for one whose caller runs it, then either the grant the scheduler
+//! swaps in or `GONE`, which a caller that gave up swaps in. Whoever swaps second finds the
+//! other's value, so exactly one of them completes a grant that nobody will run: the caller, if
+//! it finds a grant, or the scheduler, if it finds `GONE`. Nobody leaks the slot.
+//!
+//! ```text
+//! bits    lane      meaning
+//!  0..8   tag       0 dispatch, 1 wanted, 2 gone, or 0b100 granted with 0b1000 exclusive
+//!                   and 0b10000 passing
+//! 16..32  trip      the trip that departed
+//! 32..48  slot      the slot it holds
+//! 48..64  last      the last member aboard when it departed
+//! ```
+
+#[cfg(all(test, not(loom)))]
+mod review_tests;
+#[cfg(all(test, not(loom)))]
+mod tests;
+
+use core::{
+    fmt,
+    future::Future,
+    pin::Pin,
+    sync::atomic::AtomicPtr,
+    task::{
+        Context,
+        Poll,
+    },
+};
+
+use crate::{
+    ledger::{
+        Ledger,
+        queued_bit,
+    },
+    pool::{
+        Pool,
+        Ringer,
+        Shared,
+        complete,
+        leave,
+    },
+    profile::{
+        Effect,
+        Profile,
+        Urgency,
+    },
+    request::State,
+    scheduler::Departure,
+    sync::{
+        AtomicU64,
+        Ordering,
+    },
+};
+
+/// A request whose departure goes to the dispatch closure.
+const DISPATCH: u64 = 0;
+/// A request whose caller runs it, waiting for its grant.
+const WANTED: u64 = 1;
+/// A request whose caller gave up before taking its grant.
+const GONE: u64 = 2;
+/// A grant is in the word.
+const GRANTED: u64 = 0b100;
+const EXCLUSIVE: u64 = 0b1000;
+const PASSING: u64 = 0b1_0000;
+
+/// What the scheduler hands a caller that runs its own trip: a departure, less the leader,
+/// which is the caller's own request.
+fn encode(departure: &Departure) -> u64 {
+    GRANTED
+        | if departure.exclusive { EXCLUSIVE } else { 0 }
+        | if departure.passing { PASSING } else { 0 }
+        | u64::from(departure.trip) << 16
+        | u64::from(departure.slot) << 32
+        | u64::from(departure.last) << 48
+}
+
+/// The departure in `word`, led by `leader`, if `word` holds a grant.
+fn decode(word: u64, leader: u16) -> Option<Departure> {
+    (word & GRANTED != 0).then_some(Departure {
+        trip: (word >> 16) as u16,
+        slot: (word >> 32) as u16,
+        leader,
+        last: (word >> 48) as u16,
+        exclusive: word & EXCLUSIVE != 0,
+        passing: word & PASSING != 0,
+    })
+}
+
+/// ## Atomic Lease
+///
+/// A request's lease word; see the module docs. Every move is one store, one load or one swap.
+pub(crate) struct AtomicLease(AtomicU64);
+
+impl AtomicLease {
+    pub(crate) fn new() -> AtomicLease {
+        AtomicLease(AtomicU64::new(DISPATCH))
+    }
+
+    /// Start over: the caller runs the request, or the dispatch closure does. For the arena's
+    /// claimer only, before the index is published. One store.
+    #[inline]
+    pub(crate) fn reset(&self, leased: bool) {
+        self.0
+            .store(if leased { WANTED } else { DISPATCH }, Ordering::Relaxed);
+    }
+
+    /// Does the caller run this request? For the scheduler as it seats it: the push and pop
+    /// order the claimer's reset before this. One load.
+    #[inline]
+    pub(crate) fn leased(&self) -> bool {
+        self.0.load(Ordering::Relaxed) != DISPATCH
+    }
+
+    /// Hand `departure` to the caller. One swap. `true` if the caller is still there, and the
+    /// scheduler wakes it; `false` if it gave up first, and the scheduler completes the trip
+    /// itself, since nobody else will.
+    #[inline]
+    pub(crate) fn grant(&self, departure: &Departure) -> bool {
+        let prior = self.0.swap(encode(departure), Ordering::AcqRel);
+        debug_assert!(prior == WANTED || prior == GONE, "granted once, to a lease");
+        prior != GONE
+    }
+
+    /// The departure granted to the caller, if there is one yet. One load, which pairs with
+    /// the grant's swap, so the departure is the scheduler's whole.
+    #[inline]
+    pub(crate) fn granted(&self, leader: u16) -> Option<Departure> {
+        decode(self.0.load(Ordering::Acquire), leader)
+    }
+
+    /// The caller gives up before taking a grant. One swap. Returns the departure the
+    /// scheduler granted meanwhile, which the caller then completes; `None` if there was none,
+    /// and the scheduler will complete whatever it grants from now on.
+    #[inline]
+    pub(crate) fn leave(&self, leader: u16) -> Option<Departure> {
+        decode(self.0.swap(GONE, Ordering::AcqRel), leader)
+    }
+}
+
+impl Default for AtomicLease {
+    fn default() -> AtomicLease {
+        AtomicLease::new()
+    }
+}
+
+/// What a caller leasing without the scheduler goes by: the scheduler's limits and `may_take`,
+/// as of its last pass. Plain atomics; the scheduler stores them, callers load them. The limits
+/// go through `sync`, so loom checks that a give-back reads the ones its ring decision needs;
+/// see [`wanted`].
+pub(crate) struct Terms {
+    /// `Policy::limits`, four `u16`s by urgency index.
+    limits: AtomicU64,
+    /// `Policy::may_take`, as a pointer.
+    may_take: AtomicPtr<()>,
+}
+
+impl Terms {
+    pub(crate) fn new(limits: [u16; 4], may_take: fn(Profile) -> bool) -> Terms {
+        Terms {
+            limits: AtomicU64::new(Terms::pack(limits)),
+            may_take: AtomicPtr::new(may_take as *mut ()),
+        }
+    }
+
+    fn pack(limits: [u16; 4]) -> u64 {
+        let [a, b, c, d] = limits.map(u16::to_ne_bytes);
+        u64::from_ne_bytes([a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1]])
+    }
+
+    /// Store new terms. For the scheduler, at the start of a pass that finds its policy
+    /// changed since it last stored them; so a change waits for the next pass, which a parked
+    /// scheduler makes only when something rings or its deadline comes.
+    pub(crate) fn publish(&self, limits: [u16; 4], may_take: fn(Profile) -> bool) {
+        self.limits.store(Terms::pack(limits), Ordering::Relaxed);
+        self.may_take
+            .store(may_take as *mut (), core::sync::atomic::Ordering::Release);
+    }
+
+    #[inline]
+    fn limit(&self, urgency: Urgency) -> u16 {
+        Terms::limit_in(self.limits(), urgency)
+    }
+
+    /// All four limits, packed: one load.
+    #[inline]
+    pub(crate) fn limits(&self) -> u64 {
+        self.limits.load(Ordering::Relaxed)
+    }
+
+    /// `urgency`'s limit among `limits`, as [`limits`](Terms::limits) packs them.
+    #[inline]
+    pub(crate) fn limit_in(limits: u64, urgency: Urgency) -> u16 {
+        (limits >> (16 * urgency.index())) as u16
+    }
+
+    #[inline]
+    fn may_take(&self, profile: Profile) -> bool {
+        let may_take = self.may_take.load(core::sync::atomic::Ordering::Acquire);
+        // SAFETY: only `new` and `publish` store here, each a `fn(Profile) -> bool` cast to a
+        // pointer, so this is that function pointer back.
+        let may_take = unsafe { core::mem::transmute::<*mut (), fn(Profile) -> bool>(may_take) };
+        may_take(profile)
+    }
+}
+
+/// The fast path: a slot for `profile` straight from the ledger, if it admits the profile's
+/// urgency with nothing queued at or above it, and a slot index: one `fetch_add` and one
+/// `fetch_or`, with no load before either. An exclusive job never takes it: the fence is the
+/// scheduler's to raise.
+///
+/// `Err` sends the caller to the scheduler, and says whether it owes a ring: an add undone, or
+/// a count given back, that the scheduler may want; see [`wanted`]. The caller's submission
+/// rings anyway, after the undo, which settles it; a caller that cannot submit rings itself.
+#[inline]
+pub(crate) fn take<P, A>(shared: &Shared<P, A>, profile: Profile) -> Result<u16, bool> {
+    if matches!(profile.effect(), Effect::Exclusive) || !shared.terms.may_take(profile) {
+        return Err(false);
+    }
+    let urgency = profile.urgency();
+    if let Err(undone) = shared.ledger.lease(urgency, shared.terms.limit(urgency)) {
+        return Err(wanted(undone, &shared.terms));
+    }
+    match shared.slots.claim_home() {
+        Some(slot) => Ok(slot),
+        // Counted, but no index free at this instant: a releaser between its two moves. Give
+        // the count back, and queue.
+        None => Err(wanted(shared.ledger.release(), &shared.terms)),
+    }
+}
+
+/// Give back a slot the fast path took: the index, then the count, so a taker the count admits
+/// finds an index. One `fetch_and` and one `fetch_sub`, and a ring only if the scheduler wants
+/// the slot; see [`wanted`]. The caller runs on, so the ring says so.
+#[inline]
+fn give_back<P, A>(shared: &Shared<P, A>, slot: u16) {
+    shared.slots.release(slot);
+    if wanted(shared.ledger.release(), &shared.terms) {
+        shared.ring_for(Ringer::RunsOn);
+    }
+}
+
+/// Does the scheduler want to hear of a slot given back? `prior` is the word the give-back
+/// returned, from before it: a release, or the undo of a fast path's add. Only if the scheduler
+/// may be waiting on it ([`Ledger::awaited`]), and then only if the slot could serve what it
+/// waits for:
+///
+/// - a raised fence: the scheduler waits on the drain, and on room for work the fence lets past;
+/// - a rank the scheduler has marked, whose ordinary take the ledger would admit with this slot
+///   back, under the limit the scheduler takes it under.
+///
+/// Anything else cannot use the slot, and a ring would wake the scheduler for nothing: an
+/// interactive lease given back beside deferred work that waits at its share, say. The scheduler
+/// marks a rank before it leaves a trip waiting at it, then looks once more, so a give-back that
+/// finds no mark landed before that second look, which sees the slot. A give-back may also count
+/// another taker's add that is about to be undone, a lessee's or the scheduler's own, and find
+/// no room where the undo leaves some: whoever undoes acts on that as a releaser would, a lessee
+/// by this same test, and the scheduler by looking at the ledger once more before it sleeps.
+///
+/// The limits are the ones the scheduler last published. It publishes new ones, then moves the
+/// ledger before it takes under them, so a give-back whose word comes after that move reads them;
+/// one whose word came before is seen by the take. One load, and only when something is marked
+/// or fenced.
+#[inline]
+fn wanted(prior: Ledger, terms: &Terms) -> bool {
+    prior.awaited() && wanted_under(prior, terms.limits())
+}
+
+/// [`wanted`], once the word says the scheduler may be waiting: the fence, or a marked rank the
+/// slot would let through under `limits`, packed as [`Terms`] packs them.
+#[inline]
+pub(crate) fn wanted_under(prior: Ledger, limits: u64) -> bool {
+    if prior.fence().raised() {
+        return true;
+    }
+    let (queued, after) = (prior.queued(), prior.released());
+    Urgency::ALL.into_iter().any(|urgency| {
+        queued & queued_bit(urgency) != 0 && after.admits(urgency, Terms::limit_in(limits, urgency))
+    })
+}
+
+/// ## Lease
+///
+/// A slot the caller holds and runs its own work under. Dropping it gives the slot back: as a
+/// semaphore permit does, if the fast path took it, or by completing the trip the scheduler
+/// granted, which also lowers the fence if it was an exclusive job's. Every drop gives it back,
+/// a panic's unwinding included.
+///
+/// Forgetting it keeps the slot for ever, as forgetting a permit does. Forgetting an exclusive
+/// one keeps the fence held for ever, so nothing ordinary is admitted again, as forgetting a
+/// `MutexGuard` keeps its mutex locked: nothing can tell a forgotten guard from a long job.
+#[must_use = "dropping a lease gives its slot back at once"]
+pub struct Lease<'a, P, A> {
+    shared: &'a Shared<P, A>,
+    slot: u16,
+    /// The request the scheduler granted this lease to, or zero if the fast path took it.
+    index: u16,
+    /// The trip, its last member and how it was admitted, if the scheduler granted it.
+    trip: u16,
+    last: u16,
+    exclusive: bool,
+    passing: bool,
+}
+
+impl<'a, P, A> Lease<'a, P, A> {
+    fn fast(shared: &'a Shared<P, A>, slot: u16) -> Lease<'a, P, A> {
+        Lease {
+            shared,
+            slot,
+            index: 0,
+            trip: 0,
+            last: 0,
+            exclusive: false,
+            passing: false,
+        }
+    }
+
+    fn granted(shared: &'a Shared<P, A>, departure: Departure) -> Lease<'a, P, A> {
+        Lease {
+            shared,
+            slot: departure.slot,
+            index: departure.leader,
+            trip: departure.trip,
+            last: departure.last,
+            exclusive: departure.exclusive,
+            passing: departure.passing,
+        }
+    }
+
+    /// The slot held, `1..=slots`: which connection, say, the work goes through. No other
+    /// lease or runner holds it until this one drops.
+    pub fn slot(&self) -> u16 {
+        self.slot
+    }
+
+    /// Did the scheduler grant this lease, rather than the fast path take it?
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> bool {
+        self.index != 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exclusive(&self) -> bool {
+        self.exclusive
+    }
+
+    fn departure(&self) -> Departure {
+        Departure {
+            trip: self.trip,
+            slot: self.slot,
+            leader: self.index,
+            last: self.last,
+            exclusive: self.exclusive,
+            passing: self.passing,
+        }
+    }
+}
+
+impl<P, A> Drop for Lease<'_, P, A> {
+    fn drop(&mut self) {
+        let shared = self.shared;
+        if self.index == 0 {
+            give_back(shared, self.slot);
+        } else {
+            // Out of the request first: the trip stands until the scheduler retires it, so the
+            // index is not freed under the complete, and the finish then finds nobody reading
+            // and frees it without waking a caller that has moved on.
+            leave(shared, self.index);
+            complete(shared, &self.departure(), Ringer::RunsOn);
+        }
+    }
+}
+
+impl<P, A> fmt::Debug for Lease<'_, P, A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Lease")
+            .field("slot", &self.slot)
+            .field("queued", &(self.index != 0))
+            .finish()
+    }
+}
+
+/// ## Leasing
+///
+/// A lease on its way: ready at once if the fast path took a slot, otherwise a request the
+/// scheduler will grant a departure or refuse. Poll it, or await it, for `Some(lease)`, or
+/// `None` if the scheduler refused the request (a cancelled one, one the policy will not take,
+/// opportunistic work with no room).
+///
+/// Dropping it gives up: a slot the fast path took goes back, a request still waiting is
+/// cancelled, and a departure granted meanwhile is completed, by whichever of the caller and
+/// the scheduler comes second.
+///
+/// Forgetting one that waits is forgetting the [`Lease`] it would have become: the scheduler
+/// grants it in turn, and nobody gives the grant back. For an exclusive one that holds the fence
+/// for ever.
+///
+/// It spends nothing of tokio's cooperative budget: a task that takes leases in a loop with no
+/// other await never yields. On a current-thread runtime that starves every other task, the
+/// scheduler's among them; give such a loop an await that yields, or wrap the lease in
+/// something that spends the budget, as `tokio::sync::Semaphore::acquire` does.
+#[must_use = "a lease does nothing unless polled; dropping it gives up"]
+pub struct Leasing<'a, P, A> {
+    pool: &'a Pool<P, A>,
+    /// What the fast path took, until it is polled out.
+    ready: Option<Lease<'a, P, A>>,
+    /// The request waiting for the scheduler, or zero.
+    index: u16,
+}
+
+impl<'a, P, A> Leasing<'a, P, A> {
+    pub(crate) fn ready(pool: &'a Pool<P, A>, slot: u16) -> Leasing<'a, P, A> {
+        Leasing {
+            pool,
+            ready: Some(Lease::fast(pool.shared(), slot)),
+            index: 0,
+        }
+    }
+
+    pub(crate) fn queued(pool: &'a Pool<P, A>, index: u16) -> Leasing<'a, P, A> {
+        Leasing {
+            pool,
+            ready: None,
+            index,
+        }
+    }
+
+    /// The request the scheduler is asked for, or zero if the fast path took a slot.
+    #[cfg(test)]
+    pub(crate) fn index(&self) -> u16 {
+        self.index
+    }
+
+    /// Register the waker, then read the grant, then the state, in that order, so a grant or
+    /// a refusal between them is not missed: the scheduler writes the grant before it wakes,
+    /// and refuses before it wakes.
+    ///
+    /// ## Panics
+    ///
+    /// Panics if polled again after it resolved.
+    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Option<Lease<'a, P, A>>> {
+        if let Some(lease) = self.ready.take() {
+            return Poll::Ready(Some(lease));
+        }
+        let index = self.index;
+        assert!(index != 0, "polled after it resolved");
+        let shared = self.pool.shared();
+        let node = shared.requests.get(index);
+        // SAFETY: the one poller of this index: the `Leasing` that claimed it, by `&mut self`.
+        unsafe { node.register(cx.waker()) };
+        if let Some(departure) = node.lease().granted(index) {
+            self.index = 0;
+            return Poll::Ready(Some(Lease::granted(shared, departure)));
+        }
+        match node.state() {
+            State::Waiting | State::Seated => Poll::Pending,
+            state => {
+                // Refused. A leased request is done only after its grant is completed, which
+                // only its caller does while it is here.
+                debug_assert_eq!(state, State::Refused, "done without a grant");
+                self.index = 0;
+                leave(shared, index);
+                Poll::Ready(None)
+            }
+        }
+    }
+}
+
+impl<'a, P, A> Future for Leasing<'a, P, A> {
+    type Output = Option<Lease<'a, P, A>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Lease<'a, P, A>>> {
+        Leasing::poll(self.get_mut(), cx)
+    }
+}
+
+impl<P, A> Drop for Leasing<'_, P, A> {
+    /// A slot still held in `ready` goes back with it. A request: cancel it, so the scheduler
+    /// refuses it if it is still waiting; swap `GONE` into its lease word and complete any
+    /// grant that was there; then leave, as a ticket does.
+    fn drop(&mut self) {
+        let index = self.index;
+        if index == 0 {
+            return;
+        }
+        let shared = self.pool.shared();
+        let node = shared.requests.get(index);
+        node.word().cancel();
+        let granted = node.lease().leave(index);
+        leave(shared, index);
+        if let Some(departure) = granted {
+            complete(shared, &departure, Ringer::RunsOn);
+        }
+    }
+}
+
+impl<P, A> fmt::Debug for Leasing<'_, P, A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Leasing")
+            .field("ready", &self.ready)
+            .field("index", &self.index)
+            .finish()
+    }
+}
+
+/// A `Leasing` and a `Lease` cross threads as a ticket does: they hold a shared pool, and what
+/// they touch is atomic.
+const _: () = {
+    const fn crosses<T: Send + Sync>() {}
+    crosses::<Lease<'static, core::cell::Cell<u8>, u64>>();
+    crosses::<Leasing<'static, core::cell::Cell<u8>, u64>>();
+};
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use loom::{
+        sync::{
+            Arc,
+            atomic::AtomicUsize,
+        },
+        thread,
+    };
+
+    use super::*;
+
+    fn departure() -> Departure {
+        Departure {
+            trip: 3,
+            slot: 2,
+            leader: 5,
+            last: 5,
+            exclusive: false,
+            passing: true,
+        }
+    }
+
+    /// The scheduler grants while the caller gives up: exactly one of them completes the
+    /// departure, and the one that does has all of it.
+    #[test]
+    fn loom_a_grant_and_a_leave_complete_once() {
+        loom::model(|| {
+            let word = Arc::new(AtomicLease::new());
+            word.reset(true);
+            let completed = Arc::new(AtomicUsize::new(0));
+            let scheduler = {
+                let (word, completed) = (Arc::clone(&word), Arc::clone(&completed));
+                thread::spawn(move || {
+                    if !word.grant(&departure()) {
+                        completed.fetch_add(1, Ordering::AcqRel);
+                    }
+                })
+            };
+            if let Some(granted) = word.leave(5) {
+                assert_eq!(granted, departure(), "the whole departure");
+                completed.fetch_add(1, Ordering::AcqRel);
+            }
+            scheduler.join().unwrap();
+            assert_eq!(completed.load(Ordering::Acquire), 1);
+        });
+    }
+
+    /// The scheduler grants while the caller polls: a caller that reads no grant is woken, so
+    /// it reads it on the poll after.
+    #[test]
+    fn loom_a_grant_is_seen_or_woken_for() {
+        use std::{
+            sync::atomic::AtomicBool,
+            task::{
+                Wake,
+                Waker,
+            },
+        };
+
+        use crate::waker::AtomicWaker;
+
+        struct Flag(AtomicBool);
+
+        impl Wake for Flag {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+
+        loom::model(|| {
+            let word = Arc::new(AtomicLease::new());
+            word.reset(true);
+            let waker = Arc::new(AtomicWaker::new());
+            let scheduler = {
+                let (word, waker) = (Arc::clone(&word), Arc::clone(&waker));
+                thread::spawn(move || {
+                    assert!(word.grant(&departure()));
+                    waker.wake();
+                })
+            };
+            let flag = std::sync::Arc::new(Flag(AtomicBool::new(false)));
+            waker.register(&Waker::from(std::sync::Arc::clone(&flag)));
+            let seen = word.granted(5).is_some();
+            scheduler.join().unwrap();
+            assert!(
+                seen || flag.0.load(std::sync::atomic::Ordering::Acquire),
+                "neither saw the grant nor was woken for it"
+            );
+        });
+    }
+}

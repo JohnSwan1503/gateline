@@ -1,0 +1,821 @@
+//! The pool: what callers hold, what runners call back, and what the scheduler shares with
+//! them.
+//!
+//! A caller [`submit`]s a payload and gets a [`Ticket`]. That is one arena claim, a few
+//! relaxed stores, one handoff, one push and one ring, and no reference count and no clock:
+//! wait-free. The scheduler thread forms trips and takes slots, and hands each trip to a runner
+//! as a [`Departure`]. The runner walks its [`members`], takes each one's [`payload`], performs the
+//! trip, puts an [`answer`] for each, and calls [`complete`], which is one close, one record,
+//! one release and one push: wait-free too. The caller polls the ticket, which registers a
+//! waker and reads the word, until it reads done or refused, and gets its answer as an
+//! [`Answer`]: a reference into the cell, which stays put. A rider reads its leader's cell the
+//! same way, so an answer is never copied and `A` need not be `Clone`; it must be `Sync`, since
+//! readers on different threads hold a reference to it each, at once. Dropping a ticket
+//! cancels what is not finished. Every ticket and every answer is a reader of the cell it
+//! reads, counted on the request, and whoever is last out of a finished request empties its
+//! cells and frees its index; see [`readers`](crate::readers). The last reader out of a
+//! finished request leaves with one load rather than a `fetch_sub`, since nobody can add once it
+//! is alone, and a ticket that has seen its request finished has nothing left to cancel.
+//!
+//! A ticket's waker stays registered across its polls, and the scheduler wakes it in place, by
+//! reference, so a ticket polled again by the same task registers nothing, and the finish takes
+//! no reference to the task. Whoever frees the index takes the waker out and drops it.
+//!
+//! The payload and answer cells are [`Handoff`]s, one of each per request index, kept with the
+//! request's node on a cache line of its own. Nobody waits on them: the request word says
+//! whose turn it is.
+//!
+//! [`Handoff`]: crate::handoff::Handoff
+//!
+//! [`submit`]: Pool::submit
+//! [`members`]: Pool::members
+//! [`payload`]: Pool::payload
+//! [`answer`]: Pool::answer
+//! [`complete`]: Pool::complete
+//!
+//! ```
+//! use std::{
+//!     task::{
+//!         Context,
+//!         Poll,
+//!         Waker,
+//!     },
+//!     time::Instant,
+//! };
+//!
+//! use gateline::{
+//!     Outcome,
+//!     Policy,
+//!     Pool,
+//!     Submission,
+//!     profile::Profile,
+//! };
+//!
+//! let (pool, mut scheduler) = Pool::<&str, u32>::new(4, 64, Policy::for_slots(4));
+//!
+//! // Two callers submit identical reads; the second rides the first.
+//! let mut a = pool
+//!     .submit(Submission::new(Profile::read(), "row 7").keyed(7))
+//!     .unwrap();
+//! let mut b = pool
+//!     .submit(Submission::new(Profile::read(), "row 7").keyed(7))
+//!     .unwrap();
+//!
+//! // The scheduler's pass seats both on one trip and sends it.
+//! let mut departures = Vec::new();
+//! scheduler.pass(Instant::now(), &mut |departure| departures.push(departure));
+//! assert_eq!(departures.len(), 1);
+//! let members: Vec<u16> = pool.members(&departures[0]).collect();
+//! assert_eq!(members, [a.index(), b.index()]);
+//!
+//! // The runner takes the leader's payload, performs the trip, answers, and says so.
+//! let leader = departures[0].leader;
+//! assert_eq!(pool.payload(leader), Some("row 7"));
+//! assert_eq!(pool.answer(leader, 42), Ok(()));
+//! pool.complete(&departures[0]);
+//!
+//! // The next pass finishes both callers; the rider reads the leader's answer in place.
+//! scheduler.pass(Instant::now(), &mut |_| unreachable!());
+//! let mut cx = Context::from_waker(Waker::noop());
+//! let Poll::Ready(Outcome::Done(answer)) = a.poll(&mut cx) else {
+//!     panic!("answered")
+//! };
+//! let Poll::Ready(Outcome::Done(shared)) = b.poll(&mut cx) else {
+//!     panic!("the rider too")
+//! };
+//! assert_eq!((*answer, *shared), (42, 42));
+//! assert!(std::ptr::eq(&*answer, &*shared), "one value, read by both");
+//! ```
+
+#[cfg(test)]
+mod alloc_tests;
+#[cfg(test)]
+mod tests;
+
+use core::{
+    fmt,
+    future::Future,
+    iter,
+    marker::PhantomData,
+    mem::ManuallyDrop,
+    ops::Deref,
+    pin::Pin,
+    ptr::NonNull,
+    task::{
+        Context,
+        Poll,
+    },
+};
+use std::{
+    sync::{
+        Arc,
+        OnceLock,
+    },
+    time::{
+        Duration,
+        Instant,
+    },
+};
+
+use crate::{
+    arena::Arena,
+    ledger::{
+        AtomicLedger,
+        Ledger,
+    },
+    line::Line,
+    node::Submission,
+    policy::Policy,
+    profile::{
+        Sharing,
+        Urgency,
+    },
+    queue::{
+        AtomicBell,
+        Entry,
+        Queue,
+        Ring,
+    },
+    record::Records,
+    request::{
+        Request,
+        State,
+    },
+    scheduler::{
+        Departure,
+        Scheduler,
+    },
+    trip::{
+        AtomicTrip,
+        Trip,
+    },
+};
+
+/// What every party holds a reference to.
+///
+/// The two words that move, the ledger and the bell, have a cache line each, so the
+/// scheduler's look at the bell on every pass and the callers' rings do not take the ledger's
+/// line, nor any other field's, from whoever reads it next. Everything else here is written
+/// once, so the lines it shares stay in every reader's cache.
+pub struct Shared<P, A> {
+    /// Each request index's node, answer cell and payload cell, on a line of their own.
+    pub(crate) requests: Records<P, A>,
+    pub(crate) trips: Arena<AtomicTrip>,
+    pub(crate) slots: Arena<()>,
+    pub(crate) ledger: Line<AtomicLedger>,
+    pub(crate) queue: Queue,
+    pub(crate) retired: Arc<Ring>,
+    pub(crate) bell: Line<AtomicBell>,
+    pub(crate) epoch: Instant,
+    wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl<P, A> Shared<P, A> {
+    /// Nanoseconds since the pool began.
+    pub(crate) fn nanos(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.epoch).as_nanos() as u64
+    }
+
+    /// The moment `nanos` nanoseconds after the pool began, if an `Instant` can hold it.
+    /// `u64::MAX` is never: it is where a duration of `Duration::MAX`, a patience that never
+    /// runs out, saturates to, so it names no moment for a driver to wake at.
+    pub(crate) fn at(&self, nanos: u64) -> Option<Instant> {
+        if nanos == u64::MAX {
+            return None;
+        }
+        self.epoch.checked_add(Duration::from_nanos(nanos))
+    }
+
+    /// Ring the bell, and wake the scheduler if this ring is the one that should.
+    pub(crate) fn ring(&self) {
+        if self.bell.ring()
+            && let Some(wake) = self.wake.get()
+        {
+            wake();
+        }
+    }
+}
+
+/// ## Pool
+///
+/// The callers' and runners' handle. Clone it freely; it is an `Arc`. `P` is what a caller
+/// hands the runner and `A` what the runner hands back; riders read their leader's in place.
+pub struct Pool<P, A> {
+    shared: Arc<Shared<P, A>>,
+}
+
+/// No room for another request in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Full;
+
+/// ## Outcome
+///
+/// What a ticket resolves to.
+pub enum Outcome<'a, P, A> {
+    /// The trip ran, and this is the answer, read in place.
+    Done(Answer<'a, P, A>),
+    /// The trip ran, and the runner answered nothing for this request.
+    Unanswered,
+    /// Turned away before any trip.
+    Refused,
+}
+
+impl<'a, P, A> Clone for Outcome<'a, P, A> {
+    /// One more reader, if there is an answer; no `A: Clone` needed.
+    ///
+    /// ## Panics
+    ///
+    /// Panics if the cell has 2^30 readers already; see [`readers`](crate::readers).
+    fn clone(&self) -> Outcome<'a, P, A> {
+        match self {
+            Outcome::Done(answer) => Outcome::Done(answer.clone()),
+            Outcome::Unanswered => Outcome::Unanswered,
+            Outcome::Refused => Outcome::Refused,
+        }
+    }
+}
+
+// Written out rather than derived: a derive would ask the same of `P`, which no outcome holds.
+impl<P, A: fmt::Debug> fmt::Debug for Outcome<'_, P, A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Outcome::Done(answer) => f.debug_tuple("Done").field(answer).finish(),
+            Outcome::Unanswered => f.write_str("Unanswered"),
+            Outcome::Refused => f.write_str("Refused"),
+        }
+    }
+}
+
+impl<P, A: PartialEq> PartialEq for Outcome<'_, P, A> {
+    fn eq(&self, other: &Outcome<'_, P, A>) -> bool {
+        match (self, other) {
+            (Outcome::Done(a), Outcome::Done(b)) => a == b,
+            (Outcome::Unanswered, Outcome::Unanswered) => true,
+            (Outcome::Refused, Outcome::Refused) => true,
+            _ => false,
+        }
+    }
+}
+
+impl<P, A: Eq> Eq for Outcome<'_, P, A> {}
+
+/// ## Answer
+///
+/// A runner's answer, read in place. It is a reader of the cell it points into, counted on
+/// the request, so the cell stays full while it lives: `Deref` is free, [`Clone`] is one
+/// `fetch_add`, and dropping it is one load if it is the last reader of the finished request
+/// and one `fetch_sub` otherwise, after which whoever was last out drops the value, and the
+/// payload no runner took, and frees the index. [`try_unwrap`] takes the value out when nobody
+/// else reads it.
+///
+/// [`try_unwrap`]: Answer::try_unwrap
+pub struct Answer<'a, P, A> {
+    /// The value, in its cell. A pointer rather than a reference, so that no reference into the
+    /// cell is an argument of a call that frees it, as `try_unwrap` does.
+    value: NonNull<A>,
+    shared: &'a Shared<P, A>,
+    /// The request whose cell holds the value, and this answer's claim: the ticket's own, or
+    /// its leader's.
+    index: u16,
+    _value: PhantomData<&'a A>,
+}
+
+// SAFETY: what the fields were before the value became a pointer: a shared reference to the
+// value and one to what every party shares. `Deref` hands out nothing more.
+unsafe impl<'a, P, A> Send for Answer<'a, P, A>
+where
+    &'a A: Send,
+    &'a Shared<P, A>: Send,
+{
+}
+
+// SAFETY: as for `Send`.
+unsafe impl<'a, P, A> Sync for Answer<'a, P, A>
+where
+    &'a A: Sync,
+    &'a Shared<P, A>: Sync,
+{
+}
+
+/// ## Ticket
+///
+/// A caller's hold on a submitted request. Poll it, or await it, for the request's
+/// [`Outcome`], which asks `A: Sync`; see [`Ticket::poll`]. Dropping it cancels whatever has
+/// not finished.
+///
+/// It borrows the pool it came from rather than counting a reference to it, so a request
+/// costs no traffic on a shared line beyond its own. Keep the pool handle as long as the
+/// ticket; a task that owns a clone of the pool can hold a ticket across its awaits.
+pub struct Ticket<'a, P, A> {
+    pool: &'a Pool<P, A>,
+    index: u16,
+    /// What the ticket has seen of its request, which says what dropping it owes.
+    seen: Seen,
+}
+
+/// What a ticket has seen of its request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// Nothing final yet: dropping it cancels and leaves.
+    Live,
+    /// Finished: a poll returned ready. Dropping it leaves, with no cancel, since a finished
+    /// request has nothing left to cancel.
+    Finished,
+}
+
+/// What crosses threads, pinned, since otherwise only the field types say. A payload is handed
+/// over whole, so it need only be `Send`, as a `Cell` is. An answer is `Send` to get to its
+/// readers and `Sync` to be read, which [`Ticket::poll`] asks for.
+const _: () = {
+    const fn crosses<T: Send + Sync>() {}
+    const fn moves<T: Send>() {}
+    type Payload = core::cell::Cell<u8>;
+    crosses::<Pool<Payload, u64>>();
+    crosses::<Ticket<'static, Payload, u64>>();
+    crosses::<Answer<'static, Payload, u64>>();
+    crosses::<Outcome<'static, Payload, u64>>();
+    moves::<Scheduler<Payload, u64>>();
+};
+
+impl<P, A> Clone for Pool<P, A> {
+    fn clone(&self) -> Pool<P, A> {
+        Pool {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+impl<P, A> Pool<P, A> {
+    /// A pool of `slots` slots with room for `requests` requests in flight at once, and the
+    /// scheduler to drive it.
+    pub fn new(slots: u16, requests: u16, policy: Policy) -> (Pool<P, A>, Scheduler<P, A>) {
+        let (queue, consumer) = Queue::new(2 * requests as usize);
+        let (retired, retired_head) = Ring::new(2 * requests as usize);
+        let shared = Arc::new(Shared {
+            requests: Records::new(requests),
+            trips: Arena::new(requests, |_| {
+                AtomicTrip::new(Trip::new(Sharing::Singular, 0))
+            }),
+            slots: Arena::new(slots, |_| ()),
+            ledger: Line(AtomicLedger::new(Ledger::new(slots))),
+            queue,
+            retired,
+            bell: Line(AtomicBell::new()),
+            epoch: Instant::now(),
+            wake: OnceLock::new(),
+        });
+        let scheduler = Scheduler::new(Arc::clone(&shared), policy, consumer, retired_head);
+        (Pool { shared }, scheduler)
+    }
+
+    /// How to wake the scheduler thread when it is parked. Set once, before anything is
+    /// submitted; `thread::unpark` on the scheduler's handle, say.
+    pub fn on_ring(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let _ = self.shared.wake.set(Box::new(wake));
+    }
+
+    /// Submit a request. One arena claim, a few stores, one handoff, one push, one ring. No
+    /// clock: deferred work's patience and a batch's hold count from the pass that admits the
+    /// request, which reads the time only for those.
+    ///
+    /// The index's cells are empty: whoever released it dropped a payload no runner took or
+    /// an answer no caller took. So the payload goes in with a load and two stores.
+    pub fn submit(&self, submission: Submission<P>) -> Result<Ticket<'_, P, A>, Full> {
+        let shared = &self.shared;
+        let index = shared.requests.claim().ok_or(Full)?;
+        let record = shared.requests.record(index);
+        let node = &record.node;
+        node.reset(&submission, 0);
+        debug_assert!(
+            !record.answer.is_full(),
+            "a released index leaves its cells empty"
+        );
+        // SAFETY: the claimer of an index is its payload cell's one giver: only `submit` puts
+        // into a payload cell, and only for the index it claimed, which nobody else holds.
+        let put = unsafe { record.payload.put_owned(submission.payload) };
+        debug_assert!(put.is_ok(), "empty, and nobody else has the index");
+        let entry = Entry {
+            index,
+            serial: node.serial(),
+        };
+        shared.queue.push(submission.profile.urgency(), entry);
+        shared.ring();
+        Ok(Ticket {
+            pool: self,
+            index,
+            seen: Seen::Live,
+        })
+    }
+
+    /// Another ticket for the answer `of` will get: a rider of it, with no payload and no
+    /// weight of its own. One arena claim, one reader added, a few stores, one push, one ring.
+    ///
+    /// The ride carries `of`'s profile, so it queues at `of`'s urgency. The scheduler seats it
+    /// on `of`'s trip if that still stands, to be finished with it, and finishes it at once if
+    /// `of` already is; either way it resolves to the answer `of` reads, or unanswered if the
+    /// runner gave none. A ride of a rider reads the cell the rider reads. A ride of a request
+    /// not yet seated when this looks names the request itself, and the scheduler follows it
+    /// to the cell it reads as it seats the ride, even if it was dropped meanwhile, so a ride
+    /// of a ride is one link, however many rides of rides are taken. A ride the scheduler pops
+    /// while `of` is still waiting with a cell of its own, as when a promotion of `of` races
+    /// it, is refused.
+    ///
+    /// ## Panics
+    ///
+    /// Panics if `of` came from another pool, or if what it reads has 2^30 readers already; see
+    /// [`readers`](crate::readers).
+    pub fn ride(&self, of: &Ticket<'_, P, A>) -> Result<Ticket<'_, P, A>, Full> {
+        let shared = &self.shared;
+        assert!(
+            Arc::ptr_eq(shared, &of.pool.shared),
+            "a ticket from another pool"
+        );
+        let requests = &shared.requests;
+        let of_node = requests.get(of.index);
+        let word = of_node.word().load();
+        // `of` holds a claim on the cell it reads until `of` is released, so that cell cannot be
+        // released under this add. But the scheduler moves an explicit ride's claim when it
+        // pops it: as it seats it, before the seat, which this load acquires, or as it refuses
+        // it, which leaves it off a trip for good. So a leader is read only of an `of` on a
+        // trip, and an `of` off one is the target itself, which the scheduler follows when it
+        // seats the ride. A keyed `of` gets its claim and its leader just after its seat, and
+        // the scheduler adds that claim before it finishes the leader, so an add that finds
+        // that leader lands before the finish or after the claim, and the leader is not
+        // released under it either way.
+        let target = match of_node.leader() {
+            leader if leader != 0 && word.role().on_trip() => leader,
+            _ => of.index,
+        };
+        requests.get(target).readers().add();
+        let Some(index) = requests.claim() else {
+            // Not the last out: `of` still reads it.
+            requests.get(target).readers().leave();
+            return Err(Full);
+        };
+        let profile = word.profile();
+        let node = requests.get(index);
+        node.reset(&Submission::new(profile, ()).weighing(0), target);
+        debug_assert!(
+            !requests.payload(index).is_full() && !requests.answer(index).is_full(),
+            "a released index leaves its cells empty"
+        );
+        let entry = Entry {
+            index,
+            serial: node.serial(),
+        };
+        shared.queue.push(profile.urgency(), entry);
+        shared.ring();
+        Ok(Ticket {
+            pool: self,
+            index,
+            seen: Seen::Live,
+        })
+    }
+
+    /// The members of `departure`, the leader first, in the order they joined: a walk along
+    /// the links the scheduler made in their nodes, one load per member, allocating nothing.
+    ///
+    /// Walk it before [`complete`](Pool::complete), as a runner does. Until then no member is
+    /// finished, so none is released and every link holds; after it, the members may be
+    /// finished and their indices claimed again. A rider that joins in flight is linked after
+    /// [`Departure::last`], where the walk stops.
+    pub fn members(&self, departure: &Departure) -> impl Iterator<Item = u16> + use<'_, P, A> {
+        let (requests, last) = (&self.shared.requests, departure.last);
+        iter::successors(Some(departure.leader), move |&member| {
+            (member != last).then(|| requests.get(member).next())
+        })
+    }
+
+    /// The payload the request at `index` carries, for the runner it departed to. One
+    /// compare-and-swap and one store; `None` if it was taken already.
+    pub fn payload(&self, index: u16) -> Option<P> {
+        self.shared.requests.payload(index).take()
+    }
+
+    /// The runner's answer for the request at `index`, before [`complete`](Pool::complete).
+    /// One compare-and-swap and one store; `Err` hands it back if one is there already.
+    pub fn answer(&self, index: u16, answer: A) -> Result<(), A> {
+        self.shared.requests.answer(index).put(answer)
+    }
+
+    /// The runner is done with a trip. One close, one record, one release, one push, one
+    /// ring; the scheduler finishes the members on its next pass.
+    ///
+    /// Once per departure, and only one the scheduler handed over. Nothing here can tell, and
+    /// anything else is a bug, though never undefined behaviour: members finished before their
+    /// runner is done, so a late answer lands in the cell of whoever claims the index next, a
+    /// fence lowered early, a slot index handed out twice, counts that stay wrong, so the pool
+    /// admits too little or too much, and a push that waits on a full ring.
+    ///
+    /// ## Panics
+    ///
+    /// Panics if `departure` names a trip or slot index of zero or past the pool's; a slot
+    /// after the ledger has moved.
+    pub fn complete(&self, departure: &Departure) {
+        let shared = &self.shared;
+        let trip = shared.trips.get(departure.trip);
+        trip.close();
+        trip.finish();
+        if departure.exclusive {
+            shared.ledger.lower();
+        } else if departure.passing {
+            shared.ledger.release_passing();
+        } else {
+            shared.ledger.release();
+        }
+        shared.slots.release(departure.slot);
+        shared.retired.push(u32::from(departure.trip));
+        shared.ring();
+    }
+
+    pub fn ledger(&self) -> Ledger {
+        self.shared.ledger.load()
+    }
+
+    pub fn trip(&self, trip: u16) -> Trip {
+        self.shared.trips.get(trip).load()
+    }
+
+    pub fn bell(&self) -> &AtomicBell {
+        &self.shared.bell
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared(&self) -> &Shared<P, A> {
+        &self.shared
+    }
+}
+
+impl<'a, P, A> Ticket<'a, P, A> {
+    fn shared(&self) -> &'a Shared<P, A> {
+        &self.pool.shared
+    }
+
+    pub fn index(&self) -> u16 {
+        self.index
+    }
+
+    pub fn request(&self) -> Request {
+        self.shared().requests.get(self.index).word().load()
+    }
+
+    /// Where the request is in its life. Two loads; see [`Node::state`]. Done and refused are
+    /// the reader word's finished bit, which the scheduler sets in the one move that finishes
+    /// the request, so a caller that reads either may act on it at once.
+    ///
+    /// [`Node::state`]: crate::node::Node::state
+    pub fn state(&self) -> State {
+        self.shared().requests.get(self.index).state()
+    }
+
+    /// Raise the request's urgency. If this call is the one that raised it, the request is
+    /// pushed again at the new urgency and the scheduler rung. Nothing, if the ticket has seen
+    /// the request finished: a finished request goes nowhere.
+    pub fn promote(&self, urgency: Urgency) {
+        if self.seen != Seen::Live {
+            return;
+        }
+        let shared = self.shared();
+        let node = shared.requests.get(self.index);
+        let prior = node.word().promote(urgency);
+        if prior.profile().urgency() < urgency {
+            // The ticket holds the index, so the serial is the one its own reset wrote.
+            let entry = Entry {
+                index: self.index,
+                serial: node.serial(),
+            };
+            shared.queue.push(urgency, entry);
+            shared.ring();
+        }
+    }
+
+    /// Register the waker, then read the state, in that order, so a finish between the two
+    /// is not missed. A waker of the task this ticket registered last is kept as it is: one read
+    /// and one comparison, and no atomic. Done hands out the answer as one more reader of the
+    /// cell it sits in, the ticket's own or its leader's: one load and one `fetch_add`. Polling
+    /// again hands out another.
+    ///
+    /// Readers of a cell on different threads hold a reference into it each, at once, so this
+    /// asks `A: Sync`, and an answer that is only `Send` does not compile; a boxed error wants
+    /// `+ Sync`. A `Cell` here would be a data race:
+    ///
+    /// ```compile_fail,E0277
+    /// use std::{
+    ///     cell::Cell,
+    ///     task::{
+    ///         Context,
+    ///         Waker,
+    ///     },
+    /// };
+    ///
+    /// use gateline::{
+    ///     Policy,
+    ///     Pool,
+    ///     Submission,
+    ///     profile::Profile,
+    /// };
+    ///
+    /// let (pool, _scheduler) = Pool::<(), Cell<u64>>::new(1, 4, Policy::for_slots(1));
+    /// let mut ticket = pool.submit(Submission::new(Profile::read(), ())).unwrap();
+    /// let _ = ticket.poll(&mut Context::from_waker(Waker::noop()));
+    /// ```
+    ///
+    /// ## Panics
+    ///
+    /// Panics if the cell has 2^30 readers already; see [`readers`](crate::readers).
+    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Outcome<'a, P, A>>
+    where
+        A: Sync,
+    {
+        let shared = self.shared();
+        let node = shared.requests.get(self.index);
+        // SAFETY: the ticket is the request's one poller: it holds the index until it is
+        // dropped, and polling takes `&mut self`, so its own registrations come one after
+        // another. What wrote the slot before them, the index's last release, freed the index
+        // after it did, and the arena claim this ticket's index came from acquired that.
+        unsafe { node.register(cx.waker()) };
+        match node.state() {
+            State::Done => {
+                self.seen = Seen::Finished;
+                let at = match node.leader() {
+                    0 => self.index,
+                    leader => leader,
+                };
+                // SAFETY: the ticket holds its own index, which holds a claim on `at` until it
+                // is released, and the answer handed out holds one of its own, so the cell
+                // stays full and untaken while the answer lives. The leader was written before
+                // the finish, which `state` acquired.
+                Poll::Ready(match unsafe { shared.requests.answer(at).peek() } {
+                    Some(value) => {
+                        shared.requests.get(at).readers().add();
+                        Outcome::Done(Answer {
+                            value: NonNull::from(value),
+                            shared,
+                            index: at,
+                            _value: PhantomData,
+                        })
+                    }
+                    None => Outcome::Unanswered,
+                })
+            }
+            State::Refused => {
+                self.seen = Seen::Finished;
+                Poll::Ready(Outcome::Refused)
+            }
+            State::Waiting | State::Seated => Poll::Pending,
+        }
+    }
+}
+
+impl<'a, P, A: Sync> Future for Ticket<'a, P, A> {
+    type Output = Outcome<'a, P, A>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Outcome<'a, P, A>> {
+        Ticket::poll(self.get_mut(), cx)
+    }
+}
+
+impl<P, A> Drop for Ticket<'_, P, A> {
+    /// Cancel, then leave: one `fetch_or` on the word, so the scheduler refuses the request if
+    /// it is still waiting, and one leave of the reader word. A ticket that has seen its
+    /// request finished skips the cancel, and leaves with one load if it is the last reader. A
+    /// leave that was the last out of a finished request releases it; if the request is not
+    /// finished, the scheduler's finish will, or the last reader out after it. See `release`.
+    fn drop(&mut self) {
+        let shared = self.shared();
+        if self.seen == Seen::Live {
+            shared.requests.get(self.index).word().cancel();
+        }
+        leave(shared, self.index);
+    }
+}
+
+impl<P, A> Answer<'_, P, A> {
+    /// The answer by value, if this is the one reader left of a finished request: one load,
+    /// then one take and one release. Otherwise the answer comes back as it was. A ticket
+    /// that still lives is a reader too; awaiting it consumes it.
+    pub fn try_unwrap(self) -> Result<A, Self> {
+        // Out of `self` first: the release below frees the index, and the next claimer's runner
+        // may fill the cell before this returns, so nothing may be borrowed from the cell here.
+        // The value is a pointer for the same reason: a reference in a by-value argument is
+        // protected for the whole call, this one's or a caller's that moved the answer.
+        let this = ManuallyDrop::new(self);
+        let (shared, index) = (this.shared, this.index);
+        if !shared.requests.get(index).readers().load().last_out() {
+            return Err(ManuallyDrop::into_inner(this));
+        }
+        // The one claim is ours, so nobody can add, and the request is finished, so nothing
+        // more goes in: the cell is ours to take.
+        let value = shared
+            .requests
+            .answer(index)
+            .take()
+            .expect("full: this answer read it");
+        // Last out with no write, as `AtomicReaders::leave_frees` is.
+        release(shared, index);
+        Ok(value)
+    }
+}
+
+impl<P, A> Deref for Answer<'_, P, A> {
+    type Target = A;
+
+    #[inline]
+    fn deref(&self) -> &A {
+        // SAFETY: the answer's claim keeps the cell full and untaken while the answer lives,
+        // and the borrow ends with the answer's.
+        unsafe { self.value.as_ref() }
+    }
+}
+
+impl<'a, P, A> Clone for Answer<'a, P, A> {
+    /// One more reader. One `fetch_add`, on the strength of this one's claim.
+    ///
+    /// ## Panics
+    ///
+    /// Panics if the cell has 2^30 readers already; see [`readers`](crate::readers).
+    fn clone(&self) -> Answer<'a, P, A> {
+        self.shared.requests.get(self.index).readers().add();
+        Answer { ..*self }
+    }
+}
+
+impl<P, A> Drop for Answer<'_, P, A> {
+    /// One reader out. If it was the last out of the finished request, the value is dropped
+    /// and the index freed.
+    fn drop(&mut self) {
+        leave(self.shared, self.index);
+    }
+}
+
+impl<P, A: fmt::Debug> fmt::Debug for Answer<'_, P, A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl<P, A: PartialEq> PartialEq for Answer<'_, P, A> {
+    fn eq(&self, other: &Answer<'_, P, A>) -> bool {
+        **self == **other
+    }
+}
+
+impl<P, A: Eq> Eq for Answer<'_, P, A> {}
+
+/// One reader out of `index`, by the holder of one claim on it: one load if that settles it,
+/// as it does for the last reader of a finished request, and one `fetch_sub` otherwise; see
+/// [`AtomicReaders::leave_frees`](crate::readers::AtomicReaders::leave_frees). If it was the
+/// last out of a finished request, this releases it.
+#[inline]
+pub(crate) fn leave<P, A>(shared: &Shared<P, A>, index: u16) {
+    if shared.requests.get(index).readers().leave_frees() {
+        release(shared, index);
+    }
+}
+
+/// The last reader is out of a finished request, or the scheduler finished it with nobody
+/// reading: drop the payload no runner took and the answer no caller took, leave the leader's
+/// cell if the request read it, take the waker out, and free the index, last; then drop the
+/// waker, so a waker's drop that panics cannot keep the index. If that leave was the last out
+/// of the leader, release the leader the same way. An empty cell costs a load, and the leave a
+/// load if the request was its leader's last reader. All of it is on the request's record,
+/// which the releaser has just read, so it moves no line.
+///
+/// The waker is taken out here so it is not kept past its request: a task that registered at
+/// the index and went away is not held alive by the pool, and a request finished before its
+/// first poll does not wake the task the index served before. One case keeps it: the finish's
+/// wake still holding the slot, which it does for the length of the waker's `wake_by_ref`, when
+/// the last reader, who saw the finish without waiting for the wake, gets here. The take then
+/// leaves the waker, and the index's next claimer replaces it with its first registration, or
+/// keeps it if it wakes the same task, and the next release takes it; until a claim comes, it
+/// stays, one waker per index at most, as long as the pool.
+///
+/// Exactly once, whoever calls it. The reader word reads finished with nobody reading after
+/// exactly one move, a [`leave`] that was the last out or a finish that found nobody, and only
+/// that move's maker calls this; so each thing here is done once, with no flag to say by
+/// whom. Nothing else touches the cells by then: the finish comes after the runner is done,
+/// if there was one, and no reader is left.
+///
+/// A loop, not a call back through `leave`, so the stack is the same however long the chain
+/// of leaders. The scheduler keeps a chain to one link, bar a race (see its `follow`), but
+/// nothing here leans on that. The leader is read before the index is freed, since a claim
+/// resets it.
+#[inline]
+pub(crate) fn release<P, A>(shared: &Shared<P, A>, mut index: u16) {
+    loop {
+        let record = shared.requests.record(index);
+        record.payload.clear();
+        record.answer.clear();
+        let leader = record.node.leader();
+        let last_out = leader != 0 && shared.requests.get(leader).readers().leave_frees();
+        // SAFETY: the last claim is out, so nobody polls the index, and the next claimer's
+        // registrations come after the release below, which its claim acquires.
+        let waker = unsafe { record.node.take_waker() };
+        shared.requests.release(index);
+        drop(waker);
+        if !last_out {
+            return;
+        }
+        index = leader;
+    }
+}

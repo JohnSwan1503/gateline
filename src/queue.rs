@@ -1,0 +1,225 @@
+//! What callers have submitted and the scheduler has not yet seen: an [`Entry`] per request,
+//! its index and serial, by urgency, in the order they came. One bounded [`Ring`] per urgency,
+//! with any number of producers and exactly one consumer, the scheduler.
+//!
+//! ## Why one consumer
+//!
+//! Admission is cheap next to a round trip, so one scheduler thread per pool has orders of
+//! magnitude of headroom, and a single consumer is what makes the rings wait-free on the
+//! producers' side and contention-free on the scheduler's. A push is one `fetch_add` for a
+//! ticket and two stores. A pop is two loads and two stores with nobody to race. The pop
+//! handle, [`Consumer`], takes `&mut self`, so the rule is the borrow checker's, not a
+//! comment's.
+//!
+//! ## Promotion
+//!
+//! Nothing is ever removed from the middle of a ring. A promoted request is pushed again
+//! into the higher ring and its entry in the lower one goes stale: when the scheduler pops
+//! it, the request's word says so, already seated or more urgent than this ring, and it is
+//! skipped. A ring therefore holds at most one live entry per request plus the stale ones not
+//! yet swept. Sizing each ring at twice the request arena keeps it from ever filling,
+//! provided the scheduler sweeps every ring each round, which the policy's patience for
+//! deferred work asks of it anyway. Should a ring fill regardless, the producer whose slot is still occupied
+//! waits for the one consumer, and the ring counts the stall so that it can be seen.
+//!
+//! A stale entry can outlive its request, too. A pop stops at a slot whose producer has not
+//! published yet, and what is behind it waits for a later pass, by when the request may be
+//! finished, its index freed and claimed again. So an entry carries the request's serial
+//! beside its index, and the scheduler skips one whose serial is not the node's.
+//!
+//! ## Waking the scheduler
+//!
+//! [`AtomicBell`]: parked, set by the scheduler before it sleeps; rung, set by a producer
+//! after it pushes. The producer whose ring finds parked set and pending clear wakes the scheduler,
+//! and a scheduler whose park finds it rung since its last look does not sleep. One wake
+//! per idle period, no lost wakeups, no lock.
+//!
+//! ```
+//! use gateline::{
+//!     profile::Urgency,
+//!     queue::{
+//!         AtomicBell,
+//!         Entry,
+//!         Queue,
+//!     },
+//! };
+//!
+//! let (queue, mut consumer) = Queue::new(64);
+//! let bell = AtomicBell::new();
+//! let entry = |index| Entry { index, serial: 1 };
+//!
+//! // Callers push their requests' entries and ring the bell.
+//! queue.push(Urgency::Deferred, entry(7));
+//! queue.push(Urgency::Interactive, entry(9));
+//! queue.push(Urgency::Deferred, entry(8));
+//! assert!(
+//!     !bell.ring(),
+//!     "the scheduler is awake: it will see these on its next look"
+//! );
+//!
+//! // The scheduler looks: the most urgent first, in order within an urgency.
+//! bell.looking();
+//! assert_eq!(consumer.pop(), Some((Urgency::Interactive, entry(9))));
+//! assert_eq!(consumer.pop(), Some((Urgency::Deferred, entry(7))));
+//! assert_eq!(consumer.pop(), Some((Urgency::Deferred, entry(8))));
+//! assert_eq!(consumer.pop(), None);
+//! assert!(
+//!     bell.park(),
+//!     "nothing rang since it looked: sleep until a producer does"
+//! );
+//! ```
+
+pub mod bell;
+pub mod ring;
+
+#[cfg(all(test, not(loom)))]
+mod tests;
+
+use std::sync::Arc;
+
+pub use bell::{
+    AtomicBell,
+    Bell,
+};
+pub use ring::{
+    Head,
+    Ring,
+};
+
+use crate::profile::Urgency;
+
+/// ## Entry
+///
+/// What a ring carries for a request: its index, and its
+/// [serial](crate::node::Node::serial), which says which claim of the index it is. Four bytes,
+/// the index in the low half, so a ring slot holds one as a `u32` and costs what it did when
+/// it held an index alone.
+///
+/// The serial is how the scheduler tells an entry that outlived its request, its index since
+/// freed and claimed again, from one of the request that holds the index now. Every claim
+/// moves it on by one, so a stale entry passes for a live one only if its index is claimed
+/// 65536 times, or a multiple of that, between the entry's push and its pop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Entry {
+    /// The request's index in the arena.
+    pub index: u16,
+    /// Which claim of the index the request is.
+    pub serial: u16,
+}
+
+impl Entry {
+    #[inline(always)]
+    pub const fn to_bits(self) -> u32 {
+        self.index as u32 | ((self.serial as u32) << u16::BITS)
+    }
+
+    #[inline(always)]
+    pub const fn from_bits(bits: u32) -> Entry {
+        Entry {
+            index: bits as u16,
+            serial: (bits >> u16::BITS) as u16,
+        }
+    }
+}
+
+/// The halves do not overlap, and an entry round-trips at both ends.
+const _: () = {
+    let low = Entry::from_bits(
+        Entry {
+            index: u16::MAX,
+            serial: 0,
+        }
+        .to_bits(),
+    );
+    assert!(low.index == u16::MAX && low.serial == 0);
+    let high = Entry::from_bits(
+        Entry {
+            index: 0,
+            serial: u16::MAX,
+        }
+        .to_bits(),
+    );
+    assert!(high.index == 0 && high.serial == u16::MAX);
+};
+
+/// ## Queue
+///
+/// One ring per urgency. The producers' side; the one [`Consumer`] pops.
+pub struct Queue {
+    rings: [Arc<Ring>; 4],
+}
+
+/// ## Consumer
+///
+/// The scheduler's side of a [`Queue`]: the one head of each ring.
+pub struct Consumer {
+    heads: [Head; 4],
+}
+
+const _: () = assert!(Urgency::ALL.len() == 4, "one ring per urgency");
+
+impl Queue {
+    /// Four rings of at least `capacity` slots each, and their one consumer.
+    pub fn new(capacity: usize) -> (Queue, Consumer) {
+        let [a, b, c, d] = [(); 4].map(|()| Ring::new(capacity));
+        (
+            Queue {
+                rings: [a.0, b.0, c.0, d.0],
+            },
+            Consumer {
+                heads: [a.1, b.1, c.1, d.1],
+            },
+        )
+    }
+
+    /// Push `entry` at the back of the ring for `urgency`. One `fetch_add` and two stores.
+    #[inline]
+    pub fn push(&self, urgency: Urgency, entry: Entry) {
+        self.rings[urgency.index()].push(entry.to_bits());
+    }
+
+    pub fn ring(&self, urgency: Urgency) -> &Ring {
+        &self.rings[urgency.index()]
+    }
+
+    /// How many are queued across every urgency, give or take the pushes in flight.
+    pub fn len(&self) -> usize {
+        self.rings.iter().map(|ring| ring.len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rings.iter().all(|ring| ring.is_empty())
+    }
+
+    /// How many pushes have found a ring full, across every urgency.
+    pub fn stalls(&self) -> usize {
+        self.rings.iter().map(|ring| ring.stalls()).sum()
+    }
+}
+
+impl Consumer {
+    /// The front of the most urgent ring that has one published, and which ring it is.
+    #[inline]
+    pub fn pop(&mut self) -> Option<(Urgency, Entry)> {
+        Urgency::ALL
+            .into_iter()
+            .rev()
+            .find_map(|urgency| self.pop_from(urgency).map(|entry| (urgency, entry)))
+    }
+
+    /// The front of the ring for `urgency`, if one is published. For sweeping a lower ring,
+    /// or honouring patience.
+    #[inline]
+    pub fn pop_from(&mut self, urgency: Urgency) -> Option<Entry> {
+        self.heads[urgency.index()].pop().map(Entry::from_bits)
+    }
+
+    /// The front of the ring for `urgency`, if one is published, without taking it.
+    pub fn peek_from(&self, urgency: Urgency) -> Option<Entry> {
+        self.heads[urgency.index()].peek().map(Entry::from_bits)
+    }
+
+    pub fn head(&self, urgency: Urgency) -> &Head {
+        &self.heads[urgency.index()]
+    }
+}

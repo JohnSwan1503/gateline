@@ -1,0 +1,993 @@
+//! The one thread that forms trips, hands out slots, and finishes what comes back.
+//! Everything it owns is plain data, sized when the pool is made: the table from key to open
+//! trip, the trips waiting for a slot, the first and last member of each, the members between
+//! linked through their nodes.
+//! Everything it shares it moves by the words' single-instruction operations, so nothing here
+//! takes a lock and nothing here loops on contention.
+//!
+//! A pass is: [`AtomicBell::looking`](crate::queue::AtomicBell::looking), then retire the trips runners
+//! have completed, then admit what callers have pushed, then send what can go.
+//!
+//! Retiring a trip finishes its members, in order, the leader first. A rider reads its
+//! leader's answer in place, as one more reader of the leader's cell, counted on the leader
+//! when the rider joined; the cell lives while any reader count holds it, whatever the order
+//! of finishing, so the plain order asks nothing special of the common solo trip.
+//!
+//! Admitting a request means seating it on a trip. If its key names an open trip that admits
+//! its kind, it joins, riding if the work is identical or batching if it is merely to the same
+//! group, and is a rider or member of that trip. Otherwise it leads a new trip, which waits
+//! for a slot in the order it came, by urgency. A promotion is a request pushed again into a
+//! higher ring: when it comes round, its trip moves up. An explicit ride, from
+//! [`Pool::ride`](crate::pool::Pool::ride), names the request it rides instead of a key. It is
+//! followed to the cell that request reads, and seated on the trip of the request whose cell
+//! that is, or finished at once if that request already was. A ride of a ride the scheduler
+//! refused, for anything but a cancel, is not followed: it is refused, as what it rides was.
+//!
+//! Sending a trip means taking a slot from the ledger, which is optimistic and never loops,
+//! then claiming a slot index, departing the trip, and handing a [`Departure`] to the runner.
+//! An exclusive trip instead raises the fence and goes when the ordinary count has drained,
+//! which the ledger tells the scheduler on its next pass, or when the policy's patience for
+//! the drain runs out, beside whatever is still busy; brief critical work may pass the fence
+//! meanwhile. A batch with room is held back for the policy's hold to let it grow, and the
+//! queue behind it is not. Opportunistic work that finds no room is turned away rather than queued:
+//! its trip is abandoned and every request on it is unseated and refused, so each reads as
+//! refused, never as done.
+//!
+//! Time is the pass's to read, not the caller's: a pass reads its [`Clock`] at most once, and
+//! only for a decision that needs it. Deferred work's patience and a batch's hold count from
+//! the pass that seats the trip's leader, which stamps the trip only if one of them will be
+//! asked of it: a deferred trip, or a batch while the policy holds batches. A trip that becomes
+//! deferred by a promotion is stamped by the pass that moves it, unless it was already. So
+//! unkeyed, undeferred, unheld work costs no clock read anywhere, and a pass that has only such
+//! work reads none.
+
+mod keys;
+
+use std::{
+    collections::VecDeque,
+    sync::Arc,
+    time::{
+        Duration,
+        Instant,
+    },
+};
+
+use keys::Keys;
+
+use crate::{
+    ledger::Fence,
+    policy::Policy,
+    pool::{
+        Shared,
+        leave,
+        release,
+    },
+    profile::{
+        Effect,
+        Grant,
+        Sharing,
+        Urgency,
+    },
+    queue::{
+        Consumer,
+        Entry,
+        Head,
+    },
+    request::{
+        Request,
+        Role,
+        State,
+    },
+    trip::Trip,
+};
+
+/// ## Departure
+///
+/// A trip handed to a slot. The runner walks its members with
+/// [`Pool::members`](crate::pool::Pool::members), performs it, then calls
+/// [`Pool::complete`](crate::pool::Pool::complete) with it. A handful of numbers, so it is
+/// `Copy` and handing one over allocates nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Departure {
+    pub trip: u16,
+    pub slot: u16,
+    /// The request that leads it, and the first of its members.
+    pub leader: u16,
+    /// The last request aboard when it departed. The members are the leader, then each one
+    /// that joined after it, to here. A rider that joins in flight joins after this one and is
+    /// not among them: it reads the leader's answer, in the leader's cell.
+    pub last: u16,
+    /// The exclusive job. It holds the fence until completed.
+    pub exclusive: bool,
+    /// Admitted past a raised fence, in a passing slot.
+    pub passing: bool,
+}
+
+/// ## Passed
+///
+/// What a pass did, and when the scheduler next has something timed to do: a batch hold
+/// expiring, deferred work running out of patience, a fence running out of patience. A
+/// driver sleeps until `next` or the next ring, whichever comes first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Passed {
+    /// How many trips departed.
+    pub departed: usize,
+    /// When to pass again even if nothing rings.
+    pub next: Option<Instant>,
+}
+
+/// ## Clock
+///
+/// Where a pass gets the time. The core reads no clock of its own: a driver hands one to
+/// [`Scheduler::pass`]. An [`Instant`] is a clock stopped there. A function, such as
+/// `Instant::now`, is read at most once a pass, and only if the pass has something timed to
+/// decide: a ride window, a batch hold, deferred work's patience, or the fence's. Unkeyed,
+/// undeferred, unheld work, and an idle pass, read nothing.
+///
+/// Those two are the only clocks: the trait is sealed, so it names what `pass` accepts and
+/// adds nothing anyone implements.
+pub trait Clock: sealed::Sealed {
+    fn now(&mut self) -> Instant;
+}
+
+mod sealed {
+    use std::time::Instant;
+
+    pub trait Sealed {}
+
+    impl Sealed for Instant {}
+
+    impl<F: FnMut() -> Instant> Sealed for F {}
+}
+
+impl Clock for Instant {
+    #[inline]
+    fn now(&mut self) -> Instant {
+        *self
+    }
+}
+
+impl<F: FnMut() -> Instant> Clock for F {
+    #[inline]
+    fn now(&mut self) -> Instant {
+        self()
+    }
+}
+
+/// The time a pass decides by: read from its clock the first time a decision needs it, and
+/// the same for the rest of the pass, as it always was for a pass handed an instant.
+struct Now<'c> {
+    clock: &'c mut dyn Clock,
+    at: Option<Instant>,
+    /// `at` in nanoseconds since the pool began, once asked for.
+    nanos: Option<u64>,
+}
+
+impl<'c> Now<'c> {
+    fn new(clock: &'c mut dyn Clock) -> Now<'c> {
+        Now {
+            clock,
+            at: None,
+            nanos: None,
+        }
+    }
+
+    #[inline]
+    fn get(&mut self) -> Instant {
+        match self.at {
+            Some(at) => at,
+            None => *self.at.insert(self.clock.now()),
+        }
+    }
+
+    /// Nanoseconds since the pool began.
+    #[inline]
+    fn nanos<P, A>(&mut self, shared: &Shared<P, A>) -> u64 {
+        match self.nanos {
+            Some(nanos) => nanos,
+            None => {
+                let nanos = shared.nanos(self.get());
+                *self.nanos.insert(nanos)
+            }
+        }
+    }
+}
+
+/// What the scheduler knows about a trip that nobody else needs to. Its members are the
+/// leader, then each one linked from the one before, in its node, to `last`.
+struct Standing {
+    key: u64,
+    cap: u16,
+    leader: u16,
+    /// The latest to join, whose node the next to join is linked from.
+    last: u16,
+    urgency: Urgency,
+    /// When the pass that seated the leader read its clock, in nanoseconds since the pool
+    /// began, for a trip that something counts time from: deferred work, whose patience runs
+    /// from here, and a batch while the policy holds batches, whose hold does. A trip that
+    /// becomes deferred later is stamped then. `None` for any other trip, which is seated with
+    /// no clock read and is never asked.
+    since: Option<u64>,
+    departed: Option<Instant>,
+    exclusive: bool,
+}
+
+impl Standing {
+    /// The trip moves up to `urgency`, from below it. Work that becomes deferred, as only
+    /// opportunistic work can, counts its patience from here, unless it was timed already.
+    fn move_up<P, A>(&mut self, urgency: Urgency, now: &mut Now<'_>, shared: &Shared<P, A>) {
+        debug_assert!(urgency > self.urgency, "a trip only moves up");
+        self.urgency = urgency;
+        if urgency == Urgency::Deferred && self.since.is_none() {
+            self.since = Some(now.nanos(shared));
+        }
+    }
+}
+
+/// ## Scheduler
+///
+/// Owned by the one scheduler thread. Drive it with [`Scheduler::pass`], and between passes
+/// [`Scheduler::park`] says whether it may sleep.
+pub struct Scheduler<P, A> {
+    shared: Arc<Shared<P, A>>,
+    policy: Policy,
+    consumer: Consumer,
+    retired: Head,
+    /// The open trip for each key, if any.
+    open: Keys,
+    /// By trip index.
+    trips: Vec<Option<Standing>>,
+    /// Trips waiting for a slot, by urgency, in order, each with room for every trip from the
+    /// start. Entries may be stale; see `depart`.
+    waiting: [VecDeque<u16>; 4],
+    /// Where `depart` parks what it keeps while it scans a queue. Empty between passes, and
+    /// keeps its buffer.
+    scratch: VecDeque<u16>,
+    /// The exclusive trip that has raised the fence, and when it did, until it is retired.
+    exclusive: Option<(u16, Instant)>,
+    /// By request index: an explicit ride refused for anything but a cancel, so a ride of it
+    /// reads refused too, and is not followed. Written as `seat_ride` decides each ride, so it
+    /// is that claim's by the time it reads refused; see `follow`.
+    refused: Vec<bool>,
+    /// By urgency: the most a pass takes from that ring, its capacity. See `admit`.
+    shares: [usize; 4],
+}
+
+impl<P, A> Scheduler<P, A> {
+    pub(crate) fn new(
+        shared: Arc<Shared<P, A>>,
+        policy: Policy,
+        consumer: Consumer,
+        retired: Head,
+    ) -> Scheduler<P, A> {
+        let capacity = shared.trips.capacity();
+        let trips = (0..=capacity).map(|_| None).collect();
+        let queue = || VecDeque::with_capacity(capacity as usize);
+        let refused = vec![false; usize::from(shared.requests.capacity()) + 1];
+        let mut shares = [0; 4];
+        for urgency in Urgency::ALL {
+            shares[urgency.index()] = shared.queue.ring(urgency).capacity();
+        }
+        Scheduler {
+            shared,
+            policy,
+            consumer,
+            retired,
+            open: Keys::for_trips(capacity),
+            trips,
+            waiting: [(); 4].map(|()| queue()),
+            scratch: queue(),
+            exclusive: None,
+            refused,
+            shares,
+        }
+    }
+
+    pub fn policy(&self) -> &Policy {
+        &self.policy
+    }
+
+    pub fn policy_mut(&mut self) -> &mut Policy {
+        &mut self.policy
+    }
+
+    /// One pass: look, retire, admit, depart. `next` is the soonest moment something changes
+    /// with no ring to say so: a batch hold expiring, deferred work running out of patience,
+    /// an exclusive job running out of patience for the drain.
+    ///
+    /// The time comes from `clock`: an [`Instant`], or a function such as `Instant::now` that
+    /// the pass reads only if it has something timed to decide; see [`Clock`].
+    ///
+    /// A pass is bounded. It takes at most a ring's capacity from each urgency's ring, which is
+    /// all a ring can hold, so it sweeps everything that was waiting when it began, stale
+    /// entries included, and only entries pushed while it runs can reach the bound: a flood
+    /// of requests submitted and dropped as fast as the pass frees their indices. Then it
+    /// leaves the rest for the next pass and rings the bell, so [`park`](Scheduler::park) says
+    /// to pass again, and departures and the driver's turn to yield are not held up.
+    ///
+    /// The clock, like `dispatch`, is the caller's code running inside the pass. If either
+    /// panics, the pass unwinds part-way through, and what it had begun stays half done: a
+    /// trip taken from its queue and not put back, say. No later pass repairs that.
+    /// `Instant::now` does not panic.
+    pub fn pass(&mut self, mut clock: impl Clock, dispatch: &mut dyn FnMut(Departure)) -> Passed {
+        let mut now = Now::new(&mut clock);
+        self.shared.bell.looking();
+        self.retire();
+        self.admit(&mut now);
+        let (departed, next) = self.depart(&mut now, dispatch);
+        Passed { departed, next }
+    }
+
+    /// After a pass that found nothing more to do: may the thread sleep? See
+    /// [`AtomicBell::park`](crate::queue::AtomicBell::park).
+    pub fn park(&self) -> bool {
+        self.shared.bell.park()
+    }
+
+    /// Has anything rung since the last pass looked? One load and no write, so a driver that
+    /// spins before it parks can watch it without taking the bell's line from producers, and
+    /// without telling them it sleeps: a ring while it spins costs the producer no wake.
+    #[inline]
+    pub(crate) fn rung(&self) -> bool {
+        self.shared.bell.is_rung()
+    }
+
+    /// Could a pass ever name a time to pass again? Only if the policy times something: a
+    /// batch hold, deferred work's patience, or the fence's, short enough to name a moment;
+    /// a hold or a patience as long as `Duration::MAX` never runs out. A driver with no timer
+    /// of its own may ask before it relies on not needing one.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn times_anything(&self) -> bool {
+        let policy = &self.policy;
+        let ends = |duration: Duration| nanos(duration) != u64::MAX;
+        (policy.batch_hold != Duration::ZERO && ends(policy.batch_hold))
+            || ends(policy.patience)
+            || policy.fence_patience != Duration::MAX
+    }
+
+    /// Trips waiting for a slot, stale entries included.
+    pub fn waiting(&self) -> usize {
+        self.waiting.iter().map(VecDeque::len).sum()
+    }
+
+    /// Room in the waiting queues and the scratch together, to see that a warm scheduler
+    /// allocates nothing.
+    #[cfg(test)]
+    pub(crate) fn waiting_capacity(&self) -> usize {
+        self.waiting.iter().map(VecDeque::capacity).sum::<usize>() + self.scratch.capacity()
+    }
+
+    /// Trips completed by runners: finish the members, forget the trip, free its index.
+    fn retire(&mut self) {
+        // Bare trip indices, with no serial: a trip's index cannot be claimed again before it
+        // is popped here, since only the scheduler frees trip indices, and only after this.
+        while let Some(trip) = self.retired.pop() {
+            let trip = trip as u16;
+            let Some(done) = self.trips[trip as usize].take() else {
+                continue;
+            };
+            each_member(&self.shared, done.leader, done.last, |member| {
+                finish(&self.shared, member);
+            });
+            if done.exclusive {
+                self.exclusive = None;
+            }
+            if done.key != 0 {
+                self.open.remove(done.key, trip);
+            }
+            self.shared.trips.release(trip);
+        }
+    }
+
+    /// Requests callers have pushed: seat each on a trip, or act on its promotion, the most
+    /// urgent ring first. Each ring gives a pass at most its share, its capacity: as many as
+    /// it can hold, so whatever it held when the pass began, stale entries included, is swept
+    /// every pass, whatever the rings above it hold. That is what the rings' sizing asks (see
+    /// [`queue`](crate::queue)): a share any smaller lets stale entries pile up in a lower
+    /// ring, behind live ones that keep using the share above it, until a push finds it full.
+    /// Past a share there can only be entries pushed during this pass, a flood refilling the
+    /// ring as fast as the pass empties it. Those wait for the next pass, and the bell makes
+    /// sure there is one: their producers ring after this pass looked, and so does this.
+    fn admit(&mut self, now: &mut Now<'_>) {
+        let mut left = self.shares;
+        loop {
+            let mut popped = None;
+            for urgency in Urgency::ALL.into_iter().rev() {
+                let left = &mut left[urgency.index()];
+                if *left != 0
+                    && let Some(entry) = self.consumer.pop_from(urgency)
+                {
+                    *left -= 1;
+                    popped = Some((urgency, entry));
+                    break;
+                }
+            }
+            let Some((urgency, entry)) = popped else {
+                break;
+            };
+            self.admit_one(urgency, entry, now);
+        }
+        if Urgency::ALL
+            .into_iter()
+            .any(|urgency| left[urgency.index()] == 0 && self.consumer.peek_from(urgency).is_some())
+        {
+            self.shared.ring();
+        }
+    }
+
+    /// Seat one popped entry, act on its promotion, or skip it as stale.
+    #[inline]
+    fn admit_one(&mut self, urgency: Urgency, entry: Entry, now: &mut Now<'_>) {
+        let index = entry.index;
+        let Some((word, state)) = self.shared.requests.get(index).state_for(entry.serial) else {
+            // The entry outlived its request: the index belongs to someone else now, or is
+            // free.
+            return;
+        };
+        match state {
+            State::Waiting => {
+                if word.profile().urgency() > urgency {
+                    // Promoted since: the higher ring has it.
+                    return;
+                }
+                self.seat(index, word, now);
+            }
+            // A promotion of a request already on a trip: the trip moves up.
+            State::Seated => self.raise(word.trip(), word.profile().urgency(), now),
+            State::Refused | State::Done => {}
+        }
+    }
+
+    /// Seat a waiting request: join an open trip for its key, or lead a new one. A cancelled
+    /// request, or one the policy will not take, is refused; an explicit ride is first
+    /// followed to the cell it reads, in `seat_ride`. A new trip is stamped with the pass's
+    /// time if anything will count from it: its patience, if it is deferred, or its hold, if
+    /// it is a batch and the policy holds batches. Nothing else reads the clock here.
+    fn seat(&mut self, index: u16, word: Request, now: &mut Now<'_>) {
+        let profile = word.profile();
+        let (key, weight, batch_max, target) = {
+            let node = self.shared.requests.get(index);
+            (node.key(), node.weight(), node.batch_max(), node.leader())
+        };
+        if target != 0 {
+            self.seat_ride(index, word, target);
+            return;
+        }
+        if word.history().cancelled() || !self.policy.may_take(profile) {
+            refuse(&self.shared, index);
+            return;
+        }
+        if key != 0
+            && let Some(trip) = self.open.get(key)
+            && self.join(trip, index, word, now)
+        {
+            return;
+        }
+        let Some(trip) = self.shared.trips.claim() else {
+            refuse(&self.shared, index);
+            return;
+        };
+        let open = if key != 0 {
+            profile.sharing()
+        } else {
+            Sharing::Singular
+        };
+        self.shared.trips.get(trip).reset(Trip::new(open, weight));
+        if !seat_word(&self.shared, index, word, Role::Leader, trip) {
+            self.shared.trips.release(trip);
+            refuse(&self.shared, index);
+            return;
+        }
+        let timed = profile.urgency() == Urgency::Deferred
+            || (self.policy.batch_hold != Duration::ZERO && open.needs().batch());
+        self.trips[trip as usize] = Some(Standing {
+            key,
+            cap: batch_max,
+            leader: index,
+            last: index,
+            urgency: profile.urgency(),
+            since: timed.then(|| now.nanos(&self.shared)),
+            departed: None,
+            exclusive: matches!(profile.effect(), Effect::Exclusive),
+        });
+        if open != Sharing::Singular {
+            // Keyed, or it would be singular; and the table has room for every trip's key.
+            let named = self.open.insert(key, trip);
+            debug_assert!(named, "a slot for every trip");
+        }
+        self.waiting[profile.urgency().index()].push_back(trip);
+    }
+
+    /// Join `index` to `trip` if the trip admits its kind of sharing. `true` if it did.
+    fn join(&mut self, trip: u16, index: u16, word: Request, now: &mut Now<'_>) -> bool {
+        let Some(standing) = self.trips[trip as usize].as_ref() else {
+            return false;
+        };
+        let (cap, departed, urgency) = (standing.cap, standing.departed, standing.urgency);
+        let node = self.shared.requests.get(index);
+        let profile = word.profile();
+        let wants = profile.sharing().needs();
+        let cap = cap.min(node.batch_max());
+        for kind in [Grant::Ride, Grant::Batch] {
+            if !wants.covers(kind) {
+                continue;
+            }
+            if let Some(at) = departed
+                && (kind != Grant::Ride
+                    || now.get().duration_since(at) > self.policy.ride_window(profile.urgency()))
+            {
+                continue;
+            }
+            // One load turns away what the trip would turn away anyway, a kind it is not open
+            // to or no room left, so only a runner closing it this instant costs a seat and
+            // an unseat.
+            if !self.shared.trips.get(trip).load().admits(kind, cap) {
+                continue;
+            }
+            let role = if kind == Grant::Ride {
+                Role::Rider
+            } else {
+                Role::Member
+            };
+            // The seat comes before the ticket, so a cancel that lands here touches nothing
+            // on the trip: every ticket on a trip word belongs to a member in its list.
+            if !seat_word(&self.shared, index, word, role, trip) {
+                refuse(&self.shared, index);
+                return true;
+            }
+            if self
+                .shared
+                .trips
+                .get(trip)
+                .join(kind, cap, node.weight())
+                .is_err()
+            {
+                // Turned away: the trip is full, closed by the member that filled it, or a
+                // runner finished it this instant. The scheduler is the one actor on tickets,
+                // so nothing else can. One `fetch_and` takes the seat back, and the next
+                // kind, or a new trip, takes the request.
+                node.word().unseat();
+                continue;
+            }
+            let standing = self.trips[trip as usize].as_mut().expect("checked above");
+            if role == Role::Rider {
+                // One more reader of the leader's cell, and whose it is. The leader is not
+                // finished while its trip stands, so it cannot be released under this add.
+                // SAFETY: for this index's one claim through its leader, which it has not had:
+                // a keyed request reads its own cell until now.
+                unsafe {
+                    self.shared
+                        .requests
+                        .get(standing.leader)
+                        .readers()
+                        .add_unchecked()
+                };
+                node.set_leader(standing.leader);
+            }
+            standing.cap = cap;
+            self.shared.requests.get(standing.last).set_next(index);
+            standing.last = index;
+            if departed.is_none() && profile.urgency() > urgency {
+                standing.move_up(profile.urgency(), now, &self.shared);
+                self.waiting[profile.urgency().index()].push_back(trip);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Seat an explicit ride of `target`, whose cell it already reads. First the ride is
+    /// followed to the cell `target` reads, if that is another's; see `follow`. Then it goes by
+    /// the request whose cell it reads now. If that request has an answer of its own and is
+    /// seated, its trip stands: the ride joins it as a rider, with no ticket on the trip word,
+    /// no weight and no window, to be finished with it. If it is done, its answer is in the
+    /// cell already: the ride is seated on the trip it took, long since retired, and finished
+    /// at once, so it reads done. Anything else refuses the ride, as do a cancel and the
+    /// policy: a request refused or still waiting, or a rider, which has no answer to read.
+    /// A refusal for anything but a cancel is marked in `refused`, so a ride of this one reads
+    /// refused too: one plain store per ride, and no atomic.
+    fn seat_ride(&mut self, index: u16, word: Request, target: u16) {
+        let shared = &self.shared;
+        let (seat, state) = follow(shared, index, target, self.refused[usize::from(target)]);
+        let cancelled = word.history().cancelled();
+        let refused = !cancelled
+            && (!self.policy.may_take(word.profile())
+                || !seat.role().own_answer()
+                || !matches!(state, State::Seated | State::Done));
+        self.refused[usize::from(index)] = refused;
+        // A waiting ride's word is the scheduler's to seat, so the seat fails for a cancel
+        // only, which marks nothing.
+        if cancelled || refused || !seat_word(shared, index, word, Role::Rider, seat.trip()) {
+            refuse(shared, index);
+        } else if state == State::Done {
+            finish(shared, index);
+        } else {
+            let standing = self.trips[seat.trip() as usize]
+                .as_mut()
+                .expect("a seated request's trip stands");
+            shared.requests.get(standing.last).set_next(index);
+            standing.last = index;
+        }
+    }
+
+    /// A member of `trip` was promoted to `urgency`: the trip moves up if it is still waiting.
+    fn raise(&mut self, trip: u16, urgency: Urgency, now: &mut Now<'_>) {
+        if let Some(standing) = self.trips[trip as usize].as_mut()
+            && standing.departed.is_none()
+            && urgency > standing.urgency
+        {
+            standing.move_up(urgency, now, &self.shared);
+            self.waiting[urgency.index()].push_back(trip);
+        }
+    }
+
+    /// Give waiting trips slots, most urgent first, deferred first when it has waited long
+    /// enough. Each queue is scanned in order: stale entries go as they are met, a batch held
+    /// back to grow is passed over, and the scan stops at the first trip that cannot take a
+    /// slot. The scan pops the front and puts back what it keeps, so nothing is removed from
+    /// the middle and a warm scheduler allocates nothing. Returns how many departed, and when
+    /// to look again if nothing rings.
+    fn depart(
+        &mut self,
+        now: &mut Now<'_>,
+        dispatch: &mut dyn FnMut(Departure),
+    ) -> (usize, Option<Instant>) {
+        if self.exclusive.is_none() && self.waiting.iter().all(VecDeque::is_empty) {
+            // Nothing waits for a slot and no exclusive job holds the fence: nothing to send,
+            // and nothing timed.
+            return (0, None);
+        }
+        let mut departed = 0;
+        let mut next = None;
+        departed += self.drive_exclusive(now, dispatch, &mut next);
+        let mut fenced = self.shared.ledger.load().fence() != Fence::Open;
+        let patience = nanos(self.policy.patience);
+        let overdue = self
+            .oldest_deferred()
+            .is_some_and(|since| now.nanos(&self.shared) >= since.saturating_add(patience));
+        let order = if overdue {
+            [
+                Urgency::Critical,
+                Urgency::Deferred,
+                Urgency::Interactive,
+                Urgency::Opportunistic,
+            ]
+        } else {
+            [
+                Urgency::Critical,
+                Urgency::Interactive,
+                Urgency::Deferred,
+                Urgency::Opportunistic,
+            ]
+        };
+        let hold = nanos(self.policy.batch_hold);
+        for urgency in order {
+            let queue = urgency.index();
+            // What stays, a batch held back or the first trip that cannot go, is parked in
+            // the scratch and put back in front of the rest at the end, in order.
+            while let Some(trip) = self.waiting[queue].pop_front() {
+                let Some(standing) = self.trips[trip as usize].as_ref() else {
+                    continue;
+                };
+                if standing.departed.is_some() || standing.urgency != urgency {
+                    // Stale: gone, or moved to a higher queue.
+                    continue;
+                }
+                let (leader, exclusive, cap, since) = (
+                    standing.leader,
+                    standing.exclusive,
+                    standing.cap,
+                    standing.since,
+                );
+                if exclusive {
+                    if self.exclusive.is_some() || fenced {
+                        self.scratch.push_back(trip);
+                        break;
+                    }
+                    self.exclusive = Some((trip, now.get()));
+                    fenced = true;
+                    self.shared.ledger.raise();
+                    departed += self.drive_exclusive(now, dispatch, &mut next);
+                    continue;
+                }
+                // A batch seated while the policy held none was not stamped, and is not held.
+                if hold != 0
+                    && let Some(since) = since
+                {
+                    let word = self.shared.trips.get(trip).load();
+                    let expiry = since.saturating_add(hold);
+                    if word.open().needs().batch()
+                        && word.cohort(cap) < cap
+                        && now.nanos(&self.shared) < expiry
+                    {
+                        // Held back to let the batch grow; the queue behind it is not.
+                        sooner(&mut next, self.shared.at(expiry));
+                        self.scratch.push_back(trip);
+                        continue;
+                    }
+                }
+                let profile = self.shared.requests.get(leader).word().load().profile();
+                let taken: Result<bool, ()> = if fenced {
+                    if self.policy.passes_fence(profile) {
+                        self.shared
+                            .ledger
+                            .pass(self.policy.beside)
+                            .map(|_| true)
+                            .map_err(|_| ())
+                    } else {
+                        Err(())
+                    }
+                } else {
+                    self.shared
+                        .ledger
+                        .take(urgency, self.policy.limit(urgency))
+                        .map(|_| false)
+                        .map_err(|_| ())
+                };
+                match taken {
+                    Ok(passing) => match self.send(trip, now, false, passing) {
+                        Some(departure) => {
+                            dispatch(departure);
+                            departed += 1;
+                        }
+                        None => {
+                            // No slot index after all: give the count back and wait.
+                            if passing {
+                                self.shared.ledger.release_passing();
+                            } else {
+                                self.shared.ledger.release();
+                            }
+                            self.scratch.push_back(trip);
+                            break;
+                        }
+                    },
+                    Err(()) if urgency == Urgency::Opportunistic && !fenced => {
+                        self.turn_away(trip);
+                    }
+                    Err(()) => {
+                        self.scratch.push_back(trip);
+                        break;
+                    }
+                }
+            }
+            while let Some(trip) = self.scratch.pop_back() {
+                self.waiting[queue].push_front(trip);
+            }
+        }
+        // Deferred work still waiting after all that: when its patience runs out is timed.
+        if let Some(since) = self.oldest_deferred() {
+            let deadline = since.saturating_add(patience);
+            if now.nanos(&self.shared) < deadline {
+                sooner(&mut next, self.shared.at(deadline));
+            }
+        }
+        (departed, next)
+    }
+
+    /// Send the exclusive trip that holds the fence, if it has not departed, once the
+    /// ordinary count has drained or the policy's patience for the drain has run out, in
+    /// which case it goes beside the stragglers. Returns how many departed, and notes the
+    /// patience deadline in `next` while it waits.
+    fn drive_exclusive(
+        &mut self,
+        now: &mut Now<'_>,
+        dispatch: &mut dyn FnMut(Departure),
+        next: &mut Option<Instant>,
+    ) -> usize {
+        let Some((trip, raised)) = self.exclusive else {
+            return 0;
+        };
+        if self.trips[trip as usize]
+            .as_ref()
+            .is_none_or(|standing| standing.departed.is_some())
+        {
+            return 0;
+        }
+        let ledger = self.shared.ledger.load();
+        if ledger.fence() == Fence::Raised
+            && ledger.busy() != 0
+            && now.get().saturating_duration_since(raised) < self.policy.fence_patience
+        {
+            sooner(next, raised.checked_add(self.policy.fence_patience));
+            return 0;
+        }
+        // Drained, out of patience, or held already and short of a slot index last time.
+        self.shared.ledger.hold();
+        match self.send(trip, now, true, false) {
+            Some(departure) => {
+                dispatch(departure);
+                1
+            }
+            None => 0,
+        }
+    }
+
+    /// When the deferred trip at the front of its queue began to count its patience, in
+    /// nanoseconds since the pool began, dropping stale entries ahead of it. Every deferred trip
+    /// is stamped, as it is seated or as it becomes deferred, so `None` is an empty queue.
+    fn oldest_deferred(&mut self) -> Option<u64> {
+        let urgency = Urgency::Deferred;
+        let queue = urgency.index();
+        while let Some(&trip) = self.waiting[queue].front() {
+            match self.trips[trip as usize].as_ref() {
+                Some(standing) if standing.departed.is_none() && standing.urgency == urgency => {
+                    debug_assert!(standing.since.is_some(), "deferred work is timed");
+                    return standing.since;
+                }
+                _ => {
+                    self.waiting[queue].pop_front();
+                }
+            }
+        }
+        None
+    }
+
+    /// Claim a slot index, depart the trip on it, and describe it for the runner.
+    fn send(
+        &mut self,
+        trip: u16,
+        now: &mut Now<'_>,
+        exclusive: bool,
+        passing: bool,
+    ) -> Option<Departure> {
+        // When it went is read only for the ride window, which only a request joining by key
+        // asks after: an unkeyed trip stamps the pool's epoch rather than read the clock. Read
+        // before anything moves, so the trip word and the standing never disagree on whether
+        // it departed, should the clock panic.
+        let keyed = self.trips[trip as usize]
+            .as_ref()
+            .is_some_and(|standing| standing.key != 0);
+        let departed = if keyed { now.get() } else { self.shared.epoch };
+        let slot = self.shared.slots.claim()?;
+        let Some(standing) = self.trips[trip as usize].as_mut() else {
+            self.shared.slots.release(slot);
+            return None;
+        };
+        self.shared.trips.get(trip).depart(slot);
+        standing.departed = Some(departed);
+        Some(Departure {
+            trip,
+            slot,
+            leader: standing.leader,
+            last: standing.last,
+            exclusive,
+            passing,
+        })
+    }
+
+    /// Opportunistic work that found no room: the trip is abandoned and each member taken
+    /// off it and refused, so it reads as refused, not done; the trip's progress says it
+    /// never went. Unseating is the scheduler's alone, and comes first, so the finish that
+    /// follows reads refused.
+    fn turn_away(&mut self, trip: u16) {
+        let Some(gone) = self.trips[trip as usize].take() else {
+            return;
+        };
+        self.shared.trips.get(trip).finish();
+        each_member(&self.shared, gone.leader, gone.last, |member| {
+            self.shared.requests.get(member).word().unseat();
+            refuse(&self.shared, member);
+        });
+        if gone.key != 0 {
+            self.open.remove(gone.key, trip);
+        }
+        self.shared.trips.release(trip);
+    }
+}
+
+/// Keep the earlier of `next` and `at`.
+fn sooner(next: &mut Option<Instant>, at: Option<Instant>) {
+    if let Some(at) = at {
+        *next = Some(next.map_or(at, |next| next.min(at)));
+    }
+}
+
+/// A duration in whole nanoseconds, saturating.
+fn nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Seat `index` as `role` on `trip`, retrying past promotions and narrowings. `false` if the
+/// request was cancelled or is no longer waiting.
+fn seat_word<P, A>(
+    shared: &Shared<P, A>,
+    index: u16,
+    mut word: Request,
+    role: Role,
+    trip: u16,
+) -> bool {
+    let node = shared.requests.get(index);
+    loop {
+        if word.role().on_trip() || word.history().cancelled() {
+            return false;
+        }
+        match node.word().seat(word, role, trip) {
+            Ok(_) => return true,
+            Err(now) => word = now,
+        }
+    }
+}
+
+/// `index`, an explicit ride the scheduler has popped, reads `target`'s cell. If `target` has
+/// no answer of its own, a rider or a request off a trip, and reads another's cell, move the
+/// ride's claim there: one add, one store, one leave, and no loop. Returns the word and state
+/// of the request whose cell the ride reads now. Done before the ride is seated or finished,
+/// so a caller that reads the ride on a trip, or finished, reads the new leader.
+///
+/// One step is enough. A target the scheduler has seated as a rider was followed in turn, or
+/// joined by key, so its leader owns its answer and reads its own cell; a target refused as it
+/// was popped was followed as it was popped. A target is popped before a ride of it, unless a
+/// promotion of it races the ride, so a ride of a ride is one link however it was taken, and
+/// only that race can leave a ride two links from a cell, refused. `release` walks any chain
+/// in a loop.
+///
+/// A target that reads refused on its own account, `refused`, is not followed: the ride reads
+/// what the target reads, refused, and keeps its claim on the target, given back as it was
+/// taken, once. Only a ride is marked, as it is refused, and a ride is decided before it can
+/// read refused, so the mark is that claim's. A mark left by an index's claim before is read
+/// only of a keyed rider its trip turned away, whose leader was turned away with it, so
+/// following it reads refused all the same. A target refused for a cancel only, dropped
+/// before it was popped, is followed, as it would have been seated.
+///
+/// The add comes first: the ride holds a claim on `target`, so `target` is not released and
+/// holds its claim on the leader, so the leader is not released under the add, finished or
+/// not. The leave comes last, and may be the last out of a finished `target`, which this then
+/// releases. The leader's word and state are the scheduler's to move, so they stay as read.
+fn follow<P, A>(shared: &Shared<P, A>, index: u16, target: u16, refused: bool) -> (Request, State) {
+    let node = shared.requests.get(target);
+    let (seat, state) = (node.word().load(), node.state());
+    // Only the scheduler moves a request's claim, or a claimer once it is released, which
+    // the ride's claim keeps it from: so this is what `target` reads, for as long as this runs.
+    let leader = node.leader();
+    if seat.role().own_answer() || leader == 0 || (refused && state == State::Refused) {
+        return (seat, state);
+    }
+    let node = shared.requests.get(leader);
+    // SAFETY: for the ride's one claim through its leader, made under the claim `target` holds
+    // on `leader`, which the ride's claim on `target` keeps; the ride's claim on `target` goes
+    // just after.
+    unsafe { node.readers().add_unchecked() };
+    shared.requests.get(index).set_leader(leader);
+    leave(shared, target);
+    (node.word().load(), node.state())
+}
+
+/// Hand `act` each member of a trip, from `leader` to `last`, in the order they joined. Each
+/// member's link is read before `act` has the member, since finishing it may free its index
+/// for a caller to claim, and a claim clears the link.
+fn each_member<P, A>(shared: &Shared<P, A>, leader: u16, last: u16, mut act: impl FnMut(u16)) {
+    let mut member = leader;
+    loop {
+        let next = shared.requests.get(member).next();
+        act(member);
+        if member == last {
+            return;
+        }
+        member = next;
+    }
+}
+
+/// The request's trip is over, or it never had one: the scheduler is done with it. One
+/// `fetch_or` on the reader word, the scheduler's only move to finish a request. If nobody was
+/// reading, the request is released here, its waker with it; otherwise its caller is woken in
+/// place, by reference, and whoever is last out releases it, waker and all. The wake holds the
+/// waker slot while the waker's `wake_by_ref` runs; see `AtomicWaker`.
+fn finish<P, A>(shared: &Shared<P, A>, index: u16) {
+    let node = shared.requests.get(index);
+    if node.readers().finish().deserted() {
+        release(shared, index);
+    } else {
+        node.wake();
+    }
+}
+
+/// Turn a request away before any trip: a finish with no seat, which reads refused. The
+/// scheduler is the one party that seats or refuses, so nothing can seat it meanwhile, and no
+/// loop is needed to make sure.
+fn refuse<P, A>(shared: &Shared<P, A>, index: u16) {
+    debug_assert!(
+        !shared.requests.get(index).word().load().role().on_trip(),
+        "a refusal is a finish with no seat"
+    );
+    finish(shared, index);
+}

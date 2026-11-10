@@ -1,0 +1,392 @@
+//! The half of a request that does not move: what the caller submitted, written once before
+//! the index is published and read by the scheduler after, beside the
+//! [`AtomicRequest`] word that does move, and the [`AtomicReaders`] word that says who still
+//! reads its answer.
+
+use core::{
+    sync::atomic::{
+        AtomicU16,
+        AtomicU64,
+        Ordering,
+    },
+    task::Waker,
+};
+
+use crate::{
+    profile::Profile,
+    readers::{
+        AtomicReaders,
+        Readers,
+    },
+    request::{
+        AtomicRequest,
+        Request,
+        State,
+    },
+    sync,
+    waker::AtomicWaker,
+};
+
+/// ## Submission
+///
+/// What a caller asks for, and what it hands the runner to do it with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Submission<P> {
+    /// How the work behaves.
+    pub profile: Profile,
+    /// What it may share a trip with. For riding, the same key is the same work; for
+    /// batching, the same key is the same group. Zero means nothing, and shares nothing.
+    pub key: u64,
+    /// How heavy it is, in the pool's coarse units.
+    pub weight: u16,
+    /// The most members this caller will share a trip with, itself included. A trip's cap is
+    /// the least any member asked for.
+    pub batch_max: u16,
+    /// What the runner takes, by the request's index, to perform the work.
+    pub payload: P,
+}
+
+impl<P> Submission<P> {
+    /// `profile` carrying `payload`, keyed to nothing, weighing one, sharing with any number.
+    pub const fn new(profile: Profile, payload: P) -> Submission<P> {
+        Submission {
+            profile,
+            key: 0,
+            weight: 1,
+            batch_max: u16::MAX,
+            payload,
+        }
+    }
+
+    // Not `const`: moving the payload out of `self` leaves a remainder whose drop a const fn
+    // may not evaluate, since `P` may have one.
+    pub fn keyed(self, key: u64) -> Submission<P> {
+        Submission { key, ..self }
+    }
+
+    pub fn weighing(self, weight: u16) -> Submission<P> {
+        Submission { weight, ..self }
+    }
+
+    pub fn sharing_at_most(self, batch_max: u16) -> Submission<P> {
+        Submission { batch_max, ..self }
+    }
+}
+
+/// ## Node
+///
+/// A request's place in the arena: the word, the submission, whom to wake, who reads its
+/// answer, whose answer it reads, which member follows it on its trip, and which claim of the
+/// index it is. It heads the request's record, the line it shares with the request's answer
+/// and payload cells; see `record`.
+///
+/// The submission fields are written by the claimer before the index is pushed and read by
+/// the scheduler after it is popped, and the push and pop order them, so the fields are plain
+/// relaxed atomics rather than anything cleverer. An entry can outlive its request, though,
+/// and be popped while the index's next claimer is writing them: the serial says whose they
+/// are; see [`Node::state_for`]. The leader is written by the scheduler before it finishes
+/// the request and read by the ticket after it sees the finish, which the reader word orders
+/// the same way. The link to the next member is the scheduler's to write, as members join;
+/// see [`Pool::members`](crate::pool::Pool::members) for who reads it, and when.
+pub struct Node {
+    word: AtomicRequest,
+    key: AtomicU64,
+    weight: AtomicU16,
+    batch_max: AtomicU16,
+    /// Whom to wake when the request is finished or refused. Kept across the polls of one
+    /// claim, so a ticket polled again by the same task registers nothing, and woken in place;
+    /// taken out by whoever frees the index. See [`Node::register`].
+    waker: AtomicWaker,
+    /// Who still reads the answer cell, and whether the scheduler is done with the request.
+    readers: AtomicReaders,
+    /// For a rider, the request whose cell holds its answer; zero for anyone else. Set by the
+    /// scheduler as it seats a rider or follows a ride, or by
+    /// [`Pool::ride`](crate::pool::Pool::ride) before the index is published, which is how the
+    /// scheduler tells a ride from a keyed request. Through `sync`, so loom checks it against
+    /// the reader word.
+    leader: sync::AtomicU16,
+    /// The member that joined the request's trip after it, or zero if none has, so a trip's
+    /// members are a list from its leader with no allocation. Set by the scheduler as the next
+    /// member joins, cleared by the claimer. Through `sync`, as the leader is.
+    next: sync::AtomicU16,
+    /// Which claim of the index this is, moved on by one at each reset. Through `sync`, so
+    /// loom checks it against the reader word.
+    serial: sync::AtomicU16,
+}
+
+impl Node {
+    /// An unclaimed node.
+    pub fn new() -> Node {
+        Node {
+            word: AtomicRequest::new(Request::new(Profile::read())),
+            key: AtomicU64::new(0),
+            weight: AtomicU16::new(0),
+            batch_max: AtomicU16::new(0),
+            waker: AtomicWaker::new(),
+            readers: AtomicReaders::new(Readers {
+                count: 0,
+                finished: false,
+            }),
+            leader: sync::AtomicU16::new(0),
+            next: sync::AtomicU16::new(0),
+            serial: sync::AtomicU16::new(0),
+        }
+    }
+
+    /// Start over as `submission`, reading `leader`'s cell, or zero for its own, with the ticket
+    /// as the one reader. For the arena's claimer, before the index is published. The payload is
+    /// not the node's: it travels in its own handoff cell, beside the node in the request's
+    /// record. The waker is not touched: whoever freed the index took the last claim's waker
+    /// out, unless a finish's wake still held the slot then, and the claimer's first
+    /// registration replaces what was left, or keeps it if it wakes the same task.
+    ///
+    /// The serial moves on first, and the reader word is stored last, with `Release`: the
+    /// scheduler may pop an entry of the request before while this runs, and that order is how
+    /// [`Node::state_for`] tells. One load and one store more than the fields themselves, and
+    /// no read-modify-write, since nobody else writes the serial.
+    ///
+    /// Once the serial has come round, that order covers what is read after the reader word,
+    /// the leader and the link, and not the word, which `state_for` reads before it: a late
+    /// entry can read the claim before's word beside this claim's state. See
+    /// [`Node::state_for`] for what that costs, which is logic only.
+    #[inline]
+    pub fn reset<P>(&self, submission: &Submission<P>, leader: u16) {
+        let serial = self.serial.load(Ordering::Relaxed).wrapping_add(1);
+        self.serial.store(serial, Ordering::Relaxed);
+        self.word.reset(Request::new(submission.profile));
+        self.key.store(submission.key, Ordering::Relaxed);
+        self.weight.store(submission.weight, Ordering::Relaxed);
+        self.batch_max
+            .store(submission.batch_max, Ordering::Relaxed);
+        self.leader.store(leader, Ordering::Relaxed);
+        self.next.store(0, Ordering::Relaxed);
+        self.readers.reset(1);
+    }
+
+    #[inline]
+    pub fn word(&self) -> &AtomicRequest {
+        &self.word
+    }
+
+    /// Which claim of the index this is. Each [`reset`](Node::reset) moves it on by one, so a
+    /// queue entry that carries another serial outlived its request. One relaxed load: an
+    /// entry's push and pop order its serial as they order the rest of the reset, and
+    /// [`Node::state_for`] leans on the reader word for what they do not.
+    #[inline]
+    pub fn serial(&self) -> u16 {
+        self.serial.load(Ordering::Relaxed)
+    }
+
+    /// The word and the state of the request that `serial` names, or `None` if the node has
+    /// moved on from it: for the scheduler, as it pops an entry. Five loads: the serial, the
+    /// word, the two of [`Node::state`], and the serial again.
+    ///
+    /// An entry can outlive its request. One stuck behind a ring slot whose producer had not
+    /// published is popped a pass late, by when its request may be finished, its index freed
+    /// and claimed again, and the claimer part way through [`Node::reset`]. The first look at
+    /// the serial turns away an entry whose request is long gone, before anything else is
+    /// read; the second, one whose index was claimed again while this read. A claimer moves
+    /// the serial on before it stores the reader word, and stores that with `Release`, so a
+    /// state read from a claimer's reader word is followed by a load that finds the claimer's
+    /// serial. A state read from the request's own reader word stays the request's: if it says
+    /// finished, the scheduler leaves the request be, and if not, nothing can free the index
+    /// while the scheduler acts on it, since only the scheduler finishes requests.
+    ///
+    /// The serial is sixteen bits, so an entry that outlives 65,536 claims of its index passes
+    /// both looks and reads the claimer's request as its own. The claimer stores the reader
+    /// word last, so a state read from it is the claimer's, waiting, and what is read after
+    /// it, the leader and the link, is the claimer's too, never the claim before's. The word
+    /// is read before it, though, so it can be the claim before's: the claimer's state paired
+    /// with the claim before's word. The scheduler then acts on the claimer's request from the
+    /// wrong word, perhaps before its payload is in, and the request's own entry finds it
+    /// seated or refused. From the wrong word it can skip the seat, if the word's urgency is
+    /// above the entry's ring, which leaves it to the request's own entry; refuse it spuriously,
+    /// if the word is cancelled or its profile is one the policy will not take; fail
+    /// `seat_word`, if the word is on a trip, which refuses it too; or seat it, the swap
+    /// retrying from the claimer's word, on a trip shaped by the wrong profile. Logic only:
+    /// the reader count moves only by a claim the request then holds, as for any seat, and
+    /// is given back once.
+    #[inline]
+    pub fn state_for(&self, serial: u16) -> Option<(Request, State)> {
+        if self.serial() != serial {
+            return None;
+        }
+        let word = self.word.load();
+        let state = self.state();
+        (self.serial() == serial).then_some((word, state))
+    }
+
+    #[inline]
+    pub fn key(&self) -> u64 {
+        self.key.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn weight(&self) -> u16 {
+        self.weight.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn batch_max(&self) -> u16 {
+        self.batch_max.load(Ordering::Relaxed)
+    }
+
+    /// Whom to wake. By the one poller; registering a waker of the task registered last is one
+    /// read and one comparison.
+    ///
+    /// ## Safety
+    ///
+    /// The one poller of the request, the holder of its ticket: no other `register`, and nothing
+    /// that takes the waker out, runs at the same time, and every earlier registration or take
+    /// of the waker happens before this call. A ticket polls with `&mut self`, and its claim
+    /// came from the arena, whose release by the index's last holder, after its take, the claim
+    /// acquired. See [`AtomicWaker::register`].
+    #[inline]
+    pub unsafe fn register(&self, waker: &Waker) {
+        // SAFETY: the caller is the one poller, after every other write of the slot.
+        unsafe { self.waker.register(waker) };
+    }
+
+    /// Wake whoever registered, and leave them registered. By the scheduler, as it finishes
+    /// the request: one `fetch_or`, one `wake_by_ref`, one `fetch_and`, holding the slot for
+    /// the `wake_by_ref`; see [`AtomicWaker`'s hold](AtomicWaker#the-hold).
+    #[inline]
+    pub fn wake(&self) {
+        self.waker.wake();
+    }
+
+    /// Take the registered waker out, to drop it once the index is free. By whoever frees the
+    /// index, as it does. `None` if there is none, or if a finish's wake still holds the slot,
+    /// which leaves the waker for the index's next claimer to replace.
+    ///
+    /// ## Safety
+    ///
+    /// Nobody polls the index: no ticket holds it, and it is not yet freed.
+    #[inline]
+    pub(crate) unsafe fn take_waker(&self) -> Option<Waker> {
+        // SAFETY: no poller, by the caller's promise, and the next one claims after the release.
+        unsafe { self.waker.take() }
+    }
+
+    #[inline]
+    pub fn readers(&self) -> &AtomicReaders {
+        &self.readers
+    }
+
+    /// Where the request is in its life: the reader word's finished bit, then the word's role.
+    /// Two loads, in that order. The scheduler seats and unseats before it finishes, never
+    /// after, so a first load that reads finished makes the second read the role the request
+    /// finished with: done on a trip, refused off one. A finish that lands between the two
+    /// reads as the state before it, waiting or seated, which is safe: nothing acts on a
+    /// request before it reads finished, and the finish wakes whoever registered.
+    #[inline]
+    pub fn state(&self) -> State {
+        let finished = self.readers.load().finished;
+        match (self.word.load().role().on_trip(), finished) {
+            (false, false) => State::Waiting,
+            (true, false) => State::Seated,
+            (false, true) => State::Refused,
+            (true, true) => State::Done,
+        }
+    }
+
+    /// The request whose cell holds this one's answer, or zero if its own does.
+    #[inline]
+    pub fn leader(&self) -> u16 {
+        self.leader.load(Ordering::Relaxed)
+    }
+
+    /// This request reads `leader`'s answer. By whoever just added a reader to `leader`.
+    #[inline]
+    pub fn set_leader(&self, leader: u16) {
+        self.leader.store(leader, Ordering::Relaxed);
+    }
+
+    /// The member that joined the trip after this one, or zero if none has. One load.
+    #[inline]
+    pub fn next(&self) -> u16 {
+        self.next.load(Ordering::Acquire)
+    }
+
+    /// `next` joined the trip after this one. By the scheduler, which alone links members. One
+    /// store.
+    #[inline]
+    pub fn set_next(&self, next: u16) {
+        self.next.store(next, Ordering::Release);
+    }
+}
+
+impl Default for Node {
+    fn default() -> Node {
+        Node::new()
+    }
+}
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use loom::{
+        sync::Arc,
+        thread,
+    };
+
+    use super::*;
+
+    /// A request refused and freed, an entry of it popped late, and a caller claiming its
+    /// index again meanwhile: the scheduler reads that request, finished, or nothing; never
+    /// the claimer's half-written node as the request's.
+    #[test]
+    fn loom_a_late_entry_never_reads_a_claimer_mid_reset() {
+        loom::model(|| {
+            let node = Arc::new(Node::new());
+            node.reset(&Submission::new(Profile::read(), ()), 0);
+            let serial = node.serial();
+            node.readers().finish();
+            assert!(node.readers().leave().last_out(), "the index is free");
+            let claimer = {
+                let node = Arc::clone(&node);
+                thread::spawn(move || node.reset(&Submission::new(Profile::write(), ()), 0))
+            };
+            if let Some((_, state)) = node.state_for(serial) {
+                assert_eq!(
+                    state,
+                    State::Refused,
+                    "read {state:?} for a refused request"
+                );
+            }
+            claimer.join().unwrap();
+            assert_eq!(node.state_for(serial), None);
+            assert_eq!(
+                node.state_for(serial.wrapping_add(1)),
+                Some((Request::new(Profile::write()), State::Waiting))
+            );
+        });
+    }
+
+    /// The same, 65,535 claims later, so the claimer's serial is the late entry's again: a
+    /// waiting request read through it is the claimer's, leader and link too, never the old
+    /// claim's ride and trip.
+    #[test]
+    fn loom_a_serial_come_round_reads_the_claimer_whole() {
+        loom::model(|| {
+            let node = Arc::new(Node::new());
+            node.reset(&Submission::new(Profile::read(), ()), 7);
+            node.set_next(9);
+            let serial = node.serial();
+            node.readers().finish();
+            assert!(node.readers().leave().last_out(), "the index is free");
+            node.serial.store(serial.wrapping_sub(1), Ordering::Relaxed);
+            let claimer = {
+                let node = Arc::clone(&node);
+                thread::spawn(move || node.reset(&Submission::new(Profile::write(), ()), 0))
+            };
+            // The late entry is popped once the claimer has moved the serial round.
+            while node.serial() != serial {
+                thread::yield_now();
+            }
+            if let Some((_, State::Waiting)) = node.state_for(serial) {
+                assert_eq!((node.leader(), node.next()), (0, 0), "the claimer's");
+            }
+            claimer.join().unwrap();
+        });
+    }
+}

@@ -1,0 +1,53 @@
+//! Atomics and cells from `core`, or from `loom` under `--cfg loom`, so the lock-free parts
+//! can be model-checked as the code they ship as. Only the primitives loom checks go through
+//! here: the bell, the ring, the waker, the handoff, the readers, and the node's serial,
+//! leader and link, which loom checks against the reader word. The words use `core` directly.
+//!
+//! Check with:
+//!
+//! ```text
+//! RUSTFLAGS="--cfg loom" cargo test -p gateline --lib loom_
+//! ```
+
+#[cfg(not(loom))]
+pub(crate) use core::sync::atomic::{
+    AtomicU8,
+    AtomicU16,
+    AtomicU32,
+    AtomicUsize,
+    Ordering,
+};
+
+#[cfg(loom)]
+pub(crate) use loom::{
+    cell::UnsafeCell,
+    sync::atomic::{
+        AtomicU8,
+        AtomicU16,
+        AtomicU32,
+        AtomicUsize,
+        Ordering,
+    },
+};
+
+/// `core::cell::UnsafeCell` with loom's shape: every access goes through a closure, so the
+/// same code can be checked and shipped.
+#[cfg(not(loom))]
+pub(crate) struct UnsafeCell<T>(core::cell::UnsafeCell<T>);
+
+#[cfg(not(loom))]
+impl<T> UnsafeCell<T> {
+    pub(crate) const fn new(value: T) -> UnsafeCell<T> {
+        UnsafeCell(core::cell::UnsafeCell::new(value))
+    }
+
+    #[inline(always)]
+    pub(crate) fn with<R>(&self, f: impl FnOnce(*const T) -> R) -> R {
+        f(self.0.get())
+    }
+
+    #[inline(always)]
+    pub(crate) fn with_mut<R>(&self, f: impl FnOnce(*mut T) -> R) -> R {
+        f(self.0.get())
+    }
+}

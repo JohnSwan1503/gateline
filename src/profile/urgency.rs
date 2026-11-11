@@ -1,3 +1,8 @@
+use crate::lane::{
+    lane,
+    thermometer,
+};
+
 /// ## Urgency
 ///
 /// How soon does this request need to run? Are there callers waiting?
@@ -66,51 +71,20 @@ pub enum Urgency {
     Critical = 0b111,
 }
 
-impl Urgency {
-    pub const ALL: [Urgency; 4] = [
-        Urgency::Opportunistic,
-        Urgency::Deferred,
-        Urgency::Interactive,
-        Urgency::Critical,
-    ];
+lane!(Urgency {
+    Opportunistic,
+    Deferred,
+    Interactive,
+    Critical
+});
 
+impl Urgency {
     /// Position in [`Urgency::ALL`]: 0 to 3, for tables.
     #[inline(always)]
     pub const fn index(self) -> usize {
         self.discriminant().count_ones() as usize
     }
-
-    #[inline(always)]
-    pub const fn discriminant(self) -> u8 {
-        self as u8
-    }
-
-    #[inline(always)]
-    pub const fn try_from_discriminant(bits: u8) -> Option<Urgency> {
-        match bits {
-            0b000 => Some(Urgency::Opportunistic),
-            0b001 => Some(Urgency::Deferred),
-            0b011 => Some(Urgency::Interactive),
-            0b111 => Some(Urgency::Critical),
-            _ => None,
-        }
-    }
 }
 
-/// The OR of any two urgencies is the higher one. Promotion depends on it, so the build does.
-const _: () = {
-    let mut i = 0;
-    while i < Urgency::ALL.len() {
-        let mut j = 0;
-        while j < Urgency::ALL.len() {
-            let (a, b) = (Urgency::ALL[i], Urgency::ALL[j]);
-            let higher = if a.index() > b.index() { a } else { b };
-            assert!(
-                a.discriminant() | b.discriminant() == higher.discriminant(),
-                "urgency discriminants must be a thermometer code"
-            );
-            j += 1;
-        }
-        i += 1;
-    }
-};
+// The OR of any two urgencies is the higher one. Promotion depends on it, so the build does.
+thermometer!(Urgency);

@@ -1,3 +1,8 @@
+use crate::lane::{
+    lane,
+    thermometer,
+};
+
 /// ## Role
 ///
 /// How a request sits on its trip. The bits nest: a member is a rider with an answer of its
@@ -16,10 +21,15 @@ pub enum Role {
     Leader = 0b111,
 }
 
-impl Role {
-    #[cfg(any(test, feature = "internals"))]
-    pub const ALL: [Role; 4] = [Role::None, Role::Rider, Role::Member, Role::Leader];
+lane!(Role {
+    None,
+    Rider,
+    Member,
+    Leader
+});
+thermometer!(Role);
 
+impl Role {
     #[inline(always)]
     pub const fn on_trip(self) -> bool {
         self.discriminant() & 0b001 != 0
@@ -34,28 +44,5 @@ impl Role {
     #[inline(always)]
     pub const fn leads(self) -> bool {
         self.discriminant() & 0b100 != 0
-    }
-
-    /// Position in [`Role::ALL`]: 0 to 3, for tables.
-    #[cfg(any(test, feature = "internals"))]
-    #[inline(always)]
-    pub const fn index(self) -> usize {
-        self.discriminant().count_ones() as usize
-    }
-
-    #[inline(always)]
-    pub const fn discriminant(self) -> u8 {
-        self as u8
-    }
-
-    #[inline(always)]
-    pub const fn try_from_discriminant(bits: u8) -> Option<Role> {
-        match bits {
-            0b000 => Some(Role::None),
-            0b001 => Some(Role::Rider),
-            0b011 => Some(Role::Member),
-            0b111 => Some(Role::Leader),
-            _ => None,
-        }
     }
 }

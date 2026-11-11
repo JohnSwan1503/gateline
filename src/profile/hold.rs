@@ -1,4 +1,7 @@
-use crate::profile::grant::Grant;
+use crate::{
+    lane::lane,
+    profile::grant::Grant,
+};
 
 /// ## Hold
 ///
@@ -83,11 +86,16 @@ pub enum Hold {
     OpenEnded = 0b100,
 }
 
+lane!(Hold {
+    Brief,
+    Long,
+    Pinned,
+    OpenEnded
+});
+
 impl Hold {
     /// The bit set when the caller, not the resource, ends the hold.
     pub const RELEASE: u8 = 0b100;
-
-    pub const ALL: [Hold; 4] = [Hold::Brief, Hold::Long, Hold::Pinned, Hold::OpenEnded];
 
     /// What callers may share of this work: everything the low bits do not withhold.
     #[inline(always)]
@@ -110,22 +118,6 @@ impl Hold {
             Hold::Long => 1,
             Hold::Pinned => 2,
             Hold::OpenEnded => 3,
-        }
-    }
-
-    #[inline(always)]
-    pub const fn discriminant(self) -> u8 {
-        self as u8
-    }
-
-    #[inline(always)]
-    pub const fn try_from_discriminant(bits: u8) -> Option<Hold> {
-        match bits {
-            0b000 => Some(Hold::Brief),
-            0b010 => Some(Hold::Long),
-            0b111 => Some(Hold::Pinned),
-            0b100 => Some(Hold::OpenEnded),
-            _ => None,
         }
     }
 }

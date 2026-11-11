@@ -175,7 +175,22 @@ pub struct Shared<P, A> {
     /// By trip index: the first member of the trip as it departed, whose cell its riders read.
     /// Written by the scheduler as the trip departs, before the grant a leader reads it after.
     pub(crate) heads: Box<[core::sync::atomic::AtomicU16]>,
-    wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    wake: OnceLock<Box<dyn Fn(Ringer) + Send + Sync>>,
+}
+
+/// ## Ringer
+///
+/// What the thread that rings does next, for a driver that would have it do the scheduler's
+/// work: worth it for a ringer that only waits for what it rang for, not for one with work of
+/// its own to get on with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ringer {
+    /// The ringer waits next: a submission, a ride, a promotion, a queued lease or an entry,
+    /// whose caller awaits what it rang for; or a runner, which returns.
+    Waits,
+    /// The ringer runs on: a caller that gives a lease back, or finishes or loses a trip it
+    /// led.
+    RunsOn,
 }
 
 impl<P, A> Shared<P, A> {
@@ -210,10 +225,16 @@ impl<P, A> Shared<P, A> {
     /// finds it parked. What waking it means is the driver's to say; see [`Pool::on_ring`].
     #[inline]
     pub(crate) fn ring(&self) {
+        self.ring_as(Ringer::Waits);
+    }
+
+    /// [`ring`](Shared::ring), saying what the ringer does next.
+    #[inline]
+    pub(crate) fn ring_as(&self, ringer: Ringer) {
         if self.bell.ring()
             && let Some(wake) = self.wake.get()
         {
-            wake();
+            wake(ringer);
         }
     }
 }
@@ -425,6 +446,13 @@ impl<P, A> Pool<P, A> {
     /// `thread::unpark` on the scheduler's handle, say. It runs on the thread whose ring found
     /// the scheduler parked: a caller's, a runner's, or a lease's as it is given back.
     pub fn on_ring(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let _ = self.shared.wake.set(Box::new(move |_| wake()));
+    }
+
+    /// As [`on_ring`](Pool::on_ring), for a driver that wakes the scheduler differently by
+    /// what the ringer does next.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn on_ring_as(&self, wake: impl Fn(Ringer) + Send + Sync + 'static) {
         let _ = self.shared.wake.set(Box::new(wake));
     }
 
@@ -530,7 +558,7 @@ impl<P, A> Pool<P, A> {
             // The ring the fast path's undo owed, with no submission to make it; the caller
             // runs on with the error.
             if owed {
-                shared.ring();
+                shared.ring_as(Ringer::RunsOn);
             }
             return Err(Full);
         };
@@ -645,7 +673,7 @@ impl<P, A> Pool<P, A> {
     /// Panics if `departure` names a trip or slot index of zero or past the pool's; a slot
     /// after the ledger has moved.
     pub fn complete(&self, departure: &Departure) {
-        complete(&self.shared, departure);
+        complete(&self.shared, departure, Ringer::Waits);
     }
 
     /// The pool as it stands: how many slots are busy, the floor, the fence. One load.
@@ -694,16 +722,16 @@ pub(crate) const LOST: u32 = 1 << 16;
 
 /// The caller leading `trip` went away mid-flight. One push and one ring; the scheduler does
 /// the rest on its next pass.
-pub(crate) fn lost<P, A>(shared: &Shared<P, A>, trip: u16) {
+pub(crate) fn lost<P, A>(shared: &Shared<P, A>, trip: u16, ringer: Ringer) {
     shared.retired.push(u32::from(trip) | LOST);
-    shared.ring();
+    shared.ring_as(ringer);
 }
 
 /// A runner, or a lease's caller, or the scheduler for a lease whose caller gave up, is done
 /// with a trip: close it, record it over, give the slot back, push it for the scheduler to
 /// retire, ring. The slot's index goes back before its count, so a taker the count admits finds
 /// an index, as a lease taken without the scheduler counts on.
-pub(crate) fn complete<P, A>(shared: &Shared<P, A>, departure: &Departure) {
+pub(crate) fn complete<P, A>(shared: &Shared<P, A>, departure: &Departure, ringer: Ringer) {
     let trip = shared.trips.get(departure.trip);
     trip.close();
     trip.finish();
@@ -716,7 +744,7 @@ pub(crate) fn complete<P, A>(shared: &Shared<P, A>, departure: &Departure) {
         shared.ledger.release();
     }
     shared.retired.push(u32::from(departure.trip));
-    shared.ring();
+    shared.ring_as(ringer);
 }
 
 impl<'a, P, A> Ticket<'a, P, A> {

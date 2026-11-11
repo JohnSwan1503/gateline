@@ -614,7 +614,8 @@ mod loom_tests {
                 })
             };
             let flag = std::sync::Arc::new(Flag(AtomicBool::new(false)));
-            waker.register(&Waker::from(std::sync::Arc::clone(&flag)));
+            // SAFETY: the one poller, registering once, with nothing before it.
+            unsafe { waker.register(&Waker::from(std::sync::Arc::clone(&flag))) };
             let seen = word.granted(5).is_some();
             scheduler.join().unwrap();
             assert!(

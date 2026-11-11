@@ -294,8 +294,8 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
                         // Polled once, then given up whatever it said.
                         match leasing.poll(&mut cx) {
                             Poll::Ready(Some(lease)) => {
-                                occupancy.enter(lease.slot, lease.exclusive, lease.passing);
-                                occupancy.leave(lease.slot, lease.exclusive, lease.passing);
+                                occupancy.enter(lease.slot, lease.exclusive(), lease.passing());
+                                occupancy.leave(lease.slot, lease.exclusive(), lease.passing());
                                 drop(lease);
                             }
                             Poll::Ready(None) => {}
@@ -312,22 +312,22 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
                         stats.refused.fetch_add(1, SeqCst);
                         continue;
                     };
-                    if lease.index == 0 {
+                    if !lease.queued() {
                         stats.fast.fetch_add(1, SeqCst);
                     } else {
                         stats.granted.fetch_add(1, SeqCst);
                     }
-                    if lease.exclusive {
+                    if lease.exclusive() {
                         stats.exclusive.fetch_add(1, SeqCst);
                     }
-                    if lease.passing {
+                    if lease.passing() {
                         stats.passing.fetch_add(1, SeqCst);
                     }
-                    occupancy.enter(lease.slot, lease.exclusive, lease.passing);
+                    occupancy.enter(lease.slot, lease.exclusive(), lease.passing());
                     if rng.next().is_multiple_of(4) {
                         thread::yield_now();
                     }
-                    occupancy.leave(lease.slot, lease.exclusive, lease.passing);
+                    occupancy.leave(lease.slot, lease.exclusive(), lease.passing());
                     drop(lease);
                 }
             });

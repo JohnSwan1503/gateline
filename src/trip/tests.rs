@@ -202,11 +202,11 @@ fn from_bits_rejects_junk() {
 #[test]
 fn join_hands_out_tickets_and_the_filler_closes() {
     let trip = AtomicTrip::new(Trip::new(Sharing::Any, 2));
-    assert_eq!(trip.join(Grant::Ride, 3, 1), Ok(1));
+    assert_eq!(trip.join(Grant::Ride, 3, 1, u16::MAX), Ok(1));
     assert_eq!(trip.open(), Sharing::Any, "room for one more");
-    assert_eq!(trip.join(Grant::Batch, 3, 4), Ok(2));
+    assert_eq!(trip.join(Grant::Batch, 3, 4, u16::MAX), Ok(2));
     assert_eq!(trip.open(), Sharing::Singular, "the filler closed it");
-    let full = trip.join(Grant::Ride, 3, 1).expect_err("closed");
+    let full = trip.join(Grant::Ride, 3, 1, u16::MAX).expect_err("closed");
     assert_eq!(
         full.tickets(),
         3,
@@ -219,10 +219,13 @@ fn join_hands_out_tickets_and_the_filler_closes() {
 #[test]
 fn join_checks_the_kind() {
     let trip = AtomicTrip::new(Trip::new(Sharing::Rideable, 0));
-    assert!(trip.join(Grant::Batch, CAP, 0).is_err());
-    assert_eq!(trip.join(Grant::Ride, CAP, 0), Ok(1));
+    assert!(trip.join(Grant::Batch, CAP, 0, u16::MAX).is_err());
+    assert_eq!(trip.join(Grant::Ride, CAP, 0, u16::MAX), Ok(1));
     trip.narrow(Grant::Ride);
-    assert!(trip.join(Grant::Ride, CAP, 0).is_err(), "the window closed");
+    assert!(
+        trip.join(Grant::Ride, CAP, 0, u16::MAX).is_err(),
+        "the window closed"
+    );
     assert_eq!(trip.load().tickets(), 2, "no void tickets at the load");
 }
 
@@ -238,14 +241,14 @@ fn a_void_ticket_costs_nothing_but_closes_a_full_trip() {
     assert_eq!(trip.load().cohort(CAP), CAP, "but counts for nothing");
     // Through the API the same late joiner closes the trip.
     let trip = AtomicTrip::new(Trip::try_new(Sharing::Any, Progress::Pending, CAP, 0, 0).unwrap());
-    assert!(trip.join(Grant::Ride, CAP, 1).is_err());
+    assert!(trip.join(Grant::Ride, CAP, 1, u16::MAX).is_err());
     assert_eq!(trip.load().weight(), 0, "no weight for a void ticket");
 }
 
 #[test]
 fn departure_ends_batching_not_riding() {
     let trip = AtomicTrip::new(Trip::new(Sharing::Any, 2));
-    assert_eq!(trip.join(Grant::Batch, CAP, 3), Ok(1));
+    assert_eq!(trip.join(Grant::Batch, CAP, 3, u16::MAX), Ok(1));
     let before = trip.depart(7);
     assert_eq!(before.cohort(CAP), 2);
     assert_eq!(before.progress(), Progress::Pending);
@@ -253,12 +256,12 @@ fn departure_ends_batching_not_riding() {
     assert_eq!(now.progress(), Progress::Underway);
     assert_eq!(now.slot(), 7);
     assert_eq!(now.open(), Sharing::Rideable);
-    assert!(trip.join(Grant::Batch, CAP, 1).is_err());
-    assert_eq!(trip.join(Grant::Ride, CAP, 1), Ok(2));
+    assert!(trip.join(Grant::Batch, CAP, 1, u16::MAX).is_err());
+    assert_eq!(trip.join(Grant::Ride, CAP, 1, u16::MAX), Ok(2));
     assert_eq!(trip.finish().weight(), 6);
     assert_eq!(trip.progress(), Progress::Done);
     assert!(
-        trip.join(Grant::Ride, CAP, 1).is_err(),
+        trip.join(Grant::Ride, CAP, 1, u16::MAX).is_err(),
         "nothing joins what is over"
     );
 }
@@ -290,7 +293,7 @@ fn concurrent_joins_hand_out_distinct_tickets_up_to_the_cap() {
                 } else {
                     Grant::Batch
                 };
-                thread::spawn(move || trip.join(kind, 8, 1).ok())
+                thread::spawn(move || trip.join(kind, 8, 1, u16::MAX).ok())
             })
             .collect::<Vec<_>>()
             .into_iter()

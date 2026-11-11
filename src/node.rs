@@ -38,23 +38,31 @@ pub struct Submission<P> {
     /// What it may share a trip with. For riding, the same key is the same work; for
     /// batching, the same key is the same group. Zero means nothing, and shares nothing.
     pub key: u64,
-    /// How heavy it is, in the pool's coarse units.
+    /// How heavy it is, in whatever unit the caller counts in: what it adds to the weight in
+    /// flight while its trip holds a slot, which the policy's weight marks are read against,
+    /// and to the weight of a batch it joins. A rider adds nothing: it reads its leader's
+    /// answer and no work is done for it.
     pub weight: u16,
     /// The most members this caller will share a trip with, itself included. A trip's cap is
     /// the least any member asked for.
     pub batch_max: u16,
+    /// The most a trip this caller is batched into may weigh, itself included. A trip's cap is
+    /// the least any member asked for.
+    pub weight_max: u16,
     /// What the runner takes, by the request's index, to perform the work.
     pub payload: P,
 }
 
 impl<P> Submission<P> {
-    /// `profile` carrying `payload`, keyed to nothing, weighing one, sharing with any number.
+    /// `profile` carrying `payload`, keyed to nothing, weighing one, sharing with any number
+    /// of any weight.
     pub const fn new(profile: Profile, payload: P) -> Submission<P> {
         Submission {
             profile,
             key: 0,
             weight: 1,
             batch_max: u16::MAX,
+            weight_max: u16::MAX,
             payload,
         }
     }
@@ -71,6 +79,14 @@ impl<P> Submission<P> {
 
     pub fn sharing_at_most(self, batch_max: u16) -> Submission<P> {
         Submission { batch_max, ..self }
+    }
+
+    /// Batched only into a trip that weighs at most `weight_max` with this request aboard: a
+    /// cap on a batch by what it carries, as [`sharing_at_most`](Submission::sharing_at_most)
+    /// is by how many. The request's own weight is not held to it: heavier than the cap, it
+    /// leads a trip nothing else is batched into.
+    pub fn carrying_at_most(self, weight_max: u16) -> Submission<P> {
+        Submission { weight_max, ..self }
     }
 }
 
@@ -94,6 +110,7 @@ pub struct Node {
     key: AtomicU64,
     weight: AtomicU16,
     batch_max: AtomicU16,
+    weight_max: AtomicU16,
     /// Whom to wake when the request is finished or refused. Kept across the polls of one
     /// claim, so a ticket polled again by the same task registers nothing, and woken in place;
     /// taken out by whoever frees the index. See [`Node::register`].
@@ -127,6 +144,7 @@ impl Node {
             key: AtomicU64::new(0),
             weight: AtomicU16::new(0),
             batch_max: AtomicU16::new(0),
+            weight_max: AtomicU16::new(0),
             waker: AtomicWaker::new(),
             readers: AtomicReaders::new(Readers {
                 count: 0,
@@ -171,6 +189,8 @@ impl Node {
         self.weight.store(submission.weight, Ordering::Relaxed);
         self.batch_max
             .store(submission.batch_max, Ordering::Relaxed);
+        self.weight_max
+            .store(submission.weight_max, Ordering::Relaxed);
         self.leader.store(leader, Ordering::Relaxed);
         self.next.store(0, Ordering::Relaxed);
         self.lease.reset(leased);
@@ -249,6 +269,11 @@ impl Node {
     #[inline]
     pub fn batch_max(&self) -> u16 {
         self.batch_max.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn weight_max(&self) -> u16 {
+        self.weight_max.load(Ordering::Relaxed)
     }
 
     /// Whom to wake. By the one poller; registering a waker of the task registered last is one

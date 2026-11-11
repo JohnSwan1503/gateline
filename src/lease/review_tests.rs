@@ -86,7 +86,7 @@ struct Occupancy {
 }
 
 impl Occupancy {
-    fn new(slots: u16, beside: u16) -> Occupancy {
+    fn new(slots: u16, beside: u8) -> Occupancy {
         Occupancy {
             slot: (0..=slots).map(|_| AtomicBool::new(false)).collect(),
             ordinary: AtomicUsize::new(0),
@@ -543,7 +543,10 @@ fn review_opportunistic_work_is_refused_while_a_lessees_add_is_in_flight() {
         ))
         .unwrap();
     // The lessee's add, not yet undone (emulated by an add that stays, for this one pass).
-    let in_flight = pool.shared().ledger.take(Urgency::Critical, u16::MAX);
+    let in_flight =
+        pool.shared()
+            .ledger
+            .take(Urgency::Critical, 1, crate::ledger::Limit::slots(u16::MAX));
     assert!(in_flight.is_ok());
     assert!(pass(&mut scheduler).is_empty());
     assert!(
@@ -551,7 +554,7 @@ fn review_opportunistic_work_is_refused_while_a_lessees_add_is_in_flight() {
         "refused for a count held across both looks"
     );
     // The undo.
-    let undone = pool.shared().ledger.release();
+    let undone = pool.shared().ledger.release(1);
     assert!(!undone.awaited(), "and nobody is told: nothing waits");
     drop(held);
 }

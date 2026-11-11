@@ -49,29 +49,33 @@
 //! let trip = AtomicTrip::new(Trip::new(Sharing::Any, 2));
 //!
 //! // Two callers join: one rides, one batches. Each is one fetch_add.
-//! assert_eq!(trip.join(Grant::Ride, cap, 1), Ok(1));
-//! assert_eq!(trip.join(Grant::Batch, cap, 3), Ok(2));
+//! assert_eq!(trip.join(Grant::Ride, cap, 0, u16::MAX), Ok(1));
+//! assert_eq!(trip.join(Grant::Batch, cap, 3, u16::MAX), Ok(2));
+//! assert!(
+//!     trip.join(Grant::Batch, cap, 3, 7).is_err(),
+//!     "it would weigh more than this joiner will share"
+//! );
 //!
 //! // The scheduler took slot 7 and sends it off. Batching ends here; riding may go on.
 //! let before = trip.depart(7);
 //! assert_eq!(before.cohort(cap), 3);
 //! assert_eq!(trip.progress(), Progress::Underway);
 //! assert!(
-//!     trip.join(Grant::Batch, cap, 1).is_err(),
+//!     trip.join(Grant::Batch, cap, 1, u16::MAX).is_err(),
 //!     "a batch never joins one in flight"
 //! );
 //! assert_eq!(
-//!     trip.join(Grant::Ride, cap, 1),
+//!     trip.join(Grant::Ride, cap, 0, u16::MAX),
 //!     Ok(3),
 //!     "a rider may, within the window"
 //! );
 //!
 //! // The window closed.
 //! trip.narrow(Grant::Ride);
-//! assert!(trip.join(Grant::Ride, cap, 1).is_err());
+//! assert!(trip.join(Grant::Ride, cap, 0, u16::MAX).is_err());
 //!
-//! // The trip is over.
-//! assert_eq!(trip.finish().weight(), 7);
+//! // The trip is over, and the weight it took its slot with is the weight to give back.
+//! assert_eq!(trip.finish().weight(), 5);
 //! assert_eq!(trip.progress(), Progress::Done);
 //! ```
 
@@ -301,7 +305,7 @@ impl Trip {
         self.tickets
     }
 
-    #[cfg(any(test, feature = "internals"))]
+    /// What the members weigh together: what the trip takes its slot with, and gives back.
     pub const fn weight(&self) -> u16 {
         self.weight
     }
@@ -326,6 +330,13 @@ impl Trip {
     #[inline(always)]
     pub const fn admits(&self, kind: Grant, cap: u16) -> bool {
         !self.progress.over() && self.open.needs().covers(kind) && self.tickets < cap
+    }
+
+    /// Would the trip weigh at most `most` with `weight` more aboard? What keeps a batch
+    /// under its members' weight cap, and the weight within its lane.
+    #[inline(always)]
+    pub const fn bears(&self, weight: u16, most: u16) -> bool {
+        self.weight as u32 + weight as u32 <= most as u32
     }
 }
 
@@ -362,12 +373,11 @@ const fn slot_lane(slot: u16) -> u64 {
 /// A trip that can change while others read it. Every lane moves by one instruction, and
 /// every word ever stored is a valid trip.
 ///
-/// [`join`] is one `fetch_add` on the tickets lane, and one more on the weight lane for a
-/// member. [`narrow`] and [`close`] are one `fetch_and` on the open lane. [`depart`] is a
-/// narrowing then a record; [`finish`] is a record. Each returns the trip as it was, so the
-/// caller sees the cohort and weight at that moment. Tickets and weight must stay within
-/// their lanes: a cap times the heaviest weight has to fit in sixteen bits, which is the
-/// caller's bound to keep.
+/// [`join`] is one `fetch_add` of a ticket and the joiner's weight. [`narrow`] and [`close`]
+/// are one `fetch_and` on the open lane. [`depart`] is a narrowing then a record; [`finish`]
+/// is a record. Each returns the trip as it was, so the caller sees the cohort and weight at
+/// that moment. Tickets must stay within their lane, which is the caller's cap to keep; the
+/// weight does, since a joiner the trip cannot bear is turned away.
 ///
 /// [`join`]: AtomicTrip::join
 /// [`narrow`]: AtomicTrip::narrow
@@ -424,25 +434,31 @@ impl AtomicTrip {
 // Tickets and weight
 impl AtomicTrip {
     /// Join as a `kind` of member, [`Grant::Ride`] or [`Grant::Batch`], weighing `weight`,
-    /// if the trip admits one; see [`Trip::admits`].
+    /// if the trip admits one, see [`Trip::admits`], and would weigh at most `most` with it
+    /// aboard, see [`Trip::bears`].
     ///
     /// One load to turn away what cannot join, then one `fetch_add` of the ticket and the
     /// weight together, whose returned word is the ticket. `Ok` carries a good ticket's number.
     /// `Err` carries the word that turned the joiner away, and the ticket, if one was taken,
     /// is void: it stays, and its weight is taken back, one `fetch_sub`. The member who fills
     /// the trip closes it, as does a void ticket past the cap, so a flood stops at the load.
+    ///
+    /// The weight is asked of the load alone. The scheduler is the one joiner there is, and a
+    /// runner that closes or finishes a trip under a join moves no weight, so what the load
+    /// bears the add bears.
     #[inline]
-    pub fn join(&self, kind: Grant, cap: u16, weight: u16) -> Result<u16, Trip> {
+    pub fn join(&self, kind: Grant, cap: u16, weight: u16, most: u16) -> Result<u16, Trip> {
         debug_assert!(
             matches!(kind, Grant::Ride | Grant::Batch),
             "one kind at a time"
         );
         let seen = self.load();
-        if !seen.admits(kind, cap) {
+        if !(seen.admits(kind, cap) && seen.bears(weight, most)) {
             return Err(seen);
         }
         let joiner = tickets_lane(1) | weight_lane(weight);
         let prior = Self::decode(self.0.fetch_add(joiner, Ordering::AcqRel));
+        debug_assert!(prior.bears(weight, most), "one joiner at a time");
         if !prior.admits(kind, cap) {
             if weight != 0 {
                 self.0.fetch_sub(weight_lane(weight), Ordering::AcqRel);

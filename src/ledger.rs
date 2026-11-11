@@ -8,19 +8,39 @@
 //!
 //! ```text
 //! bits    lane      moves
-//!  0..4   floor     the least Urgency admitted; raising is fetch_or, lowering is fetch_and
-//!  4..8   queued    one bit per urgency, by Urgency::index: the scheduler has trips at that
+//!  0..3   floor     the least Urgency admitted; raising is fetch_or, lowering is fetch_and
+//!  3..7   queued    one bit per urgency, by Urgency::index: the scheduler has trips at that
 //!                   rank it could not send; set by fetch_or, cleared by fetch_and, by the
 //!                   scheduler alone
-//!  8..16  fence     Open 0b00, Raised 0b01, Held 0b11; thermometer within one fence
-//! 16..32  slots     how many slots there are; written once
-//! 32..48  busy      slots held by work admitted the ordinary way; fetch_add, fetch_sub
-//! 48..64  passing   slots held by work admitted past a fence; fetch_add, fetch_sub
+//!  7..9   fence     Open 0b00, Raised 0b01, Held 0b11; thermometer within one fence
+//!  9..25  busy      slots held by work admitted the ordinary way; fetch_add, fetch_sub
+//! 25..33  passing   slots held by work admitted past a fence; fetch_add, fetch_sub
+//! 33..64  weight    the weight of the work that holds the busy slots; added and subtracted
+//!                   with them, in the same instruction
 //! ```
 //!
-//! The two counts sit on top. A carry or a borrow only runs up the word and off the end, so a
+//! How many slots there are never changes, so it is kept beside the word and not in it.
+//!
+//! The three counts sit on top. A carry or a borrow only runs up the word and off the end, so a
 //! count moved too far, by a release of a slot nobody holds, say, is a wrong count and nothing
-//! else: never a word that is not a pool, and never another number of slots.
+//! else: never a floor or a fence that was not set. Every word is a pool: the floor is as many
+//! urgencies up as it has bits set, and the fence is held if its high bit is.
+//!
+//! ## Weight
+//!
+//! A slot is one of a fixed number of places to run. Weight is how much the work that runs
+//! there costs, in whatever unit the caller counts in, and a [`Limit`] bounds both: work at a
+//! rank is admitted while the busy slots are below the rank's slot limit and the weight in
+//! flight is below its weight mark. The mark is a high-water mark. What is admitted is not
+//! weighed against it, so one rule serves a light trip and a heavy one, a heavy trip is never
+//! starved by light ones that still fit, and a release can tell exactly whether it lets a
+//! waiting rank through without knowing what waits. The price is that the weight in flight may
+//! pass a mark, by less than the weight of one trip.
+//!
+//! The lane holds 31 bits. No mark is above [`Limit::WEIGHT_MAX`], half of that, so the weight
+//! admitted never reaches the top of the lane, whatever the policy asks, and the rest is room
+//! for takers between their add and their undo. The passing lane holds eight, which is why the
+//! policy's room beside an exclusive job is a `u8`.
 //!
 //! Taking a slot is optimistic: one `fetch_add`, and if the word it returns did not admit
 //! the taker after all, one `fetch_sub` to put it back. Two instructions at worst and no
@@ -58,25 +78,27 @@
 //! use gateline::{
 //!     Fence,
 //!     Ledger,
+//!     Limit,
 //!     internals::AtomicLedger,
 //!     profile::Urgency,
 //! };
 //!
 //! let pool = AtomicLedger::new(Ledger::new(4));
-//! let reserve = 2; // the policy's limit for interactive work
-//! assert!(pool.take(Urgency::Interactive, reserve).is_ok());
-//! assert!(pool.take(Urgency::Interactive, reserve).is_ok());
+//! let all = Limit::slots(4);
+//! let reserve = Limit::slots(2); // the policy's limit for interactive work
+//! assert!(pool.take(Urgency::Interactive, 1, reserve).is_ok());
+//! assert!(pool.take(Urgency::Interactive, 1, reserve).is_ok());
 //! assert!(
-//!     pool.take(Urgency::Interactive, reserve).is_err(),
+//!     pool.take(Urgency::Interactive, 1, reserve).is_err(),
 //!     "at the limit"
 //! );
 //!
 //! // An exclusive job raises the fence and waits for the ordinary work to drain.
 //! pool.raise();
-//! assert!(pool.take(Urgency::Interactive, 4).is_err(), "fenced");
-//! assert!(!pool.release().last_out());
+//! assert!(pool.take(Urgency::Interactive, 1, all).is_err(), "fenced");
+//! assert!(!pool.release(1).last_out());
 //! assert!(
-//!     pool.release().last_out(),
+//!     pool.release(1).last_out(),
 //!     "this releaser starts the exclusive job"
 //! );
 //! pool.hold();
@@ -94,8 +116,16 @@
 //!
 //! // Under load, shed the opportunistic work.
 //! pool.raise_floor(Urgency::Deferred);
-//! assert!(pool.take(Urgency::Opportunistic, 4).is_err());
-//! assert!(pool.take(Urgency::Deferred, 4).is_ok());
+//! assert!(pool.take(Urgency::Opportunistic, 1, all).is_err());
+//! assert!(pool.take(Urgency::Deferred, 1, all).is_ok());
+//!
+//! // Work is admitted while the weight in flight is below its rank's mark, however heavy it is.
+//! let marked = Limit::new(4, 10);
+//! assert!(pool.take(Urgency::Deferred, 12, marked).is_ok());
+//! assert_eq!(pool.load().weight(), 13);
+//! assert!(pool.take(Urgency::Deferred, 1, marked).is_err(), "over the mark");
+//! pool.release(12);
+//! assert!(pool.take(Urgency::Deferred, 1, marked).is_ok());
 //! ```
 
 pub mod fence;
@@ -103,14 +133,12 @@ pub mod fence;
 #[cfg(all(test, not(loom)))]
 mod tests;
 
-use core::{
-    fmt,
-    hint::cold_path,
-};
+use core::fmt;
 
 pub use fence::Fence;
 
 use crate::{
+    line::Line,
     profile::Urgency,
     sync::{
         AtomicU64,
@@ -118,50 +146,93 @@ use crate::{
     },
 };
 
-/// ## Ledger
+/// The floor's bits: an [`Urgency`] discriminant, at the bottom of the word.
+const FLOOR: u64 = 0b111;
+/// The queue lane's bits, once shifted down.
+const QUEUED: u8 = 0b1111;
+const QUEUE_SHIFT: u32 = 3;
+const FENCE_SHIFT: u32 = 7;
+const BUSY_SHIFT: u32 = 9;
+const PASSING_SHIFT: u32 = 25;
+const WEIGHT_SHIFT: u32 = 33;
+/// How wide the weight lane is: what is left of the word.
+const WEIGHT_BITS: u32 = u64::BITS - WEIGHT_SHIFT;
+
+/// ## Limit
 ///
-/// The floor and the queue lane, the fence, how many slots there are, how many are busy, and
-/// how many are taken past a fence: eight bytes, in that order in memory, so
-/// [`Ledger::to_bits`] is free and an [`AtomicLedger`] can hold one and move it in place.
+/// What a rank may hold of the pool: ordinary slots, and weight in flight. Work at the rank is
+/// admitted while the pool's busy slots are below the one and the weight of the work that holds
+/// them is below the other; see [`Ledger::admits`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(C)]
-pub struct Ledger {
-    /// The least urgency admitted, an [`Urgency`] discriminant, in the low four bits, and the
-    /// queue lane in the high four: bit `4 + i` says the scheduler holds trips at the urgency
-    /// whose [`Urgency::index`] is `i`. A plain byte, since any queue goes with any floor.
-    urgency: u8,
-    /// Whether an exclusive job has the pool.
-    fence: Fence,
-    /// How many slots there are. Written once.
+pub struct Limit {
     slots: u16,
-    /// Slots held by work admitted the ordinary way.
-    busy: u16,
-    /// Slots held by work admitted past a fence.
-    passing: u16,
+    weight: u32,
 }
 
-const _: () = {
-    assert!(size_of::<Ledger>() == 8, "a pool is one word");
-    assert!(
-        align_of::<Ledger>() == 2,
-        "and no stricter than its widest lane"
-    );
-};
+impl Limit {
+    /// The highest weight mark there is, and what no mark comes to: 2^30, half the weight lane,
+    /// or sixteen thousand of the heaviest trips there are in flight at once. Work is admitted
+    /// below a mark, so the weight in flight stays under this and one trip's weight more, which
+    /// the lane holds nearly twice over.
+    pub const WEIGHT_MAX: u32 = 1 << (WEIGHT_BITS - 1);
+
+    /// At most `slots` ordinary slots busy, and work admitted while the weight in flight is
+    /// below `weight`, or below [`WEIGHT_MAX`](Limit::WEIGHT_MAX) if that is lower.
+    pub const fn new(slots: u16, weight: u32) -> Limit {
+        Limit {
+            slots,
+            weight: if weight > Limit::WEIGHT_MAX {
+                Limit::WEIGHT_MAX
+            } else {
+                weight
+            },
+        }
+    }
+
+    /// At most `slots` ordinary slots busy, whatever they weigh.
+    pub const fn slots(slots: u16) -> Limit {
+        Limit::new(slots, u32::MAX)
+    }
+
+    /// Both numbers in one word, for an atomic to hold.
+    pub(crate) const fn to_bits(self) -> u64 {
+        self.slots as u64 | (self.weight as u64) << 16
+    }
+
+    /// The limit [`to_bits`](Limit::to_bits) packed, and nothing else's.
+    pub(crate) const fn from_bits(bits: u64) -> Limit {
+        Limit {
+            slots: bits as u16,
+            weight: (bits >> 16) as u32,
+        }
+    }
+}
+
+/// ## Ledger
+///
+/// The pool word as it stood at one moment, and how many slots the pool has: the floor and the
+/// queue lane, the fence, how many slots are busy and what their work weighs, and how many are
+/// taken past a fence. Sixteen bytes, the word as an [`AtomicLedger`] holds it and the slot
+/// count beside it, so reading one from an atomic costs nothing but the load.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Ledger {
+    /// Every lane; see the module's table.
+    bits: u64,
+    /// How many slots there are. Written once.
+    slots: u16,
+}
 
 // Constructors
 impl Ledger {
     /// An empty, open pool of `slots` slots, admitting every urgency.
     pub const fn new(slots: u16) -> Ledger {
-        Ledger::of(0, 0, Urgency::Opportunistic, Fence::Open, slots)
+        Ledger { bits: 0, slots }
     }
 
-    /// A pool in exactly this state, with nothing queued.
-    pub const fn of(busy: u16, passing: u16, floor: Urgency, fence: Fence, slots: u16) -> Ledger {
+    /// A pool in exactly this state, with nothing queued and no weight.
+    pub const fn of(busy: u16, passing: u8, floor: Urgency, fence: Fence, slots: u16) -> Ledger {
         Ledger {
-            busy,
-            passing,
-            urgency: floor.discriminant(),
-            fence,
+            bits: floor_lane(floor) | fence_lane(fence) | busy_lane(busy) | passing_lane(passing),
             slots,
         }
     }
@@ -169,23 +240,33 @@ impl Ledger {
     /// The same pool with exactly these ranks queued: a mask of [`queued_bit`]s.
     pub const fn with_queued(self, queued: u8) -> Ledger {
         Ledger {
-            urgency: (self.urgency & FLOOR) | ((queued & QUEUED) << QUEUE_SHIFT),
+            bits: (self.bits & !queue_lane(QUEUED)) | queue_lane(queued),
             ..self
         }
     }
 
-    /// One more ordinary slot held.
-    pub const fn taken(self) -> Ledger {
+    /// The same pool with its busy slots' work weighing exactly `weight`, or as much of it as
+    /// the lane holds.
+    pub const fn with_weight(self, weight: u32) -> Ledger {
+        let lane = !0 << WEIGHT_SHIFT;
         Ledger {
-            busy: self.busy + 1,
+            bits: (self.bits & !lane) | (weight as u64) << WEIGHT_SHIFT,
             ..self
         }
     }
 
-    /// One ordinary slot given back.
-    pub const fn released(self) -> Ledger {
+    /// One more ordinary slot held, by work weighing `weight`.
+    pub const fn taken(self, weight: u16) -> Ledger {
         Ledger {
-            busy: self.busy - 1,
+            bits: self.bits.wrapping_add(ordinary(weight)),
+            ..self
+        }
+    }
+
+    /// One ordinary slot given back, and the `weight` of the work that held it.
+    pub const fn released(self, weight: u16) -> Ledger {
+        Ledger {
+            bits: self.bits.wrapping_sub(ordinary(weight)),
             ..self
         }
     }
@@ -193,7 +274,7 @@ impl Ledger {
     /// One more slot held past the fence.
     pub const fn passed(self) -> Ledger {
         Ledger {
-            passing: self.passing + 1,
+            bits: self.bits.wrapping_add(passing_lane(1)),
             ..self
         }
     }
@@ -201,7 +282,7 @@ impl Ledger {
     /// One passing slot given back.
     pub const fn passing_released(self) -> Ledger {
         Ledger {
-            passing: self.passing - 1,
+            bits: self.bits.wrapping_sub(passing_lane(1)),
             ..self
         }
     }
@@ -209,7 +290,7 @@ impl Ledger {
     /// The floor at least `floor`. Never lowers it.
     pub const fn floor_raised(self, floor: Urgency) -> Ledger {
         Ledger {
-            urgency: self.urgency | floor.discriminant(),
+            bits: self.bits | floor_lane(floor),
             ..self
         }
     }
@@ -217,7 +298,7 @@ impl Ledger {
     /// The floor at most `floor`. Never raises it.
     pub const fn floor_lowered(self, floor: Urgency) -> Ledger {
         Ledger {
-            urgency: self.urgency & (!FLOOR | floor.discriminant()),
+            bits: self.bits & (!FLOOR | floor_lane(floor)),
             ..self
         }
     }
@@ -225,11 +306,7 @@ impl Ledger {
     /// The fence raised, if it was open.
     pub const fn raised(self) -> Ledger {
         Ledger {
-            fence: if self.fence.raised() {
-                self.fence
-            } else {
-                Fence::Raised
-            },
+            bits: self.bits | fence_lane(Fence::Raised),
             ..self
         }
     }
@@ -237,7 +314,7 @@ impl Ledger {
     /// The fence held.
     pub const fn held(self) -> Ledger {
         Ledger {
-            fence: Fence::Held,
+            bits: self.bits | fence_lane(Fence::Held),
             ..self
         }
     }
@@ -245,82 +322,17 @@ impl Ledger {
     /// The fence lowered.
     pub const fn lowered(self) -> Ledger {
         Ledger {
-            fence: Fence::Open,
+            bits: self.bits & !fence_lane(Fence::Held),
             ..self
         }
     }
-}
 
-// Bits
-impl Ledger {
-    /// The pool's bytes as one 64bit word. memory order: floor and queue, fence, slots, busy,
-    /// passing.
+    /// The word, as an [`AtomicLedger`] holds it: every lane, and not the slot count.
     #[inline(always)]
     pub const fn to_bits(self) -> u64 {
-        let [b0, b1] = self.busy.to_ne_bytes();
-        let [p0, p1] = self.passing.to_ne_bytes();
-        let [s0, s1] = self.slots.to_ne_bytes();
-        u64::from_ne_bytes([
-            self.urgency,
-            self.fence.discriminant(),
-            s0,
-            s1,
-            b0,
-            b1,
-            p0,
-            p1,
-        ])
-    }
-
-    /// `None` unless the floor is an urgency and the fence a fence. The counts may be
-    /// anything: a take may leave one over the limit for a moment. So may the queue lane.
-    #[inline(always)]
-    pub const fn from_bits(bits: u64) -> Option<Ledger> {
-        let [urgency, fence, s0, s1, b0, b1, p0, p1] = bits.to_ne_bytes();
-        if let Some(floor) = Urgency::try_from_discriminant(urgency & FLOOR)
-            && let Some(fence) = Fence::try_from_discriminant(fence)
-        {
-            Some(
-                Ledger::of(
-                    u16::from_ne_bytes([b0, b1]),
-                    u16::from_ne_bytes([p0, p1]),
-                    floor,
-                    fence,
-                    u16::from_ne_bytes([s0, s1]),
-                )
-                .with_queued(urgency >> QUEUE_SHIFT),
-            )
-        } else {
-            cold_path();
-            None
-        }
-    }
-
-    /// Reinterpret a word as a pool. Free.
-    ///
-    /// ## Safety
-    ///
-    /// `bits` must decode under [`Ledger::from_bits`]: the floor an urgency and the fence a
-    /// fence. A word from [`Ledger::to_bits`] qualifies, and so does one that has since had
-    /// counts added or subtracted, however far, the floor OR'd up or AND'd down to another
-    /// urgency, queue bits OR'd in or cleared, fence bits OR'd in or cleared, or a whole
-    /// `Ledger` swapped in, which is all an [`AtomicLedger`] ever does to one.
-    #[inline(always)]
-    pub const unsafe fn from_bits_unchecked(bits: u64) -> Ledger {
-        debug_assert!(Ledger::from_bits(bits).is_some());
-        // SAFETY: `Ledger` is `repr(C)`, eight bytes with no padding, and the caller promises
-        // every lane holds a value its type admits: the fence a fence. The urgency byte is a
-        // plain byte, whose floor bits the caller promises are an urgency too.
-        unsafe { core::mem::transmute(bits) }
+        self.bits
     }
 }
-
-/// The floor's bits in the urgency byte.
-const FLOOR: u8 = 0b1111;
-/// The queue lane's bits, once shifted down.
-const QUEUED: u8 = 0b1111;
-/// Where the queue lane sits in the urgency byte.
-const QUEUE_SHIFT: u32 = 4;
 
 /// The queue lane's bit for `urgency`: the scheduler holds trips at this rank.
 #[inline(always)]
@@ -337,31 +349,55 @@ pub const fn queued_at_or_above(urgency: Urgency) -> u8 {
 
 // Getters
 impl Ledger {
+    /// Slots held by work admitted the ordinary way.
+    #[inline(always)]
     pub const fn busy(&self) -> u16 {
-        self.busy
+        (self.bits >> BUSY_SHIFT) as u16
     }
 
-    pub const fn passing(&self) -> u16 {
-        self.passing
+    /// Slots held by work admitted past a fence.
+    #[inline(always)]
+    pub const fn passing(&self) -> u8 {
+        (self.bits >> PASSING_SHIFT) as u8
     }
 
+    /// The weight in flight: what the work that holds the busy slots weighs, together.
+    #[inline(always)]
+    pub const fn weight(&self) -> u32 {
+        (self.bits >> WEIGHT_SHIFT) as u32
+    }
+
+    /// The least urgency admitted: as many urgencies up as the lane has bits set.
     pub const fn floor(&self) -> Urgency {
-        match Urgency::try_from_discriminant(self.urgency & FLOOR) {
-            Some(floor) => floor,
-            // Never: every word an `AtomicLedger` stores keeps an urgency here.
-            None => Urgency::Critical,
-        }
+        Urgency::ALL[(self.bits & FLOOR).count_ones() as usize]
     }
 
     /// Which ranks the scheduler holds trips at: a mask of [`queued_bit`]s.
+    #[inline(always)]
     pub const fn queued(&self) -> u8 {
-        self.urgency >> QUEUE_SHIFT
+        (self.bits >> QUEUE_SHIFT) as u8 & QUEUED
     }
 
+    /// Whether an exclusive job has the pool: held if the lane's high bit is set, and raised if
+    /// only its low one is.
+    #[inline(always)]
     pub const fn fence(&self) -> Fence {
-        self.fence
+        if self.bits & (fence_lane(Fence::Held) & !fence_lane(Fence::Raised)) != 0 {
+            Fence::Held
+        } else if self.fenced() {
+            Fence::Raised
+        } else {
+            Fence::Open
+        }
     }
 
+    /// Is an exclusive job waiting or running? One bit of the word.
+    #[inline(always)]
+    const fn fenced(&self) -> bool {
+        self.bits & fence_lane(Fence::Raised) != 0
+    }
+
+    /// How many slots there are.
     pub const fn slots(&self) -> u16 {
         self.slots
     }
@@ -369,7 +405,7 @@ impl Ledger {
     /// Slots nobody holds. Zero rather than negative in the moment a take is over.
     #[inline(always)]
     pub const fn free(&self) -> u16 {
-        let held = self.busy as u32 + self.passing as u32;
+        let held = self.busy() as u32 + self.passing() as u32;
         if held >= self.slots as u32 {
             0
         } else {
@@ -377,105 +413,132 @@ impl Ledger {
         }
     }
 
-    /// Would an ordinary take for `urgency` stick, with the policy allowing `limit` ordinary
-    /// slots to its class? Open, at or above the floor, under the limit, and a slot free.
+    /// Would an ordinary take for `urgency` stick, with the policy allowing its rank `limit`?
+    /// Open, at or above the floor, fewer busy slots than the limit's, less weight in flight
+    /// than its mark, and a slot free. The taker's own weight is no part of it.
     #[inline(always)]
-    pub const fn admits(&self, urgency: Urgency, limit: u16) -> bool {
+    pub const fn admits(&self, urgency: Urgency, limit: Limit) -> bool {
         // Thermometer: at or above the floor means every bit of the floor is set.
-        let above_floor = self.urgency & FLOOR & !urgency.discriminant() == 0;
-        matches!(self.fence, Fence::Open) && above_floor && self.busy < limit && self.free() > 0
+        let below_floor = self.bits & FLOOR & !(urgency.discriminant() as u64) != 0;
+        !self.fenced()
+            && !below_floor
+            && self.busy() < limit.slots
+            && self.weight() < limit.weight
+            && self.free() > 0
     }
 
     /// Would a [`lease`](AtomicLedger::lease) for `urgency` stick? What an ordinary take asks,
     /// and nothing queued at `urgency` or above: a lease does not jump trips the scheduler
     /// holds at its rank or a higher one.
     #[inline(always)]
-    pub const fn admits_lease(&self, urgency: Urgency, limit: u16) -> bool {
+    pub const fn admits_lease(&self, urgency: Urgency, limit: Limit) -> bool {
         self.queued() & queued_at_or_above(urgency) == 0 && self.admits(urgency, limit)
     }
 
     /// For the word a release returns: may the scheduler be waiting on releases? Trips queued
     /// for a slot, or a fence waiting for the drain. If not, nobody needs to hear of this one.
-    /// If so, the releaser rings when the slot could serve what waits: any slot, under a fence,
-    /// and otherwise one that would let a marked rank's take through.
+    /// If so, the releaser rings when what it gave back could serve what waits: any slot, under
+    /// a fence, and otherwise a slot and a weight that would let a marked rank's take through.
     #[inline(always)]
     pub const fn awaited(&self) -> bool {
-        self.queued() != 0 || self.fence.raised()
+        self.queued() != 0 || self.fenced()
     }
 
     /// Would a take past the fence stick, with the policy allowing `limit` slots beside the
     /// exclusive job? Fenced, under the limit, and a slot free.
     #[inline(always)]
-    pub const fn admits_past(&self, limit: u16) -> bool {
-        self.fence.raised() && self.passing < limit && self.free() > 0
+    pub const fn admits_past(&self, limit: u8) -> bool {
+        self.fenced() && self.passing() < limit && self.free() > 0
     }
 
     /// For the word a release returns: was that the last ordinary slot out from under a
     /// fence? Then the releaser starts the exclusive job.
     #[inline(always)]
     pub const fn last_out(&self) -> bool {
-        self.fence.raised() && self.busy == 1
+        self.fenced() && self.busy() == 1
+    }
+}
+
+impl fmt::Debug for Ledger {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ledger")
+            .field("busy", &self.busy())
+            .field("passing", &self.passing())
+            .field("weight", &self.weight())
+            .field("floor", &self.floor())
+            .field("queued", &format_args!("{:#06b}", self.queued()))
+            .field("fence", &self.fence())
+            .field("slots", &self.slots)
+            .finish()
     }
 }
 
 /// The word with `n` in the busy lane, to add to or subtract from a packed pool.
 const fn busy_lane(n: u16) -> u64 {
-    let [b0, b1] = n.to_ne_bytes();
-    u64::from_ne_bytes([0, 0, 0, 0, b0, b1, 0, 0])
+    (n as u64) << BUSY_SHIFT
 }
 
 /// The word with `n` in the passing lane, to add to or subtract from a packed pool.
-const fn passing_lane(n: u16) -> u64 {
-    let [p0, p1] = n.to_ne_bytes();
-    u64::from_ne_bytes([0, 0, 0, 0, 0, 0, p0, p1])
+const fn passing_lane(n: u8) -> u64 {
+    (n as u64) << PASSING_SHIFT
+}
+
+/// The word with `weight` in the weight lane, to add to or subtract from a packed pool.
+const fn weight_lane(weight: u16) -> u64 {
+    (weight as u64) << WEIGHT_SHIFT
+}
+
+/// What one ordinary take adds and its release subtracts: a busy slot, and its work's weight.
+const fn ordinary(weight: u16) -> u64 {
+    busy_lane(1) | weight_lane(weight)
 }
 
 /// The word with only this urgency in the floor lane.
 const fn floor_lane(floor: Urgency) -> u64 {
-    u64::from_ne_bytes([floor.discriminant(), 0, 0, 0, 0, 0, 0, 0])
+    floor.discriminant() as u64
 }
 
 /// The word with only these ranks in the queue lane.
 const fn queue_lane(queued: u8) -> u64 {
-    u64::from_ne_bytes([(queued & QUEUED) << QUEUE_SHIFT, 0, 0, 0, 0, 0, 0, 0])
+    ((queued & QUEUED) as u64) << QUEUE_SHIFT
 }
 
 /// The word with only this fence in the fence lane.
 const fn fence_lane(fence: Fence) -> u64 {
-    u64::from_ne_bytes([0, fence.discriminant(), 0, 0, 0, 0, 0, 0])
+    (fence.discriminant() as u64) << FENCE_SHIFT
 }
 
-/// Everything but the counts sits below them, so no carry or borrow can reach it; `decode` rests
-/// on that. The lanes are bytes in memory order, which is significance only on a little-endian
-/// target. A big-endian one would build them the other way up, and stops here.
-const _: () = assert!(
-    Ledger::of(0, 0, Urgency::Critical, Fence::Held, u16::MAX)
-        .with_queued(QUEUED)
-        .to_bits()
-        < busy_lane(1)
-        && busy_lane(1) < passing_lane(1),
-    "the counts sit on top"
-);
-
-/// The floor and the queue lane share a byte and never overlap: the floor's moves leave the
-/// queue as it was, and the queue's the floor.
+/// Everything but the counts sits below them, each lane clear of the next, so no carry or borrow
+/// reaches a lane that is not a count, and the weight's runs off the end of the word.
 const _: () = {
     assert!(
-        Urgency::Critical.discriminant() & !FLOOR == 0,
+        floor_lane(Urgency::Critical) == FLOOR,
         "the floor fits its bits"
     );
+    assert!(floor_lane(Urgency::Critical) < queue_lane(1));
+    assert!(queue_lane(QUEUED) < fence_lane(Fence::Raised));
     assert!(
-        queue_lane(QUEUED) & floor_lane(Urgency::Critical) == 0,
-        "no overlap"
+        fence_lane(Fence::Held) < busy_lane(1),
+        "the counts sit on top"
     );
+    assert!(busy_lane(u16::MAX) < passing_lane(1));
+    assert!(passing_lane(u8::MAX) < weight_lane(1));
     assert!(queued_at_or_above(Urgency::Opportunistic) == QUEUED);
     assert!(queued_at_or_above(Urgency::Critical) == queued_bit(Urgency::Critical));
 };
 
+/// The weight admitted stays in its lane: admitted below a mark, so never past the highest mark
+/// and one trip's weight, with as much again to spare for takers between an add and its undo.
+const _: () = assert!(
+    (Limit::WEIGHT_MAX as u64 + u16::MAX as u64) < (1 << WEIGHT_BITS),
+    "a full pool's weight fits the lane"
+);
+
 /// ## Atomic Ledger
 ///
-/// The pool word, moved in place. Every lane moves by one instruction, and every word ever
-/// stored is a valid pool.
+/// The pool word, moved in place, and the slot count beside it. Every lane moves by one
+/// instruction, and every word is a pool. It pads itself: the word has a cache line to itself,
+/// so the callers' takes and releases take no other field's line from whoever reads it next.
 ///
 /// [`take`], [`lease`] and [`pass`] are one `fetch_add`, and one `fetch_sub` if the word that
 /// came back turned the taker away after all. [`release`] and [`release_passing`] are one
@@ -496,44 +559,67 @@ const _: () = {
 /// [`lower`]: AtomicLedger::lower
 /// [`raise_floor`]: AtomicLedger::raise_floor
 /// [`lower_floor`]: AtomicLedger::lower_floor
-pub struct AtomicLedger(AtomicU64);
+pub struct AtomicLedger {
+    /// On a line of its own: every taker and every releaser writes it.
+    word: Line<AtomicU64>,
+    /// How many slots there are. Never written again, and off the word's line: a taker reads
+    /// it after its add, by when the word's line may be another thread's again, and a read of
+    /// that line would wait for it.
+    slots: u16,
+}
 
 impl AtomicLedger {
     #[cfg(not(loom))]
     pub const fn new(pool: Ledger) -> AtomicLedger {
-        AtomicLedger(AtomicU64::new(pool.to_bits()))
+        AtomicLedger {
+            word: Line(AtomicU64::new(pool.bits)),
+            slots: pool.slots,
+        }
     }
 
     #[cfg(loom)]
     pub fn new(pool: Ledger) -> AtomicLedger {
-        AtomicLedger(AtomicU64::new(pool.to_bits()))
+        AtomicLedger {
+            word: Line(AtomicU64::new(pool.bits)),
+            slots: pool.slots,
+        }
     }
 
     #[inline]
     pub fn load(&self) -> Ledger {
-        Self::decode(self.0.load(Ordering::Acquire))
+        self.pool(self.word.load(Ordering::Acquire))
+    }
+
+    /// The pool a word of this ledger's is.
+    #[inline(always)]
+    fn pool(&self, bits: u64) -> Ledger {
+        Ledger {
+            bits,
+            slots: self.slots,
+        }
     }
 }
 
 // Counts
 impl AtomicLedger {
-    /// Take an ordinary slot for `urgency`, if the pool admits one; see [`Ledger::admits`].
+    /// Take an ordinary slot for `urgency`, for work weighing `weight`, if the pool admits one;
+    /// see [`Ledger::admits`].
     ///
-    /// One load to turn away what cannot take, then one `fetch_add`, and one `fetch_sub` to
-    /// give it back if the word that came back turned the taker away after all. `Ok` carries
-    /// the pool as it was, with the slot not yet counted; `Err` carries the word that turned
-    /// the taker away.
+    /// One load to turn away what cannot take, then one `fetch_add` of the slot and the weight
+    /// together, and one `fetch_sub` to give them back if the word that came back turned the
+    /// taker away after all. `Ok` carries the pool as it was, with the slot not yet counted;
+    /// `Err` carries the word that turned the taker away.
     #[inline]
-    pub fn take(&self, urgency: Urgency, limit: u16) -> Result<Ledger, Ledger> {
+    pub fn take(&self, urgency: Urgency, weight: u16, limit: Limit) -> Result<Ledger, Ledger> {
         let seen = self.load();
         if !seen.admits(urgency, limit) {
             return Err(seen);
         }
-        let prior = Self::decode(self.0.fetch_add(busy_lane(1), Ordering::AcqRel));
+        let prior = self.pool(self.word.fetch_add(ordinary(weight), Ordering::AcqRel));
         if prior.admits(urgency, limit) {
             Ok(prior)
         } else {
-            self.0.fetch_sub(busy_lane(1), Ordering::AcqRel);
+            self.word.fetch_sub(ordinary(weight), Ordering::AcqRel);
             Err(prior)
         }
     }
@@ -550,48 +636,47 @@ impl AtomicLedger {
     ///
     /// `Ok` carries the pool as it was. `Err` carries the word the undo returned. An undo is a
     /// release, which the scheduler may have been turned away by meanwhile, so if that word is
-    /// [`awaited`](Ledger::awaited), and the slot could serve what waits, the caller rings, or
-    /// sees that someone does.
+    /// [`awaited`](Ledger::awaited), and what was given back could serve what waits, the caller
+    /// rings, or sees that someone does.
     #[inline]
-    pub fn lease(&self, urgency: Urgency, limit: u16) -> Result<Ledger, Ledger> {
-        let prior = Self::decode(self.0.fetch_add(busy_lane(1), Ordering::AcqRel));
+    pub fn lease(&self, urgency: Urgency, weight: u16, limit: Limit) -> Result<Ledger, Ledger> {
+        let prior = self.pool(self.word.fetch_add(ordinary(weight), Ordering::AcqRel));
         if prior.admits_lease(urgency, limit) {
             Ok(prior)
         } else {
-            Err(Self::decode(
-                self.0.fetch_sub(busy_lane(1), Ordering::AcqRel),
-            ))
+            Err(self.pool(self.word.fetch_sub(ordinary(weight), Ordering::AcqRel)))
         }
     }
 
-    /// Give an ordinary slot back. One `fetch_sub`.
+    /// Give an ordinary slot back, and the `weight` its work was taken with. One `fetch_sub`.
     ///
     /// Returns the pool as it was, so `prior.last_out()` says whether this release drained
     /// the pool under a raised fence, in which case the releaser starts the exclusive job, and
     /// `prior.awaited()` whether the scheduler may be waiting on releases at all.
     ///
     /// Giving back a slot nobody holds is a bug, caught in debug builds. Without them it borrows
-    /// from the passing lane, which is then wrong too, and goes no further.
+    /// from the lanes above, which are then wrong too, and goes no further.
     #[inline]
-    pub fn release(&self) -> Ledger {
-        let prior = Self::decode(self.0.fetch_sub(busy_lane(1), Ordering::AcqRel));
+    pub fn release(&self, weight: u16) -> Ledger {
+        let prior = self.pool(self.word.fetch_sub(ordinary(weight), Ordering::AcqRel));
         debug_assert!(prior.busy() > 0, "released a slot nobody held");
         prior
     }
 
     /// Take a slot past the fence, if the pool admits one; see [`Ledger::admits_past`]. Same
-    /// shape as [`take`](AtomicLedger::take), in the passing lane.
+    /// shape as [`take`](AtomicLedger::take), in the passing lane, and with no weight: what
+    /// runs beside an exclusive job is counted by the slot.
     #[inline]
-    pub fn pass(&self, limit: u16) -> Result<Ledger, Ledger> {
+    pub fn pass(&self, limit: u8) -> Result<Ledger, Ledger> {
         let seen = self.load();
         if !seen.admits_past(limit) {
             return Err(seen);
         }
-        let prior = Self::decode(self.0.fetch_add(passing_lane(1), Ordering::AcqRel));
+        let prior = self.pool(self.word.fetch_add(passing_lane(1), Ordering::AcqRel));
         if prior.admits_past(limit) {
             Ok(prior)
         } else {
-            self.0.fetch_sub(passing_lane(1), Ordering::AcqRel);
+            self.word.fetch_sub(passing_lane(1), Ordering::AcqRel);
             Err(prior)
         }
     }
@@ -600,7 +685,7 @@ impl AtomicLedger {
     /// holds one, as with [`release`](AtomicLedger::release).
     #[inline]
     pub fn release_passing(&self) -> Ledger {
-        let prior = Self::decode(self.0.fetch_sub(passing_lane(1), Ordering::AcqRel));
+        let prior = self.pool(self.word.fetch_sub(passing_lane(1), Ordering::AcqRel));
         debug_assert!(prior.passing() > 0, "released a passing slot nobody held");
         prior
     }
@@ -612,7 +697,7 @@ impl AtomicLedger {
     /// Returns the pool as it was.
     #[inline]
     pub fn raise_floor(&self, floor: Urgency) -> Ledger {
-        Self::decode(self.0.fetch_or(floor_lane(floor), Ordering::AcqRel))
+        self.pool(self.word.fetch_or(floor_lane(floor), Ordering::AcqRel))
     }
 
     /// Admit everything at least as urgent as `floor` from now on. One `fetch_and`; never
@@ -620,8 +705,8 @@ impl AtomicLedger {
     #[inline]
     pub fn lower_floor(&self, floor: Urgency) -> Ledger {
         // AND of two thermometer codes is the lower one; the rest of the word is kept.
-        let keep = !floor_lane(Urgency::Critical) | floor_lane(floor);
-        Self::decode(self.0.fetch_and(keep, Ordering::AcqRel))
+        let keep = !FLOOR | floor_lane(floor);
+        self.pool(self.word.fetch_and(keep, Ordering::AcqRel))
     }
 }
 
@@ -632,14 +717,14 @@ impl AtomicLedger {
     /// one after it finds the mark, and rings.
     #[inline]
     pub fn queue(&self, queued: u8) -> Ledger {
-        Self::decode(self.0.fetch_or(queue_lane(queued), Ordering::AcqRel))
+        self.pool(self.word.fetch_or(queue_lane(queued), Ordering::AcqRel))
     }
 
     /// Clear these ranks: the scheduler holds no trips at them any more. One `fetch_and`.
     /// Returns the pool as it was.
     #[inline]
     pub fn dequeue(&self, queued: u8) -> Ledger {
-        Self::decode(self.0.fetch_and(!queue_lane(queued), Ordering::AcqRel))
+        self.pool(self.word.fetch_and(!queue_lane(queued), Ordering::AcqRel))
     }
 }
 
@@ -651,40 +736,35 @@ impl AtomicLedger {
     /// raiser may hold at once; otherwise the release that drains it will.
     #[inline]
     pub fn raise(&self) -> Ledger {
-        Self::decode(self.0.fetch_or(fence_lane(Fence::Raised), Ordering::AcqRel))
+        self.pool(
+            self.word
+                .fetch_or(fence_lane(Fence::Raised), Ordering::AcqRel),
+        )
     }
 
     /// Hold the fence: the exclusive job runs. One `fetch_or`. Returns the pool as it was.
     #[inline]
     pub fn hold(&self) -> Ledger {
-        Self::decode(self.0.fetch_or(fence_lane(Fence::Held), Ordering::AcqRel))
+        self.pool(
+            self.word
+                .fetch_or(fence_lane(Fence::Held), Ordering::AcqRel),
+        )
     }
 
     /// Lower the fence: the exclusive job is done. One `fetch_and`. Returns the pool as it
     /// was.
     #[inline]
     pub fn lower(&self) -> Ledger {
-        Self::decode(self.0.fetch_and(!fence_lane(Fence::Held), Ordering::AcqRel))
-    }
-}
-
-// Whole word
-impl AtomicLedger {
-    fn decode(bits: u64) -> Ledger {
-        // SAFETY: the word was written by `new` from a `Ledger`, then only ever had counts
-        // added or subtracted, the floor OR'd up or AND'd down by another urgency, queue bits
-        // OR'd in or cleared, fence bits OR'd in or cleared, or a whole `Ledger` swapped in.
-        // However far a count goes, its carry or borrow runs up, away from the enums, and the
-        // number lanes admit anything. Thermometer codes are closed under OR and AND, the floor's
-        // operations mask the queue lane out and the queue's the floor, and the fence lane never
-        // reaches `0b10`.
-        unsafe { Ledger::from_bits_unchecked(bits) }
+        self.pool(
+            self.word
+                .fetch_and(!fence_lane(Fence::Held), Ordering::AcqRel),
+        )
     }
 }
 
 impl fmt::Debug for AtomicLedger {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&Self::decode(self.0.load(Ordering::Relaxed)), f)
+        fmt::Debug::fmt(&self.pool(self.word.load(Ordering::Relaxed)), f)
     }
 }
 
@@ -710,8 +790,18 @@ mod loom_tests {
     /// A give-back, as a lease's: the release, then a ring only if the scheduler wants it,
     /// by the limits the terms hold when it looks. `true` if its ring woke the scheduler.
     fn give_back(ledger: &AtomicLedger, bell: &AtomicBell, terms: &Terms) -> bool {
-        let prior = ledger.release();
-        prior.awaited() && wanted_under(prior, terms.limits()) && bell.ring()
+        give_back_weighing(ledger, bell, terms, 1)
+    }
+
+    /// The same, for work that weighed `weight`.
+    fn give_back_weighing(
+        ledger: &AtomicLedger,
+        bell: &AtomicBell,
+        terms: &Terms,
+        weight: u16,
+    ) -> bool {
+        let prior = ledger.release(weight);
+        prior.awaited() && wanted_under(prior, weight, terms) && bell.ring()
     }
 
     /// The scheduler, one pass at `urgency` under `limit`: look, try to take a slot, and if it
@@ -722,14 +812,14 @@ mod loom_tests {
         ledger: &AtomicLedger,
         bell: &AtomicBell,
         urgency: Urgency,
-        limit: u16,
+        limit: Limit,
     ) -> (bool, bool) {
         bell.looking();
-        if ledger.take(urgency, limit).is_ok() {
+        if ledger.take(urgency, 1, limit).is_ok() {
             return (true, false);
         }
         ledger.queue(queued_bit(urgency));
-        if ledger.take(urgency, limit).is_ok() {
+        if ledger.take(urgency, 1, limit).is_ok() {
             return (true, false);
         }
         if ledger.load().admits(urgency, limit) {
@@ -739,7 +829,7 @@ mod loom_tests {
     }
 
     fn terms(limits: [u16; 4]) -> Arc<Terms> {
-        Arc::new(Terms::new(limits, |_| true))
+        Arc::new(Terms::new(limits.map(Limit::slots), |_| true))
     }
 
     /// A lessee gives the one slot back while the scheduler is turned away for want of it:
@@ -749,7 +839,7 @@ mod loom_tests {
     #[test]
     fn loom_a_release_the_scheduler_waits_for_is_taken_or_rung() {
         loom::model(|| {
-            let ledger = Arc::new(AtomicLedger::new(Ledger::new(1).taken()));
+            let ledger = Arc::new(AtomicLedger::new(Ledger::new(1).taken(1)));
             let bell = Arc::new(AtomicBell::new());
             let terms = terms([1; 4]);
             let lessee = {
@@ -757,7 +847,7 @@ mod loom_tests {
                     (Arc::clone(&ledger), Arc::clone(&bell), Arc::clone(&terms));
                 thread::spawn(move || give_back(&ledger, &bell, &terms))
             };
-            let (took, parked) = scheduler(&ledger, &bell, I, 1);
+            let (took, parked) = scheduler(&ledger, &bell, I, Limit::slots(1));
             let woke = lessee.join().unwrap();
             assert!(
                 took || !parked || woke,
@@ -772,7 +862,7 @@ mod loom_tests {
     #[test]
     fn loom_a_lessee_racing_the_scheduler_neither_jumps_the_mark_nor_strands_it() {
         loom::model(|| {
-            let ledger = Arc::new(AtomicLedger::new(Ledger::new(1).taken()));
+            let ledger = Arc::new(AtomicLedger::new(Ledger::new(1).taken(1)));
             let bell = Arc::new(AtomicBell::new());
             let terms = terms([1; 4]);
             let first = {
@@ -783,17 +873,17 @@ mod loom_tests {
             let second = {
                 let (ledger, bell, terms) =
                     (Arc::clone(&ledger), Arc::clone(&bell), Arc::clone(&terms));
-                thread::spawn(move || match ledger.lease(I, 1) {
+                thread::spawn(move || match ledger.lease(I, 1, Limit::slots(1)) {
                     Ok(prior) => {
                         assert_eq!(prior.queued(), 0, "a lease never jumps the mark");
                         give_back(&ledger, &bell, &terms)
                     }
                     Err(undone) => {
-                        undone.awaited() && wanted_under(undone, terms.limits()) && bell.ring()
+                        undone.awaited() && wanted_under(undone, 1, &terms) && bell.ring()
                     }
                 })
             };
-            let (took, parked) = scheduler(&ledger, &bell, I, 1);
+            let (took, parked) = scheduler(&ledger, &bell, I, Limit::slots(1));
             let woke = first.join().unwrap() | second.join().unwrap();
             assert!(
                 took || !parked || woke,
@@ -809,7 +899,7 @@ mod loom_tests {
     #[test]
     fn loom_the_release_that_lets_the_waiting_rank_through_rings() {
         loom::model(|| {
-            let ledger = Arc::new(AtomicLedger::new(Ledger::new(2).taken().taken()));
+            let ledger = Arc::new(AtomicLedger::new(Ledger::new(2).taken(1).taken(1)));
             let bell = Arc::new(AtomicBell::new());
             let terms = terms([1, 1, 2, 2]);
             let holders: Vec<_> = (0..2)
@@ -819,13 +909,43 @@ mod loom_tests {
                     thread::spawn(move || give_back(&ledger, &bell, &terms))
                 })
                 .collect();
-            let (took, parked) = scheduler(&ledger, &bell, D, 1);
+            let (took, parked) = scheduler(&ledger, &bell, D, Limit::slots(1));
             let woke = holders
                 .into_iter()
                 .fold(false, |woke, holder| holder.join().unwrap() | woke);
             assert!(
                 took || !parked || woke,
                 "parked under its limit, with nobody to wake it"
+            );
+        });
+    }
+
+    /// Deferred work goes while the weight in flight is below three, and two holders have five
+    /// in flight between them, with slots to spare. They give theirs back while the scheduler is
+    /// turned away: the release that leaves the weight at the mark need not ring; the one that
+    /// brings it under must, or the scheduler's second look must see it.
+    #[test]
+    fn loom_the_release_that_brings_the_weight_under_the_mark_rings() {
+        loom::model(|| {
+            let ledger = Arc::new(AtomicLedger::new(Ledger::new(4).taken(2).taken(3)));
+            let bell = Arc::new(AtomicBell::new());
+            let marked = Limit::new(4, 3);
+            let terms = Arc::new(Terms::new([marked; 4], |_| true));
+            let holders: Vec<_> = [2, 3]
+                .into_iter()
+                .map(|weight| {
+                    let (ledger, bell, terms) =
+                        (Arc::clone(&ledger), Arc::clone(&bell), Arc::clone(&terms));
+                    thread::spawn(move || give_back_weighing(&ledger, &bell, &terms, weight))
+                })
+                .collect();
+            let (took, parked) = scheduler(&ledger, &bell, D, marked);
+            let woke = holders
+                .into_iter()
+                .fold(false, |woke, holder| holder.join().unwrap() | woke);
+            assert!(
+                took || !parked || woke,
+                "parked under its mark, with nobody to wake it"
             );
         });
     }
@@ -840,7 +960,7 @@ mod loom_tests {
     fn loom_a_release_after_new_limits_reads_them() {
         loom::model(|| {
             let ledger = Arc::new(AtomicLedger::new(
-                Ledger::new(3).taken().taken().with_queued(queued_bit(D)),
+                Ledger::new(3).taken(1).taken(1).with_queued(queued_bit(D)),
             ));
             let bell = Arc::new(AtomicBell::new());
             let terms = terms([1, 1, 3, 3]);
@@ -850,10 +970,10 @@ mod loom_tests {
                 thread::spawn(move || give_back(&ledger, &bell, &terms))
             };
             bell.looking();
-            terms.publish([1, 2, 3, 3], |_| true);
+            terms.publish([1, 2, 3, 3].map(Limit::slots), |_| true);
             ledger.queue(queued_bit(D));
-            let took = ledger.take(D, 2).is_ok();
-            if !took && ledger.load().admits(D, 2) {
+            let took = ledger.take(D, 1, Limit::slots(2)).is_ok();
+            if !took && ledger.load().admits(D, Limit::slots(2)) {
                 bell.ring();
             }
             let parked = !took && bell.park();

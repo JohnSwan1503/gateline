@@ -62,6 +62,7 @@ use keys::Keys;
 use crate::{
     ledger::{
         Fence,
+        Limit,
         queued_bit,
     },
     policy::Policy,
@@ -208,6 +209,8 @@ impl<'c> Now<'c> {
 struct Standing {
     key: u64,
     cap: u16,
+    /// The most the trip may weigh: the least any member asked for.
+    weight_cap: u16,
     leader: u16,
     /// The latest to join, whose node the next to join is linked from.
     last: u16,
@@ -279,7 +282,7 @@ pub struct Scheduler<P, A> {
     /// The ranks this scheduler has marked queued in the ledger, which it alone moves.
     queued: u8,
     /// The limits and `may_take` last published for leases, to see the policy change.
-    published: ([u16; 4], fn(crate::profile::Profile) -> bool),
+    published: ([Limit; 4], fn(crate::profile::Profile) -> bool),
 }
 
 impl<P, A> Scheduler<P, A> {
@@ -309,7 +312,7 @@ impl<P, A> Scheduler<P, A> {
             refused,
             shares,
             queued: 0,
-            published: (policy.limits, policy.may_take),
+            published: (policy.every_limit(), policy.may_take),
             policy,
         }
     }
@@ -404,7 +407,7 @@ impl<P, A> Scheduler<P, A> {
     /// marked again, one `fetch_or` that changes no bit: a give-back whose word comes after it
     /// reads the new limits, and one whose word came before is in the word this pass takes by.
     fn publish_terms(&mut self) {
-        let (limits, may_take) = (self.policy.limits, self.policy.may_take);
+        let (limits, may_take) = (self.policy.every_limit(), self.policy.may_take);
         if limits != self.published.0 || !core::ptr::fn_addr_eq(may_take, self.published.1) {
             self.shared.terms.publish(limits, may_take);
             self.published = (limits, may_take);
@@ -545,12 +548,13 @@ impl<P, A> Scheduler<P, A> {
     /// it is a batch and the policy holds batches. Nothing else reads the clock here.
     fn seat(&mut self, index: u16, word: Request, now: &mut Now<'_>) {
         let profile = word.profile();
-        let (key, weight, batch_max, target, leased) = {
+        let (key, weight, batch_max, weight_max, target, leased) = {
             let node = self.shared.requests.get(index);
             (
                 node.key(),
                 node.weight(),
                 node.batch_max(),
+                node.weight_max(),
                 node.leader(),
                 node.lease().leased(),
             )
@@ -589,6 +593,7 @@ impl<P, A> Scheduler<P, A> {
         self.trips[trip as usize] = Some(Standing {
             key,
             cap: batch_max,
+            weight_cap: weight_max,
             leader: index,
             last: index,
             urgency: profile.urgency(),
@@ -616,7 +621,16 @@ impl<P, A> Scheduler<P, A> {
         let profile = word.profile();
         let wants = profile.sharing().needs();
         let cap = cap.min(node.batch_max());
+        let weight_cap = standing.weight_cap.min(node.weight_max());
         for kind in [Grant::Ride, Grant::Batch] {
+            // A rider adds no weight: no work is done for it. So a trip weighs what its
+            // leader and its batch do, which is settled when it departs, and the weight its
+            // completion gives back is the weight its departure took.
+            let (weight, most) = if kind == Grant::Batch {
+                (node.weight(), weight_cap)
+            } else {
+                (0, u16::MAX)
+            };
             if !wants.covers(kind) {
                 continue;
             }
@@ -627,9 +641,10 @@ impl<P, A> Scheduler<P, A> {
                 continue;
             }
             // One load turns away what the trip would turn away anyway, a kind it is not open
-            // to or no room left, so only a runner closing it this instant costs a seat and
-            // an unseat.
-            if !self.shared.trips.get(trip).load().admits(kind, cap) {
+            // to, no room left or too much weight, so only a runner closing it this instant
+            // costs a seat and an unseat.
+            let seen = self.shared.trips.get(trip).load();
+            if !(seen.admits(kind, cap) && seen.bears(weight, most)) {
                 continue;
             }
             let role = if kind == Grant::Ride {
@@ -647,7 +662,7 @@ impl<P, A> Scheduler<P, A> {
                 .shared
                 .trips
                 .get(trip)
-                .join(kind, cap, node.weight())
+                .join(kind, cap, weight, most)
                 .is_err()
             {
                 // Turned away: the trip is full, closed by the member that filled it, or a
@@ -673,6 +688,9 @@ impl<P, A> Scheduler<P, A> {
                 node.set_leader(standing.leader);
             }
             standing.cap = cap;
+            if kind == Grant::Batch {
+                standing.weight_cap = weight_cap;
+            }
             self.shared.requests.get(standing.last).set_next(index);
             standing.last = index;
             if departed.is_none() && profile.urgency() > urgency {
@@ -784,7 +802,8 @@ impl<P, A> Scheduler<P, A> {
                 let Some(standing) = self.live(trip, urgency) else {
                     continue;
                 };
-                let (exclusive, cap, since) = (standing.exclusive, standing.cap, standing.since);
+                let (exclusive, since) = (standing.exclusive, standing.since);
+                let room = (standing.cap, standing.weight_cap);
                 if exclusive {
                     if self.exclusive.is_some() || fenced {
                         let ranks = self.ranks(urgency, overdue_here);
@@ -799,7 +818,7 @@ impl<P, A> Scheduler<P, A> {
                     departed += self.drive_exclusive(now, dispatch, &mut next);
                     continue;
                 }
-                if let Some(expiry) = self.held_until(trip, cap, since, hold, now) {
+                if let Some(expiry) = self.held_until(trip, room, since, hold, now) {
                     // Held back to let the batch grow; the queue behind it is not.
                     sooner(&mut next, self.shared.at(expiry));
                     self.scratch.push_back(trip);
@@ -870,12 +889,13 @@ impl<P, A> Scheduler<P, A> {
     }
 
     /// When the hold on `trip` is up, if it is a batch still held back to grow: one with room,
-    /// stamped as it was seated, whose hold has not run out. A batch seated while the policy
-    /// held none was not stamped, and is not held.
+    /// for another member under its cap and for more weight under its weight cap, stamped as it
+    /// was seated, whose hold has not run out. A batch seated while the policy held none was
+    /// not stamped, and is not held.
     fn held_until(
         &self,
         trip: u16,
-        cap: u16,
+        (cap, weight_cap): (u16, u16),
         since: Option<u64>,
         hold: u64,
         now: &mut Now<'_>,
@@ -885,7 +905,10 @@ impl<P, A> Scheduler<P, A> {
         }
         let expiry = since?.saturating_add(hold);
         let word = self.shared.trips.get(trip).load();
-        (word.open().needs().batch() && word.cohort(cap) < cap && now.nanos(&self.shared) < expiry)
+        (word.open().needs().batch()
+            && word.cohort(cap) < cap
+            && word.weight() < weight_cap
+            && now.nanos(&self.shared) < expiry)
             .then_some(expiry)
     }
 
@@ -931,11 +954,12 @@ impl<P, A> Scheduler<P, A> {
     /// let its take through rings for, and holds back leases at that rank and below. An
     /// `overdue` deferred trip goes before interactive work, so it marks the interactive rank
     /// too, holding back interactive leases as well, but only while it is next in line: while one
-    /// slot given back would let its take through. Otherwise the slot an interactive lease takes
-    /// is one it could not use, as when deferred work's share is full of deferred work, and
-    /// sending interactive leases through the scheduler would cost them two hops each for no
-    /// change in order: the scheduler admits interactive trips past a deferred trip it cannot
-    /// send. One load, for an overdue deferred trip only.
+    /// slot given back would let its take through, at the weight in flight as it stands, since
+    /// what a give-back will weigh is not known ahead. Otherwise the slot an interactive lease
+    /// takes is one it could not use, as when deferred work's share is full of deferred work,
+    /// and sending interactive leases through the scheduler would cost them two hops each for
+    /// no change in order: the scheduler admits interactive trips past a deferred trip it
+    /// cannot send. One load, for an overdue deferred trip only.
     fn ranks(&self, urgency: Urgency, overdue: bool) -> u8 {
         let own = queued_bit(urgency);
         if !overdue {
@@ -943,7 +967,7 @@ impl<P, A> Scheduler<P, A> {
         }
         let word = self.shared.ledger.load();
         let next_in_line =
-            word.busy() > 0 && word.released().admits(urgency, self.policy.limit(urgency));
+            word.busy() > 0 && word.released(0).admits(urgency, self.policy.limit(urgency));
         if next_in_line {
             own | queued_bit(Urgency::Interactive)
         } else {
@@ -985,14 +1009,17 @@ impl<P, A> Scheduler<P, A> {
         true
     }
 
-    /// Try to send `trip`, waiting at `urgency`: take an ordinary slot, or a passing one past
-    /// a raised fence if the policy lets the leader's profile past, then a slot index.
+    /// Try to send `trip`, waiting at `urgency`: take an ordinary slot, with the weight the
+    /// trip has gathered, or a passing one past a raised fence if the policy lets the leader's
+    /// profile past, then a slot index.
     fn attempt(&mut self, trip: u16, urgency: Urgency, fenced: bool, now: &mut Now<'_>) -> Attempt {
         let leader = self.trips[trip as usize]
             .as_ref()
             .expect("a waiting trip stands")
             .leader;
         let profile = self.shared.requests.get(leader).word().load().profile();
+        // Settled: only this thread adds weight to a trip, and none once it departs.
+        let weight = self.shared.trips.get(trip).load().weight();
         let taken: Result<bool, ()> = if fenced {
             if self.policy.passes_fence(profile) {
                 self.shared
@@ -1006,7 +1033,7 @@ impl<P, A> Scheduler<P, A> {
         } else {
             self.shared
                 .ledger
-                .take(urgency, self.policy.limit(urgency))
+                .take(urgency, weight, self.policy.limit(urgency))
                 .map(|_| false)
                 .map_err(|_| ())
         };
@@ -1018,7 +1045,7 @@ impl<P, A> Scheduler<P, A> {
                     if passing {
                         self.shared.ledger.release_passing();
                     } else {
-                        self.shared.ledger.release();
+                        self.shared.ledger.release(weight);
                     }
                     Attempt::Blocked
                 }

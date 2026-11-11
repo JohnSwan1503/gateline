@@ -59,7 +59,7 @@ fn serve(slots: u16) -> (Pool<u64, u64>, Handle) {
 
 /// The same, under `policy`, with as many slots as it has room for interactive work.
 fn serve_with(policy: Policy) -> (Pool<u64, u64>, Handle) {
-    let slots = policy.limit(Urgency::Interactive);
+    let slots = policy.limits[Urgency::Interactive.index()];
     let (pool, scheduler) = Pool::new(slots, 64, policy);
     let runner = pool.clone();
     let dispatch = move |departure| {

@@ -3,11 +3,14 @@
 
 use core::time::Duration;
 
-use crate::profile::{
-    Effect,
-    Hold,
-    Profile,
-    Urgency,
+use crate::{
+    ledger::Limit,
+    profile::{
+        Effect,
+        Hold,
+        Profile,
+        Urgency,
+    },
 };
 
 /// ## Lost
@@ -31,6 +34,14 @@ pub struct Policy {
     /// Ordinary slots each urgency may hold at once, by [`Urgency::index`]. Lower urgencies
     /// get a smaller share, so the pool keeps room for what matters when it is busy.
     pub limits: [u16; 4],
+    /// The weight in flight at which each urgency stops being admitted, by [`Urgency::index`]:
+    /// work at an urgency goes while the weight of the work that holds ordinary slots, a
+    /// [`Submission`](crate::Submission)'s `weight` each, is below its mark. A high-water mark:
+    /// what is admitted is not weighed against it, so the weight in flight passes a mark by
+    /// less than one trip's weight, and a hard bound is a mark that much lower. `u32::MAX` is
+    /// no mark, and no mark is above [`Limit::WEIGHT_MAX`], 2^30. Work that passes a fence,
+    /// and the exclusive job behind it, is not weighed.
+    pub weights: [u32; 4],
     /// How long steady foreground traffic may keep deferred work waiting before deferred work
     /// goes first. It counts from the scheduler's pass that admits the work, not from its
     /// submission, which reads no clock: a wake of the scheduler later, at most, and up to a
@@ -45,7 +56,7 @@ pub struct Policy {
     /// admitted while the hold was zero is not held.
     pub batch_hold: Duration,
     /// Slots that work the fence lets past may hold beside an exclusive job.
-    pub beside: u16,
+    pub beside: u8,
     /// How long an exclusive job waits for the ordinary slots to drain. Once it has waited
     /// this long the scheduler holds the fence and sends it anyway, beside the stragglers,
     /// which is this policy's call to make: the job then runs alongside whatever had not
@@ -63,9 +74,9 @@ pub struct Policy {
 
 impl Policy {
     /// Sensible knobs for a pool of `slots` slots: opportunistic work may hold half of them,
-    /// deferred three quarters, interactive and critical all, and never none; a tenth of a
-    /// second of patience; a millisecond's ride window; no batch hold; one slot beside an
-    /// exclusive job, which waits for the drain for ever.
+    /// deferred three quarters, interactive and critical all, and never none; no weight marks;
+    /// a tenth of a second of patience; a millisecond's ride window; no batch hold; one slot
+    /// beside an exclusive job, which waits for the drain for ever.
     pub const fn for_slots(slots: u16) -> Policy {
         Policy {
             limits: [
@@ -74,6 +85,7 @@ impl Policy {
                 slots,
                 slots,
             ],
+            weights: [u32::MAX; 4],
             patience: Duration::from_millis(100),
             ride_window: [Duration::from_millis(1); 4],
             batch_hold: Duration::ZERO,
@@ -92,9 +104,15 @@ impl Policy {
         }
     }
 
+    /// What `urgency` may hold: its slots and its weight mark.
     #[inline]
-    pub const fn limit(&self, urgency: Urgency) -> u16 {
-        self.limits[urgency.index()]
+    pub const fn limit(&self, urgency: Urgency) -> Limit {
+        Limit::new(self.limits[urgency.index()], self.weights[urgency.index()])
+    }
+
+    /// Every urgency's limit, by [`Urgency::index`].
+    pub(crate) fn every_limit(&self) -> [Limit; 4] {
+        Urgency::ALL.map(|urgency| self.limit(urgency))
     }
 
     #[inline]
@@ -133,8 +151,22 @@ mod tests {
             "never a share of none"
         );
         assert_eq!(Policy::for_slots(2).limits, [1, 1, 2, 2]);
-        assert_eq!(policy.limit(Urgency::Opportunistic), 4);
-        assert_eq!(policy.limit(Urgency::Critical), 8);
+        assert_eq!(policy.limit(Urgency::Opportunistic), Limit::slots(4));
+        assert_eq!(policy.limit(Urgency::Critical), Limit::slots(8));
+        let marked = Policy {
+            weights: [10, 20, u32::MAX, u32::MAX],
+            ..policy
+        };
+        assert_eq!(marked.limit(Urgency::Deferred), Limit::new(6, 20));
+        assert_eq!(
+            marked.every_limit(),
+            [
+                Limit::new(4, 10),
+                Limit::new(6, 20),
+                Limit::slots(8),
+                Limit::slots(8)
+            ]
+        );
         assert!(policy.may_take(Profile::read()));
         let feed = Profile::new(
             Effect::ReadOnly,

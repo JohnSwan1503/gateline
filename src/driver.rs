@@ -467,7 +467,7 @@ mod loom_tests {
 /// the shipped ones. See `driver::tokio` for the LIFO slot this protocol is for, which loom
 /// cannot see.
 #[cfg(all(test, loom))]
-mod loom_tests {
+mod loom_two_hosts {
     use std::{
         sync::{
             Arc as StdArc,
@@ -493,7 +493,7 @@ mod loom_tests {
 
     use crate::{
         queue::AtomicBell,
-        waker::AtomicWaker,
+        waker::SharedWaker,
     };
 
     struct Flag(StdBool);
@@ -507,7 +507,7 @@ mod loom_tests {
     struct Hosts {
         lock: Mutex<()>,
         bell: AtomicBell,
-        wakers: [AtomicWaker; 2],
+        wakers: [SharedWaker; 2],
         keeper: AtomicUsize,
         /// What producers pushed.
         pushed: AtomicUsize,
@@ -558,7 +558,7 @@ mod loom_tests {
             let hosts = Arc::new(Hosts {
                 lock: Mutex::new(()),
                 bell: AtomicBell::new(),
-                wakers: [AtomicWaker::new(), AtomicWaker::new()],
+                wakers: [SharedWaker::new(), SharedWaker::new()],
                 keeper: AtomicUsize::new(0),
                 pushed: AtomicUsize::new(0),
             });

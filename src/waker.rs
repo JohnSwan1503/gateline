@@ -113,38 +113,103 @@ records!(Attendance);
 /// [`register`]: AtomicWaker::register
 /// [`wake`]: AtomicWaker::wake
 /// [`take`]: AtomicWaker::take
-pub struct AtomicWaker {
+pub struct AtomicWaker(Slot);
+
+/// What both wakers are: the state byte, and the waker it guards.
+struct Slot {
     state: AtomicU8,
     waker: UnsafeCell<Option<Waker>>,
 }
 
-// SAFETY: the slot is written only by whoever holds `Registering` or `Waking` exclusively,
-// which the compare-and-swaps below arrange, and read without either only by the one poller,
-// after every write by the `unsafe` contracts of `register` and `take`; `Waker` is
-// `Send + Sync`.
-unsafe impl Send for AtomicWaker {}
-unsafe impl Sync for AtomicWaker {}
+// SAFETY: the waker is written only by whoever holds `Registering` or `Waking` exclusively,
+// which `enter` and `take` arrange. An `AtomicWaker` also reads it holding neither, from its
+// one poller, after every write by the `unsafe` contracts of its `register` and `take`.
+// `Waker` is `Send + Sync`.
+unsafe impl Send for Slot {}
+unsafe impl Sync for Slot {}
 
-impl AtomicWaker {
-    #[cfg(not(loom))]
-    pub const fn new() -> AtomicWaker {
-        AtomicWaker {
+impl Slot {
+    fn new() -> Slot {
+        Slot {
             state: AtomicU8::new(Attendance::Idle.discriminant()),
             waker: UnsafeCell::new(None),
         }
     }
 
-    #[cfg(loom)]
-    pub fn new() -> AtomicWaker {
-        AtomicWaker {
-            state: AtomicU8::new(Attendance::Idle.discriminant()),
-            waker: UnsafeCell::new(None),
+    /// Take the slot to register in: idle to registering, one compare-and-swap. `Err` is who
+    /// was there instead. Until [`leave`](Slot::leave), a wake that arrives records `Crossed`
+    /// and leaves the slot, and the wake, to the registrar.
+    #[inline]
+    fn enter(&self) -> Result<(), Attendance> {
+        self.state
+            .compare_exchange(
+                Attendance::Idle.discriminant(),
+                Attendance::Registering.discriminant(),
+                Ordering::Acquire,
+                Ordering::Acquire,
+            )
+            .map(drop)
+            .map_err(Attendance::from_bits)
+    }
+
+    /// Let go after registering: registering to idle, one compare-and-swap. `false` if a wake
+    /// crossed the registration: the slot is still the registrar's, who owes the wake, and
+    /// lets go with [`leave_crossed`](Slot::leave_crossed).
+    #[inline]
+    fn leave(&self) -> bool {
+        self.state
+            .compare_exchange(
+                Attendance::Registering.discriminant(),
+                Attendance::Idle.discriminant(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Let go after a wake crossed the registration. A swap, not a store, as `futures` does:
+    /// it acquires every wake that crossed, the ones since the compare-and-swap failed too, so
+    /// the poll the registrar's wake runs again sees what they were for. A store would leave a
+    /// wake that came after the failure unacquired, and an `AtomicWaker`, which keeps its
+    /// waker and registers again with no atomic, could miss it.
+    #[inline]
+    fn leave_crossed(&self) {
+        self.state
+            .swap(Attendance::Idle.discriminant(), Ordering::AcqRel);
+    }
+
+    /// Take the registered waker out, if any. One `fetch_or` and one `fetch_and`. `None` if a
+    /// wake holds the slot, or a registration is under way, which will see `Crossed` and wake
+    /// itself.
+    ///
+    /// ## Safety
+    ///
+    /// Nothing reads the waker without holding the slot meanwhile: so not the poller of an
+    /// [`AtomicWaker`], whose `register` does.
+    #[inline]
+    unsafe fn take(&self) -> Option<Waker> {
+        let waking = Attendance::Waking.discriminant();
+        match Attendance::from_bits(self.state.fetch_or(waking, Ordering::AcqRel)) {
+            Attendance::Idle => {
+                // SAFETY: we hold `Waking`, which keeps every other finisher out and any
+                // registration from entering, and by the caller's promise nothing else reads.
+                let waker = self.waker.with_mut(|slot| unsafe { (*slot).take() });
+                self.state.fetch_and(!waking, Ordering::Release);
+                waker
+            }
+            _ => None,
         }
+    }
+}
+
+impl AtomicWaker {
+    pub fn new() -> AtomicWaker {
+        AtomicWaker(Slot::new())
     }
 
     #[cfg(any(test, feature = "internals"))]
     pub fn load(&self) -> Attendance {
-        Attendance::from_bits(self.state.load(Ordering::Acquire))
+        Attendance::from_bits(self.0.state.load(Ordering::Acquire))
     }
 
     /// Register `waker` as the one to wake, replacing any other. By the one poller.
@@ -170,6 +235,7 @@ impl AtomicWaker {
         // and nothing writes it meanwhile: the caller is the only one who could, and a finisher
         // only reads it.
         let kept = self
+            .0
             .waker
             .with(|slot| unsafe { (*slot).as_ref().is_some_and(|have| have.will_wake(waker)) });
         if !kept {
@@ -182,32 +248,17 @@ impl AtomicWaker {
     /// outside it too.
     #[inline(never)]
     fn replace(&self, waker: &Waker) {
-        let (idle, registering) = (
-            Attendance::Idle.discriminant(),
-            Attendance::Registering.discriminant(),
-        );
         let new = waker.clone();
-        match self
-            .state
-            .compare_exchange(idle, registering, Ordering::Acquire, Ordering::Acquire)
-            .map_err(Attendance::from_bits)
-        {
-            Ok(_) => {
-                // SAFETY: we hold `Registering`, which keeps the finisher out of the slot:
-                // a wake that arrives now records `Crossed` and leaves the slot to us.
-                let old = self.waker.with_mut(|slot| unsafe { (*slot).replace(new) });
-                if self
-                    .state
-                    .compare_exchange(registering, idle, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
-                    // A wake crossed us, and left it to us: wake the waker we just stored. Back
-                    // to idle by a swap, not a store, as `futures` does: it acquires every wake
-                    // that crossed us, the ones since the compare-and-swap failed too, so the
-                    // poll that this wake runs again sees what they were for. A store would
-                    // leave a wake that came after the failure unacquired, and with the waker
-                    // kept, the poll after registers with no atomic and could miss it.
-                    self.state.swap(idle, Ordering::AcqRel);
+        match self.0.enter() {
+            Ok(()) => {
+                // SAFETY: we hold `Registering`, which keeps the finisher out of the slot.
+                let old = self
+                    .0
+                    .waker
+                    .with_mut(|slot| unsafe { (*slot).replace(new) });
+                if !self.0.leave() {
+                    // A wake crossed us, and left it to us: wake the waker we just stored.
+                    self.0.leave_crossed();
                     waker.wake_by_ref();
                 }
                 drop(old);
@@ -231,18 +282,18 @@ impl AtomicWaker {
     #[inline]
     pub fn wake(&self) {
         let waking = Attendance::Waking.discriminant();
-        if Attendance::from_bits(self.state.fetch_or(waking, Ordering::AcqRel)) != Attendance::Idle
-        {
+        let found = Attendance::from_bits(self.0.state.fetch_or(waking, Ordering::AcqRel));
+        if found != Attendance::Idle {
             // A registration is under way and will see `Crossed` and wake itself, or another
             // wake already holds the slot.
             return;
         }
         // Lets go of `Waking` on the way out, even if the waker's wake panics.
-        let _hold = Hold(&self.state);
+        let _hold = Hold(&self.0.state);
         // SAFETY: we hold `Waking`, which keeps the poller from writing: a registration that
         // writes sees it and wakes its own waker instead of entering, and one that does not
         // only reads, as this does.
-        self.waker.with(|slot| {
+        self.0.waker.with(|slot| {
             if let Some(waker) = unsafe { &*slot } {
                 waker.wake_by_ref();
             }
@@ -260,19 +311,8 @@ impl AtomicWaker {
     /// gone, or is the caller. A `register` after this must come after it, as `register` says.
     #[inline]
     pub unsafe fn take(&self) -> Option<Waker> {
-        let waking = Attendance::Waking.discriminant();
-        match Attendance::from_bits(self.state.fetch_or(waking, Ordering::AcqRel)) {
-            Attendance::Idle => {
-                // SAFETY: we hold `Waking`, which keeps any finisher out, and the caller
-                // promises no poller reads the slot meanwhile.
-                let waker = self.waker.with_mut(|slot| unsafe { (*slot).take() });
-                self.state.fetch_and(!waking, Ordering::Release);
-                waker
-            }
-            // A wake holds the slot, or, against the contract, a registration is under way,
-            // which will see `Crossed` and wake itself.
-            _ => None,
-        }
+        // SAFETY: the caller's promise is the slot's.
+        unsafe { self.0.take() }
     }
 }
 
@@ -291,25 +331,12 @@ impl AtomicWaker {
 /// For the tokio driver, whose wakers are every producer whose ring finds the scheduler
 /// parked, and the host that stops it.
 #[cfg(any(feature = "tokio", test))]
-pub(crate) struct SharedWaker {
-    state: AtomicU8,
-    waker: UnsafeCell<Option<Waker>>,
-}
-
-// SAFETY: the slot is only touched by whoever holds `Registering` or `Waking` exclusively,
-// which the compare-and-swaps below arrange, and `Waker` is `Send + Sync`.
-#[cfg(any(feature = "tokio", test))]
-unsafe impl Send for SharedWaker {}
-#[cfg(any(feature = "tokio", test))]
-unsafe impl Sync for SharedWaker {}
+pub(crate) struct SharedWaker(Slot);
 
 #[cfg(any(feature = "tokio", test))]
 impl SharedWaker {
     pub(crate) fn new() -> SharedWaker {
-        SharedWaker {
-            state: AtomicU8::new(Attendance::Idle.discriminant()),
-            waker: UnsafeCell::new(None),
-        }
+        SharedWaker(Slot::new())
     }
 
     /// Register `waker` as the one to wake, replacing any other. By the one poller.
@@ -318,36 +345,21 @@ impl SharedWaker {
     /// registered it runs again and sees what the wake was for.
     #[inline]
     pub(crate) fn register(&self, waker: &Waker) {
-        let (idle, registering) = (
-            Attendance::Idle.discriminant(),
-            Attendance::Registering.discriminant(),
-        );
-        match self
-            .state
-            .compare_exchange(idle, registering, Ordering::Acquire, Ordering::Acquire)
-            .map_err(Attendance::from_bits)
-        {
-            Ok(_) => {
-                // SAFETY: we hold `Registering`, which keeps the finishers out of the slot:
-                // a wake that arrives now records `Crossed` and leaves the slot to us.
-                self.waker.with_mut(|slot| unsafe {
+        match self.0.enter() {
+            Ok(()) => {
+                // SAFETY: we hold `Registering`, which keeps the finishers out of the slot.
+                self.0.waker.with_mut(|slot| unsafe {
                     let slot = &mut *slot;
                     match slot {
                         Some(have) if have.will_wake(waker) => {}
                         _ => *slot = Some(waker.clone()),
                     }
                 });
-                if self
-                    .state
-                    .compare_exchange(registering, idle, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
+                if !self.0.leave() {
                     // A wake crossed us. The slot is still ours: take the waker and wake it.
                     // SAFETY: as above; the finisher backed off on seeing `Registering`.
-                    let waker = self.waker.with_mut(|slot| unsafe { (*slot).take() });
-                    // A swap, not a store: it acquires every wake that crossed us, so the poll
-                    // this wake runs again sees what they were for. See `AtomicWaker::replace`.
-                    self.state.swap(idle, Ordering::AcqRel);
+                    let waker = self.0.waker.with_mut(|slot| unsafe { (*slot).take() });
+                    self.0.leave_crossed();
                     if let Some(waker) = waker {
                         waker.wake();
                     }
@@ -375,19 +387,8 @@ impl SharedWaker {
     /// and `None` comes back.
     #[inline]
     pub(crate) fn take(&self) -> Option<Waker> {
-        let waking = Attendance::Waking.discriminant();
-        match Attendance::from_bits(self.state.fetch_or(waking, Ordering::AcqRel)) {
-            Attendance::Idle => {
-                // SAFETY: we hold `Waking`, which keeps the poller out: a registration that
-                // arrives now sees it and wakes its own waker instead of entering.
-                let waker = self.waker.with_mut(|slot| unsafe { (*slot).take() });
-                self.state.fetch_and(!waking, Ordering::Release);
-                waker
-            }
-            // A registration is under way and will see `Crossed` and wake itself, or another
-            // wake already holds the slot, and the waker.
-            _ => None,
-        }
+        // SAFETY: a shared waker's poller reads the waker only inside `enter` and `leave`.
+        unsafe { self.0.take() }
     }
 }
 
@@ -506,7 +507,8 @@ mod tests {
         // A finisher is mid-wake. The same task registers with no write, so it does not wait
         // for the finisher. Miri does not promise one address per vtable, so `will_wake` may say
         // no there, and the registration goes the long way, as for another task.
-        slot.state
+        slot.0
+            .state
             .store(Attendance::Waking.discriminant(), Ordering::Release);
         if !cfg!(miri) {
             // SAFETY: as above.
@@ -524,7 +526,8 @@ mod tests {
             (1, 2),
             "another task: woken rather than stored, its clone given back"
         );
-        slot.state
+        slot.0
+            .state
             .store(Attendance::Idle.discriminant(), Ordering::Release);
         slot.wake();
         assert_eq!((woken(&first), woken(&second)), (1, 1), "the first is kept");
@@ -544,7 +547,8 @@ mod tests {
         let slot = AtomicWaker::new();
         let (counter, waker) = counting();
         // The finisher is mid-wake.
-        slot.state
+        slot.0
+            .state
             .store(Attendance::Waking.discriminant(), Ordering::Release);
         // SAFETY: one poller, this thread.
         unsafe { slot.register(&waker) };
@@ -555,7 +559,8 @@ mod tests {
             "the finisher still holds the slot"
         );
         assert_eq!(Arc::strong_count(&counter), 2, "the clone given back");
-        slot.state
+        slot.0
+            .state
             .store(Attendance::Idle.discriminant(), Ordering::Release);
         // SAFETY: as above.
         assert!(unsafe { slot.take() }.is_none(), "nothing was stored");
@@ -571,12 +576,14 @@ mod tests {
         unsafe { slot.register(&waker) };
         assert_eq!(Arc::strong_count(&counter), 3, "one clone in the slot");
         // A finisher is mid-wake.
-        slot.state
+        slot.0
+            .state
             .store(Attendance::Waking.discriminant(), Ordering::Release);
         // SAFETY: as above.
         assert!(unsafe { slot.take() }.is_none(), "held: nothing taken");
         assert_eq!(Arc::strong_count(&counter), 3, "and the waker stays");
-        slot.state
+        slot.0
+            .state
             .store(Attendance::Idle.discriminant(), Ordering::Release);
         // SAFETY: as above.
         let taken = unsafe { slot.take() };
@@ -658,11 +665,13 @@ mod tests {
         stored.wake();
         assert_eq!(woken(&counter), 2, "the stored waker is ours");
         // A registration while a wake is mid-take is woken at once.
-        slot.state
+        slot.0
+            .state
             .store(Attendance::Waking.discriminant(), Ordering::Release);
         slot.register(&waker);
         assert_eq!(woken(&counter), 3, "woken rather than stored");
-        slot.state
+        slot.0
+            .state
             .store(Attendance::Idle.discriminant(), Ordering::Release);
         assert!(slot.take().is_none(), "nothing was stored");
     }

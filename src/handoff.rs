@@ -92,15 +92,6 @@ unsafe impl<T: Send> Send for Handoff<T> {}
 unsafe impl<T: Send> Sync for Handoff<T> {}
 
 impl<T> Handoff<T> {
-    #[cfg(not(loom))]
-    pub const fn new() -> Handoff<T> {
-        Handoff {
-            state: AtomicU8::new(Hand::Empty.discriminant()),
-            value: UnsafeCell::new(MaybeUninit::uninit()),
-        }
-    }
-
-    #[cfg(loom)]
     pub fn new() -> Handoff<T> {
         Handoff {
             state: AtomicU8::new(Hand::Empty.discriminant()),

@@ -120,12 +120,6 @@ const _: () = {
 pub struct AtomicBell(AtomicU8);
 
 impl AtomicBell {
-    #[cfg(not(loom))]
-    pub const fn new() -> AtomicBell {
-        AtomicBell(AtomicU8::new(Bell::Quiet.discriminant()))
-    }
-
-    #[cfg(loom)]
     pub fn new() -> AtomicBell {
         AtomicBell(AtomicU8::new(Bell::Quiet.discriminant()))
     }

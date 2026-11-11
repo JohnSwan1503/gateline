@@ -518,6 +518,23 @@ fn settle(pool: &Pool<(), ()>, scheduler: &mut Scheduler<(), ()>, done: &mut Vec
     }
 }
 
+/// Sixty-four requests that share nothing, submitted and then scheduled together: what the
+/// ride rows are read against, and the scheduler's own cost for a request with no other
+/// thread in it.
+fn submits<'p>(
+    pool: &'p Pool<(), ()>,
+    scheduler: &mut Scheduler<(), ()>,
+    tickets: &mut Vec<Ticket<'p, (), ()>>,
+    done: &mut Vec<Departure>,
+) {
+    tickets.extend((0..RIDES).map(|_| {
+        pool.submit(Submission::new(Profile::write(), ()))
+            .expect("room")
+    }));
+    settle(pool, scheduler, done);
+    tickets.clear();
+}
+
 /// Sixty-four rides of one request while it is in flight: each is seated on its trip, and
 /// they are finished together.
 fn rides_in_flight<'p>(
@@ -535,8 +552,27 @@ fn rides_in_flight<'p>(
     tickets.clear();
 }
 
-/// Sixty-four requests, each ridden once before the scheduler has seen it, and the ride
-/// promoted past it: the scheduler comes to every ride before its target.
+/// Sixty-four requests, each ridden once before the scheduler has seen it: the scheduler
+/// comes to each request and then to its ride, in the order they were taken.
+fn rides_waiting<'p>(
+    pool: &'p Pool<(), ()>,
+    scheduler: &mut Scheduler<(), ()>,
+    tickets: &mut Vec<Ticket<'p, (), ()>>,
+    done: &mut Vec<Departure>,
+) {
+    for _ in 0..RIDES {
+        let target = pool
+            .submit(Submission::new(Profile::read(), ()))
+            .expect("room");
+        let ride = pool.ride(&target).expect("room");
+        tickets.extend([target, ride]);
+    }
+    settle(pool, scheduler, done);
+    tickets.clear();
+}
+
+/// The same, with each ride promoted past its request: the scheduler comes to every ride
+/// before what it rides.
 fn rides_promoted<'p>(
     pool: &'p Pool<(), ()>,
     scheduler: &mut Scheduler<(), ()>,
@@ -555,8 +591,30 @@ fn rides_promoted<'p>(
     tickets.clear();
 }
 
-/// One request and sixty-four rides, each of the one before, none seen by the scheduler, and
-/// the last promoted: the scheduler comes to the far end of the chain first.
+/// One request and sixty-four rides, each of the one before, none seen by the scheduler,
+/// which comes to them in the order they were taken.
+fn rides_chained_in_order<'p>(
+    pool: &'p Pool<(), ()>,
+    scheduler: &mut Scheduler<(), ()>,
+    tickets: &mut Vec<Ticket<'p, (), ()>>,
+    done: &mut Vec<Departure>,
+) {
+    tickets.push(
+        pool.submit(Submission::new(Profile::read(), ()))
+            .expect("room"),
+    );
+    for _ in 0..RIDES {
+        let ride = pool
+            .ride(tickets.last().expect("the target"))
+            .expect("room");
+        tickets.push(ride);
+    }
+    settle(pool, scheduler, done);
+    tickets.clear();
+}
+
+/// The same, with the last ride promoted: the scheduler comes to the far end of the chain
+/// first.
 fn rides_chained<'p>(
     pool: &'p Pool<(), ()>,
     scheduler: &mut Scheduler<(), ()>,
@@ -587,14 +645,23 @@ fn rides_chained<'p>(
 /// sixty-four rides, or one to one where each ride has a request of its own.
 fn measure_rides() -> Vec<Row> {
     const BATCHES: usize = 200;
-    let rows: [(&'static str, Rides); 3] = [
+    let rows: [(&'static str, Rides); 6] = [
+        ("Pool: submit, schedule, complete (passes inline)", submits),
         (
             "Pool: ride a request in flight (passes inline)",
             rides_in_flight,
         ),
         (
+            "Pool: ride a waiting request (passes inline)",
+            rides_waiting,
+        ),
+        (
             "Pool: ride a waiting request, promote the ride (passes inline)",
             rides_promoted,
+        ),
+        (
+            "Pool: ride a chain of 64 waiting rides (passes inline)",
+            rides_chained_in_order,
         ),
         (
             "Pool: ride a chain of 64 waiting rides, promote the last",

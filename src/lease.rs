@@ -55,6 +55,7 @@ use crate::{
         Limit,
         queued_bit,
     },
+    node::Node,
     pool::{
         Pool,
         Ringer,
@@ -293,6 +294,21 @@ pub(crate) fn wanted_under(prior: Ledger, weight: u16, terms: &Terms) -> bool {
     Urgency::ALL.into_iter().any(|urgency| {
         queued & queued_bit(urgency) != 0 && after.admits(urgency, terms.limit(urgency))
     })
+}
+
+/// Offer `departure`, a trip whose leader went away, to the member at `node`: if its caller
+/// runs its own work and has not gone, the trip is its to lead, by one swap on its lease word.
+/// `true` if it has it, and the scheduler wakes it; `false` for a member no caller will run
+/// the trip for, and the scheduler offers it to the next.
+///
+/// A caller that gives up cancels before it swaps `GONE` in ([`give_up`]), so one that goes at
+/// this instant is either passed over here, or finds the grant in its swap and reports the trip
+/// lost again, or left `GONE` first and the grant's swap finds it: the trip is some one
+/// caller's to lead, or nobody's, and never two's.
+pub(crate) fn offer(node: &Node, departure: &Departure) -> bool {
+    node.lease().leased()
+        && !node.word().load().history().cancelled()
+        && node.lease().grant(departure)
 }
 
 /// The caller of the leased request at `index` gives it up before taking a grant: cancel it, so
@@ -568,6 +584,94 @@ mod loom_tests {
             }
             scheduler.join().unwrap();
             assert_eq!(completed.load(Ordering::Acquire), 1);
+        });
+    }
+
+    /// A trip's leader went away, and the scheduler offers the trip to the two members still
+    /// aboard, in order, while the first gives up, as a caller dropping its request does:
+    /// cancel, then leave. If the first found the grant in its leave, the trip is lost again,
+    /// and the scheduler offers it once more. Then exactly one thing has become of the trip:
+    /// the second member leads it, and holds the whole departure, and the first never runs it.
+    ///
+    /// A grant swapped in over a caller's `GONE` stays in its word. Nobody reads it: the
+    /// caller's one look at the word after it cancels is the swap of its leave, which came
+    /// before, and the scheduler was told by its own swap that the caller had gone.
+    #[test]
+    fn loom_a_lost_trip_is_led_by_one_member_that_stays() {
+        use crate::{
+            node::Submission,
+            profile::Profile,
+        };
+
+        /// The scheduler's walk over the members: the one that took the offer, if any did.
+        fn offered(members: &[Node; 2]) -> Option<usize> {
+            members.iter().position(|node| offer(node, &departure()))
+        }
+
+        loom::model(|| {
+            let members = Arc::new([Node::new(), Node::new()]);
+            for node in members.iter() {
+                node.reset_as(&Submission::new(Profile::read(), ()), 0, true);
+            }
+            let first = {
+                let members = Arc::clone(&members);
+                thread::spawn(move || {
+                    members[0].word().cancel();
+                    members[0].lease().leave(5)
+                })
+            };
+            let took = offered(&members);
+            let found = first.join().unwrap();
+            let leads = match (took, found) {
+                // The first was offered the trip and found it as it left: lost again, and its
+                // to report. It is cancelled now, so the next offer passes it over.
+                (Some(0), Some(granted)) => {
+                    assert_eq!(granted, departure(), "the whole departure");
+                    offered(&members)
+                }
+                // Gone first, or passed over as cancelled: the first offer went on to the
+                // second.
+                (took, None) => took,
+                (took, Some(_)) => panic!("a grant found by a member offered nothing: {took:?}"),
+            };
+            assert_eq!(leads, Some(1), "the member that stayed leads");
+            assert_eq!(members[1].lease().granted(5), Some(departure()));
+            assert!(
+                !offer(&members[0], &departure()),
+                "and the one that went is never offered it again"
+            );
+        });
+    }
+
+    /// The same, with nobody else aboard: the member that gives up either leaves before the
+    /// offer, which then finds nobody and the scheduler ends the trip, or finds the grant and
+    /// reports the trip lost, and the offer after that finds nobody. Ended once either way.
+    #[test]
+    fn loom_a_lost_trip_nobody_stays_for_is_ended_once() {
+        use crate::{
+            node::Submission,
+            profile::Profile,
+        };
+
+        loom::model(|| {
+            let node = Arc::new(Node::new());
+            node.reset_as(&Submission::new(Profile::read(), ()), 0, true);
+            let caller = {
+                let node = Arc::clone(&node);
+                thread::spawn(move || {
+                    node.word().cancel();
+                    node.lease().leave(5).is_some()
+                })
+            };
+            let took = offer(&node, &departure());
+            let lost_again = caller.join().unwrap();
+            assert_eq!(
+                took, lost_again,
+                "a grant taken is a grant found, and reported"
+            );
+            // The scheduler ends the trip when an offer finds nobody: the first, or the one
+            // the report asks for.
+            assert!(!offer(&node, &departure()), "cancelled: passed over");
         });
     }
 

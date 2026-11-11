@@ -121,6 +121,7 @@ use std::{
 
 use crate::{
     arena::Arena,
+    enter::Entering,
     lease::{
         self,
         Leasing,
@@ -419,14 +420,68 @@ impl<P, A> Pool<P, A> {
         (Pool { shared }, scheduler)
     }
 
-    /// PROTOTYPE: submit keyed work the callers run themselves. The first caller for a key
-    /// leads: its [`Entering`](crate::enter::Entering) resolves to
-    /// [`Turn::Lead`](crate::enter::Turn::Lead), holding the slot, and it runs the work for
-    /// everyone aboard. The rest resolve to the leader's answer.
-    pub fn enter(
-        &self,
-        submission: Submission<P>,
-    ) -> Result<crate::enter::Entering<'_, P, A>, Full> {
+    /// Submit work the callers run themselves, with no runner between. The request is seated
+    /// as any other is, by its key: the first caller for a key leads the trip, and its
+    /// [`Entering`] resolves to a [`Turn::Lead`](crate::Turn::Lead), holding the slot. It runs
+    /// the work for everyone aboard, puts their answers, and finishes. The rest resolve to
+    /// their answers, read in place, as a [`Ticket`] does.
+    ///
+    /// A request entered and one submitted may share a trip. Whoever leads it runs it: the
+    /// caller, if the leader was entered, and the dispatch closure's runner if it was
+    /// submitted, in which case an entered member resolves to its answer like any other.
+    ///
+    /// A leader that goes away before finishing loses the trip, and the policy's
+    /// [`on_lost`](Policy::on_lost) says whether the next entered member leads it or it ends
+    /// unanswered.
+    ///
+    /// ```
+    /// use std::{
+    ///     task::{
+    ///         Context,
+    ///         Poll,
+    ///         Waker,
+    ///     },
+    ///     time::Instant,
+    /// };
+    ///
+    /// use gateline::{
+    ///     Policy,
+    ///     Pool,
+    ///     Submission,
+    ///     Turn,
+    ///     profile::Profile,
+    /// };
+    ///
+    /// let (pool, mut scheduler) = Pool::<&str, usize>::new(1, 8, Policy::for_slots(1));
+    /// let mut cx = Context::from_waker(Waker::noop());
+    ///
+    /// // Two callers want the same row. The first leads; the second rides.
+    /// let read = || Submission::new(Profile::read(), "row 7").keyed(7);
+    /// let mut first = pool.enter(read()).unwrap();
+    /// let mut second = pool.enter(read()).unwrap();
+    /// scheduler.pass(Instant::now(), &mut |_| {
+    ///     unreachable!("nothing is dispatched")
+    /// });
+    ///
+    /// let Poll::Ready(Turn::Lead(lead)) = first.poll(&mut cx) else {
+    ///     panic!("the first caller leads")
+    /// };
+    /// assert!(second.poll(&mut cx).is_pending());
+    ///
+    /// // The leader does the work once, under the slot, in its own task.
+    /// assert_eq!(lead.members().count(), 2);
+    /// let row = lead.payload().expect("what it asked for, lent");
+    /// lead.answer(row.len()).unwrap();
+    /// lead.finish();
+    ///
+    /// // The rider reads the leader's answer in place.
+    /// scheduler.pass(Instant::now(), &mut |_| unreachable!());
+    /// let Poll::Ready(Turn::Done(answer)) = second.poll(&mut cx) else {
+    ///     panic!("answered")
+    /// };
+    /// assert_eq!(*answer, 5);
+    /// ```
+    pub fn enter(&self, submission: Submission<P>) -> Result<Entering<'_, P, A>, Full> {
         let shared = &*self.shared;
         let index = shared.requests.claim().ok_or(Full)?;
         let record = shared.requests.record(index);
@@ -437,7 +492,7 @@ impl<P, A> Pool<P, A> {
         let put = unsafe { record.payload.put_owned(submission.payload) };
         debug_assert!(put.is_ok(), "empty, and nobody else has the index");
         shared.push(index, urgency);
-        Ok(crate::enter::Entering::new(Ticket {
+        Ok(Entering::new(Ticket {
             pool: self,
             index,
             seen: Seen::Live,
@@ -703,7 +758,8 @@ impl<P, A> Pool<P, A> {
     }
 
     /// The payload the request at `index` carries, for the runner it departed to. One
-    /// compare-and-swap and one store; `None` if it was taken already.
+    /// compare-and-swap and one store; `None` if it was taken already, or lent to a caller
+    /// that leads its trip.
     pub fn payload(&self, index: u16) -> Option<P> {
         self.shared.requests.payload(index).take()
     }
@@ -728,7 +784,7 @@ impl<P, A> Pool<P, A> {
     /// Panics if `departure` names a trip or slot index of zero or past the pool's; a slot
     /// after the ledger has moved.
     pub fn complete(&self, departure: &Departure) {
-        complete(&self.shared, departure, Ringer::Waits);
+        conclude(&self.shared, departure, 0, Ringer::Waits);
     }
 
     /// The pool as it stands: how many slots are busy, the floor, the fence. One load.
@@ -775,6 +831,13 @@ impl<P, A> Pool<P, A> {
 /// scheduler re-leads it or ends it, by the policy. Above the trip index's sixteen bits.
 pub(crate) const LOST: u32 = 1 << 16;
 
+/// A retired-ring entry's mark for a trip completed from its caller's side: by the caller that
+/// ran it, or for it by the scheduler. A runner's [`Pool::complete`] pushes none. The scheduler
+/// retires a trip only on its own side's word, so a `complete` of a departure no runner was
+/// handed, which is a bug but one safe code can write, never finishes the members of a trip a
+/// caller leads: their payloads may be lent to it; see [`enter`](crate::enter).
+pub(crate) const LED: u32 = 1 << 17;
+
 /// The caller leading `trip` went away mid-flight. One push and one ring; the scheduler does
 /// the rest on its next pass.
 pub(crate) fn lost<P, A>(shared: &Shared<P, A>, trip: u16, ringer: Ringer) {
@@ -789,6 +852,12 @@ pub(crate) fn lost<P, A>(shared: &Shared<P, A>, trip: u16, ringer: Ringer) {
 /// the weight it was taken with, the trip's, which the word its finish returns still holds:
 /// nothing adds weight to a trip once it has departed.
 pub(crate) fn complete<P, A>(shared: &Shared<P, A>, departure: &Departure, ringer: Ringer) {
+    conclude(shared, departure, LED, ringer);
+}
+
+/// What [`complete`] and a runner's [`Pool::complete`] both do, with the mark that says which
+/// side it is from: [`LED`], or none.
+fn conclude<P, A>(shared: &Shared<P, A>, departure: &Departure, side: u32, ringer: Ringer) {
     let trip = shared.trips.get(departure.trip);
     trip.close();
     let weight = trip.finish().weight();
@@ -800,7 +869,7 @@ pub(crate) fn complete<P, A>(shared: &Shared<P, A>, departure: &Departure, ringe
     } else {
         shared.ledger.release(weight);
     }
-    shared.retired.push(u32::from(departure.trip));
+    shared.retired.push(u32::from(departure.trip) | side);
     shared.ring_as(ringer);
 }
 

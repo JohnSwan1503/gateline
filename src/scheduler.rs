@@ -22,7 +22,7 @@
 //! followed to the cell that request reads, and seated on the trip of the request whose cell
 //! that is, or finished at once if that request already was; see `follow`. A ride is decided
 //! after what it rides: if that still waits when the ride comes round, it is seated first;
-//! see `put_first`.
+//! see `seat`.
 //!
 //! Sending a trip means taking a slot from the ledger, which is optimistic and never loops,
 //! then claiming a slot index, departing the trip, and handing a [`Departure`] to the runner:
@@ -277,9 +277,8 @@ pub struct Scheduler<P, A> {
     /// By request index: was the explicit ride there refused for anything but a cancel? A ride
     /// of one that was is refused too; see `follow`. Written as `seat_ride` decides each ride.
     refused: Vec<bool>,
-    /// Requests to seat before the next entry is popped, the last put the first seated: a
-    /// ride that came round before what it rides, and under it the chain that still waits; see
-    /// `put_first`. Empty between entries, with room for every request from the start.
+    /// Rides put off while what they ride is seated first, the last put off the first seated;
+    /// see `seat`. Empty between seats, with room for every request from the start.
     first: Vec<u16>,
     /// By urgency: the most a pass takes from that ring, its capacity. See `admit`.
     shares: [usize; 4],
@@ -551,16 +550,7 @@ impl<P, A> Scheduler<P, A> {
                     // Promoted since: the higher ring has it.
                     return;
                 }
-                // The entry's request, then whatever that put first: nothing, unless it is a
-                // ride that came round before what it rides; see `put_first`.
-                let mut seating = Some((index, word));
-                while let Some((index, word)) = seating {
-                    self.seat(index, word, now);
-                    seating = self.first.pop().map(|index| {
-                        let word = self.shared.requests.get(index).word().load();
-                        (index, word)
-                    });
-                }
+                self.seat(index, word, now);
             }
             // A promotion of a request already on a trip: the trip moves up.
             State::Seated => self.raise(word.trip(), word.profile().urgency(), now),
@@ -568,28 +558,66 @@ impl<P, A> Scheduler<P, A> {
         }
     }
 
-    /// Seat a waiting request: join an open trip for its key, or lead a new one. A cancelled
-    /// request, or one the policy will not take, is refused; an explicit ride is first
-    /// followed to the cell it reads, in `seat_ride`. A new trip is stamped with the pass's
-    /// time if anything will count from it: its patience, if it is deferred, or its hold, if
-    /// it is a batch and the policy holds batches. Nothing else reads the clock here.
-    fn seat(&mut self, index: u16, word: Request, now: &mut Now<'_>) {
+    /// Seat a waiting request: an explicit ride in `seat_ride`, anything else in
+    /// `join_or_lead`.
+    ///
+    /// A ride can come round before what it rides, which then still waits. That request's own
+    /// entry is still to come: the ride was promoted past it into a higher ring, or it was
+    /// promoted itself, so the entry in its first ring is left to the ring above, and that
+    /// promotion's push has not landed. Then the ride is put off, in `first`, and what it
+    /// rides is seated now, as its entry would have seated it; and if that is a ride of
+    /// something that waits too, it is put off in turn, and so on down. Each ride put off is
+    /// seated on the way back up, the deepest first. So every ride finds what it rides seated
+    /// or finished, as it does when the rings hand them over in the order they were taken, and
+    /// none is refused for coming round early. The entries left behind find their requests
+    /// seated or finished, and do what entries of such requests do: move a trip up, or
+    /// nothing.
+    ///
+    /// Down and back in this one loop, so a chain costs no stack however long it is, and a
+    /// caller can make one as long as the arena. Each request on it is held by the claim of
+    /// the ride above it, so none is released meanwhile, and only the scheduler seats or
+    /// refuses, so each still waits when its turn comes. How many are put off is counted
+    /// here, so a request that puts nothing off, as nearly all do, looks at nothing more.
+    fn seat(&mut self, mut index: u16, mut word: Request, now: &mut Now<'_>) {
+        let mut put_off = 0_usize;
+        loop {
+            let target = self.shared.requests.get(index).leader();
+            if target == 0 {
+                self.join_or_lead(index, word, now);
+            } else if !self.seat_ride(index, word, target, now) {
+                // What it rides still waits: that first, then back to this.
+                self.first.push(index);
+                put_off += 1;
+                index = target;
+                word = self.shared.requests.get(index).word().load();
+                continue;
+            }
+            if put_off == 0 {
+                return;
+            }
+            put_off -= 1;
+            index = self.first.pop().expect("as many as were put off");
+            word = self.shared.requests.get(index).word().load();
+        }
+    }
+
+    /// Seat a waiting request that rides nothing: join an open trip for its key, or lead a
+    /// new one. A cancelled request, or one the policy will not take, is refused. A new trip
+    /// is stamped with the pass's time if anything will count from it: its patience, if it is
+    /// deferred, or its hold, if it is a batch and the policy holds batches. Nothing else
+    /// reads the clock here.
+    fn join_or_lead(&mut self, index: u16, word: Request, now: &mut Now<'_>) {
         let profile = word.profile();
-        let (key, weight, batch_max, weight_max, target, leased) = {
+        let (key, weight, batch_max, weight_max, leased) = {
             let node = self.shared.requests.get(index);
             (
                 node.key(),
                 node.weight(),
                 node.batch_max(),
                 node.weight_max(),
-                node.leader(),
                 node.lease().leased(),
             )
         };
-        if target != 0 {
-            self.seat_ride(index, word, target, now);
-            return;
-        }
         if word.history().cancelled() || !self.policy.may_take(profile) {
             refuse(&self.shared, index);
             return;
@@ -740,14 +768,13 @@ impl<P, A> Scheduler<P, A> {
     /// and by the policy. A refusal for anything but a cancel is marked in `refused`, for a
     /// ride of this one: one plain store per ride, and no atomic.
     ///
-    /// And if `target` still waits, nothing is decided here: the ride is put off until
-    /// `target` is seated, which is next; see `put_first`.
-    fn seat_ride(&mut self, index: u16, word: Request, target: u16, now: &mut Now<'_>) {
+    /// And if `target` still waits, nothing is decided and nothing moves: `false`, for `seat`
+    /// to seat `target` first and come back. `true` once the ride is decided.
+    fn seat_ride(&mut self, index: u16, word: Request, target: u16, now: &mut Now<'_>) -> bool {
         let shared = &self.shared;
         let (seat, state) = follow(shared, index, target, self.refused[usize::from(target)]);
         if state == State::Waiting {
-            self.put_first(index);
-            return;
+            return false;
         }
         let cancelled = word.history().cancelled();
         // A request with an answer of its own is on a trip: seated or done, never refused.
@@ -776,37 +803,7 @@ impl<P, A> Scheduler<P, A> {
                 self.waiting[urgency.index()].push_back(trip);
             }
         }
-    }
-
-    /// `ride` has come round before what it rides, which still waits. That request's own
-    /// entry is still to come: the ride was promoted past it into a higher ring, or it was
-    /// promoted itself, so the entry in its first ring is left to the ring above, and that
-    /// promotion's push has not landed. So it is seated now, as its entry would have seated
-    /// it, and the ride after it; and before it whatever it rides that waits too, the deepest
-    /// first. Every ride then finds what it rides seated or finished, as it does when the
-    /// rings hand them over in the order they were taken, and none is refused for coming round
-    /// early. The entries left behind find their requests seated or finished, and do what
-    /// entries of such requests do: move a trip up, or nothing.
-    ///
-    /// This only says what to seat, in `first`: the ride, then down the chain each request
-    /// that waits, to one that rides nothing or rides a request already decided. `admit_one`
-    /// seats them from the far end back, in the loop that seated the ride, so the chain costs
-    /// no stack however long it is, and a caller can make it as long as the arena. Each
-    /// request on it is held by the claim of the ride above it, so none is released
-    /// meanwhile, and only the scheduler seats or refuses, so each still waits when its turn
-    /// comes, and none is put here twice.
-    #[cold]
-    fn put_first(&mut self, ride: u16) {
-        let mut waiting = ride;
-        loop {
-            self.first.push(waiting);
-            // Zero for a request that rides nothing, where the chain ends.
-            let target = self.shared.requests.get(waiting).leader();
-            if target == 0 || self.shared.requests.get(target).state() != State::Waiting {
-                return;
-            }
-            waiting = target;
-        }
+        true
     }
 
     /// A member of `trip` was promoted to `urgency`: the trip moves up if it is still waiting.
@@ -1266,7 +1263,7 @@ fn seat_word<P, A>(
 ///
 /// A `target` that still waits is not followed, and nothing moves: its word and state come
 /// back as they are, waiting, and the ride is followed again once `target` is decided; see
-/// `put_first`.
+/// `seat`.
 ///
 /// So one step is enough: a target is decided before any ride of it is followed past it. A
 /// target seated as a rider was followed in turn, or joined by key, so its leader owns its
@@ -1287,7 +1284,7 @@ fn seat_word<P, A>(
 /// releases. The leader's word and state are the scheduler's to move, so they stay as read.
 fn follow<P, A>(shared: &Shared<P, A>, index: u16, target: u16, refused: bool) -> (Request, State) {
     let node = shared.requests.get(target);
-    let (seat, state) = (node.word().load(), node.state());
+    let (seat, state) = node.seat_and_state();
     // Only the scheduler moves a request's claim, or a claimer once it is released, which
     // the ride's claim keeps it from: so this is what `target` reads, for as long as this runs.
     let leader = node.leader();
@@ -1305,7 +1302,7 @@ fn follow<P, A>(shared: &Shared<P, A>, index: u16, target: u16, refused: bool) -
     unsafe { node.readers().add_unchecked() };
     shared.requests.get(index).set_leader(leader);
     leave(shared, target);
-    (node.word().load(), node.state())
+    node.seat_and_state()
 }
 
 /// Hand `act` each member of a trip, from `leader` to `last`, in the order they joined. Each

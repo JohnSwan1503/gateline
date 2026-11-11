@@ -330,6 +330,23 @@ impl Node {
         }
     }
 
+    /// The word, and the state it and the reader word give: for the scheduler, of a request it
+    /// knows is claimed. Two loads, where the word and then [`state`](Node::state) are three.
+    /// The scheduler alone seats, unseats and finishes, so for it the role in the word and the
+    /// finished bit are of one moment in whichever order they are read; a caller's promotion or
+    /// cancel moves neither.
+    #[inline]
+    pub(crate) fn seat_and_state(&self) -> (Request, State) {
+        let word = self.word.load();
+        let state = match (word.role().on_trip(), self.readers.load().finished) {
+            (false, false) => State::Waiting,
+            (true, false) => State::Seated,
+            (false, true) => State::Refused,
+            (true, true) => State::Done,
+        };
+        (word, state)
+    }
+
     /// The request whose cell holds this one's answer, or zero if its own does.
     #[inline]
     pub fn leader(&self) -> u16 {

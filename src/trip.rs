@@ -100,8 +100,6 @@ use crate::profile::{
     Sharing,
 };
 
-/// ## Trip
-///
 /// Who may still join, how far along, how many aboard, how heavy, and which slot: eight
 /// bytes, open, progress, tickets, weight, slot, in that order in memory, so
 /// [`Trip::to_bits`] is free and an [`AtomicTrip`] can hold one and move it in place.
@@ -368,8 +366,6 @@ const fn slot_lane(slot: u16) -> u64 {
     u64::from_ne_bytes([0, 0, 0, 0, 0, 0, s0, s1])
 }
 
-/// ## Atomic Trip
-///
 /// A trip that can change while others read it. Every lane moves by one instruction, and
 /// every word ever stored is a valid trip.
 ///

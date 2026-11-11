@@ -45,8 +45,6 @@ use core::{
 
 use crate::line::Line;
 
-/// ## Arena
-///
 /// `capacity` entries at indices `1..=capacity`, and a bitmap of which are claimed.
 pub struct Arena<T> {
     /// One word per 64 entries, or fewer for a [spread](Arena::spread) arena, each on a cache

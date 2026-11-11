@@ -3,71 +3,39 @@ use crate::lane::{
     thermometer,
 };
 
-/// ## Urgency
+/// How soon the work needs a slot, and whether anyone is waiting for it.
 ///
-/// How soon does this request need to run? Are there callers waiting?
+/// A more urgent variant ranks after a less urgent one, so `>=` reads "at least as urgent". The
+/// scheduler sends the most urgent work first, each urgency has its own share of the slots and
+/// its own weight mark in the [`Policy`](crate::Policy), and a request's urgency only ever
+/// rises, by [`Ticket::promote`](crate::Ticket::promote).
 ///
-/// ## Notes:
-///
-/// - **Ordering**: A more urgent variant ranks after a less urgent one, so `>=` is "at least".
-/// - **Encoding**: Discriminants are a thermometer code: each level keeps the bits of the one
-///   below and adds its own. `0b001` it must run, `0b010` someone is waiting, `0b100` it is the
-///   pool's own. So the bitwise OR of any two urgencies is the higher one and raising urgency is
-///   a single `fetch_or`, which is how a request word is promoted.
-///   [`Urgency::index`] is the position in [`Urgency::ALL`], not the discriminant.
+/// The discriminants are a thermometer code: each level keeps the bits of the one below and
+/// adds its own, `0b001` it must run, `0b010` someone is waiting, `0b100` it is the pool's own.
+/// So the OR of two urgencies is the higher one, and raising a request's urgency is one
+/// `fetch_or` on its word. [`Urgency::index`] is the position in [`Urgency::ALL`], not the
+/// discriminant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Urgency {
-    /// ## Opportunistic
+    /// Nice to have, and not required to run: a prefetch, cache warming.
     ///
-    /// Nice to have, but not required to run
-    ///
-    /// ### Examples:
-    ///
-    /// - Prefetch
-    /// - Cache warming
-    ///
-    /// ### Notes:
-    ///
-    /// This will be the first thing turned away or refused while the pool is overloaded.
+    /// The first work turned away when the pool is busy: opportunistic work that finds no room
+    /// is refused, not queued.
     Opportunistic = 0b000,
-    /// ## Deferred
+    /// Nobody is waiting, but it must run eventually: compaction, garbage collection.
     ///
-    /// Nobody is waiting right now, but it must eventually run.
-    ///
-    /// ### Examples:
-    /// - Compaction
-    /// - Garbage collection
-    ///
-    /// ### Notes:
-    ///
-    /// A policy's `patience` bounds how long steady foreground traffic may keep it waiting; without one, it
-    /// waits as long as foreground work keeps the slots it may take busy.
+    /// It goes after interactive work until it has waited the policy's
+    /// [`patience`](crate::Policy::patience), and before it from then on.
     Deferred = 0b001,
-    /// ## Interactive
-    ///
-    /// A caller is blocked on the answer.
-    ///
-    /// ## Examples:
-    ///
-    /// ## Notes:
+    /// A caller is waiting on the answer. What most work is.
     Interactive = 0b011,
-    /// ## Critical
+    /// The pool's own housekeeping: health probes, lease renewals, cache coherence.
     ///
-    /// Reserved for the pool's own internal house keeping.
-    ///
-    /// ### Examples:
-    ///
-    /// - Health probes,
-    /// - Lease renewals,
-    /// - Cache coherence
-    ///
-    /// ### Notes:
-    ///
-    /// Never sits in line behind user work, otherwise a busy pool looks dead. Brief critical
-    /// work goes past an exclusive fence by default while other work drains; once only such
-    /// work is left, more of it waits for the exclusive job to run, unless the policy makes
-    /// room beside it.
+    /// It never queues behind user work, or a busy pool would look like a dead one. Brief
+    /// critical work also goes past a fence while the pool drains for an exclusive job, as far
+    /// as the policy makes room beside that job; see
+    /// [`Policy::passes_fence`](crate::Policy::passes_fence).
     Critical = 0b111,
 }
 

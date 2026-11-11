@@ -70,8 +70,6 @@ impl<P, A> Record<P, A> {
     }
 }
 
-/// ## Records
-///
 /// The request arena: a [`Record`] per index, each on lines of its own, and the arena's bitmap
 /// to claim and free them.
 pub(crate) struct Records<P, A> {

@@ -13,8 +13,6 @@ use crate::{
     },
 };
 
-/// ## Lost
-///
 /// What becomes of a trip whose leader, a caller running it under
 /// [`Pool::enter`](crate::Pool::enter), went away before finishing it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,8 +24,6 @@ pub enum Lost {
     Unanswered,
 }
 
-/// ## Policy
-///
 /// What the scheduler consults. Build one with [`Policy::for_slots`] and change fields.
 #[derive(Debug, Clone, Copy)]
 pub struct Policy {
@@ -115,16 +111,21 @@ impl Policy {
         Urgency::ALL.map(|urgency| self.limit(urgency))
     }
 
+    /// How long after a trip departs a rider at `urgency` may still join it.
     #[inline]
     pub const fn ride_window(&self, urgency: Urgency) -> Duration {
         self.ride_window[urgency.index()]
     }
 
+    /// May `profile` take a general slot at all? Calls the [`may_take`](Policy::may_take)
+    /// field.
     #[inline]
     pub fn may_take(&self, profile: Profile) -> bool {
         (self.may_take)(profile)
     }
 
+    /// May `profile` go past a raised fence? Calls the [`passes_fence`](Policy::passes_fence)
+    /// field.
     #[inline]
     pub fn passes_fence(&self, profile: Profile) -> bool {
         (self.passes_fence)(profile)

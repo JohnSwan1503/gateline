@@ -97,8 +97,6 @@ pub use state::State;
 
 use crate::profile::Profile;
 
-/// ## Request
-///
 /// A profile and a seat: eight bytes, profile, history, role, trip, in that order in memory, so
 /// [`Request::to_bits`] is free and an [`AtomicRequest`] can hold one and move it in place.
 ///

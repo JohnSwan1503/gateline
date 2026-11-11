@@ -24,8 +24,6 @@ use crate::{
     },
 };
 
-/// ## Attendance
-///
 /// Who is at the slot. Two bits: registering, the poller is writing its waker; waking, the
 /// finisher is taking it. Every combination is a state, so the lane is closed under OR, and
 /// `Crossed` is the one that matters: a wake arrived while a registration was under way, so
@@ -66,8 +64,6 @@ impl Attendance {
 // Recording is OR: the lane is closed under it.
 records!(Attendance);
 
-/// ## Atomic Waker
-///
 /// One poller, one finisher. [`wake`] is one `fetch_or` and one `fetch_and` around a
 /// `wake_by_ref` of the waker in the slot, which stays there. [`register`] reads the slot, and if
 /// the waker in it wakes the same task, as `Waker::will_wake` says, it is done: no atomic at all.
@@ -316,8 +312,6 @@ impl AtomicWaker {
     }
 }
 
-/// ## Shared Waker
-///
 /// A waker slot any number of wakers may wake at once: one poller, many finishers. Each
 /// [`wake`](SharedWaker::wake) takes the waker out under the `Waking` bit, lets go, and only
 /// then wakes it, by value, so the slot is held for two instructions, never for the waker's

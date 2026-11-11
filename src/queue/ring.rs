@@ -10,8 +10,6 @@ use crate::{
     },
 };
 
-/// ## Ring
-///
 /// A bounded queue of `u32`s, each a request's [`Entry`](crate::queue::Entry) or a trip's
 /// index, with any number of producers and one consumer. A push is one `fetch_add` for a
 /// ticket and two stores; a pop, through the one [`Head`], is two loads and two stores with
@@ -56,8 +54,6 @@ const _: () = assert!(
     "a slot is a sequence and a value in two words"
 );
 
-/// ## Head
-///
 /// The one pop handle of a [`Ring`]. Popping takes `&mut self`, so there is exactly one
 /// consumer, enforced by the borrow checker rather than by convention.
 pub struct Head {

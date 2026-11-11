@@ -54,8 +54,6 @@ use crate::{
     scheduler::Departure,
 };
 
-/// ## Turn
-///
 /// What an entered request resolves to.
 pub enum Turn<'a, P, A> {
     /// This caller leads: it holds the slot and runs the work for everyone aboard.
@@ -80,8 +78,6 @@ impl<P, A: fmt::Debug> fmt::Debug for Turn<'_, P, A> {
     }
 }
 
-/// ## Lead
-///
 /// The leader's hold on its trip: the slot, and the members aboard. The leader runs the work,
 /// puts an [`answer`](Lead::answer) for the trip's riders or one for each
 /// [`member`](Lead::members) of a batch, and calls [`finish`](Lead::finish), which completes
@@ -178,8 +174,6 @@ impl<P, A> fmt::Debug for Lead<'_, P, A> {
     }
 }
 
-/// ## Member
-///
 /// One request aboard a trip, as its [`Lead`] sees it: what it asked for, and where its answer
 /// goes. It borrows the lead, so nothing of a trip is touched once it is finished or lost.
 pub struct Member<'l, P, A> {
@@ -230,8 +224,6 @@ impl<P, A> fmt::Debug for Member<'_, P, A> {
     }
 }
 
-/// ## Entering
-///
 /// An entered request, until it resolves: poll it, or await it, for its [`Turn`]. Dropping it
 /// gives up: a request still waiting is cancelled, and a trip granted to it meanwhile is lost,
 /// to be led by the next member or ended, by the policy.
@@ -252,8 +244,7 @@ impl<'a, P, A> Entering<'a, P, A> {
     ///
     /// ## Panics
     ///
-    /// Panics if polled again after it resolved, or if the answer's cell has 2^30 readers
-    /// already; see [`readers`](crate::readers).
+    /// Panics if polled again after it resolved, or if the answer has 2^30 readers already.
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Turn<'a, P, A>>
     where
         A: Sync,

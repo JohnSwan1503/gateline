@@ -33,8 +33,6 @@ use crate::sync::{
     Ordering,
 };
 
-/// ## Readers
-///
 /// How many are reading the answer cell, and whether the scheduler has finished the request.
 /// Thirty-two bits: finished in the lowest and the count above it, so every move is one
 /// instruction on a `u32`, and no carry or borrow reaches finished.
@@ -110,8 +108,6 @@ const _: () = {
     assert!(empty.count == 0 && !empty.finished);
 };
 
-/// ## Atomic Readers
-///
 /// A reader count that others move while the scheduler finishes it. [`add`] is one
 /// `fetch_add`, [`leave`] one `fetch_sub`, [`finish`] one `fetch_or`; each returns the word as
 /// it was, which is what says whether this call freed the index. None of them loops. An `add`

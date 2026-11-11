@@ -102,8 +102,6 @@ impl Drop for Unregister<'_> {
     }
 }
 
-/// ## Handle
-///
 /// The scheduler task, from outside. [`stop`] asks it to finish; [`join`] waits for it.
 ///
 /// [`stop`]: Handle::stop

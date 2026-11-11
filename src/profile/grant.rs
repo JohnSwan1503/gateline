@@ -1,7 +1,5 @@
 use crate::lane::lane;
 
-/// ## Grant
-///
 /// The ways callers may share a piece of work: *ride* it (share the trip and the answer) or
 /// *batch* it (share the trip, keep their own answers). Two bits, so four grants.
 ///
@@ -11,17 +9,13 @@ use crate::lane::lane;
 /// as what they *withhold* and sharing as what it *needs*, so the check is one mask on the
 /// packed word, not a table.
 ///
-/// ## Notes:
+/// Grants are not ordered. `0b01` may ride, `0b10` may batch, and every two-bit value is a
+/// grant, so [`Grant::from_bits`] is total and the set operations here are the bit operations
+/// on the discriminants.
 ///
-/// - **Ordering**: None. Riding and batching are different things, not more and less of one.
-/// - **Encoding**: `0b01` may ride, `0b10` may batch. Every two-bit value is a grant, so
-///   [`Grant::from_bits`] is total and the set operations below are the bit operations on the
-///   discriminants, run through it. A `const` block checks that each is the bit operation it
-///   claims to be, and the optimiser sees `from_bits` as the identity it is.
-///
-/// [`Effect`]: crate::profile::effect::Effect
-/// [`Hold`]: crate::profile::hold::Hold
-/// [`Sharing`]: crate::profile::sharing::Sharing
+/// [`Effect`]: crate::profile::Effect
+/// [`Hold`]: crate::profile::Hold
+/// [`Sharing`]: crate::profile::Sharing
 /// [`Profile`]: crate::profile::Profile
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -68,20 +62,24 @@ impl Grant {
         Grant::from_bits(ride | batch)
     }
 
+    /// May callers ride?
     #[inline(always)]
     pub const fn ride(self) -> bool {
         self.discriminant() & Grant::Ride.discriminant() != 0
     }
 
+    /// May callers batch?
     #[inline(always)]
     pub const fn batch(self) -> bool {
         self.discriminant() & Grant::Batch.discriminant() != 0
     }
 
+    /// This, and riding.
     pub const fn riding(self) -> Grant {
         self.or(Grant::Ride)
     }
 
+    /// This, and batching.
     pub const fn batching(self) -> Grant {
         self.or(Grant::Batch)
     }

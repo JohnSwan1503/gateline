@@ -3,8 +3,6 @@ use crate::lane::{
     records,
 };
 
-/// ## History
-///
 /// What has happened to the request that cannot unhappen. One event, recorded at most once
 /// and never erased, so the lane only ever gains bits and recording it is a `fetch_or`. Every
 /// combination is a history, so the lane is closed under OR. Finishing is not here: it is the

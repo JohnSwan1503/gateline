@@ -95,15 +95,16 @@ use crate::{
     trip::Trip,
 };
 
-/// ## Departure
-///
 /// A trip handed to a slot. The runner walks its members with
 /// [`Pool::members`](crate::pool::Pool::members), performs it, then calls
 /// [`Pool::complete`](crate::pool::Pool::complete) with it. A handful of numbers, so it is
 /// `Copy` and handing one over allocates nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Departure {
+    /// The trip's index: what [`Pool::complete`](crate::pool::Pool::complete) retires.
     pub trip: u16,
+    /// The slot it holds, `1..=slots`: which connection or worker, say, performs it. Nothing
+    /// else holds the slot until the trip is completed.
     pub slot: u16,
     /// The request that leads it, and the first of its members.
     pub leader: u16,
@@ -117,8 +118,6 @@ pub struct Departure {
     pub passing: bool,
 }
 
-/// ## Passed
-///
 /// What a pass did, and when the scheduler next has something timed to do: a batch hold
 /// expiring, deferred work running out of patience, a fence running out of patience. A
 /// driver sleeps until `next` or the next ring, whichever comes first.
@@ -130,8 +129,6 @@ pub struct Passed {
     pub next: Option<Instant>,
 }
 
-/// ## Clock
-///
 /// Where a pass gets the time. The core reads no clock of its own: a driver hands one to
 /// [`Scheduler::pass`]. An [`Instant`] is a clock stopped there. A function, such as
 /// `Instant::now`, is read at most once a pass, and only if the pass has something timed to
@@ -141,6 +138,7 @@ pub struct Passed {
 /// Those two are the only clocks: the trait is sealed, so it names what `pass` accepts and
 /// adds nothing anyone implements.
 pub trait Clock: sealed::Sealed {
+    /// The time, for the pass that asks.
     fn now(&mut self) -> Instant;
 }
 
@@ -255,8 +253,6 @@ impl Standing {
     }
 }
 
-/// ## Scheduler
-///
 /// Owned by the one scheduler thread. Drive it with [`Scheduler::pass`], and between passes
 /// [`Scheduler::park`] says whether it may sleep.
 pub struct Scheduler<P, A> {
@@ -320,10 +316,14 @@ impl<P, A> Scheduler<P, A> {
         }
     }
 
+    /// The policy the scheduler decides by.
     pub fn policy(&self) -> &Policy {
         &self.policy
     }
 
+    /// The policy, to change between passes. The next pass decides by it, and stores its limits
+    /// and `may_take` for [leases taken without the scheduler](crate::pool::Pool::lease), which
+    /// go by the old ones until then.
     pub fn policy_mut(&mut self) -> &mut Policy {
         &mut self.policy
     }
@@ -356,8 +356,10 @@ impl<P, A> Scheduler<P, A> {
         Passed { departed, next }
     }
 
-    /// After a pass that found nothing more to do: may the thread sleep? See
-    /// [`AtomicBell::park`](crate::queue::AtomicBell::park).
+    /// After a pass that found nothing more to do: may the thread sleep? `true` if nothing has
+    /// rung since the pass looked, and from then on the next ring calls what
+    /// [`Pool::on_ring`](crate::pool::Pool::on_ring) set, once. `false` if something rang
+    /// meanwhile: pass again. One `fetch_or`.
     pub fn park(&self) -> bool {
         self.shared.bell.park()
     }

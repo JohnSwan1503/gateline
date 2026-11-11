@@ -110,8 +110,6 @@ fn decode(word: u64, leader: u16) -> Option<Departure> {
     })
 }
 
-/// ## Atomic Lease
-///
 /// A request's lease word; see the module docs. Every move is one store, one load or one swap.
 pub(crate) struct AtomicLease(AtomicU64);
 
@@ -323,8 +321,6 @@ pub(crate) fn give_up<P, A>(shared: &Shared<P, A>, index: u16) -> Option<Departu
     granted
 }
 
-/// ## Lease
-///
 /// A slot the caller holds and runs its own work under. Dropping it gives the slot back: as a
 /// semaphore permit does, if the fast path took it, or by completing the trip the scheduler
 /// granted, which also lowers the fence if it was an exclusive job's. Every drop gives it back,
@@ -412,8 +408,6 @@ impl<P, A> fmt::Debug for Lease<'_, P, A> {
     }
 }
 
-/// ## Leasing
-///
 /// A lease on its way: ready at once if the fast path took a slot, otherwise a request the
 /// scheduler will grant a departure or refuse. Poll it, or await it, for `Some(lease)`, or
 /// `None` if the scheduler refused the request (a cancelled one, one the policy will not take,

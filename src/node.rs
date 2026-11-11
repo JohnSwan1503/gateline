@@ -28,8 +28,6 @@ use crate::{
     waker::AtomicWaker,
 };
 
-/// ## Submission
-///
 /// What a caller asks for, and what it hands the runner to do it with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Submission<P> {
@@ -67,16 +65,20 @@ impl<P> Submission<P> {
         }
     }
 
+    /// Keyed to `key`: it may share a trip with whatever else carries the key, as its
+    /// profile's [`Sharing`](crate::profile::Sharing) allows. Zero is no key.
     // Not `const`: moving the payload out of `self` leaves a remainder whose drop a const fn
     // may not evaluate, since `P` may have one.
     pub fn keyed(self, key: u64) -> Submission<P> {
         Submission { key, ..self }
     }
 
+    /// Weighing `weight` rather than one.
     pub fn weighing(self, weight: u16) -> Submission<P> {
         Submission { weight, ..self }
     }
 
+    /// Batched only into a trip of at most `batch_max` members, this request among them.
     pub fn sharing_at_most(self, batch_max: u16) -> Submission<P> {
         Submission { batch_max, ..self }
     }
@@ -90,8 +92,6 @@ impl<P> Submission<P> {
     }
 }
 
-/// ## Node
-///
 /// A request's place in the arena: the word, the submission, whom to wake, who reads its
 /// answer, whose answer it reads, which member follows it on its trip, and which claim of the
 /// index it is. It heads the request's record, the line it shares with the request's answer

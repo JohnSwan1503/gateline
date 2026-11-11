@@ -38,11 +38,11 @@
 //! Effect, hold and sharing are fixed for the life of a request. Urgency only rises, by one
 //! `fetch_or` on the request word that holds the profile.
 
-pub mod effect;
-pub mod grant;
-pub mod hold;
-pub mod sharing;
-pub mod urgency;
+mod effect;
+mod grant;
+mod hold;
+mod sharing;
+mod urgency;
 
 #[cfg(test)]
 mod tests;
@@ -55,8 +55,6 @@ pub use hold::Hold;
 pub use sharing::Sharing;
 pub use urgency::Urgency;
 
-/// ## Profile
-///
 /// What a request does with a slot, and how urgently it wants one. Four bytes: effect, hold,
 /// sharing, urgency, in that order in memory, so [`Profile::to_bits`] is free and a request
 /// word can hold one and move it in place.
@@ -100,6 +98,8 @@ impl Profile {
         }
     }
 
+    /// A profile of these four.
+    ///
     /// ## Panics
     ///
     /// Panics if `sharing` asks for more than `effect` and `hold` grant. In a `const` that panic
@@ -185,6 +185,7 @@ impl Profile {
         )
     }
 
+    /// The same work at `urgency`, higher or lower.
     #[inline]
     pub const fn with_urgency(self, urgency: Urgency) -> Profile {
         Profile { urgency, ..self }
@@ -266,18 +267,22 @@ impl Profile {
 
 // Getters
 impl Profile {
+    /// What the work does to the resource.
     pub const fn effect(&self) -> Effect {
         self.effect
     }
 
+    /// How long it keeps its slot.
     pub const fn hold(&self) -> Hold {
         self.hold
     }
 
+    /// What it may share a trip with.
     pub const fn sharing(&self) -> Sharing {
         self.sharing
     }
 
+    /// How soon it needs a slot.
     pub const fn urgency(&self) -> Urgency {
         self.urgency
     }

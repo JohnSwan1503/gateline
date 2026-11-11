@@ -3,86 +3,33 @@ use crate::{
     profile::grant::Grant,
 };
 
-/// ## Hold
+/// How long the work keeps its slot, and whether the resource can tell when it is done.
 ///
-/// How long does a request keep its slot, and can the resource tell when it is done?
+/// Holds are not ordered: an open-ended subscription can be shared where a pinned transaction
+/// cannot, so unlike [`Urgency`](crate::profile::Urgency) the OR of two holds is not a hold.
 ///
-/// ## Notes:
-///
-/// - **Ordering**: None. Holds are not a chain: an open-ended subscription can be shared where
-///   a pinned transaction cannot, so unlike [`Urgency`](crate::profile::Urgency) the OR of two
-///   holds is not a hold.
-/// - **Encoding**: The low two bits are what the hold *withholds* from sharers, in [`Grant`]
-///   bits, and [`Hold::RELEASE`] is set when the resource cannot tell when the slot is done, so
-///   the caller must say. What the bits buy is that [`Hold::grants`] and
-///   [`Hold::needs_release`] are masks, not tables.
+/// The low two bits of the discriminant are what the hold *withholds* from sharers, in
+/// [`Grant`] bits, and [`Hold::RELEASE`] is set when the resource cannot tell when the slot is
+/// done, so the caller must say. So [`Hold::grants`] and [`Hold::needs_release`] are masks, not
+/// tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Hold {
-    /// ## Brief
-    ///
-    /// One round trip. Cheap to perform.
-    ///
-    /// ### Examples:
-    ///
-    /// - Single statement transactions
-    /// - Inserts
-    /// - Updates
-    /// - Deletes
-    ///
-    /// ### Notes:
-    ///
-    /// - **Slot requires release notification**: false
-    /// - **Callers may batch**: true
-    /// - **Callers may ride**: true
+    /// One round trip, cheap to perform: a single statement, an insert, an update, a delete.
+    /// Callers may ride it or batch it.
     Brief = 0b000,
-    /// ## Long
-    ///
-    /// One round trip. Seconds to minutes to perform.
-    ///
-    /// ### Examples:
-    ///
-    /// - Table scans
-    /// - Bulk loads
-    ///
-    /// ### Notes:
-    ///
-    /// - **Slot requires release notification**: false
-    /// - **Callers may batch**: false
-    /// - **Callers may ride**: true
+    /// One round trip that takes seconds to minutes: a table scan, a bulk load. Callers may
+    /// ride it, but nothing is batched into it.
     Long = 0b010,
-    /// ## Pinned
-    ///
-    /// Held by the caller across several calls.
-    ///
-    /// ### Examples:
-    ///
-    /// - Multi-statement transactions
-    /// - Multi-part uploads
-    ///
-    /// ### Notes:
-    ///
-    /// - **Slot requires release notification**: true
-    /// - **Callers may batch**: false
-    /// - **Callers may ride**: false
+    /// Held by the caller across several calls, which says when it is done: a multi-statement
+    /// transaction, a multi-part upload. Nothing shares it.
     Pinned = 0b111,
-    /// ## Open Ended
+    /// Ends only when the client goes away: LISTEN/NOTIFY, a change feed, a subscription.
+    /// Callers may ride it or batch it.
     ///
-    /// Ends only when the client goes away.
-    ///
-    /// ### Examples:
-    ///
-    /// - LISTEN/NOTIFY
-    /// - Change feeds
-    /// - subscriptions
-    ///
-    /// ### Notes
-    ///
-    /// - Keep these out of the general slots. A custom [`Policy`](crate::Policy)
-    ///   must do the same in [`Policy::may_take`](crate::Policy::may_take).
-    /// - **Slot requires release notification**: true
-    /// - **Callers may batch**: true
-    /// - **Callers may ride**: true
+    /// Keep these out of the general slots, as the default
+    /// [`Policy::may_take`](crate::Policy::may_take) does; a policy that replaces it must do
+    /// the same, or a few subscriptions hold the pool for good.
     OpenEnded = 0b100,
 }
 

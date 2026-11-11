@@ -196,29 +196,31 @@ Measured on an 8-core aarch64 Linux machine with Rust 1.99.1, by the benchmarks 
 Nanoseconds per operation, so lower is better.
 
 Tokio tasks on four workers each take a slot, hold it across one yield, and give it back
-(`cargo bench --bench models --features tokio`):
+(`cargo bench --bench models --features tokio`, medians of seven runs):
 
 | tasks / slots | 1 / 1 | 2 / 1 | 16 / 16 | 16 / 4 |
 |---|---:|---:|---:|---:|
-| `tokio::sync::Semaphore` | 299 | 317 | 183 | 517 |
-| `Pool::lease` | 294 | 524 | 98 | 347 |
-| `Pool::lease`, combining driver | 291 | 478 | 98 | 354 |
-| `Pool::enter` | 493 | 498 | 480 | 405 |
-| `Pool::enter`, combining driver | 492 | 512 | 482 | 409 |
-| `Pool::submit` | 695 | 645 | 850 | 663 |
-| `Pool::submit`, combining driver | 525 | 516 | 796 | 614 |
+| `tokio::sync::Semaphore` | 325 | 321 | 184 | 518 |
+| `Pool::lease` | 329 | 509 | 98 | 343 |
+| `Pool::lease`, combining driver | 293 | 474 | 98 | 349 |
+| `Pool::enter` | 558 | 555 | 479 | 407 |
+| `Pool::enter`, combining driver | 498 | 508 | 483 | 411 |
+| `Pool::submit` | 686 | 646 | 850 | 662 |
+| `Pool::submit`, combining driver | 518 | 518 | 793 | 608 |
 
 - With a slot for every task, a lease never meets the scheduler: 98 ns against the
-  semaphore's 183.
-- With four slots for sixteen tasks, most leases queue: 347 ns against 517.
-- With two tasks for one slot, the semaphore is faster, 317 ns against 478 to 524. Every
+  semaphore's 184.
+- With four slots for sixteen tasks, most leases queue: 343 ns against 518.
+- With two tasks for one slot, the semaphore is faster, 321 ns against 474 to 509. Every
   handover goes through the scheduler.
 - `submit` and `enter` do more than a permit does, a runner task for each trip or a trip led
   for a key, and cost more.
 
 The semaphore is there for scale: it orders nothing by urgency, weighs nothing, and shares
-nothing. Its row has none of this crate's code in it, and still read 183 ns in one build and
-222 in the next, so a difference under a fifth is not a finding.
+nothing. Read small differences with care. The first two columns move from run to run: over
+those seven runs the semaphore with one task read between 250 and 356 ns. And the semaphore's
+row, which has none of this crate's code in it, read 184 ns at sixteen tasks in this build
+and 225 in another.
 
 The parts, on their own (`cargo bench --bench words --features internals`):
 
@@ -227,9 +229,10 @@ The parts, on their own (`cargo bench --bench words --features internals`):
 | `AtomicU64::fetch_add`, one thread, for scale | 1.6 |
 | take a slot from the ledger and give it back | 3.2 |
 | claim an index and release it | 3.3 |
-| push to a ring and pop it | 3.8 |
-| ride a request already in flight, end to end on one thread | 19 |
-| a request from submission to done, one caller and one scheduler thread | 350 |
+| push to a ring and pop it | 3.7 |
+| ride a request already in flight, on one thread that also schedules | 19 |
+| submit a request, schedule it, complete it, on one thread | 43 |
+| the same from one caller's thread to a scheduler thread and back | 351 |
 | the same with four callers, per request | 168 |
 
 On aarch64 Linux these need `-C target-feature=+lse`, which this repository sets in

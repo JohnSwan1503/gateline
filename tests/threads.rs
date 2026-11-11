@@ -1,6 +1,7 @@
-//! Real threads: a scheduler thread with an inline runner, and callers on other threads
-//! submitting keyed reads that ride each other, reading answers in place from the record while
-//! other riders add to and leave the reader word on the same line. For Miri's race detector.
+//! Real threads: a scheduler thread with an inline runner, and callers on other threads. Keyed
+//! reads that ride each other, reading answers in place from the record while other riders add
+//! to and leave the reader word on the same line; and rides of a request that another thread
+//! is promoting. For Miri's race detector.
 use std::{
     sync::atomic::{
         AtomicBool,
@@ -12,43 +13,75 @@ use std::{
         Waker,
     },
     thread,
-    time::Instant,
+    time::{
+        Duration,
+        Instant,
+    },
 };
 
 use gateline::{
     Outcome,
     Policy,
     Pool,
+    Scheduler,
     Submission,
-    profile::Profile,
+    profile::{
+        Profile,
+        Urgency,
+    },
 };
 
 const CALLERS: u64 = 3;
 const ROUNDS: u64 = if cfg!(miri) { 4 } else { 2000 };
 
+/// Pass and run what departs, inline, until `stop`: each trip's leader is answered with its
+/// payload and one. Between passes the thread yields, or sleeps for `pause` if that is longer
+/// than nothing, so that a pass finds what several callers pushed meanwhile.
+fn serve(
+    pool: &Pool<u64, Box<u64>>,
+    mut scheduler: Scheduler<u64, Box<u64>>,
+    stop: &AtomicBool,
+    pause: Duration,
+) {
+    while !stop.load(Ordering::Acquire) {
+        let mut deps = Vec::new();
+        scheduler.pass(Instant::now(), &mut |d| deps.push(d));
+        for d in deps {
+            for m in pool.members(&d) {
+                if let Some(p) = pool.payload(m)
+                    && m == d.leader
+                {
+                    assert!(pool.answer(m, Box::new(p + 1)).is_ok());
+                }
+            }
+            pool.complete(&d);
+        }
+        if pause.is_zero() {
+            thread::yield_now();
+        } else {
+            thread::sleep(pause);
+        }
+    }
+}
+
+/// Stops the scheduler thread when the callers are through, or one of them panics: a scope
+/// waits for every thread in it.
+struct Stop<'a>(&'a AtomicBool);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 #[test]
 fn threaded_keyed_riders_read_in_place() {
-    let (pool, mut scheduler) = Pool::<u64, Box<u64>>::new(2, 64, Policy::for_slots(2));
+    let (pool, scheduler) = Pool::<u64, Box<u64>>::new(2, 64, Policy::for_slots(2));
     let stop = AtomicBool::new(false);
     let (pool, stop) = (&pool, &stop);
     thread::scope(|s| {
-        s.spawn(move || {
-            while !stop.load(Ordering::Acquire) {
-                let mut deps = Vec::new();
-                scheduler.pass(Instant::now(), &mut |d| deps.push(d));
-                for d in deps {
-                    for m in pool.members(&d) {
-                        if let Some(p) = pool.payload(m)
-                            && m == d.leader
-                        {
-                            assert!(pool.answer(m, Box::new(p + 1)).is_ok());
-                        }
-                    }
-                    pool.complete(&d);
-                }
-                thread::yield_now();
-            }
-        });
+        s.spawn(move || serve(pool, scheduler, stop, Duration::ZERO));
+        let _stop = Stop(stop);
         let callers: Vec<_> = (0..CALLERS)
             .map(|t| {
                 s.spawn(move || {
@@ -86,6 +119,59 @@ fn threaded_keyed_riders_read_in_place() {
         for c in callers {
             c.join().unwrap();
         }
-        stop.store(true, Ordering::Release);
+    });
+}
+
+/// Requests promoted on one thread while another rides each and promotes the ride, and a
+/// scheduler that passes now and then. A ride is pushed at an urgency its target has not been
+/// pushed at yet, or is promoted past it, so a pass can come to the ride first: it seats the
+/// target before it, and the ride reads the target's answer, never refused.
+#[test]
+fn threaded_rides_of_requests_being_promoted_are_never_refused() {
+    const BATCH: u64 = 16;
+    let (pool, scheduler) = Pool::<u64, Box<u64>>::new(2, 64, Policy::for_slots(2));
+    let stop = AtomicBool::new(false);
+    let (pool, stop) = (&pool, &stop);
+    thread::scope(|s| {
+        s.spawn(move || serve(pool, scheduler, stop, Duration::from_micros(50)));
+        let _stop = Stop(stop);
+        let mut cx = Context::from_waker(Waker::noop());
+        let deferred = Profile::read().with_urgency(Urgency::Deferred);
+        for base in (0..ROUNDS).step_by(BATCH as usize) {
+            let mut targets: Vec<_> = (base..ROUNDS.min(base + BATCH))
+                .map(|i| pool.submit(Submission::new(deferred, i)).unwrap())
+                .collect();
+            let mut rides = thread::scope(|batch| {
+                let targets = &targets;
+                batch.spawn(move || {
+                    for target in targets {
+                        target.promote(Urgency::Critical);
+                    }
+                });
+                let rider = batch.spawn(move || {
+                    let ride = |target| {
+                        let ride = pool.ride(target).unwrap();
+                        ride.promote(Urgency::Critical);
+                        ride
+                    };
+                    targets.iter().map(ride).collect::<Vec<_>>()
+                });
+                rider.join().unwrap()
+            });
+            let rides = (base..).zip(&mut rides);
+            for (i, ticket) in rides.chain((base..).zip(&mut targets)) {
+                let out = loop {
+                    match ticket.poll(&mut cx) {
+                        Poll::Ready(o) => break o,
+                        Poll::Pending => thread::yield_now(),
+                    }
+                };
+                match out {
+                    Outcome::Done(ans) => assert_eq!(**ans, i + 1),
+                    Outcome::Unanswered => panic!("unanswered"),
+                    Outcome::Refused => panic!("refused"),
+                }
+            }
+        }
     });
 }

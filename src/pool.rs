@@ -689,9 +689,9 @@ impl<P, A> Pool<P, A> {
     /// runner gave none. A ride of a rider, or of another ride, reads the answer that one
     /// reads, even if that one was dropped meanwhile.
     ///
-    /// It is refused if `of` is, or if the policy will not take it, and in one race: if the
-    /// scheduler comes to the ride while `of` still waits to be seated, as it can when a
-    /// promotion of `of` is in flight.
+    /// It is refused if `of` is, or if the policy will not take it, and for nothing else. A
+    /// ride the scheduler comes to before `of`, because it was promoted past it, say, has `of`
+    /// seated first.
     ///
     /// ## Panics
     ///
@@ -708,8 +708,8 @@ impl<P, A> Pool<P, A> {
         let word = of_node.word().load();
         // `of` holds a claim on the cell it reads until `of` is released, so that cell cannot be
         // released under this add. But the scheduler moves an explicit ride's claim when it
-        // pops it: as it seats it, before the seat, which this load acquires, or as it refuses
-        // it, which leaves it off a trip for good. So a leader is read only of an `of` on a
+        // decides it: as it seats it, before the seat, which this load acquires, or as it
+        // refuses it, which leaves it off a trip for good. So a leader is read only of an `of` on a
         // trip, and an `of` off one is the target itself, which the scheduler follows when it
         // seats the ride. A keyed `of` gets its claim and its leader just after its seat, and
         // the scheduler adds that claim before it finishes the leader, so an add that finds

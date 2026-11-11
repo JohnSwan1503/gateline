@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! bits    lane      moves
-//!  0..32  profile   urgency rises (fetch_or), sharing narrows (fetch_and); see profile
+//!  0..32  profile   urgency rises (fetch_or); the rest is fixed; see profile
 //! 32..40  history   0b1 cancelled; recorded once, never erased (fetch_or)
 //! 40..48  role      0b001 on a trip, 0b011 and gets its own answer, 0b111 and leads it;
 //!                   written once, with the trip, by the seating compare-and-swap, and
@@ -42,7 +42,7 @@
 //! Seating is the one place two lanes must be read together, so it is a compare-and-swap: the
 //! scheduler loads the word, decides from the profile and history it saw, and swaps the seat in
 //! only if the word is still exactly that. Anything that moved it in between, a promotion, a
-//! narrowing, a cancellation, another seat, fails the swap and hands back the word to decide
+//! cancellation, another seat, fails the swap and hands back the word to decide
 //! from again.
 #![cfg_attr(feature = "internals", doc = "```")]
 #![cfg_attr(not(feature = "internals"), doc = "```ignore")]
@@ -95,11 +95,7 @@ pub use history::History;
 pub use role::Role;
 pub use state::State;
 
-use crate::profile::{
-    Grant,
-    Profile,
-    Urgency,
-};
+use crate::profile::Profile;
 
 /// ## Request
 ///
@@ -110,7 +106,7 @@ use crate::profile::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(C)]
 pub struct Request {
-    /// How the work behaves. Urgency only rises; sharing only narrows.
+    /// How the work behaves. Urgency only rises; the rest is fixed.
     profile: Profile,
     /// What has happened that cannot unhappen.
     history: History,
@@ -161,27 +157,16 @@ impl Request {
     }
 
     /// Raise urgency to `urgency` if that is higher. Never lowers it.
-    pub const fn promoted(self, urgency: Urgency) -> Request {
+    #[cfg(any(test, feature = "internals"))]
+    pub const fn promoted(self, urgency: crate::profile::Urgency) -> Request {
         Request {
             profile: self.profile.promoted(urgency),
             ..self
         }
     }
 
-    /// The same work, giving up these ways of sharing.
-    pub const fn narrowed(self, grant: Grant) -> Request {
-        Request {
-            profile: self.profile.narrowed(grant),
-            ..self
-        }
-    }
-
-    /// The same work, sharing nothing.
-    pub const fn solo(self) -> Request {
-        self.narrowed(Grant::Both)
-    }
-
     /// Nobody wants the answer any more.
+    #[cfg(any(test, feature = "internals"))]
     pub const fn cancelled(self) -> Request {
         Request {
             history: self.history.record(History::Cancelled),
@@ -212,6 +197,7 @@ impl Request {
 
     /// Off its trip, sitting nowhere, as if never seated: a finish after this reads refused,
     /// not done.
+    #[cfg(any(test, feature = "internals"))]
     pub const fn unseated(self) -> Request {
         Request {
             role: Role::None,

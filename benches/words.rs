@@ -59,7 +59,6 @@ use gateline::{
         Trip,
     },
     profile::{
-        AtomicProfile,
         Grant,
         Profile,
         Sharing,
@@ -500,33 +499,27 @@ fn main() {
         },
     ));
     rows.extend(measure(
-        "AtomicProfile::load",
+        "AtomicRequest::load",
         ITERS,
         &threads,
-        || AtomicProfile::new(Profile::read()),
+        || AtomicRequest::new(Request::new(Profile::read())),
         nothing,
-        |profile, _| {
-            black_box(profile.load());
+        |request, _| {
+            black_box(request.load());
         },
     ));
     rows.extend(measure(
-        "AtomicProfile::promote (fetch_or)",
+        "AtomicRequest::promote (fetch_or)",
         ITERS,
         &threads,
-        || AtomicProfile::new(Profile::read().with_urgency(Urgency::Opportunistic)),
-        nothing,
-        |profile, _| {
-            black_box(profile.promote(Urgency::Interactive));
+        || {
+            AtomicRequest::new(Request::new(
+                Profile::read().with_urgency(Urgency::Opportunistic),
+            ))
         },
-    ));
-    rows.extend(measure(
-        "AtomicProfile::solo (fetch_and)",
-        ITERS,
-        &threads,
-        || AtomicProfile::new(Profile::read()),
         nothing,
-        |profile, _| {
-            black_box(profile.solo());
+        |request, _| {
+            black_box(request.promote(Urgency::Interactive));
         },
     ));
     rows.extend(measure(
@@ -562,7 +555,7 @@ fn main() {
         trip_iters,
         &threads,
         || AtomicTrip::new(Trip::new(Sharing::Any, 0)),
-        |trip| *trip.get_mut() = Trip::new(Sharing::Any, 0),
+        |trip| trip.reset(Trip::new(Sharing::Any, 0)),
         |trip, _| {
             black_box(trip.join(Grant::Ride, u16::MAX, 0).is_ok());
         },

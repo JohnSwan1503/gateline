@@ -109,6 +109,7 @@ impl Ring {
     }
 
     /// How many are queued, give or take the pushes in flight.
+    #[cfg(any(test, feature = "internals"))]
     pub fn len(&self) -> usize {
         self.tail
             .0
@@ -116,11 +117,13 @@ impl Ring {
             .wrapping_sub(self.head.0.load(Ordering::Relaxed))
     }
 
+    #[cfg(any(test, feature = "internals"))]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     /// How many pushes have found the ring full. Any at all means the ring is too small.
+    #[cfg(any(test, feature = "internals"))]
     pub fn stalls(&self) -> usize {
         self.stalls.0.load(Ordering::Relaxed)
     }
@@ -143,6 +146,7 @@ impl Ring {
 }
 
 impl Head {
+    #[cfg(any(test, feature = "internals"))]
     pub fn ring(&self) -> &Arc<Ring> {
         &self.ring
     }

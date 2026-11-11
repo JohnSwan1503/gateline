@@ -32,24 +32,8 @@ impl Hand {
     pub const ALL: [Hand; 4] = [Hand::Empty, Hand::Filling, Hand::Full, Hand::Busy];
 
     #[inline(always)]
-    pub const fn index(self) -> usize {
-        self.discriminant() as usize
-    }
-
-    #[inline(always)]
     pub const fn discriminant(self) -> u8 {
         self as u8
-    }
-
-    #[inline(always)]
-    pub const fn try_from_discriminant(bits: u8) -> Option<Hand> {
-        match bits {
-            0 => Some(Hand::Empty),
-            1 => Some(Hand::Filling),
-            2 => Some(Hand::Full),
-            3 => Some(Hand::Busy),
-            _ => None,
-        }
     }
 
     /// The hand in the low two bits of `bits`. Every two-bit value is one, so this cannot
@@ -80,13 +64,12 @@ const _: () = {
 
 /// ## Handoff
 ///
-/// [`put`] is one compare-and-swap in and one store out; so are [`take`] and [`with`].
+/// [`put`] is one compare-and-swap in and one store out; so is [`take`].
 /// [`peek`] is one load. None of them loops: a party that finds the cell not in the state it
 /// expects is simply told so, because by the protocol that never happens.
 ///
 /// [`put`]: Handoff::put
 /// [`take`]: Handoff::take
-/// [`with`]: Handoff::with
 /// [`peek`]: Handoff::peek
 ///
 /// The state comes first in memory, so a cell whose value runs past a cache line keeps its
@@ -178,18 +161,6 @@ impl<T> Handoff<T> {
         Some(value)
     }
 
-    /// Look at the value, if the cell is full, and leave it there.
-    pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
-        self.swing(Hand::Full, Hand::Busy).ok()?;
-        // SAFETY: we hold `Busy`, and `Full` meant the value was initialised.
-        let result = self
-            .value
-            .with(|slot| f(unsafe { (*slot).assume_init_ref() }));
-        self.state
-            .store(Hand::Full.discriminant(), Ordering::Release);
-        Some(result)
-    }
-
     /// A reference to the value, if the cell is full, for reading it in place. One load.
     /// Readers on different threads hold one each, at once, hence `T: Sync`; a `Cell` does
     /// not compile:
@@ -210,8 +181,7 @@ impl<T> Handoff<T> {
     /// keeps that with a reader count on the request: a take happens only through
     /// [`Answer::try_unwrap`](crate::pool::Answer::try_unwrap), with the count at one, and
     /// an `add` to the count is made only by a holder of a claim on it, so no take can race a
-    /// read. A [`with`](Handoff::with) in progress reads as empty here; nothing uses `with` on
-    /// a cell that readers share.
+    /// read.
     pub unsafe fn peek(&self) -> Option<&T>
     where
         T: Sync,
@@ -284,13 +254,10 @@ mod tests {
             Err(String::from("b")),
             "handed back"
         );
-        assert_eq!(cell.with(|s| s.len()), Some(1));
-        assert!(cell.is_full(), "with leaves it there");
         // SAFETY: nothing takes it while the reference lives.
         assert_eq!(unsafe { cell.peek() }.map(String::as_str), Some("a"));
         assert_eq!(cell.take(), Some(String::from("a")));
         assert_eq!(cell.state(), Hand::Empty);
-        assert_eq!(cell.with(|s: &String| s.len()), None);
         // SAFETY: as above.
         assert_eq!(unsafe { cell.peek() }, None, "empty: nothing to see");
     }

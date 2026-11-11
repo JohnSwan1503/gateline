@@ -11,8 +11,7 @@ use crate::profile::grant::Grant;
 ///   two positions [`Effect`](crate::profile::Effect) and [`Hold`](crate::profile::Hold) use
 ///   for what they withhold. Every grant is a sharing and back ([`Sharing::from_grant`],
 ///   [`Sharing::needs`]). `Singular` needs nothing, so it is zero, and giving up a way of
-///   sharing is clearing its bit, which is all [`AtomicProfile`](crate::profile::AtomicProfile)
-///   ever does to the byte.
+///   sharing is clearing its bit, as a trip word does to its open lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Sharing {

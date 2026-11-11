@@ -594,6 +594,50 @@ fn opportunistic_work_is_turned_away_when_there_is_no_room() {
 }
 
 #[test]
+fn a_raised_floor_holds_work_below_it_until_it_is_lowered() {
+    let (pool, mut scheduler) = pool(4);
+    let now = Instant::now();
+    assert_eq!(
+        pool.raise_floor(Urgency::Interactive).floor(),
+        Urgency::Opportunistic
+    );
+    assert_eq!(pool.ledger().floor(), Urgency::Interactive);
+    let at = |urgency| Submission::new(Profile::write().with_urgency(urgency), "work");
+    let deferred = pool.submit(at(Urgency::Deferred)).unwrap();
+    let prefetch = pool.submit(at(Urgency::Opportunistic)).unwrap();
+    let interactive = pool.submit(at(Urgency::Interactive)).unwrap();
+    let departures = pass(&mut scheduler, now);
+    assert_eq!(departures.len(), 1, "only what is at or above the floor");
+    assert_eq!(departures[0].leader, interactive.index());
+    assert_eq!(deferred.state(), State::Seated, "below the floor: it waits");
+    assert_eq!(
+        prefetch.state(),
+        State::Refused,
+        "opportunistic: turned away"
+    );
+    assert!(scheduler.park(), "nothing more to do until the floor moves");
+
+    pool.raise_floor(Urgency::Deferred);
+    assert_eq!(
+        pool.ledger().floor(),
+        Urgency::Interactive,
+        "a raise never lowers"
+    );
+    pool.lower_floor(Urgency::Critical);
+    assert_eq!(
+        pool.ledger().floor(),
+        Urgency::Interactive,
+        "a lower never raises"
+    );
+
+    pool.lower_floor(Urgency::Deferred);
+    assert!(!scheduler.park(), "lowering the floor rings");
+    let departures = pass(&mut scheduler, now);
+    assert_eq!(departures.len(), 1, "and what waited goes");
+    assert_eq!(departures[0].leader, deferred.index());
+}
+
+#[test]
 fn a_held_back_batch_lets_the_queue_behind_it_go_and_departs_when_the_hold_is_up() {
     let (pool, mut scheduler) = pool(1);
     // The hold counts from the pass that admits the batch, whose instant is made up, so this

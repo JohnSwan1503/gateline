@@ -45,16 +45,6 @@ impl Attendance {
         Attendance::Crossed,
     ];
 
-    #[inline(always)]
-    pub const fn registering(self) -> bool {
-        self.discriminant() & Attendance::Registering.discriminant() != 0
-    }
-
-    #[inline(always)]
-    pub const fn waking(self) -> bool {
-        self.discriminant() & Attendance::Waking.discriminant() != 0
-    }
-
     /// This state with everything in `event` recorded too.
     #[inline(always)]
     pub const fn record(self, event: Attendance) -> Attendance {
@@ -72,24 +62,9 @@ impl Attendance {
         }
     }
 
-    /// Position in [`Attendance::ALL`]: 0 to 3, for tables.
-    #[inline(always)]
-    pub const fn index(self) -> usize {
-        self.discriminant() as usize
-    }
-
     #[inline(always)]
     pub const fn discriminant(self) -> u8 {
         self as u8
-    }
-
-    #[inline(always)]
-    pub const fn try_from_discriminant(bits: u8) -> Option<Attendance> {
-        if bits <= 0b11 {
-            Some(Attendance::from_bits(bits))
-        } else {
-            None
-        }
     }
 }
 
@@ -186,6 +161,7 @@ impl AtomicWaker {
         }
     }
 
+    #[cfg(any(test, feature = "internals"))]
     pub fn load(&self) -> Attendance {
         Attendance::from_bits(self.state.load(Ordering::Acquire))
     }
@@ -495,15 +471,9 @@ mod tests {
 
     #[test]
     fn attendance_is_closed_under_or() {
-        for (i, state) in Attendance::ALL.iter().enumerate() {
-            assert_eq!(state.index(), i);
-            assert_eq!(
-                Attendance::try_from_discriminant(state.discriminant()),
-                Some(*state)
-            );
+        for state in Attendance::ALL {
+            assert_eq!(Attendance::from_bits(state.discriminant()), state);
         }
-        assert_eq!(Attendance::try_from_discriminant(0b100), None);
-        assert!(Attendance::Crossed.registering() && Attendance::Crossed.waking());
         assert_eq!(
             Attendance::Registering.record(Attendance::Waking),
             Attendance::Crossed

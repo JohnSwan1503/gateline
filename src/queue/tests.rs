@@ -186,14 +186,9 @@ fn the_consumer_is_one_handle_that_moves() {
 
 #[test]
 fn bell_is_closed_under_or() {
-    for (i, state) in Bell::ALL.iter().enumerate() {
-        assert_eq!(state.index(), i);
-        assert_eq!(
-            Bell::try_from_discriminant(state.discriminant()),
-            Some(*state)
-        );
+    for state in Bell::ALL {
+        assert_eq!(Bell::from_bits(state.discriminant()), state);
     }
-    assert_eq!(Bell::try_from_discriminant(0b100), None);
     for a in Bell::ALL {
         for b in Bell::ALL {
             assert_eq!(a.record(b), b.record(a));

@@ -77,10 +77,9 @@ mod tests;
 
 use std::sync::Arc;
 
-pub use bell::{
-    AtomicBell,
-    Bell,
-};
+pub use bell::AtomicBell;
+#[cfg(any(test, feature = "internals"))]
+pub use bell::Bell;
 pub use ring::{
     Head,
     Ring,
@@ -183,15 +182,18 @@ impl Queue {
     }
 
     /// How many are queued across every urgency, give or take the pushes in flight.
+    #[cfg(any(test, feature = "internals"))]
     pub fn len(&self) -> usize {
         self.rings.iter().map(|ring| ring.len()).sum()
     }
 
+    #[cfg(any(test, feature = "internals"))]
     pub fn is_empty(&self) -> bool {
         self.rings.iter().all(|ring| ring.is_empty())
     }
 
     /// How many pushes have found a ring full, across every urgency.
+    #[cfg(any(test, feature = "internals"))]
     pub fn stalls(&self) -> usize {
         self.rings.iter().map(|ring| ring.stalls()).sum()
     }
@@ -199,6 +201,7 @@ impl Queue {
 
 impl Consumer {
     /// The front of the most urgent ring that has one published, and which ring it is.
+    #[cfg(any(test, feature = "internals"))]
     #[inline]
     pub fn pop(&mut self) -> Option<(Urgency, Entry)> {
         Urgency::ALL
@@ -219,6 +222,7 @@ impl Consumer {
         self.heads[urgency.index()].peek().map(Entry::from_bits)
     }
 
+    #[cfg(any(test, feature = "internals"))]
     pub fn head(&self, urgency: Urgency) -> &Head {
         &self.heads[urgency.index()]
     }

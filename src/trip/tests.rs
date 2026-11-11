@@ -36,8 +36,7 @@ fn trip_is_one_word() {
 
 #[test]
 fn progress_only_accumulates() {
-    for (i, progress) in Progress::ALL.iter().enumerate() {
-        assert_eq!(progress.index(), i);
+    for progress in Progress::ALL.iter() {
         assert_eq!(
             Progress::try_from_discriminant(progress.discriminant()),
             Some(*progress)
@@ -313,25 +312,10 @@ fn concurrent_joins_hand_out_distinct_tickets_up_to_the_cap() {
 }
 
 #[test]
-fn reset_and_exclusive_access_skip_the_lanes() {
-    let mut trip = AtomicTrip::from(Trip::new(Sharing::Any, 9).departed(2));
+fn a_reset_starts_the_word_over_whatever_it_held() {
+    let trip = AtomicTrip::new(Trip::new(Sharing::Any, 9).departed(2));
     trip.reset(Trip::new(Sharing::Singular, 0));
     assert_eq!(trip.load(), Trip::new(Sharing::Singular, 0));
-    *trip.get_mut() = Trip::new(Sharing::Rideable, 1);
-    assert_eq!(trip.into_inner(), Trip::new(Sharing::Rideable, 1));
-}
-
-#[test]
-fn try_update_declines_or_applies() {
-    let trip = AtomicTrip::new(Trip::new(Sharing::Any, 0));
-    let send_if_two = |trip: Trip| (trip.cohort(CAP) >= 2).then(|| trip.departed(5));
-    assert_eq!(
-        trip.try_update(send_if_two),
-        Err(Trip::new(Sharing::Any, 0))
-    );
-    trip.join(Grant::Ride, CAP, 0).unwrap();
-    assert!(trip.try_update(send_if_two).is_ok());
-    assert_eq!(trip.load().slot(), 5);
 }
 
 #[test]

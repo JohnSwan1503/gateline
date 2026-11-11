@@ -17,12 +17,17 @@ tokio = { version = "1.54.1", optional = true, features = ["rt", "time"] }
 # The lost-wake stress tests run the tokio driver on a multi-thread runtime. Not under loom,
 # whose cfg tokio reads as its own.
 [target.'cfg(not(loom))'.dev-dependencies]
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "time"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time"] }
 
 [[bench]]
 name = "words"
 harness = false
 required-features = ["internals"]
+
+[[bench]]
+name = "models"
+harness = false
+required-features = ["tokio"]
 
 [[test]]
 name = "review_auto_traits"

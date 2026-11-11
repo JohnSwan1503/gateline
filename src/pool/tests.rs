@@ -2284,13 +2284,353 @@ fn a_ride_of_a_ride_dropped_before_it_is_seated_reads_the_answer() {
     assert_eq!(answered(second.poll(&mut cx)), Some(42));
 }
 
-/// A ride promoted past its target is popped while the target waits, and refused. A ride of it
-/// reads what it reads, refused, though the target departs and is answered meanwhile and the
-/// first's ticket drops before the scheduler pops the ride. A ride dropped before it is popped
-/// is still followed, here to the first, so a ride of that reads refused too.
+/// A ride promoted past its target is popped while the target still waits in a lower ring. The
+/// scheduler seats the target first and the ride on its trip, and the ride's urgency moves the
+/// trip up, past work that was ahead of the target.
+#[test]
+fn a_ride_promoted_past_its_target_is_seated_after_it() {
+    let (pool, mut scheduler) = pool(1);
+    let now = Instant::now();
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let busy = pool
+        .submit(Submission::new(Profile::write(), "work"))
+        .unwrap();
+    let running = pass(&mut scheduler, now);
+    assert_eq!(running.len(), 1);
+    let ahead = pool
+        .submit(Submission::new(Profile::write(), "work"))
+        .unwrap();
+    let target = pool
+        .submit(Submission::new(
+            Profile::write().with_urgency(Urgency::Deferred),
+            "row",
+        ))
+        .unwrap();
+    let mut ride = pool.ride(&target).unwrap();
+    ride.promote(Urgency::Critical);
+    assert!(pass(&mut scheduler, now).is_empty(), "no slot");
+    assert_eq!(target.request().role(), Role::Leader);
+    assert_eq!(ride.request().role(), Role::Rider);
+    assert_eq!(ride.request().trip(), target.request().trip());
+    assert_eq!(readers(&pool, target.index()).count, 2);
+    pool.complete(&running[0]);
+    let departures = pass(&mut scheduler, now);
+    assert_eq!(departures.len(), 1);
+    assert_eq!(
+        departures[0].leader,
+        target.index(),
+        "the ride's urgency took the trip past the interactive one"
+    );
+    assert_eq!(
+        pool.members(&departures[0]).collect::<Vec<_>>(),
+        [target.index(), ride.index()]
+    );
+    assert_eq!(pool.answer(target.index(), 42), Ok(()));
+    pool.complete(&departures[0]);
+    pass(&mut scheduler, now);
+    assert_eq!(answered(ride.poll(&mut cx)), Some(42));
+    assert_eq!(busy.state(), State::Done);
+    assert_eq!(ahead.state(), State::Seated);
+}
+
+/// The window [`Ticket::promote`] leaves open, by hand: the urgency is raised in the word, a
+/// ride is taken at it, and the scheduler passes before the promotion's push. The ride is
+/// popped from a ring its target is not in yet, and seated after it all the same.
+#[test]
+fn a_ride_taken_mid_promotion_of_its_target_is_seated_after_it() {
+    let (pool, mut scheduler) = pool(1);
+    let now = Instant::now();
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let target = pool
+        .submit(Submission::new(
+            Profile::read().with_urgency(Urgency::Deferred),
+            "row",
+        ))
+        .unwrap();
+    let shared = pool.shared();
+    shared
+        .requests
+        .get(target.index())
+        .word()
+        .promote(Urgency::Critical);
+    let mut ride = pool.ride(&target).unwrap();
+    assert_eq!(ride.request().profile().urgency(), Urgency::Critical);
+    let departures = pass(&mut scheduler, now);
+    assert_eq!(
+        departures.len(),
+        1,
+        "the target leads, at the urgency it has"
+    );
+    assert_eq!(departures[0].leader, target.index());
+    assert_eq!(ride.state(), State::Seated);
+    // The promotion's push, late: the request it names is long seated.
+    shared.push(target.index(), Urgency::Critical);
+    assert!(pass(&mut scheduler, now).is_empty());
+    assert_eq!(pool.answer(target.index(), 42), Ok(()));
+    pool.complete(&departures[0]);
+    pass(&mut scheduler, now);
+    assert_eq!(answered(ride.poll(&mut cx)), Some(42));
+}
+
+/// The same window, with the ride taken before it opens: the ride sits behind its target in the
+/// ring they share, the target's urgency is raised in the word, and the scheduler passes before
+/// the promotion's push. The target's entry is left to the ring above, and the ride behind it is
+/// seated after the target all the same.
+#[test]
+fn a_ride_popped_mid_promotion_of_its_target_is_seated_after_it() {
+    let (pool, mut scheduler) = pool(1);
+    let now = Instant::now();
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let target = pool
+        .submit(Submission::new(
+            Profile::read().with_urgency(Urgency::Deferred),
+            "row",
+        ))
+        .unwrap();
+    let mut ride = pool.ride(&target).unwrap();
+    assert_eq!(ride.request().profile().urgency(), Urgency::Deferred);
+    let shared = pool.shared();
+    shared
+        .requests
+        .get(target.index())
+        .word()
+        .promote(Urgency::Critical);
+    let departures = pass(&mut scheduler, now);
+    assert_eq!(departures.len(), 1);
+    assert_eq!(departures[0].leader, target.index());
+    assert_eq!(ride.state(), State::Seated);
+    shared.push(target.index(), Urgency::Critical);
+    assert!(pass(&mut scheduler, now).is_empty());
+    assert_eq!(pool.answer(target.index(), 42), Ok(()));
+    pool.complete(&departures[0]);
+    pass(&mut scheduler, now);
+    assert_eq!(answered(ride.poll(&mut cx)), Some(42));
+}
+
+/// A ride's promotion, the other way round, by hand: the urgency is raised in the word, the
+/// scheduler pops the ride's first entry and leaves it to the ring above, and the promotion's
+/// push comes after the target is seated. The ride is seated from that entry, above its trip,
+/// and takes the trip up with it: no entry of it is left to.
+#[test]
+fn a_ride_seated_above_its_trip_moves_the_trip_up() {
+    let (pool, mut scheduler) = pool(1);
+    let now = Instant::now();
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let busy = pool
+        .submit(Submission::new(Profile::write(), "work"))
+        .unwrap();
+    let running = pass(&mut scheduler, now);
+    let ahead = pool
+        .submit(Submission::new(Profile::write(), "work"))
+        .unwrap();
+    let target = pool
+        .submit(Submission::new(
+            Profile::write().with_urgency(Urgency::Deferred),
+            "row",
+        ))
+        .unwrap();
+    let mut ride = pool.ride(&target).unwrap();
+    let shared = pool.shared();
+    shared
+        .requests
+        .get(ride.index())
+        .word()
+        .promote(Urgency::Critical);
+    assert!(pass(&mut scheduler, now).is_empty(), "no slot");
+    assert_eq!(target.state(), State::Seated);
+    assert_eq!(ride.state(), State::Waiting, "left to the ring above");
+    shared.push(ride.index(), Urgency::Critical);
+    assert!(pass(&mut scheduler, now).is_empty(), "no slot");
+    assert_eq!(ride.request().trip(), target.request().trip());
+    pool.complete(&running[0]);
+    let departures = pass(&mut scheduler, now);
+    assert_eq!(departures.len(), 1);
+    assert_eq!(
+        departures[0].leader,
+        target.index(),
+        "past the interactive one"
+    );
+    assert_eq!(pool.answer(target.index(), 42), Ok(()));
+    pool.complete(&departures[0]);
+    pass(&mut scheduler, now);
+    assert_eq!(answered(ride.poll(&mut cx)), Some(42));
+    assert_eq!(busy.state(), State::Done);
+    assert_eq!(ahead.state(), State::Seated);
+}
+
+/// A ride of a ride of a ride, none seated, and the last promoted: it is popped first, and the
+/// scheduler seats the target and each ride below it before it, the deepest first, so each
+/// finds what it rides seated and all read the target's cell.
+#[test]
+fn a_ride_promoted_past_a_chain_of_waiting_rides_is_seated_after_them_all() {
+    let (pool, mut scheduler) = pool(1);
+    let now = Instant::now();
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let target = pool
+        .submit(Submission::new(Profile::read(), "row"))
+        .unwrap();
+    let mut first = pool.ride(&target).unwrap();
+    let mut second = pool.ride(&first).unwrap();
+    let mut third = pool.ride(&second).unwrap();
+    third.promote(Urgency::Critical);
+    let departures = pass(&mut scheduler, now);
+    assert_eq!(departures.len(), 1);
+    let leader_of = |ticket: &Ticket<'_, P, A>| pool.shared().requests.get(ticket.index()).leader();
+    for ride in [&first, &second, &third] {
+        assert_eq!(ride.state(), State::Seated);
+        assert_eq!(leader_of(ride), target.index(), "followed to the target");
+    }
+    assert_eq!(
+        (
+            readers(&pool, target.index()).count,
+            readers(&pool, first.index()).count,
+            readers(&pool, second.index()).count
+        ),
+        (4, 1, 1),
+        "every claim moved to the cell they read"
+    );
+    assert_eq!(
+        pool.members(&departures[0]).collect::<Vec<_>>(),
+        [target.index(), first.index(), second.index(), third.index()],
+        "in the order they were taken"
+    );
+    assert_eq!(pool.answer(target.index(), 42), Ok(()));
+    pool.complete(&departures[0]);
+    pass(&mut scheduler, now);
+    for ride in [&mut first, &mut second, &mut third] {
+        assert_eq!(answered(ride.poll(&mut cx)), Some(42));
+    }
+}
+
+/// The same sixty thousand long, on a thread with a small stack: the scheduler goes down the
+/// chain and back up it in a loop, with room it had from the start.
+#[test]
+fn a_ride_promoted_past_a_long_chain_is_seated_on_a_small_stack() {
+    const LINKS: u16 = if cfg!(miri) { 500 } else { 60_000 };
+    let chain = || {
+        let (pool, mut scheduler) = Pool::<(), Box<u64>>::new(1, LINKS + 1, Policy::for_slots(1));
+        let now = Instant::now();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let target = pool.submit(Submission::new(Profile::read(), ())).unwrap();
+        let mut rides = Vec::with_capacity(LINKS.into());
+        rides.push(pool.ride(&target).unwrap());
+        for _ in 1..LINKS {
+            let next = pool.ride(rides.last().expect("one at least")).unwrap();
+            rides.push(next);
+        }
+        rides
+            .last()
+            .expect("one at least")
+            .promote(Urgency::Critical);
+        let departures = pass(&mut scheduler, now);
+        assert_eq!(departures.len(), 1);
+        assert_eq!(
+            pool.shared()
+                .requests
+                .get(target.index())
+                .readers()
+                .load()
+                .count,
+            u32::from(LINKS) + 1,
+            "every ride reads the target's cell"
+        );
+        assert!(pool.answer(target.index(), Box::new(42)).is_ok());
+        pool.complete(&departures[0]);
+        pass(&mut scheduler, now);
+        for ride in &mut rides {
+            let Poll::Ready(Outcome::Done(answer)) = ride.poll(&mut cx) else {
+                panic!("every ride reads the answer")
+            };
+            assert_eq!(**answer, 42);
+        }
+        drop((target, rides));
+        assert!(
+            (1..=LINKS + 1).all(|index| !pool.shared().requests.is_claimed(index)),
+            "every index freed"
+        );
+    };
+    thread::Builder::new()
+        .stack_size(64 << 10)
+        .spawn(chain)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// A ride promoted past a keyed request that still waits: the request is seated first, as a
+/// rider of the trip its key names, and the ride follows it to that trip's leader.
+#[test]
+fn a_ride_promoted_past_a_waiting_keyed_rider_follows_it_to_the_leader() {
+    let (pool, mut scheduler) = pool(1);
+    let now = Instant::now();
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let busy = pool
+        .submit(Submission::new(Profile::write(), "work"))
+        .unwrap();
+    let running = pass(&mut scheduler, now);
+    let read = Submission::new(Profile::read(), "row").keyed(7);
+    let leader = pool.submit(read).unwrap();
+    assert!(pass(&mut scheduler, now).is_empty(), "no slot");
+    let late = pool.submit(read).unwrap();
+    let mut ride = pool.ride(&late).unwrap();
+    ride.promote(Urgency::Critical);
+    assert!(pass(&mut scheduler, now).is_empty(), "no slot");
+    assert_eq!(late.request().role(), Role::Rider);
+    assert_eq!(ride.request().trip(), leader.request().trip());
+    assert_eq!(
+        pool.shared().requests.get(ride.index()).leader(),
+        leader.index()
+    );
+    assert_eq!(
+        (
+            readers(&pool, leader.index()).count,
+            readers(&pool, late.index()).count
+        ),
+        (3, 1)
+    );
+    pool.complete(&running[0]);
+    let departures = pass(&mut scheduler, now);
+    assert_eq!(departures.len(), 1);
+    assert_eq!(pool.answer(leader.index(), 42), Ok(()));
+    pool.complete(&departures[0]);
+    pass(&mut scheduler, now);
+    assert_eq!(answered(ride.poll(&mut cx)), Some(42));
+    drop(busy);
+}
+
+/// A ride promoted past a target whose ticket drops before either is popped: the target is
+/// refused as it would have been in its turn, the ride with it, and every claim is given back.
+#[test]
+fn a_ride_promoted_past_a_dropped_target_is_refused_with_it() {
+    let (pool, mut scheduler) = pool(1);
+    let now = Instant::now();
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let target = pool
+        .submit(Submission::new(Profile::read(), "row"))
+        .unwrap();
+    let mut ride = pool.ride(&target).unwrap();
+    ride.promote(Urgency::Critical);
+    let index = target.index();
+    drop(target);
+    assert!(pass(&mut scheduler, now).is_empty());
+    assert_eq!(ride.poll(&mut cx), Poll::Ready(Outcome::Refused));
+    assert_eq!(readers(&pool, index).count, 1, "the ride reads it still");
+    drop(ride);
+    assert!(!pool.shared().requests.is_claimed(index));
+    assert!(pass(&mut scheduler, now).is_empty(), "stale entries only");
+}
+
+/// A ride the policy will not take is refused on its own account, and a ride of it reads what
+/// it reads, refused, though the target departs and is answered meanwhile and the first's
+/// ticket drops before the scheduler pops the ride. A ride dropped before it is popped is still
+/// followed, here to the first, so a ride of that reads refused too.
 #[test]
 fn a_ride_of_a_refused_ride_is_refused() {
-    let (pool, mut scheduler) = pool(1);
+    let policy = Policy {
+        may_take: |profile| profile.urgency() != Urgency::Critical,
+        ..Policy::for_slots(1)
+    };
+    let (pool, mut scheduler) = Pool::<P, A>::new(1, 32, policy);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let target = pool
@@ -2299,7 +2639,11 @@ fn a_ride_of_a_refused_ride_is_refused() {
     let mut first = pool.ride(&target).unwrap();
     first.promote(Urgency::Critical);
     let departures = pass(&mut scheduler, now);
-    assert_eq!(departures.len(), 1, "the target departs after the ride");
+    assert_eq!(
+        departures.len(),
+        1,
+        "the target departs, seated before the ride"
+    );
     assert_eq!(first.poll(&mut cx), Poll::Ready(Outcome::Refused));
     let mut second = pool.ride(&first).unwrap();
     let dropped = pool.ride(&first).unwrap();

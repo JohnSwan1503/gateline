@@ -33,15 +33,15 @@
 //! after it pushes. The producer whose ring finds parked set and pending clear wakes the scheduler,
 //! and a scheduler whose park finds it rung since its last look does not sleep. One wake
 //! per idle period, no lost wakeups, no lock.
-//!
-//! ```
+#![cfg_attr(feature = "internals", doc = "```")]
+#![cfg_attr(not(feature = "internals"), doc = "```ignore")]
 //! use gateline::{
-//!     profile::Urgency,
-//!     queue::{
+//!     internals::{
 //!         AtomicBell,
 //!         Entry,
 //!         Queue,
 //!     },
+//!     profile::Urgency,
 //! };
 //!
 //! let (queue, mut consumer) = Queue::new(64);

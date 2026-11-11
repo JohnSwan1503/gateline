@@ -127,6 +127,7 @@ use crate::{
     node::Submission,
     policy::Policy,
     profile::{
+        Profile,
         Sharing,
         Urgency,
     },
@@ -137,10 +138,7 @@ use crate::{
         Ring,
     },
     record::Records,
-    request::{
-        Request,
-        State,
-    },
+    request::State,
     scheduler::{
         Departure,
         Scheduler,
@@ -532,11 +530,13 @@ impl<P, A> Pool<P, A> {
         self.shared.ledger.load()
     }
 
-    pub fn trip(&self, trip: u16) -> Trip {
+    #[cfg(test)]
+    pub(crate) fn trip(&self, trip: u16) -> Trip {
         self.shared.trips.get(trip).load()
     }
 
-    pub fn bell(&self) -> &AtomicBell {
+    #[cfg(test)]
+    pub(crate) fn bell(&self) -> &AtomicBell {
         &self.shared.bell
     }
 
@@ -555,8 +555,20 @@ impl<'a, P, A> Ticket<'a, P, A> {
         self.index
     }
 
-    pub fn request(&self) -> Request {
+    #[cfg(test)]
+    pub(crate) fn request(&self) -> crate::request::Request {
         self.shared().requests.get(self.index).word().load()
+    }
+
+    /// The request's profile as it stands: as submitted, at the urgency it has been promoted
+    /// to since. One load.
+    pub fn profile(&self) -> Profile {
+        self.shared()
+            .requests
+            .get(self.index)
+            .word()
+            .load()
+            .profile()
     }
 
     /// Where the request is in its life. Two loads; see [`Node::state`]. Done and refused are

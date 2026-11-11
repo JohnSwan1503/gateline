@@ -12,15 +12,15 @@
 //! There is no generation counter. An index may be released only once nothing live refers to
 //! it, which for a trip means after every member's request has been finished, and the leader
 //! does that before releasing the trip.
-//!
-//! ```
+#![cfg_attr(feature = "internals", doc = "```")]
+#![cfg_attr(not(feature = "internals"), doc = "```ignore")]
 //! use gateline::{
-//!     arena::Arena,
-//!     profile::Sharing,
-//!     trip::{
+//!     internals::{
+//!         Arena,
 //!         AtomicTrip,
 //!         Trip,
 //!     },
+//!     profile::Sharing,
 //! };
 //!
 //! let trips = Arena::new(64, |_| AtomicTrip::new(Trip::new(Sharing::Singular, 0)));

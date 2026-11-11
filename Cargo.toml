@@ -7,6 +7,9 @@ publish = false
 [features]
 # The tokio driver in `driver::tokio`. Nothing else pulls tokio in.
 tokio = ["dep:tokio"]
+# Opens the crate's own modules as `gateline::internals`, for the benchmarks and the tests
+# that pin layout and auto traits. Not an API.
+internals = []
 
 [dependencies]
 tokio = { version = "1.54.1", optional = true, features = ["rt", "time"] }
@@ -19,6 +22,11 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "time"] }
 [[bench]]
 name = "words"
 harness = false
+required-features = ["internals"]
+
+[[test]]
+name = "review_auto_traits"
+required-features = ["internals"]
 
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7"

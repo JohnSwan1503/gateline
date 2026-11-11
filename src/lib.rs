@@ -11,8 +11,8 @@
 //!   weight mark, so a few heavy jobs do not count the same as a few light ones.
 //! - **Sharing.** Identical requests, by key, ride one trip and read one answer, in place and
 //!   uncopied. Distinct requests to the same key batch into one trip with an answer each.
-//! - **Exclusion.** An exclusive job fences the pool: admission stops, the work in flight
-//!   drains, the job runs alone, and the fence comes down.
+//! - **Exclusion.** An exclusive job fences the pool: admission stops for all but what the
+//!   policy lets past, the work in flight drains, the job runs, and the fence comes down.
 //! - **Shedding.** A floor holds back everything below an urgency while it is raised.
 //!
 //! ## Three ways to run work
@@ -111,11 +111,11 @@
 //!
 //! ## What it costs
 //!
-//! Every table is sized when the pool is made, so a running pool allocates nothing, and nothing
-//! takes a lock. A submission is one index claim, a few stores, one push and one ring, and the
-//! scheduler moves what it shares by single atomic instructions. An answer is read where the
-//! runner put it, so `A` need not be `Clone`. The benchmarks in `benches/` measure each word
-//! and the whole round trip.
+//! Every table is sized when the pool is made, so a running pool allocates nothing, and neither
+//! the pool nor the scheduler takes a lock. A submission is one index claim, a few stores, one
+//! push and one ring, and the scheduler moves what it shares by single atomic instructions. An
+//! answer is read where the runner put it, so `A` need not be `Clone`. The benchmarks in
+//! `benches/` measure each word and the whole round trip.
 //!
 //! ## Features
 //!
@@ -184,6 +184,11 @@ pub use scheduler::{
     Passed,
     Scheduler,
 };
+
+/// The README's examples, compiled and run with the doctests. The tour needs the tokio driver.
+#[cfg(all(doctest, feature = "tokio"))]
+#[doc = include_str!("../README.md")]
+struct Readme;
 
 /// The crate's own parts, for its benchmarks and layout tests. Not an API: anything here may
 /// change or go without notice.

@@ -1,5 +1,6 @@
 //! Microbenchmarks for the words. No harness and no dependencies:
-//! `cargo bench --bench words --features internals`.
+//! `cargo bench --bench words --features internals`. Words after `--` pick rows: only those
+//! whose name contains one of them are run, so `-- ride` runs the ride rows alone.
 //!
 //! Each row is one operation on one shared word, hammered by N threads at once, so the
 //! contended rows are the worst case: every thread on the same cache line. Numbers are
@@ -23,6 +24,7 @@ use std::{
     sync::{
         Arc,
         Barrier,
+        OnceLock,
         atomic::{
             AtomicBool,
             AtomicU64,
@@ -43,12 +45,15 @@ use std::{
 };
 
 use gateline::{
+    Departure,
     Ledger,
     Limit,
     Policy,
     Pool,
+    Scheduler,
     State,
     Submission,
+    Ticket,
     internals::{
         Arena,
         AtomicLedger,
@@ -149,6 +154,15 @@ fn median(mut rounds: Vec<Round>) -> Round {
     rounds.swap_remove(rounds.len() / 2)
 }
 
+/// The words the command line picked rows by; none picks every row.
+static PICKED: OnceLock<Vec<String>> = OnceLock::new();
+
+/// Is the row `name` to be run?
+fn picked(name: &str) -> bool {
+    let words = PICKED.get().map_or(&[][..], Vec::as_slice);
+    words.is_empty() || words.iter().any(|word| name.contains(word.as_str()))
+}
+
 struct Row {
     name: &'static str,
     threads: usize,
@@ -169,6 +183,9 @@ fn measure<S: Sync>(
     op: impl Fn(&S, usize) + Sync,
 ) -> Vec<Row> {
     let mut rows = Vec::new();
+    if !picked(name) {
+        return rows;
+    }
     for &count in threads {
         let mut state = fresh();
         let mut rounds = Vec::with_capacity(ROUNDS);
@@ -229,7 +246,11 @@ fn measure<S: Sync>(
 /// One consumer pops while `count` producers push; the span is the consumer's, from its own
 /// start to the last value received, so it includes any wait for a slow producer.
 fn measure_ring(threads: &[usize]) -> Vec<Row> {
+    const NAME: &str = "Ring::push + pop (N producers, 1 consumer)";
     let mut rows = Vec::new();
+    if !picked(NAME) {
+        return rows;
+    }
     for &count in threads {
         let mut rounds = Vec::with_capacity(ROUNDS);
         for _ in 0..ROUNDS {
@@ -268,7 +289,7 @@ fn measure_ring(threads: &[usize]) -> Vec<Row> {
         let round = median(rounds);
         let ops = count * ITERS;
         rows.push(Row {
-            name: "Ring::push + pop (N producers, 1 consumer)",
+            name: NAME,
             threads: count,
             ns_per_op: round.wall.as_nanos() as f64 / ops as f64,
             mops: ops as f64 / round.wall.as_secs_f64() / 1e6,
@@ -286,8 +307,12 @@ fn measure_ring(threads: &[usize]) -> Vec<Row> {
 /// The main thread holds the barrier until the counters are read, and the departure list and
 /// the spans are made before that, so the span's allocations are the pool's own.
 fn measure_pool(threads: &[usize]) -> Vec<Row> {
+    const NAME: &str = "Pool: submit, schedule, complete (N callers, 1 scheduler)";
     const POOL_ITERS: usize = 5_000;
     let mut rows = Vec::new();
+    if !picked(NAME) {
+        return rows;
+    }
     for &count in threads {
         let mut rounds = Vec::with_capacity(ROUNDS);
         for _ in 0..ROUNDS {
@@ -352,7 +377,7 @@ fn measure_pool(threads: &[usize]) -> Vec<Row> {
         let round = median(rounds);
         let ops = count * POOL_ITERS;
         rows.push(Row {
-            name: "Pool: submit, schedule, complete (N callers, 1 scheduler)",
+            name: NAME,
             threads: count,
             ns_per_op: round.wall.as_nanos() as f64 / ops as f64,
             mops: ops as f64 / round.wall.as_secs_f64() / 1e6,
@@ -377,8 +402,12 @@ impl Wake for Flag {
 /// the flag is raised, rather than spinning on the request word. That is what an executor
 /// does, and it keeps the caller off the scheduler's cache lines until the scheduler is done.
 fn measure_pool_woken(threads: &[usize]) -> Vec<Row> {
+    const NAME: &str = "Pool: submit, schedule, complete (callers woken, not spinning)";
     const POOL_ITERS: usize = 5_000;
     let mut rows = Vec::new();
+    if !picked(NAME) {
+        return rows;
+    }
     for &count in threads {
         let mut rounds = Vec::with_capacity(ROUNDS);
         for _ in 0..ROUNDS {
@@ -454,7 +483,7 @@ fn measure_pool_woken(threads: &[usize]) -> Vec<Row> {
         let round = median(rounds);
         let ops = count * POOL_ITERS;
         rows.push(Row {
-            name: "Pool: submit, schedule, complete (callers woken, not spinning)",
+            name: NAME,
             threads: count,
             ns_per_op: round.wall.as_nanos() as f64 / ops as f64,
             mops: ops as f64 / round.wall.as_secs_f64() / 1e6,
@@ -465,10 +494,155 @@ fn measure_pool_woken(threads: &[usize]) -> Vec<Row> {
     rows
 }
 
+/// What a ride row does once: take its tickets, and pass until they are all finished.
+type Rides = for<'p> fn(
+    &'p Pool<(), ()>,
+    &mut Scheduler<(), ()>,
+    &mut Vec<Ticket<'p, (), ()>>,
+    &mut Vec<Departure>,
+);
+
+/// How many rides a ride row takes at a time.
+const RIDES: usize = 64;
+
+/// Pass, complete what departed, and pass again, until a pass sends nothing.
+fn settle(pool: &Pool<(), ()>, scheduler: &mut Scheduler<(), ()>, done: &mut Vec<Departure>) {
+    loop {
+        scheduler.pass(Instant::now, &mut |departure| done.push(departure));
+        if done.is_empty() {
+            return;
+        }
+        for departure in done.drain(..) {
+            pool.complete(&departure);
+        }
+    }
+}
+
+/// Sixty-four rides of one request while it is in flight: each is seated on its trip, and
+/// they are finished together.
+fn rides_in_flight<'p>(
+    pool: &'p Pool<(), ()>,
+    scheduler: &mut Scheduler<(), ()>,
+    tickets: &mut Vec<Ticket<'p, (), ()>>,
+    done: &mut Vec<Departure>,
+) {
+    let target = pool
+        .submit(Submission::new(Profile::read(), ()))
+        .expect("room");
+    scheduler.pass(Instant::now, &mut |departure| done.push(departure));
+    tickets.extend((0..RIDES).map(|_| pool.ride(&target).expect("room")));
+    settle(pool, scheduler, done);
+    tickets.clear();
+}
+
+/// Sixty-four requests, each ridden once before the scheduler has seen it, and the ride
+/// promoted past it: the scheduler comes to every ride before its target.
+fn rides_promoted<'p>(
+    pool: &'p Pool<(), ()>,
+    scheduler: &mut Scheduler<(), ()>,
+    tickets: &mut Vec<Ticket<'p, (), ()>>,
+    done: &mut Vec<Departure>,
+) {
+    for _ in 0..RIDES {
+        let target = pool
+            .submit(Submission::new(Profile::read(), ()))
+            .expect("room");
+        let ride = pool.ride(&target).expect("room");
+        ride.promote(Urgency::Critical);
+        tickets.extend([target, ride]);
+    }
+    settle(pool, scheduler, done);
+    tickets.clear();
+}
+
+/// One request and sixty-four rides, each of the one before, none seen by the scheduler, and
+/// the last promoted: the scheduler comes to the far end of the chain first.
+fn rides_chained<'p>(
+    pool: &'p Pool<(), ()>,
+    scheduler: &mut Scheduler<(), ()>,
+    tickets: &mut Vec<Ticket<'p, (), ()>>,
+    done: &mut Vec<Departure>,
+) {
+    tickets.push(
+        pool.submit(Submission::new(Profile::read(), ()))
+            .expect("room"),
+    );
+    for _ in 0..RIDES {
+        let ride = pool
+            .ride(tickets.last().expect("the target"))
+            .expect("room");
+        tickets.push(ride);
+    }
+    tickets
+        .last()
+        .expect("the last ride")
+        .promote(Urgency::Critical);
+    settle(pool, scheduler, done);
+    tickets.clear();
+}
+
+/// The explicit rides, on one thread that takes the tickets and makes the passes itself, so
+/// a row is what a ride costs end to end with nobody else on its lines: the claim, the push,
+/// the scheduler's seat and finish, and the drop. The request ridden is counted in, one to
+/// sixty-four rides, or one to one where each ride has a request of its own.
+fn measure_rides() -> Vec<Row> {
+    const BATCHES: usize = 200;
+    let rows: [(&'static str, Rides); 3] = [
+        (
+            "Pool: ride a request in flight (passes inline)",
+            rides_in_flight,
+        ),
+        (
+            "Pool: ride a waiting request, promote the ride (passes inline)",
+            rides_promoted,
+        ),
+        (
+            "Pool: ride a chain of 64 waiting rides, promote the last",
+            rides_chained,
+        ),
+    ];
+    rows.into_iter()
+        .filter(|(name, _)| picked(name))
+        .map(|(name, batch)| {
+            let mut rounds = Vec::with_capacity(ROUNDS);
+            for _ in 0..ROUNDS {
+                let (pool, mut scheduler) = Pool::<(), ()>::new(64, 4096, Policy::for_slots(64));
+                let mut tickets = Vec::with_capacity(2 * RIDES);
+                let mut done = Vec::with_capacity(RIDES);
+                // Once before the span, so the first batch is not the one that touches every
+                // line for the first time.
+                batch(&pool, &mut scheduler, &mut tickets, &mut done);
+                let before = tally();
+                let start = Instant::now();
+                for _ in 0..BATCHES {
+                    batch(&pool, &mut scheduler, &mut tickets, &mut done);
+                }
+                rounds.push(Round {
+                    wall: start.elapsed(),
+                    allocated: tally().since(before),
+                });
+            }
+            let round = median(rounds);
+            let ops = BATCHES * RIDES;
+            Row {
+                name,
+                threads: 1,
+                ns_per_op: round.wall.as_nanos() as f64 / ops as f64,
+                mops: ops as f64 / round.wall.as_secs_f64() / 1e6,
+                allocations_per_op: round.allocated.allocations as f64 / ops as f64,
+                bytes_per_op: round.allocated.bytes as f64 / ops as f64,
+            }
+        })
+        .collect()
+}
+
 /// Between rounds, leave the word as it is.
 fn nothing<S>(_: &mut S) {}
 
 fn main() {
+    // Cargo passes `--bench` too; a row is picked by a word, not a flag.
+    let words = std::env::args().skip(1).filter(|arg| !arg.starts_with('-'));
+    PICKED.set(words.collect()).expect("set once");
     let cpus = thread::available_parallelism().map_or(1, |n| n.get());
     let mut threads = vec![1, 2, 4, 8, cpus];
     threads.retain(|&t| t <= cpus);
@@ -635,6 +809,7 @@ fn main() {
 
     rows.extend(measure_pool(&threads));
     rows.extend(measure_pool_woken(&threads));
+    rows.extend(measure_rides());
 
     println!(
         "cpus {cpus}, rounds {ROUNDS}, iterations per thread {ITERS} (trip joins {trip_iters})"

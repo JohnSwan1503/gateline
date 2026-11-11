@@ -35,11 +35,9 @@
 //! urgency are thermometer codes: each level keeps the bits of the one below, so the OR of two
 //! is the higher and `>=` is "at least". Hold is not a chain, so its bits are plain properties.
 //!
-//! Effect and hold are fixed for the life of a request. Urgency only rises and sharing only
-//! narrows, each by one `fetch_or` or `fetch_and` on an [`AtomicProfile`]; anything more
-//! deliberate is a compare-and-swap of whole profiles.
+//! Effect, hold and sharing are fixed for the life of a request. Urgency only rises, by one
+//! `fetch_or` on the request word that holds the profile.
 
-pub mod atomic;
 pub mod effect;
 pub mod grant;
 pub mod hold;
@@ -51,7 +49,6 @@ mod tests;
 
 use core::hint::cold_path;
 
-pub use atomic::AtomicProfile;
 pub use effect::Effect;
 pub use grant::Grant;
 pub use hold::Hold;
@@ -61,8 +58,8 @@ pub use urgency::Urgency;
 /// ## Profile
 ///
 /// What a request does with a slot, and how urgently it wants one. Four bytes: effect, hold,
-/// sharing, urgency, in that order in memory, so [`Profile::to_bits`] is free and an
-/// [`AtomicProfile`] can hold one and move it in place.
+/// sharing, urgency, in that order in memory, so [`Profile::to_bits`] is free and a request
+/// word can hold one and move it in place.
 ///
 /// A profile exists only if what its effect and hold grant covers what its sharing needs, so
 /// a batchable table scan or a shared exclusive cannot be built. A rideable write can: it is
@@ -256,8 +253,8 @@ impl Profile {
     ///
     /// `bits` must decode under [`Profile::from_bits`]: every byte a variant, and nothing the
     /// sharing needs withheld. A word from [`Profile::to_bits`] qualifies, and so does one that
-    /// has since had urgency bits OR'd in or sharing bits cleared, which is all an
-    /// [`AtomicProfile`] ever does to one short of swapping in another whole profile.
+    /// has since had urgency bits OR'd in, which is all a request word ever does to one short
+    /// of swapping in another whole profile.
     #[inline(always)]
     pub const unsafe fn from_bits_unchecked(bits: u32) -> Profile {
         debug_assert!(Profile::from_bits(bits).is_some());
@@ -301,9 +298,4 @@ impl Profile {
 /// The word with only the urgency byte set, to OR into a packed profile.
 pub(crate) const fn urgency_bits(urgency: Urgency) -> u32 {
     u32::from_ne_bytes([0, 0, 0, urgency.discriminant()])
-}
-
-/// The word with only these sharing bits set, to clear from a packed profile.
-pub(crate) const fn sharing_bits(grant: Grant) -> u32 {
-    u32::from_ne_bytes([0, 0, grant.discriminant(), 0])
 }

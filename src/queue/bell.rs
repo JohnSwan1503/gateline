@@ -26,6 +26,7 @@ pub enum Bell {
 impl Bell {
     pub const ALL: [Bell; 4] = [Bell::Quiet, Bell::Parked, Bell::Rung, Bell::Woken];
 
+    #[cfg(any(test, feature = "internals"))]
     #[inline(always)]
     pub const fn parked(self) -> bool {
         self.discriminant() & Bell::Parked.discriminant() != 0
@@ -53,24 +54,9 @@ impl Bell {
         }
     }
 
-    /// Position in [`Bell::ALL`]: 0 to 3, for tables.
-    #[inline(always)]
-    pub const fn index(self) -> usize {
-        self.discriminant() as usize
-    }
-
     #[inline(always)]
     pub const fn discriminant(self) -> u8 {
         self as u8
-    }
-
-    #[inline(always)]
-    pub const fn try_from_discriminant(bits: u8) -> Option<Bell> {
-        if bits <= 0b11 {
-            Some(Bell::from_bits(bits))
-        } else {
-            None
-        }
     }
 }
 
@@ -187,6 +173,7 @@ impl AtomicBell {
         Bell::from_bits(self.0.swap(Bell::Quiet.discriminant(), Ordering::AcqRel))
     }
 
+    #[cfg(any(test, feature = "internals"))]
     pub fn is_parked(&self) -> bool {
         self.load().parked()
     }

@@ -8,9 +8,7 @@ use core::{
 
 use crate::{
     profile::{
-        Grant,
         Urgency,
-        sharing_bits,
         urgency_bits,
     },
     request::{
@@ -28,8 +26,7 @@ use crate::{
 /// A request that can change while others read it. Every lane moves by one instruction, and
 /// every word ever stored is a valid request.
 ///
-/// The profile lane moves as an [`AtomicProfile`](crate::profile::AtomicProfile) does:
-/// [`promote`] and [`narrow`] are one `fetch_or` and one `fetch_and`. The history lane only
+/// The profile lane only rises in urgency: [`promote`] is one `fetch_or`. The history lane only
 /// records: [`cancel`] is one `fetch_or`. The seat is written once, by [`seat`], which is one
 /// compare-and-swap against the word the scheduler decided from, and cleared at most once,
 /// by [`unseat`], which is one `fetch_and`. All of these commute or fail cleanly, and because
@@ -38,7 +35,6 @@ use crate::{
 /// [reader word](crate::readers).
 ///
 /// [`promote`]: AtomicRequest::promote
-/// [`narrow`]: AtomicRequest::narrow
 /// [`cancel`]: AtomicRequest::cancel
 /// [`seat`]: AtomicRequest::seat
 /// [`unseat`]: AtomicRequest::unseat
@@ -73,21 +69,6 @@ impl AtomicRequest {
                 .fetch_or(profile_lane(urgency_bits(urgency)), Ordering::AcqRel),
         )
     }
-
-    /// Give up these ways of sharing from now on. One `fetch_and`; never widens. Returns the
-    /// request as it was.
-    #[inline]
-    pub fn narrow(&self, grant: Grant) -> Request {
-        Self::decode(
-            self.0
-                .fetch_and(!profile_lane(sharing_bits(grant)), Ordering::AcqRel),
-        )
-    }
-
-    /// Share nothing from now on. One `fetch_and`.
-    pub fn solo(&self) -> Request {
-        self.narrow(Grant::Both)
-    }
 }
 
 // History lane
@@ -112,7 +93,7 @@ impl AtomicRequest {
     ///
     /// `waiting` is the word the decision was made from. `Ok` carries it; `Err` carries what
     /// was found instead, to decide from again. Whatever moved it in between, a promotion, a
-    /// narrowing, a cancellation or another seat, is in that word.
+    /// cancellation or another seat, is in that word.
     ///
     /// ## Panics
     ///
@@ -150,65 +131,14 @@ impl AtomicRequest {
             .map_err(Self::decode)
     }
 
-    /// [`compare_exchange`](AtomicRequest::compare_exchange) that may also fail spuriously,
-    /// for loops that retry anyway.
-    pub fn compare_exchange_weak(
-        &self,
-        current: Request,
-        new: Request,
-    ) -> Result<Request, Request> {
-        self.0
-            .compare_exchange_weak(
-                current.to_bits(),
-                new.to_bits(),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .map(Self::decode)
-            .map_err(Self::decode)
-    }
-
-    /// Replace the request with `f` of it, retrying until the swap sticks. `f` returning
-    /// `None` stops with `Err` of the request it declined. Bounded, since every lane is
-    /// monotone, but reach for the lane operations first.
-    pub fn try_update<F>(&self, mut f: F) -> Result<Request, Request>
-    where
-        F: FnMut(Request) -> Option<Request>,
-    {
-        self.0
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
-                f(Self::decode(bits)).map(Request::to_bits)
-            })
-            .map(Self::decode)
-            .map_err(Self::decode)
-    }
-
-    /// The request itself, for when nobody else can be looking.
-    pub fn get_mut(&mut self) -> &mut Request {
-        // SAFETY: the word is a valid request (see `decode`); `Request` is eight bytes with
-        // alignment two, so a `u64`'s address suits it; and through `&mut Request` only a
-        // `Request` can be written, so the word stays valid.
-        unsafe { &mut *core::ptr::from_mut(self.0.get_mut()).cast::<Request>() }
-    }
-
-    pub fn into_inner(self) -> Request {
-        Self::decode(self.0.into_inner())
-    }
-
     fn decode(bits: u64) -> Request {
         // SAFETY: the word was written by `new` or `reset` from a `Request`, then only ever had
-        // urgency bits or the cancelled bit OR'd in, sharing bits cleared, the role and trip
-        // cleared together, or a whole `Request` swapped in. The profile lane stays a profile
-        // for the reasons `AtomicProfile` gives, the history lane is closed under OR, and the
+        // urgency bits or the cancelled bit OR'd in, the role and trip cleared together, or a
+        // whole `Request` swapped in. The profile lane stays a profile, since urgency is a
+        // thermometer code and no sharing needs it; the history lane is closed under OR, and the
         // seat is only ever swapped in whole or cleared whole, and no role with trip zero is a
         // request.
         unsafe { Request::from_bits_unchecked(bits) }
-    }
-}
-
-impl From<Request> for AtomicRequest {
-    fn from(request: Request) -> AtomicRequest {
-        AtomicRequest::new(request)
     }
 }
 

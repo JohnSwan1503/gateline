@@ -17,6 +17,7 @@ pub enum Role {
 }
 
 impl Role {
+    #[cfg(any(test, feature = "internals"))]
     pub const ALL: [Role; 4] = [Role::None, Role::Rider, Role::Member, Role::Leader];
 
     #[inline(always)]
@@ -29,12 +30,14 @@ impl Role {
         self.discriminant() & 0b010 != 0
     }
 
+    #[cfg(any(test, feature = "internals"))]
     #[inline(always)]
     pub const fn leads(self) -> bool {
         self.discriminant() & 0b100 != 0
     }
 
     /// Position in [`Role::ALL`]: 0 to 3, for tables.
+    #[cfg(any(test, feature = "internals"))]
     #[inline(always)]
     pub const fn index(self) -> usize {
         self.discriminant().count_ones() as usize

@@ -31,12 +31,6 @@ impl History {
         }
     }
 
-    /// Position in [`History::ALL`]: 0 or 1, for tables.
-    #[inline(always)]
-    pub const fn index(self) -> usize {
-        self.discriminant() as usize
-    }
-
     #[inline(always)]
     pub const fn discriminant(self) -> u8 {
         self as u8

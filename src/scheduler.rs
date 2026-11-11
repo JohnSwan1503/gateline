@@ -887,7 +887,7 @@ fn nanos(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Seat `index` as `role` on `trip`, retrying past promotions and narrowings. `false` if the
+/// Seat `index` as `role` on `trip`, retrying past promotions. `false` if the
 /// request was cancelled or is no longer waiting.
 fn seat_word<P, A>(
     shared: &Shared<P, A>,

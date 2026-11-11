@@ -378,18 +378,6 @@ fn a_release_nobody_holds_leaves_a_wrong_count_and_a_valid_word() {
 }
 
 #[test]
-fn exclusive_access_skips_the_lanes() {
-    let mut pool = AtomicLedger::from(Ledger::new(4).taken());
-    *pool.get_mut() = Ledger::new(2);
-    assert_eq!(pool.load(), Ledger::new(2));
-    assert_eq!(
-        pool.compare_exchange(Ledger::new(2), Ledger::new(3)),
-        Ok(Ledger::new(2))
-    );
-    assert_eq!(pool.into_inner(), Ledger::new(3));
-}
-
-#[test]
 fn debug_shows_the_pool_not_the_word() {
     let pool = AtomicLedger::new(Ledger::new(4));
     assert_eq!(format!("{pool:?}"), format!("{:?}", Ledger::new(4)));

@@ -516,31 +516,6 @@ impl AtomicLedger {
 
 // Whole word
 impl AtomicLedger {
-    /// Store `new` if the pool is still `current`. One compare-and-swap.
-    pub fn compare_exchange(&self, current: Ledger, new: Ledger) -> Result<Ledger, Ledger> {
-        self.0
-            .compare_exchange(
-                current.to_bits(),
-                new.to_bits(),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .map(Self::decode)
-            .map_err(Self::decode)
-    }
-
-    /// The pool itself, for when nobody else can be looking.
-    pub fn get_mut(&mut self) -> &mut Ledger {
-        // SAFETY: the word is a valid pool (see `decode`); `Ledger` is eight bytes with
-        // alignment two, so a `u64`'s address suits it; and through `&mut Ledger` only a `Ledger`
-        // can be written, so the word stays valid.
-        unsafe { &mut *core::ptr::from_mut(self.0.get_mut()).cast::<Ledger>() }
-    }
-
-    pub fn into_inner(self) -> Ledger {
-        Self::decode(self.0.into_inner())
-    }
-
     fn decode(bits: u64) -> Ledger {
         // SAFETY: the word was written by `new` from a `Ledger`, then only ever had counts
         // added or subtracted, the floor OR'd up or AND'd down by another urgency, fence bits
@@ -548,12 +523,6 @@ impl AtomicLedger {
         // or borrow runs up, away from the enums, and the number lanes admit anything.
         // Thermometer codes are closed under OR and AND, and the fence lane never reaches `0b10`.
         unsafe { Ledger::from_bits_unchecked(bits) }
-    }
-}
-
-impl From<Ledger> for AtomicLedger {
-    fn from(pool: Ledger) -> AtomicLedger {
-        AtomicLedger::new(pool)
     }
 }
 

@@ -526,8 +526,29 @@ impl<P, A> Pool<P, A> {
         shared.ring();
     }
 
+    /// The pool as it stands: how many slots are busy, the floor, the fence. One load.
     pub fn ledger(&self) -> Ledger {
         self.shared.ledger.load()
+    }
+
+    /// Shed load: admit nothing less urgent than `floor` from now on. One `fetch_or`; it never
+    /// lowers the floor. Returns the pool as it was.
+    ///
+    /// Work below the floor is not refused for it. Deferred and interactive trips wait for the
+    /// floor to come down, and the trips behind them at their urgency wait with them;
+    /// opportunistic work is turned away, as it is whenever it finds no room. Critical work is
+    /// never below the floor, and what already holds a slot keeps it.
+    pub fn raise_floor(&self, floor: Urgency) -> Ledger {
+        self.shared.ledger.raise_floor(floor)
+    }
+
+    /// Let work back in: admit everything at least as urgent as `floor` from now on. One
+    /// `fetch_and`, which never raises the floor, and one ring, so the scheduler sends what
+    /// waited. Returns the pool as it was.
+    pub fn lower_floor(&self, floor: Urgency) -> Ledger {
+        let prior = self.shared.ledger.lower_floor(floor);
+        self.shared.ring();
+        prior
     }
 
     #[cfg(test)]

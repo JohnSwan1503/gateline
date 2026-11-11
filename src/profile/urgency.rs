@@ -8,7 +8,7 @@
 /// - **Encoding**: Discriminants are a thermometer code: each level keeps the bits of the one
 ///   below and adds its own. `0b001` it must run, `0b010` someone is waiting, `0b100` it is the
 ///   pool's own. So the bitwise OR of any two urgencies is the higher one and raising urgency is
-///   a single `fetch_or`; [`AtomicProfile`](crate::profile::AtomicProfile) relies on this.
+///   a single `fetch_or`, which is how a request word is promoted.
 ///   [`Urgency::index`] is the position in [`Urgency::ALL`], not the discriminant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]

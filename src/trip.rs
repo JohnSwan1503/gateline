@@ -166,6 +166,7 @@ impl Trip {
     }
 
     /// The same trip, no longer open to these ways of joining.
+    #[cfg(any(test, feature = "internals"))]
     pub const fn narrowed(self, grant: Grant) -> Trip {
         Trip {
             open: self.open.without(grant),
@@ -174,11 +175,13 @@ impl Trip {
     }
 
     /// The same trip, open to no one.
+    #[cfg(any(test, feature = "internals"))]
     pub const fn closed(self) -> Trip {
         self.narrowed(Grant::Both)
     }
 
     /// One more ticket handed out.
+    #[cfg(any(test, feature = "internals"))]
     pub const fn ticketed(self) -> Trip {
         Trip {
             tickets: self.tickets + 1,
@@ -187,6 +190,7 @@ impl Trip {
     }
 
     /// `weight` more aboard.
+    #[cfg(any(test, feature = "internals"))]
     pub const fn weighed(self, weight: u16) -> Trip {
         Trip {
             weight: self.weight.saturating_add(weight),
@@ -200,6 +204,7 @@ impl Trip {
     ///
     /// Panics if `slot` is zero or the trip has already departed. In a `const` that panic is
     /// a build error.
+    #[cfg(any(test, feature = "internals"))]
     #[inline]
     pub const fn departed(self, slot: u16) -> Trip {
         assert!(slot != 0, "slot zero means none");
@@ -213,6 +218,7 @@ impl Trip {
     }
 
     /// Over: done if it departed, abandoned if not.
+    #[cfg(any(test, feature = "internals"))]
     pub const fn finished(self) -> Trip {
         Trip {
             progress: self.progress.record(Progress::Abandoned),
@@ -295,10 +301,12 @@ impl Trip {
         self.tickets
     }
 
+    #[cfg(any(test, feature = "internals"))]
     pub const fn weight(&self) -> u16 {
         self.weight
     }
 
+    #[cfg(any(test, feature = "internals"))]
     pub const fn slot(&self) -> u16 {
         self.slot
     }
@@ -378,10 +386,12 @@ impl AtomicTrip {
         Self::decode(self.0.load(Ordering::Acquire))
     }
 
+    #[cfg(any(test, feature = "internals"))]
     pub fn open(&self) -> Sharing {
         self.load().open()
     }
 
+    #[cfg(any(test, feature = "internals"))]
     pub fn progress(&self) -> Progress {
         self.load().progress()
     }
@@ -416,10 +426,11 @@ impl AtomicTrip {
     /// Join as a `kind` of member, [`Grant::Ride`] or [`Grant::Batch`], weighing `weight`,
     /// if the trip admits one; see [`Trip::admits`].
     ///
-    /// One load to turn away what cannot join, then one `fetch_add`, whose returned word is
-    /// the ticket. `Ok` carries a good ticket's number. `Err` carries the word that turned the
-    /// joiner away, and the ticket, if one was taken, is void. The member who fills the trip
-    /// closes it, as does a void ticket past the cap, so a flood stops at the load.
+    /// One load to turn away what cannot join, then one `fetch_add` of the ticket and the
+    /// weight together, whose returned word is the ticket. `Ok` carries a good ticket's number.
+    /// `Err` carries the word that turned the joiner away, and the ticket, if one was taken,
+    /// is void: it stays, and its weight is taken back, one `fetch_sub`. The member who fills
+    /// the trip closes it, as does a void ticket past the cap, so a flood stops at the load.
     #[inline]
     pub fn join(&self, kind: Grant, cap: u16, weight: u16) -> Result<u16, Trip> {
         debug_assert!(
@@ -430,8 +441,12 @@ impl AtomicTrip {
         if !seen.admits(kind, cap) {
             return Err(seen);
         }
-        let prior = Self::decode(self.0.fetch_add(tickets_lane(1), Ordering::AcqRel));
+        let joiner = tickets_lane(1) | weight_lane(weight);
+        let prior = Self::decode(self.0.fetch_add(joiner, Ordering::AcqRel));
         if !prior.admits(kind, cap) {
+            if weight != 0 {
+                self.0.fetch_sub(weight_lane(weight), Ordering::AcqRel);
+            }
             if prior.tickets() >= cap {
                 self.close();
             }
@@ -440,9 +455,6 @@ impl AtomicTrip {
         if prior.tickets() >= cap - 1 {
             // Admitted, so `cap` is at least one: this member filled the trip.
             self.close();
-        }
-        if weight != 0 {
-            self.0.fetch_add(weight_lane(weight), Ordering::AcqRel);
         }
         Ok(prior.tickets())
     }
@@ -483,60 +495,6 @@ impl AtomicTrip {
 
 // Whole word
 impl AtomicTrip {
-    /// Store `new` if the trip is still `current`. One compare-and-swap.
-    pub fn compare_exchange(&self, current: Trip, new: Trip) -> Result<Trip, Trip> {
-        self.0
-            .compare_exchange(
-                current.to_bits(),
-                new.to_bits(),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .map(Self::decode)
-            .map_err(Self::decode)
-    }
-
-    /// [`compare_exchange`](AtomicTrip::compare_exchange) that may also fail spuriously, for
-    /// loops that retry anyway.
-    pub fn compare_exchange_weak(&self, current: Trip, new: Trip) -> Result<Trip, Trip> {
-        self.0
-            .compare_exchange_weak(
-                current.to_bits(),
-                new.to_bits(),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .map(Self::decode)
-            .map_err(Self::decode)
-    }
-
-    /// Replace the trip with `f` of it, retrying until the swap sticks. `f` returning `None`
-    /// stops with `Err` of the trip it declined. On a forming trip this retries once per
-    /// join; reach for the lane operations first.
-    pub fn try_update<F>(&self, mut f: F) -> Result<Trip, Trip>
-    where
-        F: FnMut(Trip) -> Option<Trip>,
-    {
-        self.0
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
-                f(Self::decode(bits)).map(Trip::to_bits)
-            })
-            .map(Self::decode)
-            .map_err(Self::decode)
-    }
-
-    /// The trip itself, for when nobody else can be looking.
-    pub fn get_mut(&mut self) -> &mut Trip {
-        // SAFETY: the word is a valid trip (see `decode`); `Trip` is eight bytes with
-        // alignment two, so a `u64`'s address suits it; and through `&mut Trip` only a `Trip`
-        // can be written, so the word stays valid.
-        unsafe { &mut *core::ptr::from_mut(self.0.get_mut()).cast::<Trip>() }
-    }
-
-    pub fn into_inner(self) -> Trip {
-        Self::decode(self.0.into_inner())
-    }
-
     fn decode(bits: u64) -> Trip {
         // SAFETY: the word was written by `new` or `reset` from a `Trip`, then only ever had
         // open bits cleared, progress bits OR'd in, tickets or weight added within their
@@ -544,12 +502,6 @@ impl AtomicTrip {
         // swapped in. Every two-bit value is a sharing and a progress, the number lanes admit
         // anything, and departed and the slot are only ever set together.
         unsafe { Trip::from_bits_unchecked(bits) }
-    }
-}
-
-impl From<Trip> for AtomicTrip {
-    fn from(trip: Trip) -> AtomicTrip {
-        AtomicTrip::new(trip)
     }
 }
 

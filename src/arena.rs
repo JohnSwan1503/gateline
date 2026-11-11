@@ -208,6 +208,7 @@ impl<T> Arena<T> {
     /// ## Panics
     ///
     /// Panics if `index` is zero or past the capacity.
+    #[cfg(any(test, feature = "internals"))]
     pub fn is_claimed(&self, index: u16) -> bool {
         assert!(index != 0 && index <= self.capacity(), "no such index");
         let (word, bit) = Self::locate(index);

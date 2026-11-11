@@ -12,7 +12,7 @@ use crate::{
         Effect,
         Hold,
         Sharing,
-        sharing_bits,
+        Urgency,
         urgency_bits,
     },
 };
@@ -88,8 +88,7 @@ fn role_is_a_thermometer_code() {
 
 #[test]
 fn history_only_accumulates() {
-    for (i, history) in History::ALL.iter().enumerate() {
-        assert_eq!(history.index(), i);
+    for history in History::ALL.iter() {
         assert_eq!(
             History::try_from_discriminant(history.discriminant()),
             Some(*history)
@@ -208,10 +207,6 @@ fn lanes_sit_where_the_docs_say() {
         waiting.promoted(Urgency::Critical).to_bits(),
         waiting.to_bits() | profile_lane(urgency_bits(Urgency::Critical))
     );
-    assert_eq!(
-        waiting.narrowed(Grant::Ride).to_bits(),
-        waiting.to_bits() & !profile_lane(sharing_bits(Grant::Ride))
-    );
     let seated = waiting.seated(Role::Leader, 0x1234);
     let [_, _, _, _, history, role, t0, t1] = seated.to_bits().to_ne_bytes();
     assert_eq!(history, History::Empty.discriminant());
@@ -253,13 +248,8 @@ fn from_bits_rejects_junk() {
 fn profile_lane_moves_without_touching_the_seat() {
     let request = AtomicRequest::new(Request::new(COMMIT).seated(Role::Member, 42));
     assert_eq!(request.promote(Urgency::Interactive).profile(), COMMIT);
-    assert_eq!(
-        request.narrow(Grant::Ride).profile().urgency(),
-        Urgency::Interactive
-    );
-    assert_eq!(request.solo().profile().sharing(), Sharing::Batchable);
     let now = request.load();
-    assert_eq!(now.profile(), COMMIT.promoted(Urgency::Interactive).solo());
+    assert_eq!(now.profile(), COMMIT.promoted(Urgency::Interactive));
     assert_eq!(now.role(), Role::Member);
     assert_eq!(now.trip(), 42);
 }
@@ -337,8 +327,6 @@ fn monotone_lanes_bound_the_retries() {
                 as Box<dyn Fn(&AtomicRequest) -> Request + Send>,
             Box::new(|r: &AtomicRequest| r.promote(Urgency::Interactive)),
             Box::new(|r: &AtomicRequest| r.promote(Urgency::Critical)),
-            Box::new(|r: &AtomicRequest| r.narrow(Grant::Ride)),
-            Box::new(|r: &AtomicRequest| r.narrow(Grant::Batch)),
             Box::new(|r: &AtomicRequest| r.cancel()),
         ]
         .into_iter()
@@ -364,22 +352,14 @@ fn monotone_lanes_bound_the_retries() {
             mover.join().unwrap();
         }
         assert!(
-            failures <= 6,
+            failures <= 4,
             "one retry per move the word had left, at most"
         );
         let end = request.load();
         assert_eq!(end.role(), Role::Rider);
-        assert_eq!(end.profile(), COMMIT.promoted(Urgency::Critical).solo());
+        assert_eq!(end.profile(), COMMIT.promoted(Urgency::Critical));
         assert!(end.history().cancelled());
     }
-}
-
-#[test]
-fn exclusive_access_skips_the_atomics() {
-    let mut request = AtomicRequest::from(Request::new(COMMIT));
-    *request.get_mut() = Request::new(Profile::read());
-    assert_eq!(request.load(), Request::new(Profile::read()));
-    assert_eq!(request.into_inner(), Request::new(Profile::read()));
 }
 
 #[test]

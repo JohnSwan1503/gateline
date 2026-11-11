@@ -50,12 +50,6 @@ impl Progress {
         }
     }
 
-    /// Position in [`Progress::ALL`]: 0 to 3, for tables.
-    #[inline(always)]
-    pub const fn index(self) -> usize {
-        self.discriminant() as usize
-    }
-
     #[inline(always)]
     pub const fn discriminant(self) -> u8 {
         self as u8

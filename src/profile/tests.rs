@@ -1,8 +1,6 @@
 use std::{
     collections::HashSet,
     panic::catch_unwind,
-    sync::Arc,
-    thread,
 };
 
 use super::*;
@@ -308,201 +306,20 @@ fn from_bits_rejects_junk() {
 }
 
 #[test]
-fn every_word_an_atomic_can_reach_is_a_profile() {
+fn every_word_a_promotion_can_reach_is_a_profile() {
     for profile in profiles() {
         let bits = profile.to_bits();
-        for grant in Grant::ALL {
-            let narrowed = bits & !sharing_bits(grant);
-            assert_eq!(Profile::from_bits(narrowed), Some(profile.narrowed(grant)));
-            for urgency in Urgency::ALL {
-                let promoted = bits | urgency_bits(urgency);
-                assert_eq!(
-                    Profile::from_bits(promoted),
-                    Some(profile.promoted(urgency))
-                );
-                assert_eq!(
-                    Profile::from_bits(promoted & !sharing_bits(grant)),
-                    Some(profile.promoted(urgency).narrowed(grant))
-                );
-            }
+        for urgency in Urgency::ALL {
+            assert_eq!(
+                Profile::from_bits(bits | urgency_bits(urgency)),
+                Some(profile.promoted(urgency))
+            );
         }
     }
 }
 
 #[test]
-fn promotion_only_rises_and_solo_only_narrows() {
-    const START: Profile = Profile::write_batched().with_urgency(Urgency::Opportunistic);
-    let profile = AtomicProfile::new(START);
-
-    assert_eq!(
-        profile.promote(Urgency::Deferred),
-        START,
-        "returns what it replaced"
-    );
-    assert_eq!(profile.urgency(), Urgency::Deferred);
-    assert_eq!(
-        profile.promote(Urgency::Opportunistic).urgency(),
-        Urgency::Deferred
-    );
-    assert_eq!(profile.urgency(), Urgency::Deferred, "never lowers");
-    assert!(profile.promote(Urgency::Interactive).urgency() < Urgency::Interactive);
-    assert_eq!(profile.urgency(), Urgency::Interactive);
-
-    assert_eq!(
-        profile.solo().sharing(),
-        Sharing::Batchable,
-        "the call that sealed it sees what it sealed"
-    );
-    assert_eq!(
-        profile.solo().sharing(),
-        Sharing::Singular,
-        "a second call sees it already sealed"
-    );
-    assert_eq!(profile.sharing(), Sharing::Singular);
-
-    assert_eq!(profile.load(), START.promoted(Urgency::Interactive).solo());
-    assert_eq!(profile.load(), Profile::write());
-}
-
-#[test]
-fn narrowing_gives_up_one_way_at_a_time() {
-    const START: Profile = Profile::new(
-        Effect::Write,
-        Hold::Brief,
-        Sharing::Any,
-        Urgency::Interactive,
-    );
-    assert_eq!(START.narrowed(Grant::None), START);
-    assert_eq!(START.narrowed(Grant::Ride).sharing(), Sharing::Batchable);
-    assert_eq!(START.narrowed(Grant::Batch).sharing(), Sharing::Rideable);
-    assert_eq!(START.narrowed(Grant::Both), START.solo());
-
-    let profile = AtomicProfile::new(START);
-    assert_eq!(
-        profile.narrow(Grant::Ride),
-        START,
-        "returns what it replaced"
-    );
-    assert_eq!(profile.sharing(), Sharing::Batchable);
-    assert_eq!(
-        profile.narrow(Grant::Ride).sharing(),
-        Sharing::Batchable,
-        "nothing left to give up"
-    );
-    assert_eq!(profile.narrow(Grant::Batch).sharing(), Sharing::Batchable);
-    assert_eq!(profile.sharing(), Sharing::Singular);
-    assert_eq!(profile.load(), START.solo());
-}
-
-#[test]
-fn compare_exchange_swaps_only_what_it_saw() {
-    let profile = AtomicProfile::new(Profile::read());
-    let seen = profile.load();
-    let claimed = seen.solo().promoted(Urgency::Critical);
-    assert_eq!(profile.compare_exchange(seen, claimed), Ok(seen));
-    assert_eq!(profile.load(), claimed);
-
-    assert_eq!(
-        profile.compare_exchange(seen, Profile::read()),
-        Err(claimed),
-        "a stale view loses"
-    );
-    assert_eq!(profile.load(), claimed);
-
-    let profile = AtomicProfile::new(Profile::read().with_urgency(Urgency::Deferred));
-    let seen = profile.load();
-    profile.promote(Urgency::Interactive);
-    assert_eq!(
-        profile.compare_exchange(seen, seen.solo()),
-        Err(seen.promoted(Urgency::Interactive)),
-        "a promotion in between fails the swap"
-    );
-    assert_eq!(
-        profile.sharing(),
-        Sharing::Rideable,
-        "so the claim did not go through"
-    );
-}
-
-#[test]
-fn try_update_applies_or_declines() {
-    let claim = |profile: Profile| (profile.sharing() == Sharing::Rideable).then(|| profile.solo());
-    let profile = AtomicProfile::new(Profile::read());
-    assert_eq!(profile.try_update(claim), Ok(Profile::read()));
-    assert_eq!(profile.load(), Profile::read().solo());
-    assert_eq!(profile.try_update(claim), Err(Profile::read().solo()));
-    assert_eq!(profile.load(), Profile::read().solo());
-}
-
-#[test]
-fn exclusive_access_skips_the_atomics() {
-    let mut profile = AtomicProfile::from(Profile::read());
-    *profile.get_mut() = Profile::write();
-    assert_eq!(profile.load(), Profile::write());
-    assert_eq!(profile.into_inner(), Profile::write());
-}
-
-#[test]
-fn concurrent_promotion_and_narrowing_stay_consistent() {
-    const START: Profile = Profile::new(
-        Effect::Write,
-        Hold::Brief,
-        Sharing::Any,
-        Urgency::Opportunistic,
-    );
-    let profile = Arc::new(AtomicProfile::new(START));
-    let threads: Vec<_> = (0..8)
-        .map(|i| {
-            let profile = Arc::clone(&profile);
-            thread::spawn(move || {
-                for _ in 0..1000 {
-                    match i % 4 {
-                        0 => profile.promote(Urgency::ALL[i / 4 + 1]),
-                        1 => profile.narrow(Grant::Ride),
-                        2 => profile.narrow(Grant::Batch),
-                        _ => profile.solo(),
-                    };
-                    assert!(Profile::from_bits(profile.load().to_bits()).is_some());
-                }
-            })
-        })
-        .collect();
-    for thread in threads {
-        thread.join().unwrap();
-    }
-    let end = profile.load();
-    assert_eq!(
-        end.urgency(),
-        Urgency::Interactive,
-        "the highest any thread asked for"
-    );
-    assert_eq!(end, START.promoted(Urgency::Interactive).solo());
-}
-
-#[test]
-fn only_one_claim_wins() {
-    let profile = Arc::new(AtomicProfile::new(Profile::write_batched()));
-    let winners: usize = (0..8)
-        .map(|_| {
-            let profile = Arc::clone(&profile);
-            thread::spawn(move || (profile.solo().sharing() == Sharing::Batchable) as usize)
-        })
-        .collect::<Vec<_>>()
-        .into_iter()
-        .map(|thread| thread.join().unwrap())
-        .sum();
-    assert_eq!(winners, 1, "exactly one caller sees the byte it cleared");
-}
-
-#[test]
 fn profile_is_one_word() {
     assert_eq!(size_of::<Profile>(), 4);
-    assert_eq!(size_of::<AtomicProfile>(), 4);
     assert_eq!(align_of::<Profile>(), 1);
-}
-
-#[test]
-fn debug_shows_the_profile_not_the_word() {
-    let profile = AtomicProfile::new(Profile::read());
-    assert_eq!(format!("{profile:?}"), format!("{:?}", Profile::read()));
 }

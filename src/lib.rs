@@ -8,8 +8,8 @@
 //! Test with and without it: `cargo test` checks that nothing private has gone unused, and
 //! `cargo test --features internals` also runs the examples in the private modules' docs.
 
-// Lifted in the next change, which removes what this one shows to be unused.
-#![allow(dead_code, unused_imports)]
+// A loom build compiles the models and not the tests that use the test-only observers.
+#![cfg_attr(loom, allow(dead_code, unused_imports))]
 
 mod arena;
 pub mod driver;

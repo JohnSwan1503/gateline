@@ -60,6 +60,7 @@ use std::{
 use keys::Keys;
 
 use crate::{
+    lease::offer,
     ledger::{
         Fence,
         Limit,
@@ -67,6 +68,8 @@ use crate::{
     },
     policy::Policy,
     pool::{
+        LED,
+        LOST,
         Ringer,
         Shared,
         complete,
@@ -417,17 +420,26 @@ impl<P, A> Scheduler<P, A> {
         }
     }
 
-    /// Trips completed by runners: finish the members, forget the trip, free its index.
+    /// Trips completed by whoever ran them: finish the members, forget the trip, free its
+    /// index.
+    ///
+    /// A trip is retired on its own side's word only: one a caller leads when the entry is
+    /// marked [`LED`], as its leader's completion is, and one a runner was handed when it is
+    /// not. An entry from the other side is a runner's `complete` of a departure it was never
+    /// handed: a bug, but one safe code can write, and acting on it would finish members whose
+    /// payloads their leader may hold lent, and free them under it. It is dropped.
     fn retire(&mut self) {
         // Bare trip indices, with no serial: a trip's index cannot be claimed again before it
         // is popped here, since only the scheduler frees trip indices, and only after this.
         while let Some(entry) = self.retired.pop() {
             let trip = entry as u16;
-            if entry & crate::pool::LOST != 0 {
+            if entry & LOST != 0 {
                 self.relead(trip);
                 continue;
             }
-            let Some(done) = self.trips[trip as usize].take() else {
+            let led = entry & LED != 0;
+            let Some(done) = self.trips[trip as usize].take_if(|standing| standing.leased == led)
+            else {
                 continue;
             };
             each_member(&self.shared, done.leader, done.last, |member| {
@@ -466,10 +478,7 @@ impl<P, A> Scheduler<P, A> {
                 let node = shared.requests.get(member);
                 // Read before the grant: a member that takes it and finishes may free the link.
                 let next = node.next();
-                if node.lease().leased()
-                    && !node.word().load().history().cancelled()
-                    && node.lease().grant(&departure)
-                {
+                if offer(node, &departure) {
                     node.wake();
                     return;
                 }

@@ -1,7 +1,8 @@
 //! A cell handed from one party to another. The submitter puts a payload and the runner takes
-//! it; the runner puts an answer and the callers read it in place, until the last of them
-//! takes it or drops it. Nobody waits on it: the request word's lifecycle says whose turn it
-//! is, and the cell's state catches a party out of turn.
+//! it, or a caller that leads the trip reads it where it lies; the runner puts an answer and the
+//! callers read it in place, until the last of them takes it or drops it. Nobody waits on it:
+//! the request word's lifecycle says whose turn it is, and the cell's state catches a party out
+//! of turn.
 
 use core::mem::MaybeUninit;
 
@@ -29,30 +30,35 @@ pub enum Hand {
     Full = 2,
     /// The taker is reading.
     Busy = 3,
+    /// Something in it, lent out to be read where it lies: it is never taken now, only
+    /// dropped, by whoever clears the cell once nobody can be reading.
+    Lent = 4,
 }
 
 lane!(Hand {
     Empty,
     Filling,
     Full,
-    Busy
+    Busy,
+    Lent
 });
 
 impl Hand {
-    /// The hand in the low two bits of `bits`. Every two-bit value is one, so this cannot
+    /// The hand in the low three bits of `bits`. Every value reads as one, so this cannot
     /// fail, and a cell's state, only ever stored from a hand, decodes with no check.
     #[inline(always)]
     pub const fn from_bits(bits: u8) -> Hand {
-        match bits & 0b11 {
+        match bits & 0b111 {
             0 => Hand::Empty,
             1 => Hand::Filling,
             2 => Hand::Full,
-            _ => Hand::Busy,
+            3 => Hand::Busy,
+            _ => Hand::Lent,
         }
     }
 }
 
-/// Every hand is its own two bits.
+/// Every hand is its own three bits.
 const _: () = {
     let mut i = 0;
     while i < Hand::ALL.len() {
@@ -68,12 +74,14 @@ const _: () = {
 /// ## Handoff
 ///
 /// [`put`] is one compare-and-swap in and one store out; so is [`take`].
-/// [`peek`] is one load. None of them loops: a party that finds the cell not in the state it
-/// expects is simply told so, because by the protocol that never happens.
+/// [`peek`] is one load, and [`lend`] one compare-and-swap. None of them loops: a party that
+/// finds the cell not in the state it expects is simply told so, because by the protocol that
+/// never happens.
 ///
 /// [`put`]: Handoff::put
 /// [`take`]: Handoff::take
 /// [`peek`]: Handoff::peek
+/// [`lend`]: Handoff::lend
 ///
 /// The state comes first in memory, so a cell whose value runs past a cache line keeps its
 /// state on the line where the cell starts, which in the pool is the line its request's node
@@ -86,8 +94,8 @@ pub struct Handoff<T> {
 
 // SAFETY: the value is only touched by whoever won the compare-and-swap into `Filling` or
 // `Busy`, which is one party at a time, so sharing the cell is sharing a `T` by turns. `peek`
-// alone is not by turns, and asks `T: Sync` for itself: a payload cell never peeks, and a
-// payload need only be `Send`.
+// and `lend` alone are not by turns, and ask `T: Sync` for themselves: a payload that is taken
+// need only be `Send`.
 unsafe impl<T: Send> Send for Handoff<T> {}
 unsafe impl<T: Send> Sync for Handoff<T> {}
 
@@ -142,10 +150,16 @@ impl<T> Handoff<T> {
         Ok(())
     }
 
-    /// Take the value out, if the cell is full.
+    /// Take the value out, if the cell is full. A cell whose value was lent is not: nothing
+    /// takes a value from under a reference to it.
     pub fn take(&self) -> Option<T> {
-        self.swing(Hand::Full, Hand::Busy).ok()?;
-        // SAFETY: we hold `Busy`, and `Full` meant the value was initialised; reading it out
+        self.take_from(Hand::Full)
+    }
+
+    /// Take the value out, if the cell is in `from`, which says there is one: full, or lent.
+    fn take_from(&self, from: Hand) -> Option<T> {
+        self.swing(from, Hand::Busy).ok()?;
+        // SAFETY: we hold `Busy`, and `from` meant the value was initialised; reading it out
         // leaves the cell uninitialised, which `Empty` records.
         let value = self
             .value
@@ -188,12 +202,39 @@ impl<T> Handoff<T> {
         Some(self.value.with(|slot| unsafe { (*slot).assume_init_ref() }))
     }
 
+    /// A reference to the value, if the cell is full, for reading it where it lies; and from
+    /// then on the cell is lent: [`take`](Handoff::take) finds nothing in it, a later `lend`
+    /// finds the value still, and [`clear`](Handoff::clear) drops it. One compare-and-swap. A
+    /// take that came first leaves nothing to lend.
+    ///
+    /// Unlike [`peek`](Handoff::peek) this asks nothing of who else may take: the state turns
+    /// a taker away. It suits a cell some other party could take from at any time, as any
+    /// holder of a pool can from a payload cell.
+    ///
+    /// ## Safety
+    ///
+    /// The cell must not be [cleared](Handoff::clear) or dropped while the reference lives.
+    pub unsafe fn lend(&self) -> Option<&T>
+    where
+        T: Sync,
+    {
+        match self.swing(Hand::Full, Hand::Lent) {
+            // SAFETY: full or lent means initialised, lent means no take moves it out, and the
+            // caller promises nothing clears it while the reference lives.
+            Ok(()) | Err(Hand::Lent) => {
+                Some(self.value.with(|slot| unsafe { (*slot).assume_init_ref() }))
+            }
+            Err(_) => None,
+        }
+    }
+
     /// Drop whatever is in it. One load if it is empty, as a cell whose value was taken is;
-    /// a [`take`](Handoff::take) if it is full.
+    /// a take if it is full, or lent.
     #[inline]
     pub fn clear(&self) {
-        if self.state.load(Ordering::Acquire) == Hand::Full.discriminant() {
-            drop(self.take());
+        let state = Hand::from_bits(self.state.load(Ordering::Acquire));
+        if matches!(state, Hand::Full | Hand::Lent) {
+            drop(self.take_from(state));
         }
     }
 
@@ -219,8 +260,10 @@ impl<T> Default for Handoff<T> {
 
 impl<T> Drop for Handoff<T> {
     fn drop(&mut self) {
-        if self.state.load(Ordering::Acquire) == Hand::Full.discriminant() {
-            // SAFETY: `Full` means initialised, and `&mut self` means nobody else is here.
+        let state = Hand::from_bits(self.state.load(Ordering::Acquire));
+        if matches!(state, Hand::Full | Hand::Lent) {
+            // SAFETY: full or lent means initialised, and `&mut self` means nobody else is
+            // here.
             self.value
                 .with_mut(|slot| unsafe { (*slot).assume_init_drop() });
         }
@@ -296,6 +339,45 @@ mod tests {
     }
 
     #[test]
+    fn a_lent_value_stays_where_it_lies_until_the_cell_is_cleared() {
+        let dropped = Arc::new(());
+        let cell = Handoff::new();
+        // SAFETY: nothing clears the cell while a reference from here lives.
+        assert!(unsafe { cell.lend() }.is_none(), "empty: nothing to lend");
+        cell.put(Arc::clone(&dropped)).unwrap();
+        // SAFETY: as above.
+        let lent = unsafe { cell.lend() }.expect("full");
+        assert_eq!(cell.state(), Hand::Lent);
+        assert!(!cell.is_full());
+        assert!(cell.take().is_none(), "nothing takes a lent value");
+        assert!(
+            cell.put(Arc::clone(&dropped)).is_err(),
+            "nor puts one over it"
+        );
+        // SAFETY: as above.
+        let again = unsafe { cell.lend() }.expect("lent: still there");
+        assert!(core::ptr::eq(lent, again), "in place");
+        assert_eq!(Arc::strong_count(&dropped), 2, "and not dropped");
+        cell.clear();
+        assert_eq!(cell.state(), Hand::Empty);
+        assert_eq!(Arc::strong_count(&dropped), 1, "the clear drops it");
+
+        // A take that came first leaves nothing to lend.
+        cell.put(Arc::clone(&dropped)).unwrap();
+        assert!(cell.take().is_some());
+        // SAFETY: as above.
+        assert!(unsafe { cell.lend() }.is_none());
+
+        // A cell dropped with its value lent drops the value.
+        let cell = Handoff::new();
+        cell.put(Arc::clone(&dropped)).unwrap();
+        // SAFETY: as above.
+        assert!(unsafe { cell.lend() }.is_some());
+        drop(cell);
+        assert_eq!(Arc::strong_count(&dropped), 1);
+    }
+
+    #[test]
     fn hands_across_threads() {
         for _ in 0..200 {
             let cell = Arc::new(Handoff::new());
@@ -342,6 +424,51 @@ mod loom_tests {
                 Ok(()) => assert_eq!(cell.take(), Some(2)),
                 Err(value) => assert_eq!(value, 2, "handed back"),
             }
+        });
+    }
+
+    /// A leader lends a value while someone takes it by index: one of them has it and the
+    /// other finds nothing. Never a reference to a value that was taken, which the cell's
+    /// access checks would catch as a read under the taker's write.
+    #[test]
+    fn loom_a_take_and_a_lend_never_both_have_the_value() {
+        loom::model(|| {
+            let cell = Arc::new(Handoff::new());
+            cell.put(7u8).unwrap();
+            let taker = {
+                let cell = Arc::clone(&cell);
+                thread::spawn(move || cell.take())
+            };
+            // SAFETY: nothing clears the cell before the reference is read, below.
+            let lent = unsafe { cell.lend() }.copied();
+            let taken = taker.join().unwrap();
+            assert!(lent.is_some() != taken.is_some(), "exactly one has it");
+            assert_eq!(lent.or(taken), Some(7));
+            if lent.is_some() {
+                assert_eq!(cell.state(), Hand::Lent);
+                // SAFETY: as above.
+                assert_eq!(unsafe { cell.lend() }, Some(&7), "and it stays");
+                cell.clear();
+            }
+            assert_eq!(cell.state(), Hand::Empty);
+        });
+    }
+
+    /// Two threads that share a lead lend the same value at once: each reads it, in place.
+    #[test]
+    fn loom_two_lends_both_read_the_value() {
+        loom::model(|| {
+            let cell = Arc::new(Handoff::new());
+            cell.put(7u8).unwrap();
+            let other = {
+                let cell = Arc::clone(&cell);
+                // SAFETY: nothing clears the cell until both have read.
+                thread::spawn(move || unsafe { cell.lend() }.copied())
+            };
+            // SAFETY: as above.
+            assert_eq!(unsafe { cell.lend() }.copied(), Some(7));
+            assert_eq!(other.join().unwrap(), Some(7));
+            assert_eq!(cell.state(), Hand::Lent);
         });
     }
 

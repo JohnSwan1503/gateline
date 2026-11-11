@@ -35,6 +35,7 @@ mod waker;
 pub use enter::{
     Entering,
     Lead,
+    Member,
     Turn,
 };
 pub use lease::{

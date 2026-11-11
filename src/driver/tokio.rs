@@ -151,6 +151,13 @@ where
     Handle { wake, task }
 }
 
+/// The scheduler and its dispatch, behind a lock so that a ringer may pass in the task's
+/// place; see `fc_budget`.
+struct Host<P, A> {
+    scheduler: Scheduler<P, A>,
+    dispatch: Box<dyn FnMut(Departure) + Send>,
+}
+
 /// The loop. A pass, then a wait if nothing rang during it, until a pass after `stop` sends
 /// nothing. The pass reads the clock only if it has something timed to decide.
 ///
@@ -159,13 +166,6 @@ where
 /// in, so its wake finds the waker, or crosses the registration and has the registrar wake
 /// itself; a ring before the park makes the park fail and the task pass again. A stop stores
 /// its flag, then wakes, so the wait either sees the flag or is woken.
-/// The scheduler and its dispatch, behind a lock so that a ringer may pass in the task's
-/// place; see `fc_budget`.
-struct Host<P, A> {
-    scheduler: Scheduler<P, A>,
-    dispatch: Box<dyn FnMut(Departure) + Send>,
-}
-
 async fn serve<P, A>(
     host: Arc<std::sync::Mutex<Host<P, A>>>,
     wake: Arc<Wake>,

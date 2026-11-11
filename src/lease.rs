@@ -300,6 +300,18 @@ pub(crate) fn wanted_under(prior: Ledger, limits: u64) -> bool {
     })
 }
 
+/// The caller of the leased request at `index` gives it up before taking a grant: cancel it, so
+/// the scheduler refuses it if it still waits; swap `GONE` into its lease word; then leave, as a
+/// ticket does. Returns the departure the scheduler granted meanwhile, if it had: nobody else
+/// will run that trip, so it is the caller's to complete, or to report lost.
+pub(crate) fn give_up<P, A>(shared: &Shared<P, A>, index: u16) -> Option<Departure> {
+    let node = shared.requests.get(index);
+    node.word().cancel();
+    let granted = node.lease().leave(index);
+    leave(shared, index);
+    granted
+}
+
 /// ## Lease
 ///
 /// A slot the caller holds and runs its own work under. Dropping it gives the slot back: as a
@@ -314,13 +326,9 @@ pub(crate) fn wanted_under(prior: Ledger, limits: u64) -> bool {
 pub struct Lease<'a, P, A> {
     shared: &'a Shared<P, A>,
     slot: u16,
-    /// The request the scheduler granted this lease to, or zero if the fast path took it.
-    index: u16,
-    /// The trip, its last member and how it was admitted, if the scheduler granted it.
-    trip: u16,
-    last: u16,
-    exclusive: bool,
-    passing: bool,
+    /// The departure the scheduler granted, led by the caller's own request; `None` if the
+    /// fast path took the slot.
+    granted: Option<Departure>,
 }
 
 impl<'a, P, A> Lease<'a, P, A> {
@@ -328,11 +336,7 @@ impl<'a, P, A> Lease<'a, P, A> {
         Lease {
             shared,
             slot,
-            index: 0,
-            trip: 0,
-            last: 0,
-            exclusive: false,
-            passing: false,
+            granted: None,
         }
     }
 
@@ -340,11 +344,7 @@ impl<'a, P, A> Lease<'a, P, A> {
         Lease {
             shared,
             slot: departure.slot,
-            index: departure.leader,
-            trip: departure.trip,
-            last: departure.last,
-            exclusive: departure.exclusive,
-            passing: departure.passing,
+            granted: Some(departure),
         }
     }
 
@@ -357,37 +357,32 @@ impl<'a, P, A> Lease<'a, P, A> {
     /// Did the scheduler grant this lease, rather than the fast path take it?
     #[cfg(test)]
     pub(crate) fn queued(&self) -> bool {
-        self.index != 0
+        self.granted.is_some()
     }
 
     #[cfg(test)]
     pub(crate) fn exclusive(&self) -> bool {
-        self.exclusive
+        self.granted.is_some_and(|departure| departure.exclusive)
     }
 
-    fn departure(&self) -> Departure {
-        Departure {
-            trip: self.trip,
-            slot: self.slot,
-            leader: self.index,
-            last: self.last,
-            exclusive: self.exclusive,
-            passing: self.passing,
-        }
+    #[cfg(test)]
+    pub(crate) fn passing(&self) -> bool {
+        self.granted.is_some_and(|departure| departure.passing)
     }
 }
 
 impl<P, A> Drop for Lease<'_, P, A> {
     fn drop(&mut self) {
         let shared = self.shared;
-        if self.index == 0 {
-            give_back(shared, self.slot);
-        } else {
-            // Out of the request first: the trip stands until the scheduler retires it, so the
-            // index is not freed under the complete, and the finish then finds nobody reading
-            // and frees it without waking a caller that has moved on.
-            leave(shared, self.index);
-            complete(shared, &self.departure(), Ringer::RunsOn);
+        match self.granted {
+            None => give_back(shared, self.slot),
+            Some(departure) => {
+                // Out of the request first: the trip stands until the scheduler retires it, so
+                // the index is not freed under the complete, and the finish then finds nobody
+                // reading and frees it without waking a caller that has moved on.
+                leave(shared, departure.leader);
+                complete(shared, &departure, Ringer::RunsOn);
+            }
         }
     }
 }
@@ -396,7 +391,7 @@ impl<P, A> fmt::Debug for Lease<'_, P, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Lease")
             .field("slot", &self.slot)
-            .field("queued", &(self.index != 0))
+            .field("queued", &self.granted.is_some())
             .finish()
     }
 }
@@ -505,11 +500,7 @@ impl<P, A> Drop for Leasing<'_, P, A> {
             return;
         }
         let shared = self.pool.shared();
-        let node = shared.requests.get(index);
-        node.word().cancel();
-        let granted = node.lease().leave(index);
-        leave(shared, index);
-        if let Some(departure) = granted {
+        if let Some(departure) = give_up(shared, index) {
             complete(shared, &departure, Ringer::RunsOn);
         }
     }

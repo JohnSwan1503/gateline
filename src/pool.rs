@@ -466,8 +466,6 @@ impl<P, A> Pool<P, A> {
         (Pool { shared }, scheduler)
     }
 
-    /// How to wake the scheduler thread when it is parked. Set once, before anything is
-    /// submitted; `thread::unpark` on the scheduler's handle, say.
     /// MEASUREMENT PROTOTYPE: how a ringer runs a pass itself; see `fc_budget`.
     #[cfg_attr(not(feature = "tokio"), allow(dead_code))]
     pub(crate) fn on_combine(&self, combine: impl Fn() -> (bool, bool) + Send + Sync + 'static) {
@@ -491,12 +489,7 @@ impl<P, A> Pool<P, A> {
         // SAFETY: the claimer of an index is its payload cell's one giver.
         let put = unsafe { record.payload.put_owned(submission.payload) };
         debug_assert!(put.is_ok(), "empty, and nobody else has the index");
-        let entry = Entry {
-            index,
-            serial: node.serial(),
-        };
-        shared.queue.push(urgency, entry);
-        shared.ring();
+        shared.push(index, urgency);
         Ok(crate::enter::Entering::new(Ticket {
             pool: self,
             index,
@@ -504,6 +497,8 @@ impl<P, A> Pool<P, A> {
         }))
     }
 
+    /// How to wake the scheduler thread when it is parked. Set once, before anything is
+    /// submitted; `thread::unpark` on the scheduler's handle, say.
     pub fn on_ring(&self, wake: impl Fn() + Send + Sync + 'static) {
         let _ = self.shared.wake.set(Box::new(move |_| wake()));
     }
@@ -630,12 +625,7 @@ impl<P, A> Pool<P, A> {
                 && !shared.requests.record(index).payload.is_full(),
             "a released index leaves its cells empty"
         );
-        let entry = Entry {
-            index,
-            serial: node.serial(),
-        };
-        shared.queue.push(profile.urgency(), entry);
-        shared.ring();
+        shared.push(index, profile.urgency());
         Ok(Leasing::queued(self, index))
     }
 
@@ -782,11 +772,6 @@ impl<P, A> Pool<P, A> {
     }
 }
 
-/// A runner, or a lease's caller, or the scheduler for a lease whose caller gave up, is done
-/// with a trip: close it, record it over, give the slot back, push it for the scheduler to
-/// retire, ring. The slot's index goes back before its count, so a taker the count admits finds
-/// an index, as a lease taken without the scheduler counts on. `ringer` is what the caller does
-/// next: a runner returns, a lease's caller runs on.
 /// A retired-ring entry's mark for a trip whose leader went away before finishing it: the
 /// scheduler re-leads it or ends it, by the policy. Above the trip index's sixteen bits.
 pub(crate) const LOST: u32 = 1 << 16;
@@ -798,6 +783,11 @@ pub(crate) fn lost<P, A>(shared: &Shared<P, A>, trip: u16, ringer: Ringer) {
     shared.ring_for(ringer);
 }
 
+/// A runner, or a lease's caller, or the scheduler for a lease whose caller gave up, is done
+/// with a trip: close it, record it over, give the slot back, push it for the scheduler to
+/// retire, ring. The slot's index goes back before its count, so a taker the count admits finds
+/// an index, as a lease taken without the scheduler counts on. `ringer` is what the caller does
+/// next: a runner returns, a lease's caller runs on.
 pub(crate) fn complete<P, A>(shared: &Shared<P, A>, departure: &Departure, ringer: Ringer) {
     let trip = shared.trips.get(departure.trip);
     trip.close();

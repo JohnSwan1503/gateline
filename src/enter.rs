@@ -11,6 +11,7 @@ use core::{
 };
 
 use crate::{
+    lease::give_up,
     pool::{
         Answer,
         Outcome,
@@ -172,11 +173,7 @@ impl<'a, P, A> Entering<'a, P, A> {
         let (pool, index) = (ticket.pool(), ticket.index());
         mem::forget(ticket);
         let shared = pool.shared();
-        let node = shared.requests.get(index);
-        node.word().cancel();
-        let granted = node.lease().leave(index);
-        leave(shared, index);
-        if let Some(departure) = granted {
+        if let Some(departure) = give_up(shared, index) {
             lost(shared, departure.trip, Ringer::RunsOn);
         }
     }

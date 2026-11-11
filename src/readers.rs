@@ -127,12 +127,6 @@ const _: () = {
 pub struct AtomicReaders(AtomicU32);
 
 impl AtomicReaders {
-    #[cfg(not(loom))]
-    pub const fn new(readers: Readers) -> AtomicReaders {
-        AtomicReaders(AtomicU32::new(readers.to_bits()))
-    }
-
-    #[cfg(loom)]
     pub fn new(readers: Readers) -> AtomicReaders {
         AtomicReaders(AtomicU32::new(readers.to_bits()))
     }

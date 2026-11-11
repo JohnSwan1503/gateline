@@ -166,13 +166,8 @@ impl Node {
     ///
     /// The serial moves on first, and the reader word is stored last, with `Release`: the
     /// scheduler may pop an entry of the request before while this runs, and that order is how
-    /// [`Node::state_for`] tells. One load and one store more than the fields themselves, and
-    /// no read-modify-write, since nobody else writes the serial.
-    ///
-    /// Once the serial has come round, that order covers what is read after the reader word,
-    /// the leader and the link, and not the word, which `state_for` reads before it: a late
-    /// entry can read the claim before's word beside this claim's state. See
-    /// [`Node::state_for`] for what that costs, which is logic only.
+    /// [`Node::state_for`] tells whose node it reads. One load and one store more than the
+    /// fields themselves, and no read-modify-write, since nobody else writes the serial.
     #[inline]
     pub fn reset<P>(&self, submission: &Submission<P>, leader: u16) {
         self.reset_as(submission, leader, false);

@@ -1,5 +1,5 @@
 //! Microbenchmarks for the words. No harness and no dependencies:
-//! `cargo bench -p gateline`.
+//! `cargo bench --bench words --features internals`.
 //!
 //! Each row is one operation on one shared word, hammered by N threads at once, so the
 //! contended rows are the worst case: every thread on the same cache line. Numbers are

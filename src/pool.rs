@@ -319,8 +319,8 @@ pub struct Answer<'a, P, A> {
     _value: PhantomData<&'a A>,
 }
 
-// SAFETY: what the fields were before the value became a pointer: a shared reference to the
-// value and one to what every party shares. `Deref` hands out nothing more.
+// SAFETY: an answer is a shared reference to the value, held as a pointer, and one to what
+// every party shares. `Deref` hands out nothing more.
 unsafe impl<'a, P, A> Send for Answer<'a, P, A>
 where
     &'a A: Send,
@@ -520,8 +520,9 @@ impl<P, A> Pool<P, A> {
             !record.answer.is_full(),
             "a released index leaves its cells empty"
         );
-        // SAFETY: the claimer of an index is its payload cell's one giver: only `submit` puts
-        // into a payload cell, and only for the index it claimed, which nobody else holds.
+        // SAFETY: the claimer of an index is its payload cell's one giver: only `submit` and
+        // `enter` put into a payload cell, each for the index it claimed, which nobody else
+        // holds.
         let put = unsafe { record.payload.put_owned(submission.payload) };
         debug_assert!(put.is_ok(), "empty, and nobody else has the index");
         shared.push(index, submission.profile.urgency());
@@ -680,12 +681,12 @@ impl<P, A> Pool<P, A> {
     /// The ride carries `of`'s profile, so it queues at `of`'s urgency. The scheduler seats it
     /// on `of`'s trip if that still stands, to be finished with it, and finishes it at once if
     /// `of` already is; either way it resolves to the answer `of` reads, or unanswered if the
-    /// runner gave none. A ride of a rider reads the cell the rider reads. A ride of a request
-    /// not yet seated when this looks names the request itself, and the scheduler follows it
-    /// to the cell it reads as it seats the ride, even if it was dropped meanwhile, so a ride
-    /// of a ride is one link, however many rides of rides are taken. A ride the scheduler pops
-    /// while `of` is still waiting with a cell of its own, as when a promotion of `of` races
-    /// it, is refused.
+    /// runner gave none. A ride of a rider, or of another ride, reads the answer that one
+    /// reads, even if that one was dropped meanwhile.
+    ///
+    /// It is refused if `of` is, or if the policy will not take it, and in one race: if the
+    /// scheduler comes to the ride while `of` still waits to be seated, as it can when a
+    /// promotion of `of` is in flight.
     ///
     /// ## Panics
     ///
@@ -764,11 +765,13 @@ impl<P, A> Pool<P, A> {
     /// The runner is done with a trip. One close, one record, one release, one push, one
     /// ring; the scheduler finishes the members on its next pass.
     ///
-    /// Once per departure, and only one the scheduler handed over. Nothing here can tell, and
-    /// anything else is a bug, though never undefined behaviour: members finished before their
-    /// runner is done, so a late answer lands in the cell of whoever claims the index next, a
-    /// fence lowered early, a slot index handed out twice, counts that stay wrong, so the pool
-    /// admits too little or too much, and a push that waits on a full ring.
+    /// Once per departure, and only one the scheduler handed to the dispatch closure. Nothing
+    /// here can tell, and anything else is a bug, though never undefined behaviour: members
+    /// finished before their runner is done, so a late answer lands in the cell of whoever
+    /// claims the index next, a fence lowered early, a slot index handed out twice, counts
+    /// that stay wrong, so the pool admits too little or too much, and a push that waits on a
+    /// full ring. A trip a caller leads, under [`Pool::enter`], is never finished by this,
+    /// whatever departure it is given: only its leader ends it.
     ///
     /// ## Panics
     ///

@@ -1,7 +1,6 @@
-//! The adversarial review's regression tests for leases (review_*), kept with the fixes they
-//! led to. Where a fix changed the outcome a test pinned, the test now pins the fixed one, and
-//! says so. The review's tokio starvation test lives on, rebuilt, as
-//! `driver::tokio::tests::a_lessee_that_never_yields_does_not_hold_up_the_scheduler`.
+//! Regression tests for leases: each pins a bug found by adversarial review, with the fix it
+//! led to, or a behaviour at an edge that review found surprising and that is kept on purpose.
+//! Stress tests on real threads among them; `GATELINE_ROUNDS` raises the ignored ones' rounds.
 
 use std::{
     sync::{
@@ -379,19 +378,19 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
 }
 
 #[test]
-fn review_stress_mixed_std_driver_two_slots() {
+fn stress_mixed_std_driver_two_slots() {
     let (threads, iters) = if cfg!(miri) { (3, 25) } else { (8, 3_000) };
     stress(2, threads, iters, 0x5EED_0001);
 }
 
 #[test]
-fn review_stress_mixed_std_driver_one_slot() {
+fn stress_mixed_std_driver_one_slot() {
     let (threads, iters) = if cfg!(miri) { (3, 25) } else { (6, 3_000) };
     stress(1, threads, iters, 0x5EED_0002);
 }
 
 #[test]
-fn review_stress_mixed_std_driver_eight_slots() {
+fn stress_mixed_std_driver_eight_slots() {
     let (threads, iters) = if cfg!(miri) { (3, 25) } else { (12, 3_000) };
     stress(8, threads, iters, 0x5EED_0003);
 }
@@ -399,8 +398,8 @@ fn review_stress_mixed_std_driver_eight_slots() {
 /// Many seeds, for a longer hunt; run explicitly.
 #[test]
 #[ignore]
-fn review_stress_many_seeds() {
-    let rounds: u64 = std::env::var("REVIEW_ROUNDS")
+fn stress_many_seeds() {
+    let rounds: u64 = std::env::var("GATELINE_ROUNDS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(20);
@@ -434,7 +433,7 @@ fn fast<'a>(pool: &'a Pool<P, A>, profile: Profile) -> Lease<'a, P, A> {
 /// for the drain, departs it to nobody and completes it, lowering the fence; ordinary leases
 /// then take the fast path again.
 #[test]
-fn review_an_exclusive_leasing_dropped_while_draining_lowers_the_fence() {
+fn an_exclusive_leasing_dropped_while_draining_lowers_the_fence() {
     let (pool, mut scheduler) = Pool::<P, A>::new(2, 8, Policy::for_slots(2));
     let held = fast(&pool, Profile::write());
     let mut job = pool.lease(exclusive_profile(Urgency::Interactive)).unwrap();
@@ -459,7 +458,7 @@ fn review_an_exclusive_leasing_dropped_while_draining_lowers_the_fence() {
 /// fence stays held for ever. Every ordinary lease after it waits for ever. (A forgotten
 /// ticket for a dispatched exclusive job does not do this: its runner completes it.)
 #[test]
-fn review_a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
+fn a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
     let (pool, mut scheduler) = Pool::<P, A>::new(2, 8, Policy::for_slots(2));
     let mut job = pool.lease(exclusive_profile(Urgency::Interactive)).unwrap();
     assert!(job.poll(&mut cx()).is_pending());
@@ -496,7 +495,7 @@ fn review_a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
 /// The onset window, as documented: a request pushed and not yet popped is passed by a fast
 /// lease at the same urgency, and by any number of them until the scheduler's next pass.
 #[test]
-fn review_the_onset_window_lets_fast_leases_pass_a_pushed_request() {
+fn the_onset_window_lets_fast_leases_pass_a_pushed_request() {
     let (pool, mut scheduler) = Pool::<P, A>::new(1, 8, Policy::for_slots(1));
     let held = fast(&pool, Profile::write());
     let mut ticket = pool.submit(Submission::new(Profile::write(), 1)).unwrap();
@@ -532,7 +531,7 @@ fn review_the_onset_window_lets_fast_leases_pass_a_pushed_request() {
 /// before it turns opportunistic work away, which covers a lessee's add and undo in flight for a
 /// moment; one stopped between them for the whole pass, as here, still turns it away.
 #[test]
-fn review_opportunistic_work_is_refused_while_a_lessees_add_is_in_flight() {
+fn opportunistic_work_is_refused_while_a_lessees_add_is_in_flight() {
     let (pool, mut scheduler) = Pool::<P, A>::new(4, 8, Policy::for_slots(4));
     // Opportunistic may hold two of the four.
     let held = fast(&pool, Profile::write());
@@ -559,11 +558,11 @@ fn review_opportunistic_work_is_refused_while_a_lessees_add_is_in_flight() {
     drop(held);
 }
 
-/// The prototype's own stress test, with the final assertion replaced by a diagnosis of any
-/// request index left claimed after `stop` and `join`: a granted lease completed by its caller
-/// after the driver's last retire, so never finished and never freed.
+/// Callers taking and dropping leases against a driver that is then stopped, with a diagnosis
+/// of any request index left claimed after `stop` and `join`: a granted lease completed by its
+/// caller after the driver's last retire, so never finished and never freed.
 #[test]
-fn review_prototype_stress_diagnosed() {
+fn stress_leaves_no_index_claimed_but_by_a_late_complete() {
     const SLOTS: u16 = 3;
     let (pool, scheduler) = Pool::<P, A>::new(SLOTS, 64, Policy::for_slots(SLOTS));
     let handle = crate::driver::spawn(pool.clone(), scheduler, |_| unreachable!());
@@ -632,8 +631,8 @@ fn review_prototype_stress_diagnosed() {
 /// claimed for good. Repeats a small contended run and counts the indices stranded.
 #[test]
 #[ignore]
-fn review_driver_stop_strands_a_caller_completed_trip() {
-    let rounds: usize = std::env::var("REVIEW_ROUNDS")
+fn driver_stop_strands_a_caller_completed_trip() {
+    let rounds: usize = std::env::var("GATELINE_ROUNDS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(300);
@@ -692,15 +691,15 @@ fn review_driver_stop_strands_a_caller_completed_trip() {
     assert_eq!(stranded_runs, 0, "stop stranded caller-completed trips");
 }
 
-/// The review found every fast-path give-back ringing, and waking a parked scheduler, while any
-/// rank was marked, whether or not the slot could serve what waits. Here a deferred lease waits
+/// A fast-path give-back must not ring, and wake a parked scheduler, just because some rank is
+/// marked: only if the slot could serve what waits. Here a deferred lease waits
 /// at its limit (six of eight) while one thread cycles interactive fast leases between six and
 /// seven busy, which can never admit it. Prints the cost per fast lease and the scheduler passes
 /// per lease, without and with the deferred lease waiting; run explicitly, for timing. The
-/// assertion is `review_a_give_back_that_cannot_serve_a_waiting_rank_wakes_nobody`.
+/// assertion is `a_give_back_that_cannot_serve_a_waiting_rank_wakes_nobody`.
 #[test]
 #[ignore]
-fn review_fast_path_cost_while_a_lower_rank_waits() {
+fn fast_path_cost_while_a_lower_rank_waits() {
     for waiting in [false, true, false, true] {
         let (per, woke, n) = cost_while_a_lower_rank_waits(waiting, 200_000);
         eprintln!(
@@ -713,7 +712,7 @@ fn review_fast_path_cost_while_a_lower_rank_waits() {
 /// While a deferred lease waits at its share, interactive give-backs that leave the count at
 /// or over that share cannot serve it, so they ring nobody and the scheduler stays parked.
 #[test]
-fn review_a_give_back_that_cannot_serve_a_waiting_rank_wakes_nobody() {
+fn a_give_back_that_cannot_serve_a_waiting_rank_wakes_nobody() {
     let n = if cfg!(miri) { 50 } else { 20_000 };
     let (_, woke, _) = cost_while_a_lower_rank_waits(true, n);
     assert!(

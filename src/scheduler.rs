@@ -20,8 +20,7 @@
 //! higher ring: when it comes round, its trip moves up. An explicit ride, from
 //! [`Pool::ride`](crate::pool::Pool::ride), names the request it rides instead of a key. It is
 //! followed to the cell that request reads, and seated on the trip of the request whose cell
-//! that is, or finished at once if that request already was. A ride of a ride the scheduler
-//! refused, for anything but a cancel, is not followed: it is refused, as what it rides was.
+//! that is, or finished at once if that request already was; see `follow`.
 //!
 //! Sending a trip means taking a slot from the ledger, which is optimistic and never loops,
 //! then claiming a slot index, departing the trip, and handing a [`Departure`] to the runner:
@@ -167,7 +166,7 @@ impl<F: FnMut() -> Instant> Clock for F {
 }
 
 /// The time a pass decides by: read from its clock the first time a decision needs it, and
-/// the same for the rest of the pass, as it always was for a pass handed an instant.
+/// the same for the rest of the pass.
 struct Now<'c> {
     clock: &'c mut dyn Clock,
     at: Option<Instant>,
@@ -272,9 +271,8 @@ pub struct Scheduler<P, A> {
     scratch: VecDeque<u16>,
     /// The exclusive trip that has raised the fence, and when it did, until it is retired.
     exclusive: Option<(u16, Instant)>,
-    /// By request index: an explicit ride refused for anything but a cancel, so a ride of it
-    /// reads refused too, and is not followed. Written as `seat_ride` decides each ride, so it
-    /// is that claim's by the time it reads refused; see `follow`.
+    /// By request index: was the explicit ride there refused for anything but a cancel? A ride
+    /// of one that was is refused too; see `follow`. Written as `seat_ride` decides each ride.
     refused: Vec<bool>,
     /// By urgency: the most a pass takes from that ring, its capacity. See `admit`.
     shares: [usize; 4],
@@ -721,8 +719,8 @@ impl<P, A> Scheduler<P, A> {
     /// cell already: the ride is seated on the trip it took, long since retired, and finished
     /// at once, so it reads done. Anything else refuses the ride, as do a cancel and the
     /// policy: a request refused or still waiting, or a rider, which has no answer to read.
-    /// A refusal for anything but a cancel is marked in `refused`, so a ride of this one reads
-    /// refused too: one plain store per ride, and no atomic.
+    /// A refusal for anything but a cancel is marked in `refused`, for a ride of this one: one
+    /// plain store per ride, and no atomic.
     fn seat_ride(&mut self, index: u16, word: Request, target: u16) {
         let shared = &self.shared;
         let (seat, state) = follow(shared, index, target, self.refused[usize::from(target)]);

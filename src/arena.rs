@@ -10,8 +10,8 @@
 //! such as the index it last released.
 //!
 //! There is no generation counter. An index may be released only once nothing live refers to
-//! it, which for a trip means after every member's request has been finished, and the leader
-//! does that before releasing the trip.
+//! it, which for a trip means after every member's request has been finished: the scheduler
+//! does that as it retires the trip, before it releases the index.
 #![cfg_attr(feature = "internals", doc = "```")]
 #![cfg_attr(not(feature = "internals"), doc = "```ignore")]
 //! use gateline::{
@@ -200,8 +200,7 @@ impl<T> Arena<T> {
     /// next bit of each once every word has one. Worked out once per thread and arena and
     /// kept, so a claim pays one thread-local read for it, and no division. A thread keeps
     /// two, by the low bit of the arena's number; one that claims from two arenas of the same
-    /// bit in turn works its home out each time, a division, which is what every claim used to
-    /// cost.
+    /// bit in turn works its home out each time, a division.
     #[inline]
     pub(crate) fn home(&self) -> u16 {
         HOMES.with(|homes| {

@@ -1433,8 +1433,8 @@ fn a_waker_is_kept_for_its_ticket_and_dropped_as_the_index_is_freed() {
 }
 
 /// A request that finishes before its first poll wakes nobody: the task the index served
-/// before had its waker taken out as the index was freed. (With wakers kept from one claim to
-/// the next, the l2 review found it woke that task, spuriously.)
+/// before had its waker taken out as the index was freed. (A waker kept from one claim to
+/// the next would wake that task, spuriously.)
 #[test]
 fn a_finish_before_the_first_poll_wakes_nobody() {
     let (pool, mut scheduler) = pool(1);

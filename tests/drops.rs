@@ -1,7 +1,7 @@
-//! From the l3-layout review: every payload and answer the pool is handed is dropped exactly once, across solo,
-//! unanswered, keyed riders, an explicit ride, a cancellation, and a ticket that is forgotten
-//! (its cells must go with the pool), for a plain answer, an over-aligned answer, and ZSTs.
-//! Meant for Miri, which also checks alignment of the in-place references and leaks.
+//! Every payload and answer the pool is handed is dropped exactly once: across solo requests,
+//! unanswered ones, keyed riders, an explicit ride, a cancellation, and a ticket that is
+//! forgotten (its cells must go with the pool), for a plain answer, an over-aligned answer, and
+//! ZSTs. Meant for Miri, which also checks alignment of the in-place references and leaks.
 use std::{
     mem,
     sync::{
@@ -217,12 +217,12 @@ fn scenario<A: MakeAns>() {
 }
 
 #[test]
-fn review_drops_plain_answer() {
+fn drops_plain_answer() {
     scenario::<Ans>();
 }
 
 #[test]
-fn review_drops_over_aligned_answer() {
+fn drops_over_aligned_answer() {
     scenario::<OverAns>();
 }
 
@@ -235,7 +235,7 @@ impl Drop for ZPay {
 }
 
 #[test]
-fn review_drops_zst() {
+fn drops_zst() {
     {
         let (pool, mut scheduler) = Pool::<ZPay, ()>::new(1, 4, Policy::for_slots(1));
         let now = Instant::now();

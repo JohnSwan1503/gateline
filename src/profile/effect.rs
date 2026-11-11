@@ -6,51 +6,33 @@ use crate::{
     profile::grant::Grant,
 };
 
-/// ## Effect
+/// What the work does to the resource behind the pool.
 ///
-/// How does this request affect the resource? Does the request change anything?
+/// A stronger effect ranks after a weaker one, so `>=` reads "at least".
 ///
-/// ## Notes:
-///
-/// - **Ordering**: A stronger effect ranks after a weaker one, so `>=` is "at least".
-/// - **Encoding**: The low two bits are what the effect *withholds* from sharers, in [`Grant`]
-///   bits, and [`Effect::WRITES`] is set when state changes. A write withholds nothing: an
-///   identical write riding one already in flight is applied once, which is what an idempotent
-///   commit wants, and a caller who marks a write rideable is vouching for exactly that.
-///   Exclusive work withholds both. Each variant keeps the bits of the one before it, so like
-///   [`Urgency`](crate::profile::Urgency) this is a thermometer code: the OR of two effects is
-///   the stronger one, and [`Effect::grants`] is the complement of the low bits, not a table.
+/// The low two bits of the discriminant are what the effect *withholds* from sharers, in
+/// [`Grant`] bits, and [`Effect::WRITES`] is set when state changes. Each variant keeps the bits
+/// of the one before it, so like [`Urgency`](crate::profile::Urgency) this is a thermometer
+/// code: the OR of two effects is the stronger one, and [`Effect::grants`] is the complement of
+/// the low bits, not a table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Effect {
-    /// ## Read Only
-    ///
-    /// Nothing changes.
-    ///
-    /// Callers may batch: true
-    /// Callers may ride: true
+    /// Nothing changes. Callers may ride it or batch it.
     ReadOnly = 0b000,
-    /// ## Write
-    ///
-    /// State changes.
-    ///
-    /// Callers may batch: true
-    /// Callers may ride: true, between identical writes. The caller is vouching that applying
-    /// one of them is applying all of them.
+    /// State changes. Callers may batch it, and may ride it too: an identical write riding one
+    /// already in flight is applied once and answered twice, which is what an idempotent commit
+    /// wants, and a caller that marks a write rideable vouches for exactly that.
     Write = 0b100,
-    /// ## Exclusive
+    /// Needs the pool to itself: a schema change, a migration. Nothing shares it.
     ///
-    /// Needs the pool to itself (schema changes, migrations).
-    ///
-    /// It will wait its turn like any other request. When its turn comes the scheduler
-    /// fences: it grants nothing new except work the policy lets past and work nested in
-    /// a job the fence waits for, waits for the rest to finish, runs this, then resumes.
-    ///
-    /// A policy may let a few jobs that passed run alongside it, and bounds how long the
-    /// fence waits; see [`Policy::passes_fence`](crate::Policy::passes_fence).
-    ///
-    /// Callers may batch: false
-    /// Callers may ride: false
+    /// It waits its turn like any other request. When its turn comes the scheduler raises the
+    /// fence: nothing new is admitted but what the policy lets past, the work in flight drains,
+    /// the job runs, and the fence comes down. The policy says what may pass, how much of it
+    /// may run beside the job, and how long the job waits for the drain; see
+    /// [`Policy::passes_fence`](crate::Policy::passes_fence),
+    /// [`Policy::beside`](crate::Policy::beside) and
+    /// [`Policy::fence_patience`](crate::Policy::fence_patience).
     Exclusive = 0b111,
 }
 

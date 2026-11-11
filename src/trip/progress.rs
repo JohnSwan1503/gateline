@@ -3,8 +3,6 @@ use crate::lane::{
     records,
 };
 
-/// ## Progress
-///
 /// What has happened to the trip that cannot unhappen: it departed, which is to say took a
 /// slot, and it is over. Each recorded at most once and never erased, so the lane only ever
 /// gains bits and recording one is a `fetch_or`. Every combination is a progress, so the lane

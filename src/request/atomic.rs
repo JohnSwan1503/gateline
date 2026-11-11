@@ -21,8 +21,6 @@ use crate::{
     },
 };
 
-/// ## Atomic Request
-///
 /// A request that can change while others read it. Every lane moves by one instruction, and
 /// every word ever stored is a valid request.
 ///

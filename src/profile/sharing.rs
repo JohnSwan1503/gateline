@@ -3,18 +3,16 @@ use crate::{
     profile::grant::Grant,
 };
 
-/// ## Sharing
+/// Whether requests with the same [key](crate::Submission::key) may share a trip, and whether
+/// they share its answer.
 ///
-/// Can requests ride together?
+/// Riding and batching are different things, not more and less of one, so sharings are not
+/// ordered.
 ///
-/// ## Notes:
-///
-/// - **Ordering**: None. Riding and batching are different things, not more and less of one.
-/// - **Encoding**: The discriminant is what the sharing *needs*, in [`Grant`] bits, the same
-///   two positions [`Effect`](crate::profile::Effect) and [`Hold`](crate::profile::Hold) use
-///   for what they withhold. Every grant is a sharing and back ([`Sharing::from_grant`],
-///   [`Sharing::needs`]). `Singular` needs nothing, so it is zero, and giving up a way of
-///   sharing is clearing its bit, as a trip word does to its open lane.
+/// The discriminant is what the sharing *needs*, in [`Grant`] bits, the same two positions
+/// [`Effect`](crate::profile::Effect) and [`Hold`](crate::profile::Hold) use for what they
+/// withhold. Every grant is a sharing and back ([`Sharing::from_grant`], [`Sharing::needs`]).
+/// `Singular` needs nothing, so it is zero, and giving up a way of sharing is clearing its bit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Sharing {
@@ -22,7 +20,7 @@ pub enum Sharing {
     Singular = 0b00,
     /// Identical requests (same key, same kind of work) share one trip *and one answer*.
     /// Callers who join while it waits share a trip that starts after all of them arrived. A
-    /// later caller may ride a trip already under way if the policy lets its class
+    /// later caller may ride a trip already under way if the policy lets its urgency
     /// ([`Policy::ride_window`](crate::Policy::ride_window)); its answer can then predate its
     /// arrival by up to that window, and for a read, miss a write acknowledged just before it
     /// asked.
@@ -33,9 +31,11 @@ pub enum Sharing {
     Rideable = 0b01,
     /// Distinct requests (same key, same kind of work) share one trip, and each gets its own
     /// answer. A batch forms while waiting for a slot, never joins one in flight, may be held
-    /// back briefly to let it grow, and never holds more members than any member's class allows,
-    /// or than any member asked for ([`Submission::batch_max`](crate::Submission::batch_max)). A
-    /// batchable request submitted without a key shares nothing: it goes as a trip of its own.
+    /// back briefly to let it grow ([`Policy::batch_hold`](crate::Policy::batch_hold)), and
+    /// never holds more members, or more weight, than any member asked for
+    /// ([`Submission::sharing_at_most`](crate::Submission::sharing_at_most),
+    /// [`Submission::carrying_at_most`](crate::Submission::carrying_at_most)). A batchable
+    /// request submitted without a key shares nothing: it goes as a trip of its own.
     Batchable = 0b10,
     /// Whichever of the two the pool can arrange: ride an identical request already in flight
     /// or waiting, else batch with distinct ones waiting. What a keyed idempotent write wants.

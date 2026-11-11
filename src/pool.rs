@@ -181,8 +181,6 @@ pub struct Shared<P, A> {
     wake: OnceLock<Box<dyn Fn(Ringer) + Send + Sync>>,
 }
 
-/// ## Ringer
-///
 /// What the thread that rings does next, for a driver that would have it do the scheduler's
 /// work: worth it for a ringer that only waits for what it rang for, not for one with work of
 /// its own to get on with.
@@ -242,8 +240,6 @@ impl<P, A> Shared<P, A> {
     }
 }
 
-/// ## Pool
-///
 /// The callers' and runners' handle. Clone it freely; it is an `Arc`. `P` is what a caller
 /// hands the runner and `A` what the runner hands back; riders read their leader's in place.
 pub struct Pool<P, A> {
@@ -254,8 +250,6 @@ pub struct Pool<P, A> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Full;
 
-/// ## Outcome
-///
 /// What a ticket resolves to.
 pub enum Outcome<'a, P, A> {
     /// The trip ran, and this is the answer, read in place.
@@ -271,7 +265,8 @@ impl<'a, P, A> Clone for Outcome<'a, P, A> {
     ///
     /// ## Panics
     ///
-    /// Panics if the cell has 2^30 readers already; see [`readers`](crate::readers).
+    /// Panics if the answer has 2^30 readers already: answers handed out and not dropped,
+    /// tickets and rides.
     fn clone(&self) -> Outcome<'a, P, A> {
         match self {
             Outcome::Done(answer) => Outcome::Done(answer.clone()),
@@ -305,8 +300,6 @@ impl<P, A: PartialEq> PartialEq for Outcome<'_, P, A> {
 
 impl<P, A: Eq> Eq for Outcome<'_, P, A> {}
 
-/// ## Answer
-///
 /// A runner's answer, read in place. It is a reader of the cell it points into, counted on
 /// the request, so the cell stays full while it lives: `Deref` is free, [`Clone`] is one
 /// `fetch_add`, and dropping it is one load if it is the last reader of the finished request
@@ -343,8 +336,6 @@ where
 {
 }
 
-/// ## Ticket
-///
 /// A caller's hold on a submitted request. Poll it, or await it, for the request's
 /// [`Outcome`], which asks `A: Sync`; see [`Ticket::poll`]. Dropping it cancels whatever has
 /// not finished.
@@ -698,8 +689,8 @@ impl<P, A> Pool<P, A> {
     ///
     /// ## Panics
     ///
-    /// Panics if `of` came from another pool, or if what it reads has 2^30 readers already; see
-    /// [`readers`](crate::readers).
+    /// Panics if `of` came from another pool, or if the answer it reads has 2^30 readers
+    /// already.
     pub fn ride(&self, of: &Ticket<'_, P, A>) -> Result<Ticket<'_, P, A>, Full> {
         let shared = &self.shared;
         assert!(
@@ -882,6 +873,9 @@ impl<'a, P, A> Ticket<'a, P, A> {
         &self.pool.shared
     }
 
+    /// The request's index, `1..=requests`: how a runner names it, in
+    /// [`Pool::members`], [`Pool::payload`] and [`Pool::answer`]. The pool hands the index out
+    /// again once the request is finished and nothing reads it.
     pub fn index(&self) -> u16 {
         self.index
     }
@@ -902,11 +896,9 @@ impl<'a, P, A> Ticket<'a, P, A> {
             .profile()
     }
 
-    /// Where the request is in its life. Two loads; see [`Node::state`]. Done and refused are
-    /// the reader word's finished bit, which the scheduler sets in the one move that finishes
-    /// the request, so a caller that reads either may act on it at once.
-    ///
-    /// [`Node::state`]: crate::node::Node::state
+    /// Where the request is in its life. Two loads. Done and refused are final: the scheduler
+    /// sets them in the one move that finishes the request, so a caller that reads either may
+    /// act on it at once. Waiting and seated may be a moment old.
     pub fn state(&self) -> State {
         self.shared().requests.get(self.index).state()
     }
@@ -959,7 +951,8 @@ impl<'a, P, A> Ticket<'a, P, A> {
     ///
     /// ## Panics
     ///
-    /// Panics if the cell has 2^30 readers already; see [`readers`](crate::readers).
+    /// Panics if the answer has 2^30 readers already: answers handed out and not dropped,
+    /// tickets and rides.
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Outcome<'a, P, A>>
     where
         A: Sync,
@@ -1070,7 +1063,8 @@ impl<'a, P, A> Clone for Answer<'a, P, A> {
     ///
     /// ## Panics
     ///
-    /// Panics if the cell has 2^30 readers already; see [`readers`](crate::readers).
+    /// Panics if the answer has 2^30 readers already: answers handed out and not dropped,
+    /// tickets and rides.
     fn clone(&self) -> Answer<'a, P, A> {
         self.shared.requests.get(self.index).readers().add();
         Answer { ..*self }

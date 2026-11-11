@@ -87,8 +87,6 @@ pub use ring::{
 
 use crate::profile::Urgency;
 
-/// ## Entry
-///
 /// What a ring carries for a request: its index, and its
 /// [serial](crate::node::Node::serial), which says which claim of the index it is. Four bytes,
 /// the index in the low half, so a ring slot holds one as a `u32` and costs what it did when
@@ -141,15 +139,11 @@ const _: () = {
     assert!(high.index == 0 && high.serial == u16::MAX);
 };
 
-/// ## Queue
-///
 /// One ring per urgency. The producers' side; the one [`Consumer`] pops.
 pub struct Queue {
     rings: [Arc<Ring>; 4],
 }
 
-/// ## Consumer
-///
 /// The scheduler's side of a [`Queue`]: the one head of each ring.
 pub struct Consumer {
     heads: [Head; 4],

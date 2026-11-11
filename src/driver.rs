@@ -51,8 +51,6 @@ use crate::{
     },
 };
 
-/// ## Handle
-///
 /// The scheduler thread, from outside. [`stop`] asks it to finish; [`join`] waits for it;
 /// [`spin_up_to`] bounds how long it spins before it sleeps.
 ///
@@ -178,8 +176,6 @@ fn serve<P, A>(
     }
 }
 
-/// ## Spin
-///
 /// How the thread waits once a pass has found nothing more to do: it spins on the bell, then
 /// yields between looks at it, and only then parks. A park costs the next caller a wake, a
 /// futex call on its side and a scheduling delay on this one, some microseconds each on bare

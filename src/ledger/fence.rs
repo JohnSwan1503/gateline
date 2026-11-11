@@ -3,8 +3,6 @@ use crate::lane::{
     thermometer,
 };
 
-/// ## Fence
-///
 /// Whether an exclusive job has the pool. Open; then raised while the ordinary work drains;
 /// then held while the job runs; then open again. Within one fence the bits only ever go on,
 /// so raising and holding are each a `fetch_or`, and lowering clears both with one

@@ -11,8 +11,6 @@
 /// 2^64 over the golden ratio, rounded down. It is odd, so multiplying by it loses nothing.
 const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// ## Keys
-///
 /// Which trip is open for each key, as `(key, trip)` slots.
 pub(crate) struct Keys {
     /// A power of two of them; key zero marks an empty one.

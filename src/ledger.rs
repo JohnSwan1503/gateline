@@ -1,8 +1,8 @@
 //! The pool word: how many slots are busy, which urgencies are admitted, which have trips
 //! waiting for a slot, and whether an exclusive job has fenced the pool. One word for the whole
 //! pool, so taking a slot is a `fetch_add`, releasing one is a `fetch_sub`, and the word either
-//! returns tells the caller what it needs: whether the take stuck, or whether this release was
-//! the last one out from under a fence, or one the scheduler is waiting for.
+//! returns tells the caller what it needs: whether the take stuck, or whether the scheduler is
+//! waiting for this release.
 //!
 //! ## The word
 //!
@@ -51,10 +51,10 @@
 //! ## The fence
 //!
 //! An exclusive job raises the fence. From then on no ordinary take succeeds, work the policy
-//! lets past takes a passing slot instead, and the ordinary count drains. The release that
-//! takes it to zero sees that in the word `release` returns, so that releaser is the one who
-//! starts the exclusive job: no drain check, no lock, no wakeup race. The job holds the fence
-//! while it runs and lowers it after.
+//! lets past takes a passing slot instead, and the ordinary count drains. A release under a
+//! raised fence reads that in the word it returns, and rings the scheduler, which holds the
+//! fence and sends the job once the count is zero or the policy's patience for the drain runs
+//! out. The job holds the fence while it runs, and its completion lowers it.
 //!
 //! ## The floor
 //!
@@ -99,7 +99,7 @@
 //! assert!(!pool.release(1).last_out());
 //! assert!(
 //!     pool.release(1).last_out(),
-//!     "this releaser starts the exclusive job"
+//!     "the drain is over, and the scheduler sends the exclusive job"
 //! );
 //! pool.hold();
 //! assert!(
@@ -158,8 +158,6 @@ const WEIGHT_SHIFT: u32 = 33;
 /// How wide the weight lane is: what is left of the word.
 const WEIGHT_BITS: u32 = u64::BITS - WEIGHT_SHIFT;
 
-/// ## Limit
-///
 /// What a rank may hold of the pool: ordinary slots, and weight in flight. Work at the rank is
 /// admitted while the pool's busy slots are below the one and the weight of the work that holds
 /// them is below the other; see [`Ledger::admits`].
@@ -208,12 +206,11 @@ impl Limit {
     }
 }
 
-/// ## Ledger
+/// The pool as it stood at one moment: how many slots are busy and what their work weighs, how
+/// many are taken past a fence, the floor, the fence, and which urgencies the scheduler holds
+/// trips at. [`Pool::ledger`](crate::Pool::ledger) reads one, with one load.
 ///
-/// The pool word as it stood at one moment, and how many slots the pool has: the floor and the
-/// queue lane, the fence, how many slots are busy and what their work weighs, and how many are
-/// taken past a fence. Sixteen bytes, the word as an [`AtomicLedger`] holds it and the slot
-/// count beside it, so reading one from an atomic costs nothing but the load.
+/// Sixteen bytes: the pool word, every lane of it, and the slot count beside it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Ledger {
     /// Every lane; see the module's table.
@@ -230,6 +227,7 @@ impl Ledger {
     }
 
     /// A pool in exactly this state, with nothing queued and no weight.
+    #[cfg(any(test, feature = "internals"))]
     pub const fn of(busy: u16, passing: u8, floor: Urgency, fence: Fence, slots: u16) -> Ledger {
         Ledger {
             bits: floor_lane(floor) | fence_lane(fence) | busy_lane(busy) | passing_lane(passing),
@@ -238,6 +236,7 @@ impl Ledger {
     }
 
     /// The same pool with exactly these ranks queued: a mask of [`queued_bit`]s.
+    #[cfg(any(test, feature = "internals"))]
     pub const fn with_queued(self, queued: u8) -> Ledger {
         Ledger {
             bits: (self.bits & !queue_lane(QUEUED)) | queue_lane(queued),
@@ -247,6 +246,7 @@ impl Ledger {
 
     /// The same pool with its busy slots' work weighing exactly `weight`, or as much of it as
     /// the lane holds.
+    #[cfg(any(test, feature = "internals"))]
     pub const fn with_weight(self, weight: u32) -> Ledger {
         let lane = !0 << WEIGHT_SHIFT;
         Ledger {
@@ -256,6 +256,7 @@ impl Ledger {
     }
 
     /// One more ordinary slot held, by work weighing `weight`.
+    #[cfg(any(test, feature = "internals"))]
     pub const fn taken(self, weight: u16) -> Ledger {
         Ledger {
             bits: self.bits.wrapping_add(ordinary(weight)),
@@ -264,7 +265,7 @@ impl Ledger {
     }
 
     /// One ordinary slot given back, and the `weight` of the work that held it.
-    pub const fn released(self, weight: u16) -> Ledger {
+    pub(crate) const fn released(self, weight: u16) -> Ledger {
         Ledger {
             bits: self.bits.wrapping_sub(ordinary(weight)),
             ..self
@@ -272,6 +273,7 @@ impl Ledger {
     }
 
     /// One more slot held past the fence.
+    #[cfg(any(test, feature = "internals"))]
     pub const fn passed(self) -> Ledger {
         Ledger {
             bits: self.bits.wrapping_add(passing_lane(1)),
@@ -280,6 +282,7 @@ impl Ledger {
     }
 
     /// One passing slot given back.
+    #[cfg(any(test, feature = "internals"))]
     pub const fn passing_released(self) -> Ledger {
         Ledger {
             bits: self.bits.wrapping_sub(passing_lane(1)),
@@ -288,6 +291,7 @@ impl Ledger {
     }
 
     /// The floor at least `floor`. Never lowers it.
+    #[cfg(any(test, feature = "internals"))]
     pub const fn floor_raised(self, floor: Urgency) -> Ledger {
         Ledger {
             bits: self.bits | floor_lane(floor),
@@ -296,6 +300,7 @@ impl Ledger {
     }
 
     /// The floor at most `floor`. Never raises it.
+    #[cfg(any(test, feature = "internals"))]
     pub const fn floor_lowered(self, floor: Urgency) -> Ledger {
         Ledger {
             bits: self.bits & (!FLOOR | floor_lane(floor)),
@@ -304,6 +309,7 @@ impl Ledger {
     }
 
     /// The fence raised, if it was open.
+    #[cfg(any(test, feature = "internals"))]
     pub const fn raised(self) -> Ledger {
         Ledger {
             bits: self.bits | fence_lane(Fence::Raised),
@@ -312,6 +318,7 @@ impl Ledger {
     }
 
     /// The fence held.
+    #[cfg(any(test, feature = "internals"))]
     pub const fn held(self) -> Ledger {
         Ledger {
             bits: self.bits | fence_lane(Fence::Held),
@@ -320,6 +327,7 @@ impl Ledger {
     }
 
     /// The fence lowered.
+    #[cfg(any(test, feature = "internals"))]
     pub const fn lowered(self) -> Ledger {
         Ledger {
             bits: self.bits & !fence_lane(Fence::Held),
@@ -328,6 +336,7 @@ impl Ledger {
     }
 
     /// The word, as an [`AtomicLedger`] holds it: every lane, and not the slot count.
+    #[cfg(any(test, feature = "internals"))]
     #[inline(always)]
     pub const fn to_bits(self) -> u64 {
         self.bits
@@ -372,7 +381,8 @@ impl Ledger {
         Urgency::ALL[(self.bits & FLOOR).count_ones() as usize]
     }
 
-    /// Which ranks the scheduler holds trips at: a mask of [`queued_bit`]s.
+    /// Which urgencies the scheduler holds trips at, for want of a slot: one bit each, at
+    /// [`Urgency::index`]. A [lease](crate::Pool::lease) is not taken past them.
     #[inline(always)]
     pub const fn queued(&self) -> u8 {
         (self.bits >> QUEUE_SHIFT) as u8 & QUEUED
@@ -402,7 +412,8 @@ impl Ledger {
         self.slots
     }
 
-    /// Slots nobody holds. Zero rather than negative in the moment a take is over.
+    /// Slots nobody holds. Zero, not negative, in the moment a take that will be undone has
+    /// counted itself over.
     #[inline(always)]
     pub const fn free(&self) -> u16 {
         let held = self.busy() as u32 + self.passing() as u32;
@@ -413,9 +424,10 @@ impl Ledger {
         }
     }
 
-    /// Would an ordinary take for `urgency` stick, with the policy allowing its rank `limit`?
-    /// Open, at or above the floor, fewer busy slots than the limit's, less weight in flight
-    /// than its mark, and a slot free. The taker's own weight is no part of it.
+    /// Would work at `urgency` be admitted now, under `limit`, its urgency's in the policy
+    /// ([`Policy::limit`](crate::Policy::limit))? No fence, at or above the floor, fewer busy
+    /// slots than the limit's, less weight in flight than its mark, and a slot free. What the
+    /// work itself weighs is no part of it.
     #[inline(always)]
     pub const fn admits(&self, urgency: Urgency, limit: Limit) -> bool {
         // Thermometer: at or above the floor means every bit of the floor is set.
@@ -431,28 +443,28 @@ impl Ledger {
     /// and nothing queued at `urgency` or above: a lease does not jump trips the scheduler
     /// holds at its rank or a higher one.
     #[inline(always)]
-    pub const fn admits_lease(&self, urgency: Urgency, limit: Limit) -> bool {
+    pub(crate) const fn admits_lease(&self, urgency: Urgency, limit: Limit) -> bool {
         self.queued() & queued_at_or_above(urgency) == 0 && self.admits(urgency, limit)
     }
 
     /// For the word a release returns: may the scheduler be waiting on releases? Trips queued
-    /// for a slot, or a fence waiting for the drain. If not, nobody needs to hear of this one.
-    /// If so, the releaser rings when what it gave back could serve what waits: any slot, under
-    /// a fence, and otherwise a slot and a weight that would let a marked rank's take through.
+    /// for a slot, or a fence waiting for the drain. If not, nobody needs to hear of this one;
+    /// if so, [`lease::wanted`](crate::lease) says whether this one is worth a ring.
     #[inline(always)]
-    pub const fn awaited(&self) -> bool {
+    pub(crate) const fn awaited(&self) -> bool {
         self.queued() != 0 || self.fenced()
     }
 
     /// Would a take past the fence stick, with the policy allowing `limit` slots beside the
     /// exclusive job? Fenced, under the limit, and a slot free.
     #[inline(always)]
-    pub const fn admits_past(&self, limit: u8) -> bool {
+    pub(crate) const fn admits_past(&self, limit: u8) -> bool {
         self.fenced() && self.passing() < limit && self.free() > 0
     }
 
     /// For the word a release returns: was that the last ordinary slot out from under a
-    /// fence? Then the releaser starts the exclusive job.
+    /// fence? The drain is over.
+    #[cfg(any(test, feature = "internals"))]
     #[inline(always)]
     pub const fn last_out(&self) -> bool {
         self.fenced() && self.busy() == 1
@@ -534,8 +546,6 @@ const _: () = assert!(
     "a full pool's weight fits the lane"
 );
 
-/// ## Atomic Ledger
-///
 /// The pool word, moved in place, and the slot count beside it. Every lane moves by one
 /// instruction, and every word is a pool. It pads itself: the word has a cache line to itself,
 /// so the callers' takes and releases take no other field's line from whoever reads it next.
@@ -634,10 +644,8 @@ impl AtomicLedger {
     /// may be done where the line lives. The price is an add and an undo where a load would
     /// have turned the taker away, which is the contended case, where the taker queues anyway.
     ///
-    /// `Ok` carries the pool as it was. `Err` carries the word the undo returned. An undo is a
-    /// release, which the scheduler may have been turned away by meanwhile, so if that word is
-    /// [`awaited`](Ledger::awaited), and what was given back could serve what waits, the caller
-    /// rings, or sees that someone does.
+    /// `Ok` carries the pool as it was. `Err` carries the word the undo returned: an undo is a
+    /// release, and is rung for as one; see [`lease::wanted`](crate::lease).
     #[inline]
     pub fn lease(&self, urgency: Urgency, weight: u16, limit: Limit) -> Result<Ledger, Ledger> {
         let prior = self.pool(self.word.fetch_add(ordinary(weight), Ordering::AcqRel));
@@ -650,9 +658,8 @@ impl AtomicLedger {
 
     /// Give an ordinary slot back, and the `weight` its work was taken with. One `fetch_sub`.
     ///
-    /// Returns the pool as it was, so `prior.last_out()` says whether this release drained
-    /// the pool under a raised fence, in which case the releaser starts the exclusive job, and
-    /// `prior.awaited()` whether the scheduler may be waiting on releases at all.
+    /// Returns the pool as it was, which says whether the scheduler may be waiting on releases
+    /// at all; see [`Ledger::awaited`].
     ///
     /// Giving back a slot nobody holds is a bug, caught in debug builds. Without them it borrows
     /// from the lanes above, which are then wrong too, and goes no further.
@@ -733,7 +740,8 @@ impl AtomicLedger {
     /// Raise the fence: ordinary takes stop and the ordinary count drains. One `fetch_or`.
     ///
     /// Returns the pool as it was. If `prior.busy()` is zero there is nothing to drain and the
-    /// raiser may hold at once; otherwise the release that drains it will.
+    /// raiser may hold at once; otherwise every release from then on rings, and the scheduler
+    /// holds once the count is zero.
     #[inline]
     pub fn raise(&self) -> Ledger {
         self.pool(

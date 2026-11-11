@@ -15,8 +15,6 @@ use crate::{
     },
 };
 
-/// ## Hand
-///
 /// Whose the cell is right now. A state machine rather than a bit lane: every move is one
 /// compare-and-swap that only the party in turn can win.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -71,8 +69,6 @@ const _: () = {
     }
 };
 
-/// ## Handoff
-///
 /// [`put`] is one compare-and-swap in and one store out; so is [`take`].
 /// [`peek`] is one load, and [`lend`] one compare-and-swap. None of them loops: a party that
 /// finds the cell not in the state it expects is simply told so, because by the protocol that

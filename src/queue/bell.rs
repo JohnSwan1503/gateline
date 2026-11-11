@@ -9,8 +9,6 @@ use crate::{
     },
 };
 
-/// ## Bell
-///
 /// How producers wake the one scheduler without a lock and without a lost wakeup. Two bits:
 /// parked, set by the scheduler just before it sleeps, and rung, set by a producer just after
 /// it pushes. Every combination is a state, so the lane is closed under OR, and within one
@@ -75,8 +73,6 @@ const _: () = {
     }
 };
 
-/// ## Atomic Bell
-///
 /// The scheduler's pass is [`looking`], which makes the bell quiet, then drain every ring,
 /// then [`park`], which sleeps only if nothing rang since the look. A producer pushes, then
 /// [`ring`]s. The producer whose ring finds the bell parked and not yet rung is the one that

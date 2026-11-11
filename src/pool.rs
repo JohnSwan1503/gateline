@@ -184,6 +184,18 @@ impl<P, A> Shared<P, A> {
         self.epoch.checked_add(Duration::from_nanos(nanos))
     }
 
+    /// Queue the request at `index` for the scheduler, at `urgency`: one push and one ring.
+    /// By whoever holds the index, whose reset wrote the serial the entry carries.
+    #[inline]
+    pub(crate) fn push(&self, index: u16, urgency: Urgency) {
+        let entry = Entry {
+            index,
+            serial: self.requests.get(index).serial(),
+        };
+        self.queue.push(urgency, entry);
+        self.ring();
+    }
+
     /// Ring the bell, and wake the scheduler if this ring is the one that should.
     pub(crate) fn ring(&self) {
         if self.bell.ring()
@@ -392,12 +404,7 @@ impl<P, A> Pool<P, A> {
         // into a payload cell, and only for the index it claimed, which nobody else holds.
         let put = unsafe { record.payload.put_owned(submission.payload) };
         debug_assert!(put.is_ok(), "empty, and nobody else has the index");
-        let entry = Entry {
-            index,
-            serial: node.serial(),
-        };
-        shared.queue.push(submission.profile.urgency(), entry);
-        shared.ring();
+        shared.push(index, submission.profile.urgency());
         Ok(Ticket {
             pool: self,
             index,
@@ -457,12 +464,7 @@ impl<P, A> Pool<P, A> {
             !requests.payload(index).is_full() && !requests.answer(index).is_full(),
             "a released index leaves its cells empty"
         );
-        let entry = Entry {
-            index,
-            serial: node.serial(),
-        };
-        shared.queue.push(profile.urgency(), entry);
-        shared.ring();
+        shared.push(index, profile.urgency());
         Ok(Ticket {
             pool: self,
             index,
@@ -612,13 +614,7 @@ impl<'a, P, A> Ticket<'a, P, A> {
         let node = shared.requests.get(self.index);
         let prior = node.word().promote(urgency);
         if prior.profile().urgency() < urgency {
-            // The ticket holds the index, so the serial is the one its own reset wrote.
-            let entry = Entry {
-                index: self.index,
-                serial: node.serial(),
-            };
-            shared.queue.push(urgency, entry);
-            shared.ring();
+            shared.push(self.index, urgency);
         }
     }
 

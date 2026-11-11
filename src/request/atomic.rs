@@ -30,7 +30,7 @@ use crate::{
 /// by [`unseat`], which is one `fetch_and`. All of these commute or fail cleanly, and because
 /// every lane moves a bounded number of times a loop over the word retries a bounded number
 /// of times. Finishing is not a move of this word: it is one `fetch_or` on the
-/// [reader word](crate::readers).
+/// [reader word](crate::readers::AtomicReaders).
 ///
 /// [`promote`]: AtomicRequest::promote
 /// [`cancel`]: AtomicRequest::cancel

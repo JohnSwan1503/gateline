@@ -566,7 +566,7 @@ fn an_exclusive_job_fences_drains_and_runs_alone() {
 fn opportunistic_work_is_turned_away_when_there_is_no_room() {
     let (pool, mut scheduler) = pool(2);
     let now = Instant::now();
-    assert_eq!(scheduler.policy().limit(Urgency::Opportunistic), 1);
+    assert_eq!(scheduler.policy().limits[Urgency::Opportunistic.index()], 1);
     let busy = pool
         .submit(Submission::new(Profile::write(), "work"))
         .unwrap();
@@ -1953,6 +1953,8 @@ fn a_request_at_the_limit_turns_readers_away_and_carries_on() {
 #[test]
 #[cfg(not(debug_assertions))] // a debug assertion catches it first
 fn a_second_or_a_made_up_complete_is_wrong_counts_and_nothing_worse() {
+    /// The ledger's weight lane, full: thirty-one bits.
+    const WEIGHT_ALL: u32 = (1 << 31) - 1;
     let opportunistic = Urgency::Opportunistic;
     let now = Instant::now();
     {
@@ -1963,9 +1965,11 @@ fn a_second_or_a_made_up_complete_is_wrong_counts_and_nothing_worse() {
         let departures = pass(&mut scheduler, now);
         pool.complete(&departures[0]);
         pool.complete(&departures[0]);
+        // The second gave back a slot and a weight nobody held, and each borrowed up the word.
         assert_eq!(
             pool.ledger(),
-            Ledger::of(u16::MAX, u16::MAX, opportunistic, Fence::Open, 2)
+            Ledger::of(u16::MAX, u8::MAX, opportunistic, Fence::Open, 2)
+                .with_weight(WEIGHT_ALL - 1)
         );
         assert!(pass(&mut scheduler, now).is_empty());
         assert_eq!(ticket.state(), State::Done, "finished once");
@@ -1981,7 +1985,7 @@ fn a_second_or_a_made_up_complete_is_wrong_counts_and_nothing_worse() {
     });
     assert_eq!(
         pool.ledger(),
-        Ledger::of(0, u16::MAX, opportunistic, Fence::Open, 2)
+        Ledger::of(0, u8::MAX, opportunistic, Fence::Open, 2).with_weight(WEIGHT_ALL)
     );
     assert!(pass(&mut scheduler, now).is_empty());
 }

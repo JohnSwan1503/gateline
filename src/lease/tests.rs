@@ -642,7 +642,7 @@ fn an_undo_owes_a_ring_only_if_it_leaves_room_for_what_waits() {
     assert!(scheduler.park());
     // An interactive lease finds no room, and its undo leaves four busy: deferred work cannot
     // use that, so no ring is owed.
-    assert_eq!(take(pool.shared(), Profile::write()), Err(false));
+    assert_eq!(take(pool.shared(), Profile::write(), 1), Err(false));
     // One given back leaves three busy: still nothing for deferred work, and no ring.
     drop(held.pop());
     assert!(
@@ -654,7 +654,7 @@ fn an_undo_owes_a_ring_only_if_it_leaves_room_for_what_waits() {
     assert!(pool.bell().is_rung(), "two busy: deferred work fits");
     // Before the scheduler looks, a deferred lease is turned away by the mark; its undo leaves
     // the room it found, which the waiting deferred work could use, so it owes a ring.
-    assert_eq!(take(pool.shared(), at(Urgency::Deferred)), Err(true));
+    assert_eq!(take(pool.shared(), at(Urgency::Deferred), 1), Err(true));
     pass(&mut scheduler);
     let lease = granted(&mut deferred);
     drop((lease, deferred, held));

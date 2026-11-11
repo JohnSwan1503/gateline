@@ -44,6 +44,7 @@ pub use lease::{
 pub use ledger::{
     Fence,
     Ledger,
+    Limit,
 };
 pub use node::Submission;
 pub use policy::{

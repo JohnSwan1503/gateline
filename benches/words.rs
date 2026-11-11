@@ -44,6 +44,7 @@ use std::{
 
 use gateline::{
     Ledger,
+    Limit,
     Policy,
     Pool,
     State,
@@ -557,7 +558,7 @@ fn main() {
         || AtomicTrip::new(Trip::new(Sharing::Any, 0)),
         |trip| trip.reset(Trip::new(Sharing::Any, 0)),
         |trip, _| {
-            black_box(trip.join(Grant::Ride, u16::MAX, 0).is_ok());
+            black_box(trip.join(Grant::Ride, u16::MAX, 0, u16::MAX).is_ok());
         },
     ));
     rows.extend(measure(
@@ -598,8 +599,26 @@ fn main() {
         || AtomicLedger::new(Ledger::new(u16::MAX)),
         nothing,
         |pool, _| {
-            if pool.take(Urgency::Interactive, u16::MAX).is_ok() {
-                black_box(pool.release());
+            if pool
+                .take(Urgency::Interactive, 1, Limit::slots(u16::MAX))
+                .is_ok()
+            {
+                black_box(pool.release(1));
+            }
+        },
+    ));
+    rows.extend(measure(
+        "AtomicLedger::lease + release (weighed, under a mark)",
+        ITERS,
+        &threads,
+        || AtomicLedger::new(Ledger::new(u16::MAX)),
+        nothing,
+        |pool, _| {
+            if pool
+                .lease(Urgency::Interactive, 7, Limit::new(u16::MAX, 1 << 20))
+                .is_ok()
+            {
+                black_box(pool.release(7));
             }
         },
     ));
@@ -610,7 +629,7 @@ fn main() {
         || AtomicLedger::new(Ledger::new(8).raised()),
         nothing,
         |pool, _| {
-            black_box(pool.load().admits(Urgency::Interactive, 8));
+            black_box(pool.load().admits(Urgency::Interactive, Limit::slots(8)));
         },
     ));
 

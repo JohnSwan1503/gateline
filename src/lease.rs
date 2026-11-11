@@ -52,6 +52,7 @@ use core::{
 use crate::{
     ledger::{
         Ledger,
+        Limit,
         queued_bit,
     },
     pool::{
@@ -170,49 +171,36 @@ impl Default for AtomicLease {
 /// go through `sync`, so loom checks that a give-back reads the ones its ring decision needs;
 /// see [`wanted`].
 pub(crate) struct Terms {
-    /// `Policy::limits`, four `u16`s by urgency index.
-    limits: AtomicU64,
+    /// `Policy::limit` for each urgency, by its index, each packed into a word of its own: a
+    /// lease loads its own rank's, and a give-back those of the ranks that wait.
+    limits: [AtomicU64; 4],
     /// `Policy::may_take`, as a pointer.
     may_take: AtomicPtr<()>,
 }
 
 impl Terms {
-    pub(crate) fn new(limits: [u16; 4], may_take: fn(Profile) -> bool) -> Terms {
+    pub(crate) fn new(limits: [Limit; 4], may_take: fn(Profile) -> bool) -> Terms {
         Terms {
-            limits: AtomicU64::new(Terms::pack(limits)),
+            limits: limits.map(|limit| AtomicU64::new(limit.to_bits())),
             may_take: AtomicPtr::new(may_take as *mut ()),
         }
-    }
-
-    fn pack(limits: [u16; 4]) -> u64 {
-        let [a, b, c, d] = limits.map(u16::to_ne_bytes);
-        u64::from_ne_bytes([a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1]])
     }
 
     /// Store new terms. For the scheduler, at the start of a pass that finds its policy
     /// changed since it last stored them; so a change waits for the next pass, which a parked
     /// scheduler makes only when something rings or its deadline comes.
-    pub(crate) fn publish(&self, limits: [u16; 4], may_take: fn(Profile) -> bool) {
-        self.limits.store(Terms::pack(limits), Ordering::Relaxed);
+    pub(crate) fn publish(&self, limits: [Limit; 4], may_take: fn(Profile) -> bool) {
+        for (stored, limit) in self.limits.iter().zip(limits) {
+            stored.store(limit.to_bits(), Ordering::Relaxed);
+        }
         self.may_take
             .store(may_take as *mut (), core::sync::atomic::Ordering::Release);
     }
 
+    /// `urgency`'s limit: one load.
     #[inline]
-    fn limit(&self, urgency: Urgency) -> u16 {
-        Terms::limit_in(self.limits(), urgency)
-    }
-
-    /// All four limits, packed: one load.
-    #[inline]
-    pub(crate) fn limits(&self) -> u64 {
-        self.limits.load(Ordering::Relaxed)
-    }
-
-    /// `urgency`'s limit among `limits`, as [`limits`](Terms::limits) packs them.
-    #[inline]
-    pub(crate) fn limit_in(limits: u64, urgency: Urgency) -> u16 {
-        (limits >> (16 * urgency.index())) as u16
+    pub(crate) fn limit(&self, urgency: Urgency) -> Limit {
+        Limit::from_bits(self.limits[urgency.index()].load(Ordering::Relaxed))
     }
 
     #[inline]
@@ -225,50 +213,57 @@ impl Terms {
     }
 }
 
-/// The fast path: a slot for `profile` straight from the ledger, if it admits the profile's
-/// urgency with nothing queued at or above it, and a slot index: one `fetch_add` and one
-/// `fetch_or`, with no load before either. An exclusive job never takes it: the fence is the
-/// scheduler's to raise.
+/// The fast path: a slot for `profile`, for work weighing `weight`, straight from the ledger, if
+/// it admits the profile's urgency with nothing queued at or above it, and a slot index: one
+/// `fetch_add` and one `fetch_or`, with no load before either. An exclusive job never takes it:
+/// the fence is the scheduler's to raise.
 ///
 /// `Err` sends the caller to the scheduler, and says whether it owes a ring: an add undone, or
 /// a count given back, that the scheduler may want; see [`wanted`]. The caller's submission
 /// rings anyway, after the undo, which settles it; a caller that cannot submit rings itself.
 #[inline]
-pub(crate) fn take<P, A>(shared: &Shared<P, A>, profile: Profile) -> Result<u16, bool> {
+pub(crate) fn take<P, A>(
+    shared: &Shared<P, A>,
+    profile: Profile,
+    weight: u16,
+) -> Result<u16, bool> {
     if matches!(profile.effect(), Effect::Exclusive) || !shared.terms.may_take(profile) {
         return Err(false);
     }
     let urgency = profile.urgency();
-    if let Err(undone) = shared.ledger.lease(urgency, shared.terms.limit(urgency)) {
-        return Err(wanted(undone, &shared.terms));
+    let limit = shared.terms.limit(urgency);
+    if let Err(undone) = shared.ledger.lease(urgency, weight, limit) {
+        return Err(wanted(undone, weight, &shared.terms));
     }
     match shared.slots.claim_home() {
         Some(slot) => Ok(slot),
         // Counted, but no index free at this instant: a releaser between its two moves. Give
         // the count back, and queue.
-        None => Err(wanted(shared.ledger.release(), &shared.terms)),
+        None => Err(wanted(shared.ledger.release(weight), weight, &shared.terms)),
     }
 }
 
-/// Give back a slot the fast path took: the index, then the count, so a taker the count admits
-/// finds an index. One `fetch_and` and one `fetch_sub`, and a ring only if the scheduler wants
-/// the slot; see [`wanted`].
+/// Give back a slot the fast path took, and the `weight` it took it with: the index, then the
+/// count, so a taker the count admits finds an index. One `fetch_and` and one `fetch_sub`, and
+/// a ring only if the scheduler wants the slot; see [`wanted`].
 #[inline]
-fn give_back<P, A>(shared: &Shared<P, A>, slot: u16) {
+fn give_back<P, A>(shared: &Shared<P, A>, slot: u16, weight: u16) {
     shared.slots.release(slot);
-    if wanted(shared.ledger.release(), &shared.terms) {
+    if wanted(shared.ledger.release(weight), weight, &shared.terms) {
         shared.ring_as(Ringer::RunsOn);
     }
 }
 
-/// Does the scheduler want to hear of a slot given back? `prior` is the word the give-back
-/// returned, from before it: a release, or the undo of a fast path's add. Only if the scheduler
+/// Does the scheduler want to hear of a slot given back, and the `weight` given back with it?
+/// `prior` is the word the give-back returned, from before it: a release, or the undo of a fast
+/// path's add. Only if the scheduler
 /// may be waiting on it ([`Ledger::awaited`]), and then only if the slot could serve what it
 /// waits for:
 ///
 /// - a raised fence: the scheduler waits on the drain, and on room for work the fence lets past;
 /// - a rank the scheduler has marked, whose ordinary take the ledger would admit with this slot
-///   back, under the limit the scheduler takes it under.
+///   and this weight back, under the limit the scheduler takes it under. A take is admitted
+///   below its rank's limit whatever it weighs, so this is exact, with no word of what waits.
 ///
 /// Anything else cannot use the slot, and a ring would wake the scheduler for nothing: an
 /// interactive lease given back beside deferred work that waits at its share, say. The scheduler
@@ -280,23 +275,23 @@ fn give_back<P, A>(shared: &Shared<P, A>, slot: u16) {
 ///
 /// The limits are the ones the scheduler last published. It publishes new ones, then moves the
 /// ledger before it takes under them, so a give-back whose word comes after that move reads them;
-/// one whose word came before is seen by the take. One load, and only when something is marked
-/// or fenced.
+/// one whose word came before is seen by the take. One load for each rank that waits, and only
+/// when something is marked or fenced.
 #[inline]
-fn wanted(prior: Ledger, terms: &Terms) -> bool {
-    prior.awaited() && wanted_under(prior, terms.limits())
+fn wanted(prior: Ledger, weight: u16, terms: &Terms) -> bool {
+    prior.awaited() && wanted_under(prior, weight, terms)
 }
 
 /// [`wanted`], once the word says the scheduler may be waiting: the fence, or a marked rank the
-/// slot would let through under `limits`, packed as [`Terms`] packs them.
+/// slot and the weight would let through under the limit `terms` holds for it.
 #[inline]
-pub(crate) fn wanted_under(prior: Ledger, limits: u64) -> bool {
+pub(crate) fn wanted_under(prior: Ledger, weight: u16, terms: &Terms) -> bool {
     if prior.fence().raised() {
         return true;
     }
-    let (queued, after) = (prior.queued(), prior.released());
+    let (queued, after) = (prior.queued(), prior.released(weight));
     Urgency::ALL.into_iter().any(|urgency| {
-        queued & queued_bit(urgency) != 0 && after.admits(urgency, Terms::limit_in(limits, urgency))
+        queued & queued_bit(urgency) != 0 && after.admits(urgency, terms.limit(urgency))
     })
 }
 
@@ -326,16 +321,20 @@ pub(crate) fn give_up<P, A>(shared: &Shared<P, A>, index: u16) -> Option<Departu
 pub struct Lease<'a, P, A> {
     shared: &'a Shared<P, A>,
     slot: u16,
+    /// What the fast path took the slot with, to give back with it. A granted trip's weight is
+    /// in its trip word.
+    weight: u16,
     /// The departure the scheduler granted, led by the caller's own request; `None` if the
     /// fast path took the slot.
     granted: Option<Departure>,
 }
 
 impl<'a, P, A> Lease<'a, P, A> {
-    fn fast(shared: &'a Shared<P, A>, slot: u16) -> Lease<'a, P, A> {
+    fn fast(shared: &'a Shared<P, A>, slot: u16, weight: u16) -> Lease<'a, P, A> {
         Lease {
             shared,
             slot,
+            weight,
             granted: None,
         }
     }
@@ -344,6 +343,7 @@ impl<'a, P, A> Lease<'a, P, A> {
         Lease {
             shared,
             slot: departure.slot,
+            weight: 0,
             granted: Some(departure),
         }
     }
@@ -375,7 +375,7 @@ impl<P, A> Drop for Lease<'_, P, A> {
     fn drop(&mut self) {
         let shared = self.shared;
         match self.granted {
-            None => give_back(shared, self.slot),
+            None => give_back(shared, self.slot, self.weight),
             Some(departure) => {
                 // Out of the request first: the trip stands until the scheduler retires it, so
                 // the index is not freed under the complete, and the finish then finds nobody
@@ -425,10 +425,10 @@ pub struct Leasing<'a, P, A> {
 }
 
 impl<'a, P, A> Leasing<'a, P, A> {
-    pub(crate) fn ready(pool: &'a Pool<P, A>, slot: u16) -> Leasing<'a, P, A> {
+    pub(crate) fn ready(pool: &'a Pool<P, A>, slot: u16, weight: u16) -> Leasing<'a, P, A> {
         Leasing {
             pool,
-            ready: Some(Lease::fast(pool.shared(), slot)),
+            ready: Some(Lease::fast(pool.shared(), slot, weight)),
             index: 0,
         }
     }

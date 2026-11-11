@@ -91,6 +91,8 @@
 mod alloc_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod weight_tests;
 
 use core::{
     fmt,
@@ -165,7 +167,7 @@ pub struct Shared<P, A> {
     pub(crate) requests: Records<P, A>,
     pub(crate) trips: Arena<AtomicTrip>,
     pub(crate) slots: Arena<()>,
-    pub(crate) ledger: Line<AtomicLedger>,
+    pub(crate) ledger: AtomicLedger,
     pub(crate) queue: Queue,
     pub(crate) retired: Arc<Ring>,
     pub(crate) bell: Line<AtomicBell>,
@@ -402,12 +404,12 @@ impl<P, A> Pool<P, A> {
             // Spread over up to sixteen lines, so the threads that lease slots without the
             // scheduler each claim and release on a line of their own.
             slots: Arena::spread(slots, usize::from(slots).div_ceil(16), |_| ()),
-            ledger: Line(AtomicLedger::new(Ledger::new(slots))),
+            ledger: AtomicLedger::new(Ledger::new(slots)),
             queue,
             retired,
             bell: Line(AtomicBell::new()),
             epoch: Instant::now(),
-            terms: Terms::new(policy.limits, policy.may_take),
+            terms: Terms::new(policy.every_limit(), policy.may_take),
             heads: (0..=requests)
                 .map(|_| core::sync::atomic::AtomicU16::new(0))
                 .collect(),
@@ -549,9 +551,62 @@ impl<P, A> Pool<P, A> {
     /// assert_eq!(lease.slot(), 1);
     /// ```
     pub fn lease(&self, profile: Profile) -> Result<Leasing<'_, P, A>, Full> {
+        self.lease_weighing(profile, 1)
+    }
+
+    /// [`lease`](Pool::lease), for work that weighs `weight` rather than one: what it adds to
+    /// the weight in flight while the lease is held, which the policy's weight marks are read
+    /// against. One `fetch_add` still: the slot and the weight are taken together, and given
+    /// back together.
+    ///
+    /// ```
+    /// use std::task::{
+    ///     Context,
+    ///     Poll,
+    ///     Waker,
+    /// };
+    ///
+    /// use gateline::{
+    ///     Policy,
+    ///     Pool,
+    ///     profile::Profile,
+    /// };
+    ///
+    /// // Four slots, and work goes while less than ten is in flight.
+    /// let policy = Policy {
+    ///     weights: [10; 4],
+    ///     ..Policy::for_slots(4)
+    /// };
+    /// let (pool, _scheduler) = Pool::<(), ()>::new(4, 8, policy);
+    /// let mut cx = Context::from_waker(Waker::noop());
+    ///
+    /// let Poll::Ready(Some(heavy)) = pool
+    ///     .lease_weighing(Profile::write(), 12)
+    ///     .unwrap()
+    ///     .poll(&mut cx)
+    /// else {
+    ///     panic!("nothing was in flight")
+    /// };
+    /// assert_eq!(pool.ledger().weight(), 12);
+    ///
+    /// // Three slots are free, but the weight in flight is over the mark: the next one waits.
+    /// let mut next = pool.lease(Profile::write()).unwrap();
+    /// assert!(next.poll(&mut cx).is_pending());
+    /// drop(next);
+    ///
+    /// drop(heavy);
+    /// assert_eq!(pool.ledger().weight(), 0);
+    /// assert!(
+    ///     pool.lease(Profile::write())
+    ///         .unwrap()
+    ///         .poll(&mut cx)
+    ///         .is_ready()
+    /// );
+    /// ```
+    pub fn lease_weighing(&self, profile: Profile, weight: u16) -> Result<Leasing<'_, P, A>, Full> {
         let shared = &*self.shared;
-        let owed = match lease::take(shared, profile) {
-            Ok(slot) => return Ok(Leasing::ready(self, slot)),
+        let owed = match lease::take(shared, profile, weight) {
+            Ok(slot) => return Ok(Leasing::ready(self, slot, weight)),
             Err(owed) => owed,
         };
         let Some(index) = shared.requests.claim() else {
@@ -563,7 +618,7 @@ impl<P, A> Pool<P, A> {
             return Err(Full);
         };
         let node = shared.requests.get(index);
-        node.reset_as(&Submission::new(profile, ()), 0, true);
+        node.reset_as(&Submission::new(profile, ()).weighing(weight), 0, true);
         debug_assert!(
             !shared.requests.record(index).answer.is_full()
                 && !shared.requests.record(index).payload.is_full(),
@@ -730,18 +785,20 @@ pub(crate) fn lost<P, A>(shared: &Shared<P, A>, trip: u16, ringer: Ringer) {
 /// A runner, or a lease's caller, or the scheduler for a lease whose caller gave up, is done
 /// with a trip: close it, record it over, give the slot back, push it for the scheduler to
 /// retire, ring. The slot's index goes back before its count, so a taker the count admits finds
-/// an index, as a lease taken without the scheduler counts on.
+/// an index, as a lease taken without the scheduler counts on. An ordinary slot goes back with
+/// the weight it was taken with, the trip's, which the word its finish returns still holds:
+/// nothing adds weight to a trip once it has departed.
 pub(crate) fn complete<P, A>(shared: &Shared<P, A>, departure: &Departure, ringer: Ringer) {
     let trip = shared.trips.get(departure.trip);
     trip.close();
-    trip.finish();
+    let weight = trip.finish().weight();
     shared.slots.release(departure.slot);
     if departure.exclusive {
         shared.ledger.lower();
     } else if departure.passing {
         shared.ledger.release_passing();
     } else {
-        shared.ledger.release();
+        shared.ledger.release(weight);
     }
     shared.retired.push(u32::from(departure.trip));
     shared.ring_as(ringer);

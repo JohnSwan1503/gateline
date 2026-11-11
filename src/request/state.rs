@@ -9,7 +9,6 @@ pub enum State {
     Seated,
     /// Turned away before any trip.
     Refused,
-    /// The trip ran and is over. Whether it was answered is the [`Outcome`](crate::Outcome)'s
-    /// to say.
+    /// The trip is over. Whether it was answered is the [`Outcome`](crate::Outcome)'s to say.
     Done,
 }

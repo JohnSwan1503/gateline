@@ -382,7 +382,8 @@ impl Ledger {
     }
 
     /// Which urgencies the scheduler holds trips at, for want of a slot: one bit each, at
-    /// [`Urgency::index`]. A [lease](crate::Pool::lease) is not taken past them.
+    /// [`Urgency::index`]. A [lease](crate::Pool::lease) at a marked urgency, or a lower one,
+    /// goes through the scheduler and not past them.
     #[inline(always)]
     pub const fn queued(&self) -> u8 {
         (self.bits >> QUEUE_SHIFT) as u8 & QUEUED

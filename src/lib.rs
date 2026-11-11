@@ -13,7 +13,7 @@
 //!   uncopied. Distinct requests to the same key batch into one trip with an answer each.
 //! - **Exclusion.** An exclusive job fences the pool: admission stops, the work in flight
 //!   drains, the job runs alone, and the fence comes down.
-//! - **Shedding.** A floor turns away everything below an urgency while it is raised.
+//! - **Shedding.** A floor holds back everything below an urgency while it is raised.
 //!
 //! ## Three ways to run work
 //!

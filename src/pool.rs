@@ -385,6 +385,11 @@ impl<P, A> Clone for Pool<P, A> {
 impl<P, A> Pool<P, A> {
     /// A pool of `slots` slots with room for `requests` requests in flight at once, and the
     /// scheduler to drive it.
+    ///
+    /// Everything the pool will ever use is allocated here. A request is in flight from its
+    /// submission until it is finished and its ticket and every answer read from it are
+    /// dropped; a ride is one, and so is a lease or an entry that waits for the scheduler. With
+    /// `requests` of them in flight, the next is turned away with [`Full`].
     pub fn new(slots: u16, requests: u16, policy: Policy) -> (Pool<P, A>, Scheduler<P, A>) {
         let (queue, consumer) = Queue::new(2 * requests as usize);
         let (retired, retired_head) = Ring::new(2 * requests as usize);

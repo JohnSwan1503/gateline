@@ -253,7 +253,8 @@ impl Standing {
 }
 
 /// Owned by the one scheduler thread. Drive it with [`Scheduler::pass`], and between passes
-/// [`Scheduler::park`] says whether it may sleep.
+/// [`Scheduler::park`] says whether it may sleep. [`driver`](crate::driver) has that loop
+/// ready made, for a thread and for a tokio task.
 pub struct Scheduler<P, A> {
     shared: Arc<Shared<P, A>>,
     policy: Policy,

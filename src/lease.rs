@@ -501,9 +501,8 @@ impl<'a, P, A> Future for Leasing<'a, P, A> {
 }
 
 impl<P, A> Drop for Leasing<'_, P, A> {
-    /// A slot still held in `ready` goes back with it. A request: cancel it, so the scheduler
-    /// refuses it if it is still waiting; swap `GONE` into its lease word and complete any
-    /// grant that was there; then leave, as a ticket does.
+    /// A slot still held in `ready` goes back with it. A request is given up, as `give_up`
+    /// says, and a grant that was there already is completed here: nobody else will run it.
     fn drop(&mut self) {
         let index = self.index;
         if index == 0 {

@@ -87,9 +87,8 @@ impl Control {
 /// yielding between looks at it, and only then sleeping, so a caller that comes back soon, as
 /// a closed loop does, finds it awake and pays no wake. How long it waits awake adapts to how
 /// soon rings come, up to a ceiling of 50 microseconds unless [`Handle::spin_up_to`] says
-/// otherwise. The pool's ring is wired to
-/// the thread's `unpark` before its first pass, so no ring is lost. Keep a clone of `pool` to
-/// submit with; this one is only used to wire the ring.
+/// otherwise. The pool's ring is wired to the thread's `unpark` before its first pass, so no
+/// ring is lost. Keep a clone of `pool` to submit with; this one is only used to wire the ring.
 pub fn spawn<P, A>(
     pool: Pool<P, A>,
     scheduler: Scheduler<P, A>,

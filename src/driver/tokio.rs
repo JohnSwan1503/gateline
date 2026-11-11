@@ -135,16 +135,19 @@ where
     if crate::pool::fc_budget() != 0 {
         // MEASUREMENT PROTOTYPE: ringers try the scheduler's lock and pass themselves.
         let shared_host = Arc::clone(&host);
-        pool.on_combine(move || {
+        pool.on_combine(move |repark| {
             let Ok(mut held) = shared_host.try_lock() else {
-                return (false, false);
+                return (false, false, false);
             };
             let Host {
                 scheduler,
                 dispatch,
             } = &mut *held;
             let passed = scheduler.pass(Instant::now, &mut **dispatch);
-            (true, passed.next.is_some())
+            let timed = passed.next.is_some();
+            // A pass with a deadline is the driver's to follow, since it holds the timer.
+            let reparked = repark && !timed && scheduler.park();
+            (true, timed, reparked)
         });
     }
     let task = tokio::spawn(serve(host, Arc::clone(&wake), timer));

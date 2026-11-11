@@ -177,19 +177,38 @@ pub struct Shared<P, A> {
     pub(crate) heads: Box<[core::sync::atomic::AtomicU16]>,
     wake: OnceLock<Box<dyn Fn(Ringer) + Send + Sync>>,
     /// MEASUREMENT PROTOTYPE (flat combining): try the scheduler's lock and run one pass.
-    /// `(ran, timed)`: whether this call ran a pass, and whether that pass named a deadline.
-    combine: OnceLock<Box<dyn Fn() -> (bool, bool) + Send + Sync>>,
+    /// See [`Combine`] for what it is told and answers.
+    combine: OnceLock<Combine>,
 }
 
+/// MEASUREMENT PROTOTYPE: a ringer's try at a pass. It is told whether to park the bell again
+/// after, and answers `(ran, timed, parked)`: whether it had the lock and passed, whether the
+/// pass named a deadline, and whether it parked the bell again.
+type Combine = Box<dyn Fn(bool) -> (bool, bool, bool) + Send + Sync>;
+
 /// MEASUREMENT PROTOTYPE: `HUM_POOL_FC=combine:K`: passes a ringer may run in a row. Zero, or
-/// unset, is the dedicated scheduler.
+/// unset, is the dedicated scheduler. `HUM_POOL_FC=parked:K` is the same budget for a ringer
+/// whose ring found the scheduler parked, and no combining for any other.
 pub(crate) fn fc_budget() -> u32 {
-    static BUDGET: OnceLock<u32> = OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        std::env::var("HUM_POOL_FC")
-            .ok()
-            .and_then(|mode| mode.strip_prefix("combine:")?.parse().ok())
-            .unwrap_or(0)
+    fc_mode().0
+}
+
+/// MEASUREMENT PROTOTYPE: combine only when the ring found the scheduler parked, and park the
+/// bell again for it after the pass, so it sleeps on.
+pub(crate) fn fc_parked_only() -> bool {
+    fc_mode().1
+}
+
+fn fc_mode() -> (u32, bool) {
+    static MODE: OnceLock<(u32, bool)> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = std::env::var("HUM_POOL_FC").unwrap_or_default();
+        let budget = |prefix| mode.strip_prefix(prefix)?.parse().ok();
+        match (budget("combine:"), budget("parked:")) {
+            (Some(budget), _) => (budget, false),
+            (_, Some(budget)) => (budget, true),
+            _ => (0, false),
+        }
     })
 }
 
@@ -249,13 +268,15 @@ impl<P, A> Shared<P, A> {
     pub(crate) fn ring_for(&self, ringer: Ringer) {
         let parked = self.bell.ring();
         let budget = fc_budget();
+        let repark = fc_parked_only();
         if budget != 0
+            && (parked || !repark)
             && let Some(combine) = self.combine.get()
         {
             // The ring came first: a holder that keeps the lock from this try looks at the
             // bell again after its pass.
             for pass in 0..budget {
-                let (ran, timed) = combine();
+                let (ran, timed, reparked) = combine(repark);
                 if !ran {
                     // Held. A combiner or a passing driver looks at the bell again after its
                     // pass, and this ring came before. But the driver also takes the lock to
@@ -272,10 +293,19 @@ impl<P, A> Shared<P, A> {
                 if timed {
                     break;
                 }
-                if !self.bell.is_rung() {
+                // Parked again on the sleeping driver's behalf: the next ring finds it so.
+                if reparked {
+                    return;
+                }
+                // Not parked again only if something rang since the pass looked.
+                if !repark && !self.bell.is_rung() {
                     return;
                 }
             }
+            // The driver must pass for itself: it holds the timer a deadline wants, or the
+            // budget is spent. The passes here looked at the bell, so ring it again, or the
+            // driver, woken, parks at once on a quiet bell and passes nothing.
+            self.bell.ring();
             if let Some(wake) = self.wake.get() {
                 wake(ringer);
             }
@@ -468,7 +498,10 @@ impl<P, A> Pool<P, A> {
 
     /// MEASUREMENT PROTOTYPE: how a ringer runs a pass itself; see `fc_budget`.
     #[cfg_attr(not(feature = "tokio"), allow(dead_code))]
-    pub(crate) fn on_combine(&self, combine: impl Fn() -> (bool, bool) + Send + Sync + 'static) {
+    pub(crate) fn on_combine(
+        &self,
+        combine: impl Fn(bool) -> (bool, bool, bool) + Send + Sync + 'static,
+    ) {
         let _ = self.shared.combine.set(Box::new(combine));
     }
 

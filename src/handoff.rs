@@ -5,10 +5,13 @@
 
 use core::mem::MaybeUninit;
 
-use crate::sync::{
-    AtomicU8,
-    Ordering,
-    UnsafeCell,
+use crate::{
+    lane::lane,
+    sync::{
+        AtomicU8,
+        Ordering,
+        UnsafeCell,
+    },
 };
 
 /// ## Hand
@@ -28,14 +31,14 @@ pub enum Hand {
     Busy = 3,
 }
 
+lane!(Hand {
+    Empty,
+    Filling,
+    Full,
+    Busy
+});
+
 impl Hand {
-    pub const ALL: [Hand; 4] = [Hand::Empty, Hand::Filling, Hand::Full, Hand::Busy];
-
-    #[inline(always)]
-    pub const fn discriminant(self) -> u8 {
-        self as u8
-    }
-
     /// The hand in the low two bits of `bits`. Every two-bit value is one, so this cannot
     /// fail, and a cell's state, only ever stored from a hand, decodes with no check.
     #[inline(always)]

@@ -14,6 +14,7 @@
 mod arena;
 pub mod driver;
 mod handoff;
+mod lane;
 mod ledger;
 mod line;
 mod node;

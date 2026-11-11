@@ -1,3 +1,5 @@
+use crate::lane::lane;
+
 /// ## Grant
 ///
 /// The ways callers may share a piece of work: *ride* it (share the trip and the answer) or
@@ -34,9 +36,14 @@ pub enum Grant {
     Both = 0b11,
 }
 
-impl Grant {
-    pub const ALL: [Grant; 4] = [Grant::None, Grant::Ride, Grant::Batch, Grant::Both];
+lane!(Grant {
+    None,
+    Ride,
+    Batch,
+    Both
+});
 
+impl Grant {
     /// The grant in the low two bits of `bits`; anything above is dropped. How the enums turn
     /// a discriminant into a grant.
     #[inline(always)]
@@ -113,22 +120,6 @@ impl Grant {
     #[inline(always)]
     pub const fn index(self) -> usize {
         self.discriminant() as usize
-    }
-
-    #[inline(always)]
-    pub const fn discriminant(self) -> u8 {
-        self as u8
-    }
-
-    #[inline(always)]
-    pub const fn try_from_discriminant(bits: u8) -> Option<Grant> {
-        match bits {
-            0b00 => Some(Grant::None),
-            0b01 => Some(Grant::Ride),
-            0b10 => Some(Grant::Batch),
-            0b11 => Some(Grant::Both),
-            _ => None,
-        }
     }
 }
 

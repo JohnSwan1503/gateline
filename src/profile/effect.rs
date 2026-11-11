@@ -1,4 +1,10 @@
-use crate::profile::grant::Grant;
+use crate::{
+    lane::{
+        lane,
+        thermometer,
+    },
+    profile::grant::Grant,
+};
 
 /// ## Effect
 ///
@@ -48,11 +54,15 @@ pub enum Effect {
     Exclusive = 0b111,
 }
 
+lane!(Effect {
+    ReadOnly,
+    Write,
+    Exclusive
+});
+
 impl Effect {
     /// The bit set when state changes.
     pub const WRITES: u8 = 0b100;
-
-    pub const ALL: [Effect; 3] = [Effect::ReadOnly, Effect::Write, Effect::Exclusive];
 
     /// What callers may share of this work: everything the low bits do not withhold.
     #[inline(always)]
@@ -75,39 +85,12 @@ impl Effect {
             Effect::Exclusive => 2,
         }
     }
-
-    #[inline(always)]
-    pub const fn discriminant(self) -> u8 {
-        self as u8
-    }
-
-    #[inline(always)]
-    pub const fn try_from_discriminant(bits: u8) -> Option<Effect> {
-        match bits {
-            0b000 => Some(Effect::ReadOnly),
-            0b100 => Some(Effect::Write),
-            0b111 => Some(Effect::Exclusive),
-            _ => None,
-        }
-    }
 }
 
-/// The OR of any two effects is the stronger one, and the bits grant what the docs say.
+// The OR of any two effects is the stronger one, and the bits grant what the docs say.
+thermometer!(Effect);
+
 const _: () = {
-    let mut i = 0;
-    while i < Effect::ALL.len() {
-        let mut j = 0;
-        while j < Effect::ALL.len() {
-            let (a, b) = (Effect::ALL[i], Effect::ALL[j]);
-            let stronger = if a.index() > b.index() { a } else { b };
-            assert!(
-                a.discriminant() | b.discriminant() == stronger.discriminant(),
-                "effect discriminants must be a thermometer code"
-            );
-            j += 1;
-        }
-        i += 1;
-    }
     assert!(matches!(Effect::ReadOnly.grants(), Grant::Both));
     assert!(!Effect::ReadOnly.writes());
     assert!(matches!(Effect::Write.grants(), Grant::Both));

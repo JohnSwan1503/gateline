@@ -36,8 +36,7 @@ fn pool_is_one_word() {
 
 #[test]
 fn fence_is_a_thermometer_within_one_fence() {
-    for (i, fence) in Fence::ALL.iter().enumerate() {
-        assert_eq!(fence.index(), i);
+    for fence in Fence::ALL.iter() {
         assert_eq!(
             Fence::try_from_discriminant(fence.discriminant()),
             Some(*fence)

@@ -1,3 +1,8 @@
+use crate::lane::{
+    lane,
+    records,
+};
+
 /// ## History
 ///
 /// What has happened to the request that cannot unhappen. One event, recorded at most once
@@ -13,56 +18,14 @@ pub enum History {
     Cancelled = 0b1,
 }
 
-impl History {
-    pub const ALL: [History; 2] = [History::Empty, History::Cancelled];
+lane!(History { Empty, Cancelled });
 
+impl History {
     #[inline(always)]
     pub const fn cancelled(self) -> bool {
         self.discriminant() & History::Cancelled.discriminant() != 0
     }
-
-    /// This history with everything in `event` recorded too. Recording twice is recording
-    /// once.
-    #[inline(always)]
-    pub const fn record(self, event: History) -> History {
-        match self.cancelled() || event.cancelled() {
-            false => History::Empty,
-            true => History::Cancelled,
-        }
-    }
-
-    #[inline(always)]
-    pub const fn discriminant(self) -> u8 {
-        self as u8
-    }
-
-    #[inline(always)]
-    pub const fn try_from_discriminant(bits: u8) -> Option<History> {
-        match bits {
-            0b0 => Some(History::Empty),
-            0b1 => Some(History::Cancelled),
-            _ => None,
-        }
-    }
 }
 
-/// Recording is OR: the lane is closed under it, which is what lets a record be one `fetch_or`.
-const _: () = {
-    let mut i = 0;
-    while i < History::ALL.len() {
-        let mut j = 0;
-        while j < History::ALL.len() {
-            let (a, b) = (History::ALL[i], History::ALL[j]);
-            let Some(both) = History::try_from_discriminant(a.discriminant() | b.discriminant())
-            else {
-                panic!("the history lane must be closed under OR")
-            };
-            assert!(
-                both.discriminant() == a.record(b).discriminant(),
-                "recording must be OR"
-            );
-            j += 1;
-        }
-        i += 1;
-    }
-};
+// Recording is OR: the lane is closed under it, which is what lets a record be one `fetch_or`.
+records!(History);

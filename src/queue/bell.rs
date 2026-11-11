@@ -1,6 +1,12 @@
-use crate::sync::{
-    AtomicU8,
-    Ordering,
+use crate::{
+    lane::{
+        lane,
+        records,
+    },
+    sync::{
+        AtomicU8,
+        Ordering,
+    },
 };
 
 /// ## Bell
@@ -23,9 +29,14 @@ pub enum Bell {
     Woken = 0b11,
 }
 
-impl Bell {
-    pub const ALL: [Bell; 4] = [Bell::Quiet, Bell::Parked, Bell::Rung, Bell::Woken];
+lane!(Bell {
+    Quiet,
+    Parked,
+    Rung,
+    Woken
+});
 
+impl Bell {
     #[cfg(any(test, feature = "internals"))]
     #[inline(always)]
     pub const fn parked(self) -> bool {
@@ -35,12 +46,6 @@ impl Bell {
     #[inline(always)]
     pub const fn rung(self) -> bool {
         self.discriminant() & Bell::Rung.discriminant() != 0
-    }
-
-    /// This state with everything in `event` recorded too.
-    #[inline(always)]
-    pub const fn record(self, event: Bell) -> Bell {
-        Bell::from_bits(self.discriminant() | event.discriminant())
     }
 
     /// The state in the low two bits of `bits`. Every two-bit value is one.
@@ -53,26 +58,14 @@ impl Bell {
             _ => Bell::Woken,
         }
     }
-
-    #[inline(always)]
-    pub const fn discriminant(self) -> u8 {
-        self as u8
-    }
 }
 
-/// Recording is OR: the lane is closed under it, which is what lets a record be one `fetch_or`.
+// Recording is OR: the lane is closed under it, which is what lets a record be one `fetch_or`.
+records!(Bell);
+
 const _: () = {
     let mut i = 0;
     while i < Bell::ALL.len() {
-        let mut j = 0;
-        while j < Bell::ALL.len() {
-            let (a, b) = (Bell::ALL[i], Bell::ALL[j]);
-            assert!(
-                a.record(b).discriminant() == a.discriminant() | b.discriminant(),
-                "recording must be OR"
-            );
-            j += 1;
-        }
         assert!(
             Bell::from_bits(Bell::ALL[i].discriminant()).discriminant()
                 == Bell::ALL[i].discriminant(),

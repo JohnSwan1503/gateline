@@ -12,10 +12,16 @@
 
 use core::task::Waker;
 
-use crate::sync::{
-    AtomicU8,
-    Ordering,
-    UnsafeCell,
+use crate::{
+    lane::{
+        lane,
+        records,
+    },
+    sync::{
+        AtomicU8,
+        Ordering,
+        UnsafeCell,
+    },
 };
 
 /// ## Attendance
@@ -37,20 +43,14 @@ pub enum Attendance {
     Crossed = 0b11,
 }
 
+lane!(Attendance {
+    Idle,
+    Registering,
+    Waking,
+    Crossed
+});
+
 impl Attendance {
-    pub const ALL: [Attendance; 4] = [
-        Attendance::Idle,
-        Attendance::Registering,
-        Attendance::Waking,
-        Attendance::Crossed,
-    ];
-
-    /// This state with everything in `event` recorded too.
-    #[inline(always)]
-    pub const fn record(self, event: Attendance) -> Attendance {
-        Attendance::from_bits(self.discriminant() | event.discriminant())
-    }
-
     /// The state in the low two bits of `bits`. Every two-bit value is one.
     #[inline(always)]
     pub const fn from_bits(bits: u8) -> Attendance {
@@ -61,29 +61,10 @@ impl Attendance {
             _ => Attendance::Crossed,
         }
     }
-
-    #[inline(always)]
-    pub const fn discriminant(self) -> u8 {
-        self as u8
-    }
 }
 
-/// Recording is OR: the lane is closed under it.
-const _: () = {
-    let mut i = 0;
-    while i < Attendance::ALL.len() {
-        let mut j = 0;
-        while j < Attendance::ALL.len() {
-            let (a, b) = (Attendance::ALL[i], Attendance::ALL[j]);
-            assert!(
-                a.record(b).discriminant() == a.discriminant() | b.discriminant(),
-                "recording must be OR"
-            );
-            j += 1;
-        }
-        i += 1;
-    }
-};
+// Recording is OR: the lane is closed under it.
+records!(Attendance);
 
 /// ## Atomic Waker
 ///

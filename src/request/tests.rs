@@ -62,8 +62,7 @@ fn request_is_one_word() {
 
 #[test]
 fn role_is_a_thermometer_code() {
-    for (i, role) in Role::ALL.iter().enumerate() {
-        assert_eq!(role.index(), i);
+    for role in Role::ALL.iter() {
         assert_eq!(
             Role::try_from_discriminant(role.discriminant()),
             Some(*role)

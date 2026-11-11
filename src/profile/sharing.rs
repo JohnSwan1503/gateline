@@ -1,4 +1,7 @@
-use crate::profile::grant::Grant;
+use crate::{
+    lane::lane,
+    profile::grant::Grant,
+};
 
 /// ## Sharing
 ///
@@ -39,14 +42,14 @@ pub enum Sharing {
     Any = 0b11,
 }
 
-impl Sharing {
-    pub const ALL: [Sharing; 4] = [
-        Sharing::Singular,
-        Sharing::Rideable,
-        Sharing::Batchable,
-        Sharing::Any,
-    ];
+lane!(Sharing {
+    Singular,
+    Rideable,
+    Batchable,
+    Any
+});
 
+impl Sharing {
     /// The sharing that needs exactly `grant`. Every grant is one.
     #[inline(always)]
     pub const fn from_grant(grant: Grant) -> Sharing {
@@ -74,22 +77,6 @@ impl Sharing {
     #[inline(always)]
     pub const fn index(self) -> usize {
         self.discriminant() as usize
-    }
-
-    #[inline(always)]
-    pub const fn discriminant(self) -> u8 {
-        self as u8
-    }
-
-    #[inline(always)]
-    pub const fn try_from_discriminant(bits: u8) -> Option<Sharing> {
-        match bits {
-            0b00 => Some(Sharing::Singular),
-            0b01 => Some(Sharing::Rideable),
-            0b10 => Some(Sharing::Batchable),
-            0b11 => Some(Sharing::Any),
-            _ => None,
-        }
     }
 }
 

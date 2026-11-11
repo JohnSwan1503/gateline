@@ -175,56 +175,7 @@ pub struct Shared<P, A> {
     /// By trip index: the first member of the trip as it departed, whose cell its riders read.
     /// Written by the scheduler as the trip departs, before the grant a leader reads it after.
     pub(crate) heads: Box<[core::sync::atomic::AtomicU16]>,
-    wake: OnceLock<Box<dyn Fn(Ringer) + Send + Sync>>,
-    /// MEASUREMENT PROTOTYPE (flat combining): try the scheduler's lock and run one pass.
-    /// See [`Combine`] for what it is told and answers.
-    combine: OnceLock<Combine>,
-}
-
-/// MEASUREMENT PROTOTYPE: a ringer's try at a pass. It is told whether to park the bell again
-/// after, and answers `(ran, timed, parked)`: whether it had the lock and passed, whether the
-/// pass named a deadline, and whether it parked the bell again.
-type Combine = Box<dyn Fn(bool) -> (bool, bool, bool) + Send + Sync>;
-
-/// MEASUREMENT PROTOTYPE: `HUM_POOL_FC=combine:K`: passes a ringer may run in a row. Zero, or
-/// unset, is the dedicated scheduler. `HUM_POOL_FC=parked:K` is the same budget for a ringer
-/// whose ring found the scheduler parked, and no combining for any other.
-pub(crate) fn fc_budget() -> u32 {
-    fc_mode().0
-}
-
-/// MEASUREMENT PROTOTYPE: combine only when the ring found the scheduler parked, and park the
-/// bell again for it after the pass, so it sleeps on.
-pub(crate) fn fc_parked_only() -> bool {
-    fc_mode().1
-}
-
-fn fc_mode() -> (u32, bool) {
-    static MODE: OnceLock<(u32, bool)> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let mode = std::env::var("HUM_POOL_FC").unwrap_or_default();
-        let budget = |prefix| mode.strip_prefix(prefix)?.parse().ok();
-        match (budget("combine:"), budget("parked:")) {
-            (Some(budget), _) => (budget, false),
-            (_, Some(budget)) => (budget, true),
-            _ => (0, false),
-        }
-    })
-}
-
-/// ## Ringer
-///
-/// What the thread that rings does next, which a driver may wake the scheduler by. A tokio
-/// task woken from a worker thread runs on that worker once the task that woke it yields, and
-/// no other worker may take it meanwhile; a ringer that is about to wait yields at once, but
-/// one that runs on may not yield for a long time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Ringer {
-    /// The ringer waits next: a submission, a ride, a promotion or a queued lease, whose caller
-    /// awaits what it rang for.
-    Waits,
-    /// The ringer runs on: a lease given back or completed by the caller that ran under it.
-    RunsOn,
+    wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl<P, A> Shared<P, A> {
@@ -255,64 +206,14 @@ impl<P, A> Shared<P, A> {
         self.ring();
     }
 
-    /// Ring the bell, and wake the scheduler if this ring is the one that should. For a ringer
-    /// that waits next.
+    /// Ring the bell, and wake the scheduler if this ring is the one that should: the one that
+    /// finds it parked. What waking it means is the driver's to say; see [`Pool::on_ring`].
     #[inline]
     pub(crate) fn ring(&self) {
-        self.ring_for(Ringer::Waits);
-    }
-
-    /// Ring the bell, and wake the scheduler if this ring is the one that should, saying what
-    /// the ringer does next.
-    #[inline]
-    pub(crate) fn ring_for(&self, ringer: Ringer) {
-        let parked = self.bell.ring();
-        let budget = fc_budget();
-        let repark = fc_parked_only();
-        if budget != 0
-            && (parked || !repark)
-            && let Some(combine) = self.combine.get()
+        if self.bell.ring()
+            && let Some(wake) = self.wake.get()
         {
-            // The ring came first: a holder that keeps the lock from this try looks at the
-            // bell again after its pass.
-            for pass in 0..budget {
-                let (ran, timed, reparked) = combine(repark);
-                if !ran {
-                    // Held. A combiner or a passing driver looks at the bell again after its
-                    // pass, and this ring came before. But the driver also takes the lock to
-                    // park, and a ring that lands after its park and before it lets go finds
-                    // the bell parked: that ring owns the wake, as it does without combining.
-                    if pass == 0
-                        && parked
-                        && let Some(wake) = self.wake.get()
-                    {
-                        wake(ringer);
-                    }
-                    return;
-                }
-                if timed {
-                    break;
-                }
-                // Parked again on the sleeping driver's behalf: the next ring finds it so.
-                if reparked {
-                    return;
-                }
-                // Not parked again only if something rang since the pass looked.
-                if !repark && !self.bell.is_rung() {
-                    return;
-                }
-            }
-            // The driver must pass for itself: it holds the timer a deadline wants, or the
-            // budget is spent. The passes here looked at the bell, so ring it again, or the
-            // driver, woken, parks at once on a quiet bell and passes nothing.
-            self.bell.ring();
-            if let Some(wake) = self.wake.get() {
-                wake(ringer);
-            }
-            return;
-        }
-        if parked && let Some(wake) = self.wake.get() {
-            wake(ringer);
+            wake();
         }
     }
 }
@@ -490,19 +391,9 @@ impl<P, A> Pool<P, A> {
                 .map(|_| core::sync::atomic::AtomicU16::new(0))
                 .collect(),
             wake: OnceLock::new(),
-            combine: OnceLock::new(),
         });
         let scheduler = Scheduler::new(Arc::clone(&shared), policy, consumer, retired_head);
         (Pool { shared }, scheduler)
-    }
-
-    /// MEASUREMENT PROTOTYPE: how a ringer runs a pass itself; see `fc_budget`.
-    #[cfg_attr(not(feature = "tokio"), allow(dead_code))]
-    pub(crate) fn on_combine(
-        &self,
-        combine: impl Fn(bool) -> (bool, bool, bool) + Send + Sync + 'static,
-    ) {
-        let _ = self.shared.combine.set(Box::new(combine));
     }
 
     /// PROTOTYPE: submit keyed work the callers run themselves. The first caller for a key
@@ -530,18 +421,10 @@ impl<P, A> Pool<P, A> {
         }))
     }
 
-    /// How to wake the scheduler thread when it is parked. Set once, before anything is
-    /// submitted; `thread::unpark` on the scheduler's handle, say.
+    /// How to wake the scheduler when it is parked. Set once, before anything is submitted;
+    /// `thread::unpark` on the scheduler's handle, say. It runs on the thread whose ring found
+    /// the scheduler parked: a caller's, a runner's, or a lease's as it is given back.
     pub fn on_ring(&self, wake: impl Fn() + Send + Sync + 'static) {
-        let _ = self.shared.wake.set(Box::new(move |_| wake()));
-    }
-
-    /// As [`on_ring`](Pool::on_ring), for a driver that wakes the scheduler differently by
-    /// what the ringer does next.
-    #[cfg_attr(not(feature = "tokio"), allow(dead_code))]
-    // Unused while the tokio driver is the single-task one: lease's twin-task driver called it.
-    #[allow(dead_code)]
-    pub(crate) fn on_ring_for(&self, wake: impl Fn(Ringer) + Send + Sync + 'static) {
         let _ = self.shared.wake.set(Box::new(wake));
     }
 
@@ -647,7 +530,7 @@ impl<P, A> Pool<P, A> {
             // The ring the fast path's undo owed, with no submission to make it; the caller
             // runs on with the error.
             if owed {
-                shared.ring_for(Ringer::RunsOn);
+                shared.ring();
             }
             return Err(Full);
         };
@@ -762,7 +645,7 @@ impl<P, A> Pool<P, A> {
     /// Panics if `departure` names a trip or slot index of zero or past the pool's; a slot
     /// after the ledger has moved.
     pub fn complete(&self, departure: &Departure) {
-        complete(&self.shared, departure, Ringer::Waits);
+        complete(&self.shared, departure);
     }
 
     /// The pool as it stands: how many slots are busy, the floor, the fence. One load.
@@ -811,17 +694,16 @@ pub(crate) const LOST: u32 = 1 << 16;
 
 /// The caller leading `trip` went away mid-flight. One push and one ring; the scheduler does
 /// the rest on its next pass.
-pub(crate) fn lost<P, A>(shared: &Shared<P, A>, trip: u16, ringer: Ringer) {
+pub(crate) fn lost<P, A>(shared: &Shared<P, A>, trip: u16) {
     shared.retired.push(u32::from(trip) | LOST);
-    shared.ring_for(ringer);
+    shared.ring();
 }
 
 /// A runner, or a lease's caller, or the scheduler for a lease whose caller gave up, is done
 /// with a trip: close it, record it over, give the slot back, push it for the scheduler to
 /// retire, ring. The slot's index goes back before its count, so a taker the count admits finds
-/// an index, as a lease taken without the scheduler counts on. `ringer` is what the caller does
-/// next: a runner returns, a lease's caller runs on.
-pub(crate) fn complete<P, A>(shared: &Shared<P, A>, departure: &Departure, ringer: Ringer) {
+/// an index, as a lease taken without the scheduler counts on.
+pub(crate) fn complete<P, A>(shared: &Shared<P, A>, departure: &Departure) {
     let trip = shared.trips.get(departure.trip);
     trip.close();
     trip.finish();
@@ -834,7 +716,7 @@ pub(crate) fn complete<P, A>(shared: &Shared<P, A>, departure: &Departure, ringe
         shared.ledger.release();
     }
     shared.retired.push(u32::from(departure.trip));
-    shared.ring_for(ringer);
+    shared.ring();
 }
 
 impl<'a, P, A> Ticket<'a, P, A> {

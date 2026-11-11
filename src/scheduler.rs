@@ -66,7 +66,6 @@ use crate::{
     },
     policy::Policy,
     pool::{
-        Ringer,
         Shared,
         complete,
         leave,
@@ -364,6 +363,13 @@ impl<P, A> Scheduler<P, A> {
         self.shared.bell.is_rung()
     }
 
+    /// Ring the bell, as a producer does, with nobody to wake: for whoever passed in the
+    /// driver's place and now wakes it, so that its park fails and it passes for itself.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn ring(&self) {
+        self.shared.bell.ring();
+    }
+
     /// Could a pass ever name a time to pass again? Only if the policy times something: a
     /// batch hold, deferred work's patience, or the fence's, short enough to name a moment;
     /// a hold or a patience as long as `Duration::MAX` never runs out. A driver with no timer
@@ -469,7 +475,7 @@ impl<P, A> Scheduler<P, A> {
                 member = next;
             }
         }
-        complete(shared, &departure, Ringer::Waits);
+        complete(shared, &departure);
     }
 
     /// Requests callers have pushed: seat each on a trip, or act on its promotion, the most
@@ -1114,7 +1120,7 @@ fn hand_over<P, A>(
     if node.lease().grant(&departure) {
         node.wake();
     } else {
-        complete(shared, &departure, Ringer::Waits);
+        complete(shared, &departure);
     }
 }
 

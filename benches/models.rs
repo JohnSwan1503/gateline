@@ -12,8 +12,8 @@
 //! each, where a lease never meets the scheduler, and for four, where most requests queue. `ns/op` is wall time over operations, all tasks together:
 //! throughput, not latency. Medians over rounds.
 //!
-//! Flat combining is read from the environment once a process, so compare runs:
-//! `HUM_POOL_FC=combine:1 cargo bench --bench models --features tokio`.
+//! Every pool model runs under both tokio drivers: `spawn`, whose task does every pass, and
+//! `spawn_combining`, where the caller whose ring finds the scheduler asleep passes for it.
 
 use std::{
     sync::Arc,
@@ -24,9 +24,11 @@ use std::{
 };
 
 use gateline::{
+    Departure,
     Outcome,
     Policy,
     Pool,
+    Scheduler,
     Submission,
     Turn,
     driver,
@@ -51,17 +53,39 @@ fn runtime() -> Runtime {
 }
 
 /// The median over rounds of the time `round` takes, per operation.
-fn measure(name: &str, tasks: u64, slots: u16, round: fn(u64, u16) -> Duration) {
-    let mut times: Vec<Duration> = (0..ROUNDS).map(|_| round(tasks, slots)).collect();
+fn measure(
+    name: &str,
+    tasks: u64,
+    slots: u16,
+    combining: bool,
+    round: fn(u64, u16, bool) -> Duration,
+) {
+    let mut times: Vec<Duration> = (0..ROUNDS)
+        .map(|_| round(tasks, slots, combining))
+        .collect();
     times.sort_unstable();
     let ns = times[ROUNDS / 2].as_nanos() as f64 / (tasks * OPS) as f64;
     println!(
-        "{name:<28} {tasks:>5} {slots:>5} {ns:>10.1} {:>10.2}",
+        "{name:<36} {tasks:>5} {slots:>5} {ns:>10.1} {:>10.2}",
         1e3 / ns
     );
 }
 
-fn semaphore(tasks: u64, slots: u16) -> Duration {
+/// The tokio driver, of one kind or the other.
+fn drive<P: Send + 'static, A: Send + 'static>(
+    combining: bool,
+    pool: Pool<P, A>,
+    scheduler: Scheduler<P, A>,
+    dispatch: impl FnMut(Departure) + Send + 'static,
+) -> driver::tokio::Handle {
+    if combining {
+        driver::tokio::spawn_combining(pool, scheduler, dispatch)
+    } else {
+        driver::tokio::spawn(pool, scheduler, dispatch)
+    }
+}
+
+fn semaphore(tasks: u64, slots: u16, _: bool) -> Duration {
     runtime().block_on(async {
         let permits = Arc::new(Semaphore::new(usize::from(slots)));
         let began = Instant::now();
@@ -84,11 +108,11 @@ fn semaphore(tasks: u64, slots: u16) -> Duration {
     })
 }
 
-fn dispatch(tasks: u64, slots: u16) -> Duration {
+fn dispatch(tasks: u64, slots: u16, combining: bool) -> Duration {
     runtime().block_on(async {
         let (pool, scheduler) = Pool::<u64, u64>::new(slots, 256, Policy::for_slots(slots));
         let runner = pool.clone();
-        let handle = driver::tokio::spawn(pool.clone(), scheduler, move |departure| {
+        let handle = drive(combining, pool.clone(), scheduler, move |departure| {
             let pool = runner.clone();
             tokio::spawn(async move {
                 yield_now().await;
@@ -127,10 +151,10 @@ fn dispatch(tasks: u64, slots: u16) -> Duration {
     })
 }
 
-fn lease(tasks: u64, slots: u16) -> Duration {
+fn lease(tasks: u64, slots: u16, combining: bool) -> Duration {
     runtime().block_on(async {
         let (pool, scheduler) = Pool::<(), ()>::new(slots, 256, Policy::for_slots(slots));
-        let handle = driver::tokio::spawn(pool.clone(), scheduler, |_| {
+        let handle = drive(combining, pool.clone(), scheduler, |_| {
             unreachable!("callers run their own work")
         });
         let began = Instant::now();
@@ -162,10 +186,10 @@ fn lease(tasks: u64, slots: u16) -> Duration {
     })
 }
 
-fn enter(tasks: u64, slots: u16) -> Duration {
+fn enter(tasks: u64, slots: u16, combining: bool) -> Duration {
     runtime().block_on(async {
         let (pool, scheduler) = Pool::<u64, u64>::new(slots, 256, Policy::for_slots(slots));
-        let handle = driver::tokio::spawn(pool.clone(), scheduler, |_| {
+        let handle = drive(combining, pool.clone(), scheduler, |_| {
             unreachable!("callers run their own work")
         });
         let began = Instant::now();
@@ -204,19 +228,21 @@ fn enter(tasks: u64, slots: u16) -> Duration {
 }
 
 fn main() {
-    let combining = std::env::var("HUM_POOL_FC").unwrap_or_else(|_| "off".into());
-    println!("workers {WORKERS}, ops per task {OPS}, rounds {ROUNDS}, combining {combining}\n");
+    println!("workers {WORKERS}, ops per task {OPS}, rounds {ROUNDS}\n");
     println!(
-        "{:<28} {:>5} {:>5} {:>10} {:>10}",
+        "{:<36} {:>5} {:>5} {:>10} {:>10}",
         "model", "tasks", "slots", "ns/op", "Mops/s"
     );
     // One caller, so the scheduler sleeps between requests; two for one slot; then a slot per
     // task and a quarter as many, under load.
     for (tasks, slots) in [(1, 1), (2, 1), (16, 16), (16, 4)] {
-        measure("semaphore", tasks, slots, semaphore);
-        measure("dispatch (runner task)", tasks, slots, dispatch);
-        measure("lease", tasks, slots, lease);
-        measure("enter (every caller leads)", tasks, slots, enter);
+        measure("semaphore", tasks, slots, false, semaphore);
+        measure("dispatch", tasks, slots, false, dispatch);
+        measure("dispatch, combining", tasks, slots, true, dispatch);
+        measure("lease", tasks, slots, false, lease);
+        measure("lease, combining", tasks, slots, true, lease);
+        measure("enter", tasks, slots, false, enter);
+        measure("enter, combining", tasks, slots, true, enter);
         println!();
     }
 }

@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     collections::VecDeque,
     future::Future,
     sync::{
@@ -61,15 +62,40 @@ fn serve_with(policy: Policy) -> (Pool<u64, u64>, Handle) {
     let slots = policy.limit(Urgency::Interactive);
     let (pool, scheduler) = Pool::new(slots, 64, policy);
     let runner = pool.clone();
-    let handle = spawn(pool.clone(), scheduler, move |departure| {
+    let dispatch = move |departure| {
         for member in runner.members(&departure) {
             if let Some(payload) = runner.payload(member) {
                 let _ = runner.answer(member, payload * 2);
             }
         }
         runner.complete(&departure);
-    });
+    };
+    let handle = if COMBINING.get() {
+        spawn_combining(pool.clone(), scheduler, dispatch)
+    } else {
+        spawn(pool.clone(), scheduler, dispatch)
+    };
     (pool, handle)
+}
+
+thread_local! {
+    /// Whether `serve` on this thread starts the driver whose ringers pass in its place.
+    static COMBINING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Every test here that `serve` drives, again with ringers that pass in the task's place:
+/// what holds of the one driver holds of the other.
+#[test]
+fn the_same_holds_when_ringers_pass_in_the_tasks_place() {
+    COMBINING.set(true);
+    awaited_tickets_resolve_to_their_answers();
+    tasks_submit_at_once_and_each_gets_its_answer();
+    callers_on_plain_threads_wake_the_task();
+    an_idle_task_parks_and_a_stop_wakes_it();
+    a_held_batch_departs_when_the_timer_says_its_hold_is_up();
+    a_runtime_without_a_timer_drives_a_policy_that_times_nothing();
+    a_task_that_ends_leaves_no_waker_behind();
+    a_flood_from_other_threads_leaves_a_current_thread_runtime_to_its_other_tasks();
 }
 
 /// The ticket's outcome, from a thread that is not the runtime's; a panic if it has none

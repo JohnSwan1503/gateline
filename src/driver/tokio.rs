@@ -15,6 +15,15 @@
 //! do, and a current-thread runtime's other tasks still run. A pass is bounded too; see
 //! [`Scheduler::pass`].
 //!
+//! ## Combining
+//!
+//! [`spawn_combining`] lets the caller whose ring finds the scheduler asleep do the
+//! scheduler's work itself, there and then, rather than wake the task and wait for it: a pass
+//! or a few on the caller's own thread, after which it puts the scheduler back to sleep and
+//! carries on. A request that would have cost a wake of the task and a wake back costs neither.
+//! Only that one ring does it. While the task is awake nobody else passes, so under load the
+//! scheduler is one task, as it is without combining, and nobody queues for it.
+//!
 //! Tokio's timer ticks once a millisecond, and a deadline resolves to the tick after it. So a
 //! batch hold or a patience under a millisecond lands on the next tick, up to a millisecond
 //! late. If that matters, the `tokio-hrtime` crate's sleep can stand in for [`Sleep`]; the
@@ -28,6 +37,7 @@ use std::{
     pin::pin,
     sync::{
         Arc,
+        Mutex,
         atomic::{
             AtomicBool,
             Ordering,
@@ -103,6 +113,8 @@ pub struct Handle {
 /// exists, so no ring is lost. Keep a clone of `pool` to submit with; this one is only used to
 /// wire the ring.
 ///
+/// `dispatch` runs in the task, and nowhere else.
+///
 /// ## Panics
 ///
 /// Here and now, rather than at the first deadline, if the scheduler's policy times anything
@@ -117,8 +129,57 @@ where
     P: Send + 'static,
     A: Send + 'static,
 {
-    // Made now, so a runtime without a timer says so to whoever spawns, while there is still
-    // someone to tell, and not by killing the task later with requests in flight.
+    let (wake, timer) = wire(&scheduler);
+    let ring = Arc::clone(&wake);
+    pool.on_ring(move || ring.waker.wake());
+    let seat = Own {
+        scheduler,
+        dispatch,
+    };
+    let task = tokio::spawn(serve(seat, Arc::clone(&wake), timer));
+    Handle { wake, task }
+}
+
+/// As [`spawn`], and the caller whose ring finds the scheduler asleep passes in its place; see
+/// [combining](self#combining).
+///
+/// So `dispatch` runs in the task or on whatever thread rings: one that submits, completes a
+/// trip, or gives a lease back. Never on two at once. If it needs the runtime, to spawn a
+/// runner say, every such thread must be inside it; and whatever it does, a caller waits for.
+/// With callers that run their own work, [`Pool::lease`] and [`Pool::enter`], it is never
+/// called at all, and this is the driver to use.
+///
+/// A pass a caller runs spends none of the task's cooperative budget, and the task may wait
+/// for a caller to finish a pass, a few at most, before its own.
+///
+/// ## Panics
+///
+/// As [`spawn`].
+pub fn spawn_combining<P, A>(
+    pool: Pool<P, A>,
+    scheduler: Scheduler<P, A>,
+    dispatch: impl FnMut(Departure) + Send + 'static,
+) -> Handle
+where
+    P: Send + 'static,
+    A: Send + 'static,
+{
+    let (wake, timer) = wire(&scheduler);
+    let seat = Arc::new(Mutex::new(Own {
+        scheduler,
+        dispatch,
+    }));
+    let (ring, ringers) = (Arc::clone(&wake), Arc::clone(&seat));
+    pool.on_ring(move || combine(&ringers, &ring.waker));
+    let task = tokio::spawn(serve(Shared(seat), Arc::clone(&wake), timer));
+    Handle { wake, task }
+}
+
+/// What both drivers start from: the stop flag and waker slot, and the one timer, if the
+/// policy times anything. The timer is made now, so a runtime without one says so to whoever
+/// spawns, while there is still someone to tell, and not by killing the task later with
+/// requests in flight.
+fn wire<P, A>(scheduler: &Scheduler<P, A>) -> (Arc<Wake>, Option<Sleep>) {
     let timer = scheduler
         .times_anything()
         .then(|| tokio::time::sleep(Duration::MAX));
@@ -126,39 +187,92 @@ where
         stop: AtomicBool::new(false),
         waker: SharedWaker::new(),
     });
-    let ring = Arc::clone(&wake);
-    pool.on_ring(move || ring.waker.wake());
-    let host = Arc::new(std::sync::Mutex::new(Host {
-        scheduler,
-        dispatch: Box::new(dispatch),
-    }));
-    if crate::pool::fc_budget() != 0 {
-        // MEASUREMENT PROTOTYPE: ringers try the scheduler's lock and pass themselves.
-        let shared_host = Arc::clone(&host);
-        pool.on_combine(move |repark| {
-            let Ok(mut held) = shared_host.try_lock() else {
-                return (false, false, false);
-            };
-            let Host {
-                scheduler,
-                dispatch,
-            } = &mut *held;
-            let passed = scheduler.pass(Instant::now, &mut **dispatch);
-            let timed = passed.next.is_some();
-            // A pass with a deadline is the driver's to follow, since it holds the timer.
-            let reparked = repark && !timed && scheduler.park();
-            (true, timed, reparked)
-        });
-    }
-    let task = tokio::spawn(serve(host, Arc::clone(&wake), timer));
-    Handle { wake, task }
+    (wake, timer)
 }
 
-/// The scheduler and its dispatch, behind a lock so that a ringer may pass in the task's
-/// place; see `fc_budget`.
-struct Host<P, A> {
+/// The most passes a ringer runs before it hands back to the task, so a caller is kept from
+/// its own work for a bounded time however fast others push.
+const COMBINE: usize = 4;
+
+/// A ring found the scheduler parked, so this thread owns its wake, and spends it here: it
+/// passes in the task's place. After a pass it parks the bell again, as the task would have,
+/// and if that holds, the task sleeps on and the next ring to find the bell parked does the
+/// same. If the park fails, something rang during the pass, and it passes again.
+///
+/// It hands back to the task, by waking it, in three cases. The task holds the lock: it is on
+/// its way to sleep or already up, and either way this ring found the bell parked and owes
+/// the wake. A pass named a deadline: the task holds the timer. Or the passes are spent. In
+/// the last two the passes here have looked at the bell, so it is rung again first: a task
+/// woken to a quiet bell would park at once and pass nothing.
+fn combine<P, A, D>(seat: &Mutex<Own<P, A, D>>, waker: &SharedWaker)
+where
+    D: FnMut(Departure),
+{
+    let Ok(mut held) = seat.try_lock() else {
+        waker.wake();
+        return;
+    };
+    let Own {
+        scheduler,
+        dispatch,
+    } = &mut *held;
+    for _ in 0..COMBINE {
+        if scheduler.pass(Instant::now, dispatch).next.is_some() {
+            break;
+        }
+        if scheduler.park() {
+            return;
+        }
+    }
+    scheduler.ring();
+    drop(held);
+    waker.wake();
+}
+
+/// The scheduler and its dispatch: what a pass needs.
+struct Own<P, A, D> {
     scheduler: Scheduler<P, A>,
-    dispatch: Box<dyn FnMut(Departure) + Send>,
+    dispatch: D,
+}
+
+/// The same behind a lock, for a driver whose ringers may pass.
+struct Shared<P, A, D>(Arc<Mutex<Own<P, A, D>>>);
+
+/// Where the task finds its scheduler: its own, or one it shares with ringers. The task's loop
+/// is the same either way, and the one that shares nothing takes no lock.
+trait Seat<P, A> {
+    fn with<R>(
+        &mut self,
+        turn: impl FnOnce(&mut Scheduler<P, A>, &mut dyn FnMut(Departure)) -> R,
+    ) -> R;
+}
+
+impl<P, A, D: FnMut(Departure)> Seat<P, A> for Own<P, A, D> {
+    #[inline]
+    fn with<R>(
+        &mut self,
+        turn: impl FnOnce(&mut Scheduler<P, A>, &mut dyn FnMut(Departure)) -> R,
+    ) -> R {
+        turn(&mut self.scheduler, &mut self.dispatch)
+    }
+}
+
+impl<P, A, D: FnMut(Departure)> Seat<P, A> for Shared<P, A, D> {
+    /// A pass that panicked under the lock left the scheduler half way through one, which no
+    /// later pass repairs; see [`Scheduler::pass`]. So the poison is passed on, and ends the
+    /// task.
+    #[inline]
+    fn with<R>(
+        &mut self,
+        turn: impl FnOnce(&mut Scheduler<P, A>, &mut dyn FnMut(Departure)) -> R,
+    ) -> R {
+        let mut held = self.0.lock().expect("a pass panicked on another thread");
+        let Own {
+            scheduler,
+            dispatch,
+        } = &mut *held;
+        turn(scheduler, dispatch)
+    }
 }
 
 /// The loop. A pass, then a wait if nothing rang during it, until a pass after `stop` sends
@@ -169,25 +283,16 @@ struct Host<P, A> {
 /// in, so its wake finds the waker, or crosses the registration and has the registrar wake
 /// itself; a ring before the park makes the park fail and the task pass again. A stop stores
 /// its flag, then wakes, so the wait either sees the flag or is woken.
-async fn serve<P, A>(
-    host: Arc<std::sync::Mutex<Host<P, A>>>,
-    wake: Arc<Wake>,
-    timer: Option<Sleep>,
-) {
+async fn serve<P, A>(mut seat: impl Seat<P, A>, wake: Arc<Wake>, timer: Option<Sleep>) {
     let _unregister = Unregister(&wake.waker);
     let mut timer = pin!(timer);
     // The deadline the timer is set to, so it is reset only when the deadline moves.
     let mut armed: Option<Instant> = None;
     loop {
-        let (passed, rung) = {
-            let mut held = host.lock().unwrap();
-            let Host {
-                scheduler,
-                dispatch,
-            } = &mut *held;
-            let passed = scheduler.pass(Instant::now, &mut **dispatch);
+        let (passed, rung) = seat.with(|scheduler, dispatch| {
+            let passed = scheduler.pass(Instant::now, dispatch);
             (passed, scheduler.rung())
-        };
+        });
         if wake.stop.load(Ordering::Acquire) && passed.departed == 0 {
             return;
         }
@@ -208,7 +313,7 @@ async fn serve<P, A>(
         );
         poll_fn(|cx| {
             wake.waker.register(cx.waker());
-            if wake.stop.load(Ordering::Acquire) || !host.lock().unwrap().scheduler.park() {
+            if wake.stop.load(Ordering::Acquire) || !seat.with(|scheduler, _| scheduler.park()) {
                 return Poll::Ready(());
             }
             match (passed.next, timer.as_mut().as_pin_mut()) {

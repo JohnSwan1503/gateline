@@ -24,6 +24,11 @@
 //! Only that one ring does it. While the task is awake nobody else passes, so under load the
 //! scheduler is one task, as it is without combining, and nobody queues for it.
 //!
+//! And only a caller that would wait anyway: one that submits, rides, promotes, queues for a
+//! lease or enters, and a runner that completes a trip and returns. A caller with work of its
+//! own to get on with, one giving a lease back or finishing a trip it led, wakes the task and
+//! goes: dropping a lease never runs anybody else's pass.
+//!
 //! Tokio's timer ticks once a millisecond, and a deadline resolves to the tick after it. So a
 //! batch hold or a patience under a millisecond lands on the next tick, up to a millisecond
 //! late. If that matters, the `tokio-hrtime` crate's sleep can stand in for [`Sleep`]; the
@@ -60,7 +65,10 @@ use tokio::{
 };
 
 use crate::{
-    pool::Pool,
+    pool::{
+        Pool,
+        Ringer,
+    },
     scheduler::{
         Departure,
         Scheduler,
@@ -143,8 +151,8 @@ where
 /// As [`spawn`], and the caller whose ring finds the scheduler asleep passes in its place; see
 /// [combining](self#combining).
 ///
-/// So `dispatch` runs in the task or on whatever thread rings: one that submits, completes a
-/// trip, or gives a lease back. Never on two at once. If it needs the runtime, to spawn a
+/// So `dispatch` runs in the task or on a thread that submits or completes a trip. Never on two
+/// at once. If it needs the runtime, to spawn a
 /// runner say, every such thread must be inside it; and whatever it does, a caller waits for.
 /// With callers that run their own work, [`Pool::lease`] and [`Pool::enter`], it is never
 /// called at all, and this is the driver to use.
@@ -170,7 +178,11 @@ where
         dispatch,
     }));
     let (ring, ringers) = (Arc::clone(&wake), Arc::clone(&seat));
-    pool.on_ring(move || combine(&ringers, &ring.waker));
+    pool.on_ring_as(move |ringer| match ringer {
+        Ringer::Waits => combine(&ringers, &ring.waker),
+        // It has work of its own to get on with: the task's wake is cheaper to it than a pass.
+        Ringer::RunsOn => ring.waker.wake(),
+    });
     let task = tokio::spawn(serve(Shared(seat), Arc::clone(&wake), timer));
     Handle { wake, task }
 }

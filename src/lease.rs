@@ -56,6 +56,7 @@ use crate::{
     },
     pool::{
         Pool,
+        Ringer,
         Shared,
         complete,
         leave,
@@ -256,7 +257,7 @@ pub(crate) fn take<P, A>(shared: &Shared<P, A>, profile: Profile) -> Result<u16,
 fn give_back<P, A>(shared: &Shared<P, A>, slot: u16) {
     shared.slots.release(slot);
     if wanted(shared.ledger.release(), &shared.terms) {
-        shared.ring();
+        shared.ring_as(Ringer::RunsOn);
     }
 }
 
@@ -380,7 +381,7 @@ impl<P, A> Drop for Lease<'_, P, A> {
                 // the index is not freed under the complete, and the finish then finds nobody
                 // reading and frees it without waking a caller that has moved on.
                 leave(shared, departure.leader);
-                complete(shared, &departure);
+                complete(shared, &departure, Ringer::RunsOn);
             }
         }
     }
@@ -500,7 +501,7 @@ impl<P, A> Drop for Leasing<'_, P, A> {
         }
         let shared = self.pool.shared();
         if let Some(departure) = give_up(shared, index) {
-            complete(shared, &departure);
+            complete(shared, &departure, Ringer::RunsOn);
         }
     }
 }

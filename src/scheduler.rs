@@ -66,6 +66,7 @@ use crate::{
     },
     policy::Policy,
     pool::{
+        Ringer,
         Shared,
         complete,
         leave,
@@ -475,7 +476,7 @@ impl<P, A> Scheduler<P, A> {
                 member = next;
             }
         }
-        complete(shared, &departure);
+        complete(shared, &departure, Ringer::Waits);
     }
 
     /// Requests callers have pushed: seat each on a trip, or act on its promotion, the most
@@ -1120,7 +1121,7 @@ fn hand_over<P, A>(
     if node.lease().grant(&departure) {
         node.wake();
     } else {
-        complete(shared, &departure);
+        complete(shared, &departure, Ringer::Waits);
     }
 }
 

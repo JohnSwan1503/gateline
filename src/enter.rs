@@ -16,6 +16,7 @@ use crate::{
         Answer,
         Outcome,
         Pool,
+        Ringer,
         Ticket,
         complete,
         leave,
@@ -98,7 +99,7 @@ impl<P, A> Lead<'_, P, A> {
         self.finished = true;
         let shared = self.pool.shared();
         leave(shared, self.departure.leader);
-        complete(shared, &self.departure);
+        complete(shared, &self.departure, Ringer::RunsOn);
     }
 }
 
@@ -112,7 +113,7 @@ impl<P, A> Drop for Lead<'_, P, A> {
         let shared = self.pool.shared();
         shared.requests.get(self.departure.leader).word().cancel();
         leave(shared, self.departure.leader);
-        lost(shared, self.departure.trip);
+        lost(shared, self.departure.trip, Ringer::RunsOn);
     }
 }
 
@@ -173,7 +174,7 @@ impl<'a, P, A> Entering<'a, P, A> {
         mem::forget(ticket);
         let shared = pool.shared();
         if let Some(departure) = give_up(shared, index) {
-            lost(shared, departure.trip);
+            lost(shared, departure.trip, Ringer::RunsOn);
         }
     }
 }

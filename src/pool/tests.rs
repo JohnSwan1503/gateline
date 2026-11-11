@@ -28,7 +28,10 @@ use crate::{
         LIMIT,
         Readers,
     },
-    request::Role,
+    request::{
+        Request,
+        Role,
+    },
     scheduler::Passed,
     trip::Progress,
 };

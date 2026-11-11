@@ -30,17 +30,17 @@
 //! make. Tickets and weight are not, until the trip closes, so a compare-and-swap loop on a
 //! forming trip retries once per join. Nothing here needs one: departure is a narrowing then
 //! a record, two instructions, and the word is valid between them.
-//!
-//! ```
+#![cfg_attr(feature = "internals", doc = "```")]
+#![cfg_attr(not(feature = "internals"), doc = "```ignore")]
 //! use gateline::{
-//!     profile::{
-//!         Grant,
-//!         Sharing,
-//!     },
-//!     trip::{
+//!     internals::{
 //!         AtomicTrip,
 //!         Progress,
 //!         Trip,
+//!     },
+//!     profile::{
+//!         Grant,
+//!         Sharing,
 //!     },
 //! };
 //!

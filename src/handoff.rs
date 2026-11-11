@@ -193,17 +193,17 @@ impl<T> Handoff<T> {
     /// A reference to the value, if the cell is full, for reading it in place. One load.
     /// Readers on different threads hold one each, at once, hence `T: Sync`; a `Cell` does
     /// not compile:
-    ///
-    /// ```compile_fail,E0277
+    #[cfg_attr(feature = "internals", doc = "```compile_fail,E0277")]
+    #[cfg_attr(not(feature = "internals"), doc = "```ignore")]
     /// use std::cell::Cell;
     ///
-    /// use gateline::handoff::Handoff;
+    /// use gateline::internals::Handoff;
     ///
     /// let cell = Handoff::<Cell<u64>>::new();
     /// // SAFETY: nothing takes from the cell.
     /// let _ = unsafe { cell.peek() };
     /// ```
-    ///
+    /// 
     /// ## Safety
     ///
     /// The cell must stay full, and untaken, for as long as the reference lives. The pool

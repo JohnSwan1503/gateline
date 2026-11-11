@@ -16,7 +16,7 @@ use gateline::{
     Pool,
     Scheduler,
     Ticket,
-    pool::Shared,
+    internals::Shared,
 };
 
 trait NotSend {

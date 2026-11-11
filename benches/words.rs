@@ -43,13 +43,20 @@ use std::{
 };
 
 use gateline::{
+    Ledger,
     Policy,
     Pool,
+    State,
     Submission,
-    arena::Arena,
-    ledger::{
+    internals::{
+        Arena,
         AtomicLedger,
-        Ledger,
+        AtomicRequest,
+        AtomicTrip,
+        Request,
+        Ring,
+        Role,
+        Trip,
     },
     profile::{
         AtomicProfile,
@@ -57,17 +64,6 @@ use gateline::{
         Profile,
         Sharing,
         Urgency,
-    },
-    queue::Ring,
-    request::{
-        AtomicRequest,
-        Request,
-        Role,
-        State,
-    },
-    trip::{
-        AtomicTrip,
-        Trip,
     },
 };
 

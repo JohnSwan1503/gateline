@@ -44,13 +44,13 @@
 //! only if the word is still exactly that. Anything that moved it in between, a promotion, a
 //! narrowing, a cancellation, another seat, fails the swap and hands back the word to decide
 //! from again.
-//!
-//! ```
+#![cfg_attr(feature = "internals", doc = "```")]
+#![cfg_attr(not(feature = "internals"), doc = "```ignore")]
 //! use gateline::{
-//!     node::Node,
-//!     request::{
+//!     State,
+//!     internals::{
+//!         Node,
 //!         Role,
-//!         State,
 //!     },
 //! };
 //!
@@ -195,9 +195,9 @@ impl Request {
     ///
     /// Panics unless the request sits nowhere and `role` is on a trip. In a `const` that panic
     /// is a build error:
-    ///
-    /// ```compile_fail
-    /// use gateline::{profile::Profile, request::{Request, Role}};
+    #[cfg_attr(feature = "internals", doc = "```compile_fail")]
+    #[cfg_attr(not(feature = "internals"), doc = "```ignore")]
+    /// use gateline::{profile::Profile, internals::{Request, Role}};
     /// let _ = const { Request::new(Profile::read()).seated(Role::Rider, 1).seated(Role::Leader, 2) };
     /// ```
     #[inline]

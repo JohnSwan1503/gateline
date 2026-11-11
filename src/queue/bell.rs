@@ -108,9 +108,9 @@ const _: () = {
 /// [`looking`]: AtomicBell::looking
 /// [`park`]: AtomicBell::park
 /// [`ring`]: AtomicBell::ring
-///
-/// ```
-/// use gateline::queue::{
+#[cfg_attr(feature = "internals", doc = "```")]
+#[cfg_attr(not(feature = "internals"), doc = "```ignore")]
+/// use gateline::internals::{
 ///     AtomicBell,
 ///     Bell,
 /// };

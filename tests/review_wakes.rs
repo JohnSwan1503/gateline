@@ -38,12 +38,12 @@ use gateline::{
     Outcome,
     Policy,
     Pool,
+    State,
     Submission,
     profile::{
         Profile,
         Urgency,
     },
-    request::State,
 };
 
 /// Answer every member with its payload plus one, then complete.
@@ -454,7 +454,7 @@ fn review_promote_after_a_finish_is_a_no_op() {
         Poll::Ready(Outcome::Done(_))
     ));
     ticket.promote(Urgency::Critical);
-    assert_eq!(ticket.request().profile().urgency(), Urgency::Deferred);
+    assert_eq!(ticket.profile().urgency(), Urgency::Deferred);
     assert_eq!(ticket.state(), State::Done);
     drop(ticket);
 }

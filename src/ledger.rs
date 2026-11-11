@@ -38,14 +38,12 @@
 //! Load shedding. Raise the floor to turn away everything less urgent; lower it to let them
 //! back in. Because urgency is a thermometer code, raising is OR and lowering is AND, and the
 //! lane can never hold anything but an urgency. Critical work is never below the floor.
-//!
-//! ```
+#![cfg_attr(feature = "internals", doc = "```")]
+#![cfg_attr(not(feature = "internals"), doc = "```ignore")]
 //! use gateline::{
-//!     ledger::{
-//!         AtomicLedger,
-//!         Fence,
-//!         Ledger,
-//!     },
+//!     Fence,
+//!     Ledger,
+//!     internals::AtomicLedger,
 //!     profile::Urgency,
 //! };
 //!

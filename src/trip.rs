@@ -3,8 +3,8 @@
 //! still join, how far along it is, how many are aboard and how heavy they are, and which
 //! slot it holds.
 //!
-//! Every request leads a fresh trip at submission, so every seated request is on exactly one
-//! trip and a solo request is a trip of one. Trips live in an [`Arena`](crate::arena::Arena),
+//! A request that joins no open trip leads a fresh one, so every seated request is on exactly
+//! one trip and a solo request is a trip of one. Trips live in an [`Arena`](crate::arena::Arena),
 //! indexed by the `u16` in the request word's trip lane, with zero reserved to mean none.
 //!
 //! ## The word
@@ -15,7 +15,8 @@
 //!                   at departure, riding when the policy's window does
 //!  8..16  progress  0b01 departed, 0b10 over; each recorded once (fetch_or)
 //! 16..32  tickets   one per member, the leader's first; fetch_add by joiners
-//! 32..48  weight    the members' weight, in coarse units; fetch_add by joiners
+//! 32..48  weight    what the leader and the batch weigh; fetch_add by joiners. A rider
+//!                   adds none
 //! 48..64  slot      the slot it holds; written once, with departed
 //! ```
 //!
@@ -115,7 +116,7 @@ pub struct Trip {
     progress: Progress,
     /// Members so far, the leader's ticket first. Only ever grows.
     tickets: u16,
-    /// The members' weight, in coarse units. Only ever grows.
+    /// What the leader and the members batched with it weigh. Settled at departure.
     weight: u16,
     /// The slot it holds. Written once, with departed; zero means none.
     slot: u16,

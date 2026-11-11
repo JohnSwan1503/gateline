@@ -96,8 +96,9 @@ records!(Attendance);
 ///
 /// ## The hold
 ///
-/// [`wake`] runs the waker's `wake_by_ref` while it holds `Waking`, where taking the waker out
-/// first held it for two instructions. For as long as that call runs, a registration that has to
+/// [`wake`] runs the waker's `wake_by_ref` while it holds `Waking`: not for two instructions,
+/// as a wake that took the waker out first would, but for as long as that call runs. Meanwhile
+/// a registration that has to
 /// write finds the slot held and wakes its own waker instead of storing it, and a [`take`] finds
 /// it held and leaves the waker in place. A thread's unpark is a futex call, some microseconds,
 /// and a task polled again at once meanwhile goes round once per poll until the wake returns. So
@@ -319,8 +320,8 @@ impl AtomicWaker {
 /// not woken it yet, so whatever the second wake is for comes before the wake that reaches the
 /// poller. The poller registers with one compare-and-swap in and one out, every time, since a
 /// wake may write the slot whenever the poller is not in it; a waker of the same task found
-/// there is kept, and a wake that crosses the registration is done by the registrar. The
-/// protocol `futures` uses, and this crate's [`AtomicWaker`] used before it woke in place.
+/// there is kept, and a wake that crosses the registration is done by the registrar. It is the
+/// protocol `futures` uses.
 ///
 /// For the tokio driver, whose wakers are every producer whose ring finds the scheduler
 /// parked, and the host that stops it.
@@ -857,7 +858,7 @@ mod loom_tests {
     /// ends. And once the next claim is released in turn, with no finish lingering, nothing is
     /// left in the slot: a waker the first take left is replaced by the next registration that
     /// writes, or taken by the next release. `release_take: false` is the hand-over with no take
-    /// at all, as when wakers were kept from one claim to the next. After the l2 review's model.
+    /// at all, as if wakers were kept from one claim to the next.
     fn a_lingering_finish_and_the_next_claimer(same_task: bool, release_take: bool) {
         loom::model(move || {
             let slot = Shared::new(AtomicWaker::new());

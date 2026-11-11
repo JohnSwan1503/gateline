@@ -1,4 +1,4 @@
-//! From the l3-layout review: real threads. A scheduler thread with an inline runner, and callers on other threads
+//! Real threads: a scheduler thread with an inline runner, and callers on other threads
 //! submitting keyed reads that ride each other, reading answers in place from the record while
 //! other riders add to and leave the reader word on the same line. For Miri's race detector.
 use std::{
@@ -27,7 +27,7 @@ const CALLERS: u64 = 3;
 const ROUNDS: u64 = if cfg!(miri) { 4 } else { 2000 };
 
 #[test]
-fn review_threaded_keyed_riders_read_in_place() {
+fn threaded_keyed_riders_read_in_place() {
     let (pool, mut scheduler) = Pool::<u64, Box<u64>>::new(2, 64, Policy::for_slots(2));
     let stop = AtomicBool::new(false);
     let (pool, stop) = (&pool, &stop);

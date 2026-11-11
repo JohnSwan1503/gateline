@@ -34,7 +34,7 @@
 //! ```
 
 #[cfg(all(test, not(loom)))]
-mod review_tests;
+mod regression_tests;
 #[cfg(all(test, not(loom)))]
 mod tests;
 

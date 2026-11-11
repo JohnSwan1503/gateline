@@ -17,10 +17,10 @@
 //! into the higher ring and its entry in the lower one goes stale: when the scheduler pops
 //! it, the request's word says so, already seated or more urgent than this ring, and it is
 //! skipped. A ring therefore holds at most one live entry per request plus the stale ones not
-//! yet swept. Sizing each ring at twice the request arena keeps it from ever filling,
-//! provided the scheduler sweeps every ring each round, which the policy's patience for
-//! deferred work asks of it anyway. Should a ring fill regardless, the producer whose slot is still occupied
-//! waits for the one consumer, and the ring counts the stall so that it can be seen.
+//! yet swept. Sizing each ring at twice the request arena keeps it from ever filling, provided
+//! the scheduler sweeps every ring each pass, which it does. Should a ring fill regardless,
+//! the producer whose slot is still occupied waits for the one consumer, and the ring counts
+//! the stall so that it can be seen.
 //!
 //! A stale entry can outlive its request, too. A pop stops at a slot whose producer has not
 //! published yet, and what is behind it waits for a later pass, by when the request may be
@@ -30,9 +30,9 @@
 //! ## Waking the scheduler
 //!
 //! [`AtomicBell`]: parked, set by the scheduler before it sleeps; rung, set by a producer
-//! after it pushes. The producer whose ring finds parked set and pending clear wakes the scheduler,
-//! and a scheduler whose park finds it rung since its last look does not sleep. One wake
-//! per idle period, no lost wakeups, no lock.
+//! after it pushes. The producer whose ring finds it parked and not yet rung wakes the
+//! scheduler, and a scheduler whose park finds it rung since its last look does not sleep. One
+//! wake per idle period, no lost wakeups, no lock.
 #![cfg_attr(feature = "internals", doc = "```")]
 #![cfg_attr(not(feature = "internals"), doc = "```ignore")]
 //! use gateline::{

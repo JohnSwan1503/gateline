@@ -9,38 +9,30 @@
 //! at submit, then reads the node and the answer at its last poll, clears both cells and frees
 //! the index. The scheduler reads and seats the node as it admits the request, and finishes
 //! and wakes it as it retires the trip. The runner takes the payload and puts the answer in
-//! between. Kept apart, in a node arena and two cell arenas packed side by side, each turn
-//! moved three lines, or four when the node straddled two, and each of them also held other
-//! requests' state. Together, a turn moves one line.
+//! between. In an arena of nodes and one of each cell, packed side by side, every turn would
+//! move three lines, each of which also held other requests' state. Together, a turn moves
+//! one.
 //!
 //! ## Big payloads and answers
 //!
 //! The node comes first and each cell's state comes before its value, so the answer cell's
-//! state sits right after the node. On a 64-bit target the node is 56 bytes, so on a 128-byte
-//! line that state shares the node's line for any answer aligned to 64 bytes or less; on a
-//! 64-byte line, for any aligned to 8 or less. An answer aligned more strictly than that starts
-//! its cell, state and all, on a later line, and the record pads to its alignment: an answer
-//! aligned to 256 puts the cell at byte 256 and makes the record 1,024 bytes, where the separate
-//! arenas took 592. A payload or an answer too big to share the first line spills onto the
-//! lines after it, which only that value's giver and taker touch. The payload cell's state
-//! shares the first line only while the answer cell fits in what the node leaves of it.
+//! state sits right after the node. On a 64-bit target the node is 64 bytes: half of a
+//! 128-byte line, which the answer cell's state then shares with it for any answer aligned to
+//! 64 bytes or less, and the whole of a 64-byte line, where the cells start the next. An
+//! answer aligned more strictly than the line starts its cell, state and all, on a later one,
+//! and the record pads to its alignment: an answer aligned to 256 puts the cell at byte 256 and
+//! makes the record 1,024 bytes. A payload or an answer too big to share the first line spills
+//! onto the lines after it, which only that value's giver and taker touch. The payload cell's
+//! state shares the first line only while the answer cell fits in what the node leaves of it.
 //!
 //! ## What an index costs
 //!
 //! The record is padded to whole lines, so an index costs the node, the two cells and the
 //! padding to the next line boundary, plus its bit of the claim bitmap, a line per 64 indices.
-//! On a 64-bit target with 128-byte lines that is one line, 128 bytes, while the two cells take
-//! no more than the 72 bytes the node leaves, as a `u64` payload and a `u64` answer do (16
-//! each), or two `String`s (32 each). Against the three unpadded arenas this replaced, whose
-//! node was 64 bytes:
-//!
-//! - a `u64` payload and a `u64` answer: 96 bytes then, 128 now (+32);
-//! - two `String`s: 128 then and now;
-//! - the worst case is a record just past a line boundary, all padding: up to +112 bytes for
-//!   8-aligned values (a 56-byte payload and a `u64` answer, 144 bytes then and 256 now, +78%),
-//!   and up to +119 for byte-aligned ones (a `[u8; 56]` payload, 137 then and 256 now);
-//! - a record that lands at or just under a boundary costs up to 8 bytes less than before,
-//!   since the node is 8 bytes smaller (a 48-byte payload and a `u64` answer: 136 then, 128 now).
+//! On a 64-bit target with 128-byte lines that is one line, 128 bytes, while the two cells fit
+//! the 64 bytes the node leaves: a `u64` payload and a `u64` answer (16 each), or two
+//! `String`s (32 each), which fill it. A byte more is a line more: a 48-byte payload and a
+//! `u64` answer make a record of 136 bytes, which costs 256.
 
 use crate::{
     arena::Arena,
@@ -264,61 +256,20 @@ mod tests {
     }
 
     /// The figures the module docs give, on the target they are for: 64-bit, 128-byte lines.
-    /// "Then" is the three unpadded arenas this replaced, with the node it had then, 8 bytes
-    /// bigger than this one, which no longer keeps when the request was submitted.
     #[cfg(all(
         target_pointer_width = "64",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     #[test]
-    #[ignore = "the lease word makes the node 64 bytes; redo these figures once the layout is final"]
-    fn what_an_index_costs_against_the_separate_arenas() {
-        const NODE_THEN: usize = 64;
-        assert_eq!(size_of::<Node>(), NODE_THEN - 8, "the node now");
-        fn then<P, A>() -> usize {
-            NODE_THEN + size_of::<Handoff<P>>() + size_of::<Handoff<A>>()
+    fn the_figures_the_docs_give() {
+        fn costs<P, A>() -> (usize, usize) {
+            (size_of::<Record<P, A>>(), size_of::<Line<Record<P, A>>>())
         }
-        fn now<P, A>() -> usize {
-            size_of::<Line<Record<P, A>>>()
-        }
-        assert_eq!((then::<u64, u64>(), now::<u64, u64>()), (96, 128));
-        assert_eq!(
-            (then::<String, String>(), now::<String, String>()),
-            (128, 128)
-        );
-        assert_eq!(
-            (then::<[u64; 7], u64>(), now::<[u64; 7], u64>()),
-            (144, 256)
-        );
-        assert_eq!(
-            (then::<[u8; 56], u64>(), now::<[u8; 56], u64>()),
-            (137, 256)
-        );
-        assert_eq!(
-            (then::<[u64; 6], u64>(), now::<[u64; 6], u64>()),
-            (136, 128)
-        );
-        // The worst cases, over payloads of 0 to 400 bytes with a `u64` answer: +112 bytes
-        // for 8-aligned payloads, +119 for byte-aligned ones; with a `()` answer, +119 too.
-        macro_rules! worst {
-            ($elem:ty, $answer:ty, $($n:literal)*) => {{
-                let mut worst = 0isize;
-                $(worst = worst.max(now::<[$elem; $n], $answer>() as isize
-                    - then::<[$elem; $n], $answer>() as isize);)*
-                worst
-            }};
-        }
-        let words = worst!(u64, u64, 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22
-            23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50);
-        assert_eq!(words, 112);
-        let bytes = worst!(u8, u64, 0 8 16 24 32 40 48 52 53 54 55 56 57 58 60 64 72 80 88 96
-            104 112 120 128 136 144 152 160 176 180 181 182 183 184 185 186 192 200 248 256 300
-            308 309 310 311 312 313 314 316 320 384 400);
-        assert_eq!(bytes, 119);
-        let bare = worst!(u8, (), 0 8 16 32 64 68 69 70 71 72 73 74 76 80 96 128 196 197 198 199
-            200 201 202 256 324 325 326 327 328 329 384 400);
-        assert_eq!(bare, 119);
-        // An answer aligned past 64 bytes leaves the node's line.
+        assert_eq!(size_of::<Node>(), 64, "half a line");
+        assert_eq!(costs::<u64, u64>(), (96, 128));
+        assert_eq!(costs::<String, String>(), (128, 128), "which fill it");
+        assert_eq!(costs::<[u64; 6], u64>(), (136, 256), "a byte more");
+        // An answer aligned past the line leaves the node's.
         #[repr(align(256))]
         struct Over(#[allow(dead_code)] u64);
         type R = Record<u64, Over>;
@@ -330,6 +281,5 @@ mod tests {
             ),
             (256, 768, 1024)
         );
-        assert_eq!(then::<u64, Over>(), 592);
     }
 }

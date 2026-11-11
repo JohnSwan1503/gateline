@@ -20,8 +20,8 @@
 //! sharing bits can fall, one event can be recorded, and the seat can be written and
 //! cleared. Any compare-and-swap loop on the word therefore retries at most eight times: it is
 //! wait-free with a constant bound, not merely lock-free. That is the property a counter cannot
-//! have, since counts go both ways, which is why the pool word will use `fetch_add` with undo
-//! rather than loops.
+//! have, since counts go both ways, which is why the pool word, the
+//! [ledger](crate::ledger), moves by `fetch_add` with an undo rather than by loops.
 //!
 //! State is not stored; it is read off the role and the [reader word](crate::readers)'s
 //! finished bit, which the scheduler sets with one `fetch_or` as its last move on the request.
@@ -30,7 +30,7 @@
 //! ```text
 //! role      finished    state
 //! None      no          Waiting    in the queue; the scheduler may seat or refuse it
-//! some      no          Seated     on a trip; the leader will finish it
+//! some      no          Seated     on a trip; the scheduler finishes it as it retires the trip
 //! None      yes         Refused    turned away before any trip
 //! some      yes         Done       the trip is over
 //! ```
@@ -73,8 +73,8 @@
 //! assert_eq!(node.state(), State::Seated);
 //! assert_eq!(request.load().role(), Role::Rider);
 //!
-//! // The leader, when the trip is over, finishes everyone on it: one `fetch_or` each, on the
-//! // reader word. The request word does not move.
+//! // The scheduler, when the trip is over, finishes everyone on it: one `fetch_or` each, on
+//! // the reader word. The request word does not move.
 //! node.readers().finish();
 //! assert_eq!(node.state(), State::Done);
 //! assert_eq!(request.load(), seen.seated(Role::Rider, trip));

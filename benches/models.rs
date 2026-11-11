@@ -9,8 +9,9 @@
 //!
 //! With one caller, where the scheduler sleeps between requests and every request that goes
 //! through it pays for the wake; with two callers for one slot; and with sixteen, for a slot
-//! each, where a lease never meets the scheduler, and for four, where most requests queue. `ns/op` is wall time over operations, all tasks together:
-//! throughput, not latency. Medians over rounds.
+//! each, where a lease never meets the scheduler, and for four, where most requests queue.
+//! `ns/op` is wall time over operations, all tasks together: throughput, not latency. Medians
+//! over rounds.
 //!
 //! Every pool model runs under both tokio drivers: `spawn`, whose task does every pass, and
 //! `spawn_combining`, where the caller whose ring finds the scheduler asleep passes for it.

@@ -30,7 +30,7 @@ harness = false
 required-features = ["tokio"]
 
 [[test]]
-name = "review_auto_traits"
+name = "auto_traits"
 required-features = ["internals"]
 
 [target.'cfg(loom)'.dev-dependencies]

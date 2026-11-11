@@ -1,7 +1,7 @@
-//! Review probe: Send/Sync of every public generic type over a matrix of payload and answer
-//! types, printed as a table, and checked against the original crate's. Uses the
-//! inherent-const-over-trait-const trick, which resolves at compile time per concrete type.
-//! From the l3-layout review.
+//! `Send` and `Sync` of every public generic type, over a matrix of payload and answer types,
+//! printed as a table and pinned: a change to a field's type that moves an auto trait fails
+//! here. Uses the inherent-const-over-trait-const trick, which resolves at compile time per
+//! concrete type.
 use std::{
     cell::Cell,
     marker::PhantomData,
@@ -67,7 +67,7 @@ macro_rules! matrix {
 }
 
 #[test]
-fn review_auto_traits_table() {
+fn auto_traits_table() {
     let mut out = Vec::new();
     row!(out, "Departure", Departure);
     matrix!(out, u64, u64, "u64,u64");
@@ -79,9 +79,9 @@ fn review_auto_traits_table() {
     matrix!(out, u64, MutexGuard<'static, u8>, "u64,MutexGuard");
     matrix!(out, String, String, "String,String");
     let table = out.join("\n");
-    println!("REVIEW-AUTO-TRAITS-BEGIN\n{table}\nREVIEW-AUTO-TRAITS-END");
-    // The original crate's table, captured by the l3 review: the record layout, and the
-    // answer's value as a pointer with `Send` and `Sync` written out, change none of it.
+    println!("{table}");
+    // What each type's fields make it, by intent: the record layout, and the answer's value as
+    // a pointer with `Send` and `Sync` written out, must change none of it.
     assert_eq!(table, BASELINE.trim_end(), "auto traits moved");
     // Sanity: the trick distinguishes.
     const { assert!(<W<u64>>::SEND && <V<u64>>::SYNC) };

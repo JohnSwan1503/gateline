@@ -1,13 +1,13 @@
-//! From the l2-caller review, for the slot c1-core ships: the scheduler wakes a ticket's waker in
-//! place, by reference, and whoever frees the index takes it out; no waker is kept from one claim
-//! to the next and nothing sweeps. Lost-wake stress on a spinning scheduler, the std driver and the
-//! tokio driver, with callers that park, fresh and kept wakers, and request indices that move
-//! between threads; a race check of the slot's read with no atomic against the release's take,
-//! for Miri; and a promotion after a finish.
+//! No wake is lost. The scheduler wakes a ticket's waker in place, by reference, and whoever
+//! frees the index takes it out; no waker is kept from one claim to the next and nothing sweeps.
+//! Lost-wake stress on a spinning scheduler, the std driver and the tokio driver, with callers
+//! that park, fresh and kept wakers, and request indices that move between threads; a race
+//! check of the slot's read with no atomic against the release's take, for Miri; and a
+//! promotion after a finish. `GATELINE_ITERS` and `GATELINE_RACE_ITERS` lengthen the hunt.
 //!
-//! And one for the merge: callers on plain threads ringing the tokio driver at once. While the
-//! driver's slot woke in place it could lose a ring: the first wake still held the slot when a
-//! second ring found the task parked again, and that wake did nothing.
+//! And callers on plain threads ringing the tokio driver at once, which a driver slot that
+//! woke in place could lose a ring to: the first wake still held the slot when a second ring
+//! found the task parked again, and that wake did nothing.
 
 use std::{
     sync::{
@@ -163,9 +163,9 @@ fn report(name: &str, tally: &Tally) {
     );
 }
 
-/// Requests per caller; `REVIEW_ITERS` raises it for a longer hunt.
+/// Requests per caller; `GATELINE_ITERS` raises it for a longer hunt.
 fn iters() -> u64 {
-    std::env::var("REVIEW_ITERS")
+    std::env::var("GATELINE_ITERS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(2_000)
@@ -176,7 +176,7 @@ fn iters() -> u64 {
 /// one; some ride keys.
 #[test]
 #[cfg_attr(miri, ignore)]
-fn review_spinning_scheduler_parking_callers_lose_no_wake() {
+fn spinning_scheduler_parking_callers_lose_no_wake() {
     let (pool, mut scheduler) = Pool::<u64, u64>::new(4, 6, Policy::for_slots(4));
     let tally = Tally::default();
     let stop = AtomicBool::new(false);
@@ -204,7 +204,7 @@ fn review_spinning_scheduler_parking_callers_lose_no_wake() {
 /// The shipped std driver, which spins, then parks the scheduler: the same callers.
 #[test]
 #[cfg_attr(miri, ignore)]
-fn review_std_driver_parking_callers_lose_no_wake() {
+fn std_driver_parking_callers_lose_no_wake() {
     let (pool, scheduler) = Pool::<u64, u64>::new(4, 6, Policy::for_slots(4));
     let runner = pool.clone();
     let handle = gateline::driver::spawn(pool.clone(), scheduler, move |departure| {
@@ -233,7 +233,7 @@ fn review_std_driver_parking_callers_lose_no_wake() {
 #[cfg(feature = "tokio")]
 #[test]
 #[cfg_attr(miri, ignore)]
-fn review_tokio_driver_tasks_lose_no_wake() {
+fn tokio_driver_tasks_lose_no_wake() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_time()
@@ -287,7 +287,7 @@ fn review_tokio_driver_tasks_lose_no_wake() {
     assert_eq!(timeouts.load(Ordering::Relaxed), 0);
 }
 
-/// For the merge: the tokio driver on a current-thread runtime, rung by callers on plain
+/// The tokio driver on a current-thread runtime, rung by callers on plain
 /// threads that spin on their tickets and submit again at once, so rings that find the task
 /// parked come from several threads close together, while the last one's wake may still be
 /// under way: a wake from a plain thread unparks the runtime's thread, a syscall. Every ring
@@ -297,7 +297,7 @@ fn review_tokio_driver_tasks_lose_no_wake() {
 #[cfg(feature = "tokio")]
 #[test]
 #[cfg_attr(miri, ignore)]
-fn review_tokio_driver_rung_by_plain_threads_at_once_loses_no_ring() {
+fn tokio_driver_rung_by_plain_threads_at_once_loses_no_ring() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -376,10 +376,10 @@ impl Wake for Count {
 /// turn, the second poll of each ticket reading the slot with no atomic, while the scheduler wakes
 /// in place and the last reader out takes the waker as it frees the index.
 #[test]
-fn review_cross_claim_race_check() {
+fn cross_claim_race_check() {
     let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 2, Policy::for_slots(1));
     let stop = AtomicBool::new(false);
-    let iters: u64 = std::env::var("REVIEW_RACE_ITERS")
+    let iters: u64 = std::env::var("GATELINE_RACE_ITERS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(if cfg!(miri) { 12 } else { 2_000 });
@@ -438,7 +438,7 @@ fn review_cross_claim_race_check() {
 /// A promotion after the ticket saw its request finished does nothing: a finished request goes
 /// nowhere, and the word keeps the urgency it finished with.
 #[test]
-fn review_promote_after_a_finish_is_a_no_op() {
+fn promote_after_a_finish_is_a_no_op() {
     let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 2, Policy::for_slots(1));
     let now = Instant::now();
     let mut ticket = pool

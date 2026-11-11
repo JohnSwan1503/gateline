@@ -56,7 +56,6 @@ use crate::{
     },
     pool::{
         Pool,
-        Ringer,
         Shared,
         complete,
         leave,
@@ -252,12 +251,12 @@ pub(crate) fn take<P, A>(shared: &Shared<P, A>, profile: Profile) -> Result<u16,
 
 /// Give back a slot the fast path took: the index, then the count, so a taker the count admits
 /// finds an index. One `fetch_and` and one `fetch_sub`, and a ring only if the scheduler wants
-/// the slot; see [`wanted`]. The caller runs on, so the ring says so.
+/// the slot; see [`wanted`].
 #[inline]
 fn give_back<P, A>(shared: &Shared<P, A>, slot: u16) {
     shared.slots.release(slot);
     if wanted(shared.ledger.release(), &shared.terms) {
-        shared.ring_for(Ringer::RunsOn);
+        shared.ring();
     }
 }
 
@@ -381,7 +380,7 @@ impl<P, A> Drop for Lease<'_, P, A> {
                 // the index is not freed under the complete, and the finish then finds nobody
                 // reading and frees it without waking a caller that has moved on.
                 leave(shared, departure.leader);
-                complete(shared, &departure, Ringer::RunsOn);
+                complete(shared, &departure);
             }
         }
     }
@@ -501,7 +500,7 @@ impl<P, A> Drop for Leasing<'_, P, A> {
         }
         let shared = self.pool.shared();
         if let Some(departure) = give_up(shared, index) {
-            complete(shared, &departure, Ringer::RunsOn);
+            complete(shared, &departure);
         }
     }
 }

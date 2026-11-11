@@ -460,14 +460,13 @@ mod loom_tests {
     }
 }
 
-/// The tokio driver's two tasks, as a protocol: two hosts share one scheduler under a lock,
-/// and a host passes, registers its waker and parks the bell only while it holds the lock, then
-/// lets go; a host that finds the lock held looks again. Loom has no tokio, so the hosts are
-/// threads and the pass is a look at what producers pushed, but the bell and the waker slots are
-/// the shipped ones. See `driver::tokio` for the LIFO slot this protocol is for, which loom
-/// cannot see.
+/// The combining driver's handshake, as a protocol; see `driver::tokio::combine`. A producer
+/// whose ring finds the bell parked takes the scheduler's lock if it can, passes, and parks the
+/// bell again for the driver, who sleeps on; if it cannot, or a second park fails, it wakes the
+/// driver. Loom has no tokio, so the driver is a thread taking one turn and a pass is a look at
+/// what producers pushed, but the bell and the waker slot are the shipped ones.
 #[cfg(all(test, loom))]
-mod loom_two_hosts {
+mod loom_combining {
     use std::{
         sync::{
             Arc as StdArc,
@@ -504,110 +503,105 @@ mod loom_two_hosts {
         }
     }
 
-    struct Hosts {
-        lock: Mutex<()>,
+    struct Host {
+        /// The scheduler: what its last pass saw of `pushed`.
+        seen: Mutex<usize>,
         bell: AtomicBell,
-        wakers: [SharedWaker; 2],
-        keeper: AtomicUsize,
-        /// What producers pushed.
+        waker: SharedWaker,
         pushed: AtomicUsize,
     }
 
-    impl Hosts {
-        fn wake(&self, which: usize) -> bool {
-            self.wakers[which].take().map(Waker::wake).is_some()
+    impl Host {
+        /// A pass, by whoever holds the lock: look, then take what was pushed.
+        fn pass(&self, seen: &mut usize) {
+            self.bell.looking();
+            *seen = self.pushed.load(Ordering::Acquire);
         }
-    }
 
-    /// One host's turn, as `driver::tokio::step` and the loop around it: with the lock, a pass
-    /// (a look at what was pushed), its waker registered, then the bell parked; without it, a
-    /// yield and another try. Returns what its last pass saw, and whether it went to sleep.
-    fn host(hosts: &Hosts, me: usize, waker: &Waker) -> (usize, bool) {
-        let mut tries = 0;
-        loop {
-            let Ok(held) = hosts.lock.try_lock() else {
-                tries += 1;
-                if tries > 2 {
-                    // The holder passes after this, and parks only if nothing rang since.
-                    return (usize::MAX, false);
-                }
-                thread::yield_now();
-                continue;
+        /// A producer: push, ring, and if the ring found the bell parked, combine, with `passes`
+        /// to spend.
+        fn produce(&self, passes: usize) {
+            self.pushed.fetch_add(1, Ordering::Release);
+            if !self.bell.ring() {
+                return;
+            }
+            let Ok(mut seen) = self.seen.try_lock() else {
+                self.waker.wake();
+                return;
             };
-            hosts.bell.looking();
-            let seen = hosts.pushed.load(Ordering::Acquire);
-            hosts.keeper.store(me, Ordering::Relaxed);
-            hosts.wakers[me].register(waker);
-            let sleep = hosts.bell.park();
-            drop(held);
-            if sleep {
-                return (seen, true);
+            for _ in 0..passes {
+                self.pass(&mut seen);
+                if self.bell.park() {
+                    return;
+                }
             }
-            tries += 1;
-            if tries > 2 {
-                return (seen, false);
-            }
+            self.bell.ring();
+            drop(seen);
+            self.waker.wake();
+        }
+
+        /// The driver's turn: a pass under the lock, its waker registered, then the bell parked
+        /// under the lock. `true` if it went to sleep.
+        fn drive(&self, waker: &Waker) -> bool {
+            self.pass(&mut self.seen.lock().unwrap());
+            self.waker.register(waker);
+            let _held = self.seen.lock().unwrap();
+            self.bell.park()
         }
     }
 
-    /// A producer pushes and rings while both hosts take a turn; the ring wakes both hosts, as a
-    /// ring from a task that runs on does, or only the keeper, as any other. If every host that
-    /// passed went to sleep without seeing the push, a host was woken.
-    fn model(both: bool) {
+    /// Two producers push while the driver takes its turn. If the driver ends asleep, whether
+    /// nobody woke it or it was woken and parked again, then a pass, its own or a producer's,
+    /// saw both pushes, and the bell is left parked, so the next ring finds a scheduler to wake
+    /// or to stand in for.
+    fn model(passes: usize) {
         loom::model(move || {
-            let hosts = Arc::new(Hosts {
-                lock: Mutex::new(()),
+            let host = Arc::new(Host {
+                seen: Mutex::new(0),
                 bell: AtomicBell::new(),
-                wakers: [SharedWaker::new(), SharedWaker::new()],
-                keeper: AtomicUsize::new(0),
+                waker: SharedWaker::new(),
                 pushed: AtomicUsize::new(0),
             });
-            let flags = [0, 1].map(|_| StdArc::new(Flag(StdBool::new(false))));
-            let producer = {
-                let hosts = Arc::clone(&hosts);
-                thread::spawn(move || {
-                    hosts.pushed.fetch_add(1, Ordering::Release);
-                    if hosts.bell.ring() {
-                        let keeper = hosts.keeper.load(Ordering::Relaxed);
-                        if both {
-                            hosts.wake(keeper);
-                            hosts.wake(1 - keeper);
-                        } else if !hosts.wake(keeper) {
-                            hosts.wake(1 - keeper);
-                        }
-                    }
+            let flag = StdArc::new(Flag(StdBool::new(false)));
+            let producers: Vec<_> = (0..2)
+                .map(|_| {
+                    let host = Arc::clone(&host);
+                    thread::spawn(move || host.produce(passes))
                 })
-            };
-            let twin = {
-                let (hosts, waker) = (Arc::clone(&hosts), Waker::from(StdArc::clone(&flags[1])));
-                thread::spawn(move || host(&hosts, 1, &waker))
-            };
-            let first = host(&hosts, 0, &Waker::from(StdArc::clone(&flags[0])));
-            let second = twin.join().unwrap();
-            producer.join().unwrap();
-            let woken = flags
-                .iter()
-                .any(|flag| flag.0.load(std::sync::atomic::Ordering::Acquire));
-            let outcomes = [first, second];
-            // A host that gave up its turn while the other held the lock, or that is still
-            // passing, is not asleep; the protocol is about hosts that sleep.
-            let asleep = outcomes.iter().filter(|(_, sleep)| *sleep).count();
-            let awake = outcomes.iter().any(|(_, sleep)| !*sleep);
-            let saw = outcomes.iter().any(|&(seen, sleep)| sleep && seen == 1);
+                .collect();
+            let waker = Waker::from(StdArc::clone(&flag));
+            let slept = host.drive(&waker);
+            for producer in producers {
+                producer.join().unwrap();
+            }
+            let woken = flag.0.load(std::sync::atomic::Ordering::Acquire);
+            // A driver that is woken polls its wait again: it registers and parks, and passes
+            // only if the park fails. So a producer that wakes it must leave the bell rung.
+            let asleep = slept
+                && (!woken || {
+                    host.waker.register(&waker);
+                    let _held = host.seen.lock().unwrap();
+                    host.bell.park()
+                });
+            let seen = *host.seen.lock().unwrap();
             assert!(
-                awake || asleep == 0 || saw || woken,
-                "both hosts asleep, neither saw the push, and nobody was woken: {outcomes:?}"
+                !asleep || seen == 2,
+                "asleep, woken {woken}, and the last pass saw {seen} of 2 pushes"
+            );
+            assert!(
+                !asleep || host.bell.is_parked(),
+                "asleep, and the bell does not say so"
             );
         });
     }
 
     #[test]
-    fn loom_two_hosts_never_both_sleep_through_a_ring_that_wakes_both() {
-        model(true);
+    fn loom_a_ringer_with_one_pass_strands_no_push() {
+        model(1);
     }
 
     #[test]
-    fn loom_two_hosts_never_both_sleep_through_a_ring_that_wakes_one() {
-        model(false);
+    fn loom_a_ringer_with_two_passes_strands_no_push() {
+        model(2);
     }
 }

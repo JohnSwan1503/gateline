@@ -212,6 +212,16 @@ struct Standing {
     exclusive: bool,
 }
 
+/// What came of trying to send a trip.
+enum Attempt {
+    /// It departed: hand it over.
+    Sent(Departure),
+    /// It cannot take a slot now, and waits.
+    Blocked,
+    /// Opportunistic work with no room: turn it away.
+    TurnAway,
+}
+
 impl Standing {
     /// The trip moves up to `urgency`, from below it. Work that becomes deferred, as only
     /// opportunistic work can, counts its patience from here, unless it was timed already.
@@ -666,19 +676,10 @@ impl<P, A> Scheduler<P, A> {
             // What stays, a batch held back or the first trip that cannot go, is parked in
             // the scratch and put back in front of the rest at the end, in order.
             while let Some(trip) = self.waiting[queue].pop_front() {
-                let Some(standing) = self.trips[trip as usize].as_ref() else {
+                let Some(standing) = self.live(trip, urgency) else {
                     continue;
                 };
-                if standing.departed.is_some() || standing.urgency != urgency {
-                    // Stale: gone, or moved to a higher queue.
-                    continue;
-                }
-                let (leader, exclusive, cap, since) = (
-                    standing.leader,
-                    standing.exclusive,
-                    standing.cap,
-                    standing.since,
-                );
+                let (exclusive, cap, since) = (standing.exclusive, standing.cap, standing.since);
                 if exclusive {
                     if self.exclusive.is_some() || fenced {
                         self.scratch.push_back(trip);
@@ -690,61 +691,19 @@ impl<P, A> Scheduler<P, A> {
                     departed += self.drive_exclusive(now, dispatch, &mut next);
                     continue;
                 }
-                // A batch seated while the policy held none was not stamped, and is not held.
-                if hold != 0
-                    && let Some(since) = since
-                {
-                    let word = self.shared.trips.get(trip).load();
-                    let expiry = since.saturating_add(hold);
-                    if word.open().needs().batch()
-                        && word.cohort(cap) < cap
-                        && now.nanos(&self.shared) < expiry
-                    {
-                        // Held back to let the batch grow; the queue behind it is not.
-                        sooner(&mut next, self.shared.at(expiry));
-                        self.scratch.push_back(trip);
-                        continue;
-                    }
+                if let Some(expiry) = self.held_until(trip, cap, since, hold, now) {
+                    // Held back to let the batch grow; the queue behind it is not.
+                    sooner(&mut next, self.shared.at(expiry));
+                    self.scratch.push_back(trip);
+                    continue;
                 }
-                let profile = self.shared.requests.get(leader).word().load().profile();
-                let taken: Result<bool, ()> = if fenced {
-                    if self.policy.passes_fence(profile) {
-                        self.shared
-                            .ledger
-                            .pass(self.policy.beside)
-                            .map(|_| true)
-                            .map_err(|_| ())
-                    } else {
-                        Err(())
+                match self.attempt(trip, urgency, fenced, now) {
+                    Attempt::Sent(departure) => {
+                        dispatch(departure);
+                        departed += 1;
                     }
-                } else {
-                    self.shared
-                        .ledger
-                        .take(urgency, self.policy.limit(urgency))
-                        .map(|_| false)
-                        .map_err(|_| ())
-                };
-                match taken {
-                    Ok(passing) => match self.send(trip, now, false, passing) {
-                        Some(departure) => {
-                            dispatch(departure);
-                            departed += 1;
-                        }
-                        None => {
-                            // No slot index after all: give the count back and wait.
-                            if passing {
-                                self.shared.ledger.release_passing();
-                            } else {
-                                self.shared.ledger.release();
-                            }
-                            self.scratch.push_back(trip);
-                            break;
-                        }
-                    },
-                    Err(()) if urgency == Urgency::Opportunistic && !fenced => {
-                        self.turn_away(trip);
-                    }
-                    Err(()) => {
+                    Attempt::TurnAway => self.turn_away(trip),
+                    Attempt::Blocked => {
                         self.scratch.push_back(trip);
                         break;
                     }
@@ -762,6 +721,77 @@ impl<P, A> Scheduler<P, A> {
             }
         }
         (departed, next)
+    }
+
+    /// The trip, if it still waits in `urgency`'s queue. An entry is stale, and `None`, once its
+    /// trip is gone, has departed, or has moved up to a higher queue.
+    fn live(&self, trip: u16, urgency: Urgency) -> Option<&Standing> {
+        self.trips[trip as usize]
+            .as_ref()
+            .filter(|standing| standing.departed.is_none() && standing.urgency == urgency)
+    }
+
+    /// When the hold on `trip` is up, if it is a batch still held back to grow: one with room,
+    /// stamped as it was seated, whose hold has not run out. A batch seated while the policy
+    /// held none was not stamped, and is not held.
+    fn held_until(
+        &self,
+        trip: u16,
+        cap: u16,
+        since: Option<u64>,
+        hold: u64,
+        now: &mut Now<'_>,
+    ) -> Option<u64> {
+        if hold == 0 {
+            return None;
+        }
+        let expiry = since?.saturating_add(hold);
+        let word = self.shared.trips.get(trip).load();
+        (word.open().needs().batch() && word.cohort(cap) < cap && now.nanos(&self.shared) < expiry)
+            .then_some(expiry)
+    }
+
+    /// Try to send `trip`, waiting at `urgency`: take an ordinary slot, or a passing one past
+    /// a raised fence if the policy lets the leader's profile past, then a slot index.
+    fn attempt(&mut self, trip: u16, urgency: Urgency, fenced: bool, now: &mut Now<'_>) -> Attempt {
+        let leader = self.trips[trip as usize]
+            .as_ref()
+            .expect("a waiting trip stands")
+            .leader;
+        let profile = self.shared.requests.get(leader).word().load().profile();
+        let taken: Result<bool, ()> = if fenced {
+            if self.policy.passes_fence(profile) {
+                self.shared
+                    .ledger
+                    .pass(self.policy.beside)
+                    .map(|_| true)
+                    .map_err(|_| ())
+            } else {
+                Err(())
+            }
+        } else {
+            self.shared
+                .ledger
+                .take(urgency, self.policy.limit(urgency))
+                .map(|_| false)
+                .map_err(|_| ())
+        };
+        match taken {
+            Ok(passing) => match self.send(trip, now, false, passing) {
+                Some(departure) => Attempt::Sent(departure),
+                None => {
+                    // No slot index after all: give the count back and wait.
+                    if passing {
+                        self.shared.ledger.release_passing();
+                    } else {
+                        self.shared.ledger.release();
+                    }
+                    Attempt::Blocked
+                }
+            },
+            Err(()) if urgency == Urgency::Opportunistic && !fenced => Attempt::TurnAway,
+            Err(()) => Attempt::Blocked,
+        }
     }
 
     /// Send the exclusive trip that holds the fence, if it has not departed, once the
@@ -809,15 +839,11 @@ impl<P, A> Scheduler<P, A> {
         let urgency = Urgency::Deferred;
         let queue = urgency.index();
         while let Some(&trip) = self.waiting[queue].front() {
-            match self.trips[trip as usize].as_ref() {
-                Some(standing) if standing.departed.is_none() && standing.urgency == urgency => {
-                    debug_assert!(standing.since.is_some(), "deferred work is timed");
-                    return standing.since;
-                }
-                _ => {
-                    self.waiting[queue].pop_front();
-                }
+            if let Some(standing) = self.live(trip, urgency) {
+                debug_assert!(standing.since.is_some(), "deferred work is timed");
+                return standing.since;
             }
+            self.waiting[queue].pop_front();
         }
         None
     }

@@ -247,7 +247,7 @@ pub(crate) fn take<P, A>(
 /// a ring only if the scheduler wants the slot; see [`wanted`].
 #[inline]
 fn give_back<P, A>(shared: &Shared<P, A>, slot: u16, weight: u16) {
-    shared.slots.release(slot);
+    shared.slots.release_home(slot);
     if wanted(shared.ledger.release(weight), weight, &shared.terms) {
         shared.ring_as(Ringer::RunsOn);
     }

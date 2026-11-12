@@ -165,6 +165,44 @@ impl<P, A> Lead<'_, P, A> {
     }
 }
 
+/// A [`Lead`] with its borrow of the pool taken off, as a
+/// [`RawLease`](crate::lease::RawLease) is a lease's: the trip stays led until the lead is put
+/// back together, by [`Lead::from_raw`], and finished or dropped.
+#[cfg(feature = "tower")]
+pub(crate) struct RawLead {
+    departure: Departure,
+    head: u16,
+}
+
+#[cfg(feature = "tower")]
+impl<'a, P, A> Lead<'a, P, A> {
+    /// Take the borrow off. The trip is neither finished nor lost: whoever has the raw lead
+    /// owes one or the other.
+    pub(crate) fn into_raw(self) -> RawLead {
+        let raw = RawLead {
+            departure: self.departure,
+            head: self.head,
+        };
+        mem::forget(self);
+        raw
+    }
+
+    /// Put the borrow back on.
+    ///
+    /// ## Safety
+    ///
+    /// `raw` came from [`into_raw`](Lead::into_raw) on a lead of `pool`, and is put back
+    /// together once: a trip is finished or lost once.
+    pub(crate) unsafe fn from_raw(pool: &'a Pool<P, A>, raw: RawLead) -> Lead<'a, P, A> {
+        Lead {
+            pool,
+            departure: raw.departure,
+            head: raw.head,
+            finished: false,
+        }
+    }
+}
+
 impl<P, A> Drop for Lead<'_, P, A> {
     fn drop(&mut self) {
         if self.finished {
@@ -328,6 +366,37 @@ impl<'a, P, A> Entering<'a, P, A> {
         }
         if let Some(departure) = give_up(shared, index) {
             lost(shared, departure.trip, Ringer::RunsOn);
+        }
+    }
+}
+
+/// An [`Entering`] with its borrow of the pool taken off, as a
+/// [`RawLease`](crate::lease::RawLease) is a lease's. `None` inside if it had resolved.
+#[cfg(feature = "tower")]
+pub(crate) struct RawEntering(Option<crate::pool::RawTicket>);
+
+#[cfg(feature = "tower")]
+impl<'a, P, A> Entering<'a, P, A> {
+    /// Take the borrow off. Nothing is given up: the request keeps its place, and whoever has
+    /// the raw entering owes its poll or its drop.
+    pub(crate) fn into_raw(mut self) -> RawEntering {
+        // With the ticket out, the drop that follows gives nothing up.
+        RawEntering(self.ticket.take().map(Ticket::into_raw))
+    }
+
+    /// Put the borrow back on.
+    ///
+    /// ## Safety
+    ///
+    /// `raw` came from [`into_raw`](Entering::into_raw) on an entering of `pool`, and is put
+    /// back together once.
+    pub(crate) unsafe fn from_raw(pool: &'a Pool<P, A>, raw: RawEntering) -> Entering<'a, P, A> {
+        Entering {
+            // SAFETY: a raw ticket inside a raw entering came from that entering's own, of
+            // `pool`.
+            ticket: raw
+                .0
+                .map(|ticket| unsafe { Ticket::from_raw(pool, ticket) }),
         }
     }
 }

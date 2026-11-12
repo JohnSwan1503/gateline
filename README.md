@@ -235,6 +235,49 @@ had no room for the request to wait, `Error::Refused` if the pool turned it away
 `Error::Service` with the service's error. The service must be `Clone`: its slot is asked for
 when a request is called, since only then is it known what the request asks.
 
+`tower::ShareLayer` is `Pool::enter` the same way, for work that is the same whoever asks.
+Requests that carry the same key at once take one slot between them: the first calls the
+service, and the rest are handed clones of its response.
+
+```rust
+use std::convert::Infallible;
+
+use gateline::{Policy, Pool, Submission, driver, profile::Profile, tower::ShareLayer};
+use tower::{ServiceBuilder, ServiceExt};
+
+fn main() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // The pool's answers are the service's responses.
+        let (pool, scheduler) = Pool::<(), usize>::new(8, 256, Policy::for_slots(8));
+        let scheduler = driver::tokio::spawn(pool.clone(), scheduler, |_| {
+            unreachable!("a layer enters: nothing is dispatched")
+        });
+
+        // The same path, asked for at the same moment, is looked up once.
+        let share = ShareLayer::new(pool, |path: &&'static str| {
+            Submission::from(Profile::read()).keyed_by(path)
+        });
+        let service = ServiceBuilder::new()
+            .layer(share)
+            .service_fn(|path: &'static str| async move { Ok::<_, Infallible>(path.len()) });
+
+        let other = tokio::spawn(service.clone().oneshot("/users/7"));
+        assert_eq!(service.oneshot("/users/7").await, Ok(8));
+        assert_eq!(other.await.unwrap(), Ok(8));
+
+        scheduler.stop();
+        scheduler.join().await.unwrap();
+    });
+}
+```
+
+If the first request's call fails, the error is its own and the rest ask again; if it goes
+away part way, the next request aboard calls, for a read.
+
 ## How it is built
 
 - **No runtime inside.** The core never sleeps, spawns, or reads a clock it was not handed.
@@ -375,7 +418,8 @@ gateline = { git = "https://github.com/JohnSwan1503/gateline", features = ["toki
 Features:
 
 - `tokio`: the task driver, `driver::tokio`. Nothing else depends on tokio.
-- `tower`: the layer, `tower::AdmitLayer`. It needs no runtime of its own.
+- `tower`: the layers, `tower::AdmitLayer` and `tower::ShareLayer`. They need no runtime of
+  their own.
 - `internals`: opens the crate's own modules to its benchmarks and layout tests. Not an API.
 
 ## Working on it

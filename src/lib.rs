@@ -123,8 +123,9 @@
 //! ## Features
 //!
 //! - `tokio`: the task driver, [`driver::tokio`](crate::driver). Nothing else depends on tokio.
-//! - `tower`: the module `tower`, a layer that takes a slot for each request of a tower
-//!   service. It depends on `tower-layer`, `tower-service` and `pin-project-lite`.
+//! - `tower`: the module `tower`, layers that take a slot for each request of a tower
+//!   service, or one for all that ask for the same thing at once. It depends on
+//!   `tower-layer`, `tower-service` and `pin-project-lite`.
 //! - `internals`: opens the crate's own modules to its benchmarks and layout tests. Not an API;
 //!   anything behind it may change without notice.
 

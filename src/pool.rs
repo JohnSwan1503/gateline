@@ -987,6 +987,43 @@ fn conclude<P, A>(shared: &Shared<P, A>, departure: &Departure, side: u32, ringe
     shared.ring_as(ringer);
 }
 
+/// A [`Ticket`] with its borrow of the pool taken off: what it holds, as plain data, for a
+/// holder that owns its pool handle and so cannot also borrow it; see
+/// [`RawLease`](crate::lease::RawLease). The request stays claimed until the ticket is put
+/// back together, by [`Ticket::from_raw`], and dropped.
+#[cfg(feature = "tower")]
+pub(crate) struct RawTicket {
+    index: u16,
+    seen: Seen,
+}
+
+#[cfg(feature = "tower")]
+impl<'a, P, A> Ticket<'a, P, A> {
+    /// Take the borrow off. Nothing is cancelled or left: whoever has the raw ticket owes it.
+    pub(crate) fn into_raw(self) -> RawTicket {
+        let raw = RawTicket {
+            index: self.index,
+            seen: self.seen,
+        };
+        core::mem::forget(self);
+        raw
+    }
+
+    /// Put the borrow back on.
+    ///
+    /// ## Safety
+    ///
+    /// `raw` came from [`into_raw`](Ticket::into_raw) on a ticket of `pool`, and is put back
+    /// together once: the request it names has one poller, and is left once.
+    pub(crate) unsafe fn from_raw(pool: &'a Pool<P, A>, raw: RawTicket) -> Ticket<'a, P, A> {
+        Ticket {
+            pool,
+            index: raw.index,
+            seen: raw.seen,
+        }
+    }
+}
+
 impl<'a, P, A> Ticket<'a, P, A> {
     pub(crate) fn pool(&self) -> &'a Pool<P, A> {
         self.pool

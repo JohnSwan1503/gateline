@@ -1,6 +1,7 @@
-//! The tower layer on a multi-thread tokio runtime, under both tokio drivers: never more
-//! requests under way than the pool has slots, and everything given back when responses are
-//! dropped wherever they happen to be.
+//! The tower layers on a multi-thread tokio runtime, under both tokio drivers: never more
+//! requests under way than the pool has slots, everything given back when responses are
+//! dropped wherever they happen to be, and under `Share` every request answered for its own
+//! key, by fewer calls than there were requests.
 
 use std::{
     convert::Infallible,
@@ -18,6 +19,7 @@ use gateline::{
     Policy,
     Pool,
     Scheduler,
+    Submission,
     driver,
     profile::{
         Profile,
@@ -26,6 +28,7 @@ use gateline::{
     tower::{
         AdmitLayer,
         Error,
+        ShareLayer,
     },
 };
 use tokio::{
@@ -49,12 +52,12 @@ fn runtime() -> Runtime {
         .expect("a runtime")
 }
 
-fn drive(
+fn drive<A: Send + Sync + 'static>(
     combining: bool,
-    pool: Pool<(), ()>,
-    scheduler: Scheduler<(), ()>,
+    pool: Pool<(), A>,
+    scheduler: Scheduler<(), A>,
 ) -> driver::tokio::Handle {
-    let dispatch = |_| unreachable!("a layer leases: nothing is dispatched");
+    let dispatch = |_| unreachable!("a layer runs its own work: nothing is dispatched");
     if combining {
         driver::tokio::spawn_combining(pool, scheduler, dispatch)
     } else {
@@ -116,41 +119,49 @@ fn service(
         })
 }
 
+/// Call `service` until the pool has room for the request. A place in the pool's table is a
+/// request's until the scheduler has retired it, a pass after it is done, so a table can be
+/// full for a moment of requests that are over: sixteen tasks filled sixty-four places that
+/// way, on a machine with more threads running than cores, in five runs of 120.
+async fn call<S>(service: &mut S, request: u32) -> u32
+where
+    S: Service<u32, Response = u32, Error = Error<Infallible>>,
+{
+    loop {
+        let ready = service.ready().await.expect("ready");
+        match ready.call(request).await {
+            Ok(response) => return response,
+            Err(Error::Full) => yield_now().await,
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+}
+
 /// Nothing is held of the pool: no slot, no weight, and no place in its table of requests.
-async fn assert_drained(pool: &Pool<(), ()>) {
-    // A slot given back rings the scheduler, which retires what was granted on its next pass.
-    for _ in 0..1_000 {
-        if pool.ledger().busy() == 0 {
-            break;
+///
+/// Looked for, not read once. A slot given back rings the scheduler, which retires what it
+/// granted on its next pass; a request given up is released a pass after the scheduler comes
+/// to it, and one it had granted just as its caller went takes a slot for a moment and gives
+/// it back. So the pool is drained once it is seen with nothing busy and, with every slot
+/// held, a place in the table for every request it has room for.
+async fn assert_drained<A>(pool: &Pool<(), A>) {
+    for _ in 0..2_000 {
+        let ledger = pool.ledger();
+        if (ledger.busy(), ledger.weight()) == (0, 0) {
+            let held: Vec<_> = (0..SLOTS).map(|_| pool.lease(Profile::write())).collect();
+            let asked: Vec<_> = (0..REQUESTS)
+                .map(|_| pool.lease(Profile::write()))
+                .collect();
+            let whole = held.iter().chain(&asked).all(Result::is_ok);
+            drop(asked);
+            drop(held);
+            if whole {
+                return;
+            }
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    let ledger = pool.ledger();
-    assert_eq!((ledger.busy(), ledger.weight()), (0, 0), "{ledger:?}");
-    // With every slot held, each request in the table can wait: none of them leaked.
-    let mut waiting = None;
-    for _ in 0..1_000 {
-        let held: Vec<_> = (0..SLOTS)
-            .map(|_| pool.lease(Profile::write()).expect("no index needed"))
-            .collect();
-        let asked: Vec<_> = (0..REQUESTS)
-            .map(|_| pool.lease(Profile::write()))
-            .collect();
-        let room = asked.iter().filter(|leasing| leasing.is_ok()).count();
-        drop(asked);
-        drop(held);
-        waiting = Some(room);
-        if room == usize::from(REQUESTS) {
-            break;
-        }
-        // A request given up is released a pass after the scheduler comes to it.
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    assert_eq!(
-        waiting,
-        Some(usize::from(REQUESTS)),
-        "a place in the table leaked"
-    );
+    panic!("something is still held: {:?}", pool.ledger());
 }
 
 fn never_more_than_the_slots(combining: bool) {
@@ -165,8 +176,7 @@ fn never_more_than_the_slots(combining: bool) {
                 tokio::spawn(async move {
                     for n in 0..2_000 {
                         let request = task * 10_000 + n;
-                        let ready = service.ready().await.expect("ready");
-                        assert_eq!(ready.call(request).await, Ok(request + 1));
+                        assert_eq!(call(&mut service, request).await, request + 1);
                     }
                 })
             })
@@ -241,4 +251,133 @@ fn aborted_requests_give_everything_back() {
 #[test]
 fn aborted_requests_give_everything_back_combining() {
     aborted_gives_back(true);
+}
+
+/// How many keys the requests are spread over: a request's key is what it leaves over eight.
+const KEYS: u32 = 8;
+
+/// A service behind `pool` that shares by key: it yields `yields` times under its slot and
+/// answers a request with its key, so whoever leads a trip answers for everyone aboard.
+fn sharing(
+    pool: &Pool<(), u32>,
+    flying: &Arc<Flying>,
+    calls: &Arc<AtomicUsize>,
+    yields: usize,
+) -> impl Service<u32, Response = u32, Error = Error<Infallible>, Future: Send> + Clone + Send + 'static
+{
+    let (flying, calls) = (Arc::clone(flying), Arc::clone(calls));
+    let share = ShareLayer::new(pool.clone(), |request: &u32| {
+        Submission::from(Profile::read()).keyed(u64::from(request % KEYS) + 1)
+    });
+    ServiceBuilder::new()
+        .layer(share)
+        .service_fn(move |request: u32| {
+            let flying = Arc::clone(&flying);
+            calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let _under = Under::way(&flying);
+                for _ in 0..yields {
+                    yield_now().await;
+                }
+                Ok::<u32, Infallible>(request % KEYS)
+            }
+        })
+}
+
+fn shared_calls_answer_everyone(combining: bool) {
+    runtime().block_on(async {
+        let (pool, scheduler) = Pool::<(), u32>::new(SLOTS, REQUESTS, Policy::for_slots(SLOTS));
+        let handle = drive(combining, pool.clone(), scheduler);
+        let (flying, calls) = (Arc::new(Flying::default()), Arc::new(AtomicUsize::new(0)));
+        let service = sharing(&pool, &flying, &calls, 2);
+        const EACH: u32 = 2_000;
+        let tasks: Vec<_> = (0..16u32)
+            .map(|task| {
+                let mut service = service.clone();
+                tokio::spawn(async move {
+                    for n in 0..EACH {
+                        let request = task + n;
+                        assert_eq!(call(&mut service, request).await, request % KEYS);
+                    }
+                })
+            })
+            .collect();
+        for task in tasks {
+            task.await.expect("ran");
+        }
+        let most = flying.most.load(Ordering::SeqCst);
+        assert!((1..=usize::from(SLOTS)).contains(&most), "{most} at once");
+        // Sixteen tasks over eight keys, each call across two yields: some were shared.
+        let calls = calls.load(Ordering::SeqCst);
+        assert!(
+            (1..(16 * EACH) as usize).contains(&calls),
+            "{calls} calls for {} requests",
+            16 * EACH
+        );
+        assert_drained(&pool).await;
+        handle.stop();
+        handle.join().await.expect("stopped");
+    });
+}
+
+#[test]
+fn shared_calls_answer_every_request_for_its_key() {
+    shared_calls_answer_everyone(false);
+}
+
+#[test]
+fn shared_calls_answer_every_request_for_its_key_combining() {
+    shared_calls_answer_everyone(true);
+}
+
+fn aborted_sharing_gives_back(combining: bool) {
+    runtime().block_on(async {
+        let (pool, scheduler) = Pool::<(), u32>::new(SLOTS, REQUESTS, Policy::for_slots(SLOTS));
+        let handle = drive(combining, pool.clone(), scheduler);
+        let (flying, calls) = (Arc::new(Flying::default()), Arc::new(AtomicUsize::new(0)));
+        let service = sharing(&pool, &flying, &calls, 3);
+        for round in 0..20u32 {
+            let tasks: Vec<_> = (0..24u32)
+                .map(|task| {
+                    let mut service = service.clone();
+                    tokio::spawn(async move {
+                        for n in 0.. {
+                            let request = task + n;
+                            let ready = service.ready().await.expect("ready");
+                            match ready.call(request).await {
+                                Ok(answer) => assert_eq!(answer, request % KEYS),
+                                Err(Error::Full) => yield_now().await,
+                                Err(other) => panic!("{other:?}"),
+                            }
+                        }
+                    })
+                })
+                .collect();
+            // Long enough for some to lead, some to ride and some to wait, then gone: leaders
+            // with riders aboard among them, whose trips the rest must lead or leave.
+            tokio::time::sleep(Duration::from_micros(200 + 150 * u64::from(round))).await;
+            for task in &tasks {
+                task.abort();
+            }
+            for task in tasks {
+                assert!(task.await.expect_err("aborted").is_cancelled());
+            }
+        }
+        let most = flying.most.load(Ordering::SeqCst);
+        assert!((1..=usize::from(SLOTS)).contains(&most), "{most} at once");
+        assert_eq!(flying.now.load(Ordering::SeqCst), 0);
+        assert_drained(&pool).await;
+        handle.stop();
+        handle.join().await.expect("stopped");
+    });
+}
+
+#[test]
+fn aborted_shared_requests_give_everything_back() {
+    aborted_sharing_gives_back(false);
+}
+
+#[test]
+fn aborted_shared_requests_give_everything_back_combining() {
+    aborted_sharing_gives_back(true);
 }

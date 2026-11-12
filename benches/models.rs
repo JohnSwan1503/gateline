@@ -28,18 +28,26 @@
 //! runners` hands departures to tasks that live as long as the pool. `dispatch, shared` is the
 //! combining driver with a dispatch closure any number of callers may call at once.
 //!
+//! In a build made with `--cfg rivals`, the crates a user would reach for, each in the same
+//! loop: `crate: async-lock`, `crate: asyncband`, `crate: saa` and `crate: tower limit` in
+//! place of `lease`, and `crate: asyncband flight` in place of `enter`. No other build compiles
+//! them; `models/rivals.rs` has the rows, and what each crate does with a waiter.
+//!
 //! With one caller, where the scheduler sleeps between requests; with two callers for one slot;
 //! and with sixteen, for a slot each and for four. `ns/op` is wall time over operations, all
 //! tasks together: throughput, not latency. The median over rounds, with the least and the most;
 //! `cpu` and `sys` are the process's processor time over operations, every thread together, and
-//! `vcsw` how often a thread went to sleep, each for the median round.
+//! `vcsw` how often a thread went to sleep, each for the median round. `first` is when the
+//! first task ended, as a part of the round: near one where a slot given back goes to whoever
+//! has waited longest, and well under it where the task that gave it back may take it again.
 //!
 //! Words after `--` pick rows by a part of their name, or all of it after `=`; a word like
 //! `16/4` picks a column. `WORKERS`, `ROUNDS` and `OPS` in the environment change the defaults.
 //!
 //! Built with `--cfg probe`, against a tokio that counts, a second line gives what happened per
 //! operation; see `probe`. `benches/study/counted.sh` makes that build, and
-//! `benches/study/README.md` says what the rows were made to find out.
+//! `benches/study/README.md` says what the rows were made to find out. `benches/study/variants.py
+//! plain rivals=rivals` builds this file with and without the crates and runs the two in turn.
 
 use std::{
     collections::HashMap,
@@ -55,6 +63,7 @@ use std::{
         atomic::{
             AtomicBool,
             AtomicIsize,
+            AtomicU64,
             AtomicUsize,
             Ordering,
         },
@@ -351,6 +360,8 @@ where
 /// One round of a row.
 struct Round {
     wall: Duration,
+    /// When the first task ended, from the first spawn.
+    first: Duration,
     cpu: Duration,
     sys: Duration,
     sleeps: u64,
@@ -376,11 +387,12 @@ impl Meter {
         }
     }
 
-    fn end(self) -> Round {
+    fn end(self, first: Duration) -> Round {
         let wall = self.began.elapsed();
         let after = usage();
         Round {
             wall,
+            first,
             cpu: after.cpu.saturating_sub(self.usage.cpu),
             sys: after.sys.saturating_sub(self.usage.sys),
             sleeps: after.sleeps - self.usage.sleeps,
@@ -391,17 +403,31 @@ impl Meter {
 }
 
 /// Run `tasks` tasks, each made by `task` from its number, and time them from the first spawn
-/// to the last one's end.
+/// to the last one's end, noting when the first of them ended.
 async fn timed<F>(tasks: u64, task: impl Fn(u64) -> F) -> Round
 where
     F: Future<Output = ()> + Send + 'static,
 {
     let meter = Meter::begin();
+    let began = meter.began;
     let handles: Vec<_> = (0..tasks).map(|n| spawn(task(n))).collect();
-    for handle in handles {
-        handle.await.expect("ran");
+    // A watcher for each task notes when it ended. A task of its own, woken once, so that
+    // the tasks timed are polled as they would be with nobody watching.
+    let first = Arc::new(AtomicU64::new(u64::MAX));
+    let watchers: Vec<_> = handles
+        .into_iter()
+        .map(|handle| {
+            let first = Arc::clone(&first);
+            tokio::spawn(async move {
+                handle.await.expect("ran");
+                first.fetch_min(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            })
+        })
+        .collect();
+    for watcher in watchers {
+        watcher.await.expect("watched");
     }
-    meter.end()
+    meter.end(Duration::from_nanos(first.load(Ordering::Relaxed)))
 }
 
 /// The tokio driver, of one kind or the other.
@@ -951,6 +977,11 @@ fn enter_unkeyed(tasks: u64, slots: u16, combining: bool) -> Round {
     enter_with(tasks, slots, combining, false)
 }
 
+/// The crates a user would reach for, in a build made with `--cfg rivals`.
+#[cfg(rivals)]
+#[path = "models/rivals.rs"]
+mod rivals;
+
 type Model = fn(u64, u16, bool) -> Round;
 
 /// Every row: its name, whether it runs under the combining driver, and what it runs.
@@ -983,6 +1014,18 @@ const ROWS: [(&str, bool, Model); 25] = [
     ("lease, again", false, lease),
 ];
 
+/// More rows in a build made with `--cfg rivals`: a crate in place of a way in.
+#[cfg(rivals)]
+const RIVALS: [(&str, bool, Model); 5] = [
+    ("crate: async-lock", false, rivals::async_lock),
+    ("crate: asyncband", false, rivals::asyncband),
+    ("crate: saa", false, rivals::saa),
+    ("crate: tower limit", false, rivals::tower_limit),
+    ("crate: asyncband flight", false, rivals::asyncband_flight),
+];
+#[cfg(not(rivals))]
+const RIVALS: [(&str, bool, Model); 0] = [];
+
 /// The median over rounds of the time `model` takes, per operation, with the spread.
 fn measure(name: &str, tasks: u64, slots: u16, combining: bool, model: Model, rounds: usize) {
     let mut rounds: Vec<Round> = (0..rounds)
@@ -993,13 +1036,14 @@ fn measure(name: &str, tasks: u64, slots: u16, combining: bool, model: Model, ro
     let per = |time: Duration| time.as_nanos() as f64 / total as f64;
     let median = &rounds[rounds.len() / 2];
     println!(
-        "{name:<30} {tasks:>5} {slots:>5} {:>8.1} {:>8.1} {:>8.1} {:>8.1} {:>7.1} {:>7.3}",
+        "{name:<30} {tasks:>5} {slots:>5} {:>8.1} {:>8.1} {:>8.1} {:>8.1} {:>7.1} {:>7.3} {:>6.2}",
         per(median.wall),
         per(rounds[0].wall),
         per(rounds[rounds.len() - 1].wall),
         per(median.cpu),
         per(median.sys),
         median.sleeps as f64 / total as f64,
+        median.first.as_secs_f64() / median.wall.as_secs_f64(),
     );
     #[cfg(probe)]
     median.counts.print(total);
@@ -1027,8 +1071,8 @@ fn main() {
         ops()
     );
     println!(
-        "{:<30} {:>5} {:>5} {:>8} {:>8} {:>8} {:>8} {:>7} {:>7}",
-        "model", "tasks", "slots", "ns/op", "least", "most", "cpu", "sys", "vcsw"
+        "{:<30} {:>5} {:>5} {:>8} {:>8} {:>8} {:>8} {:>7} {:>7} {:>6}",
+        "model", "tasks", "slots", "ns/op", "least", "most", "cpu", "sys", "vcsw", "first"
     );
     // One caller, so the scheduler sleeps between requests; two for one slot; then a slot per
     // task and a quarter as many, under load.
@@ -1037,7 +1081,7 @@ fn main() {
         if !columns.is_empty() && !columns.iter().any(|word| **word == column) {
             continue;
         }
-        for (name, combining, model) in ROWS {
+        for (name, combining, model) in ROWS.into_iter().chain(RIVALS) {
             if picked(name) {
                 measure(name, tasks, slots, combining, model, rounds);
             }

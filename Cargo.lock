@@ -116,9 +116,12 @@ dependencies = [
  "async-lock",
  "asyncband",
  "loom",
+ "pin-project-lite",
  "saa",
  "tokio",
  "tower",
+ "tower-layer",
+ "tower-service",
 ]
 
 [[package]]

@@ -304,7 +304,7 @@ benches/study/variants.py --runs 5 base@/tmp/base plain off=x_no_attempt -- "=en
 benches/study/counted.sh "=enter" 16/16
 
 # With the crates a user would reach for in the same loop: --cfg rivals, beside a build without.
-benches/study/variants.py --runs 7 plain rivals=rivals -- crate "=semaphore" "=lease" "=enter"
+benches/study/variants.py --runs 7 --features tokio,tower plain rivals=rivals -- crate lease
 ```
 
 A base from before the commit that lets a caller dispatch has no `spawn_shared`: take the two

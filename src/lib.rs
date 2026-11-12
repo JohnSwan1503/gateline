@@ -114,7 +114,8 @@
 //! ## What it costs
 //!
 //! Every table is sized when the pool is made, so a running pool allocates nothing, and neither
-//! the pool nor the scheduler takes a lock. A submission is one index claim, a few stores, one
+//! the pool nor the scheduler takes a lock; the one driver that does, and the one wait under
+//! it, are in [`driver::tokio`](crate::driver). A submission is one index claim, a few stores, one
 //! push and one ring, and the scheduler moves what it shares by single atomic instructions. An
 //! answer is read where the runner put it, so `A` need not be `Clone`. The benchmarks in
 //! `benches/` measure each word and the whole round trip.

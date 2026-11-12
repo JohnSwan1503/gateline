@@ -25,7 +25,8 @@
 //!
 //! And rows that switch a part of a pool row off: `enter, unkeyed` shares nothing, `dispatch,
 //! inline` completes each trip inside the dispatch closure with no runner, and `dispatch,
-//! runners` hands departures to tasks that live as long as the pool.
+//! runners` hands departures to tasks that live as long as the pool. `dispatch, shared` is the
+//! combining driver with a dispatch closure any number of callers may call at once.
 //!
 //! With one caller, where the scheduler sleeps between requests; with two callers for one slot;
 //! and with sixteen, for a slot each and for four. `ns/op` is wall time over operations, all
@@ -34,10 +35,11 @@
 //! `vcsw` how often a thread went to sleep, each for the median round.
 //!
 //! Words after `--` pick rows by a part of their name, or all of it after `=`; a word like
-//! `16/4` picks a column. `ROUNDS` and `OPS` in the environment change the defaults.
+//! `16/4` picks a column. `WORKERS`, `ROUNDS` and `OPS` in the environment change the defaults.
 //!
 //! Built with `--cfg probe`, against a tokio that counts, a second line gives what happened per
-//! operation; see `probe`.
+//! operation; see `probe`. `benches/study/counted.sh` makes that build, and
+//! `benches/study/README.md` says what the rows were made to find out.
 
 use std::{
     collections::HashMap,

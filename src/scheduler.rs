@@ -354,11 +354,26 @@ impl<P, A> Scheduler<P, A> {
     /// `Instant::now` does not panic.
     pub fn pass(&mut self, mut clock: impl Clock, dispatch: &mut dyn FnMut(Departure)) -> Passed {
         let mut now = Now::new(&mut clock);
+        probe!(Pass);
+        #[cfg(probe)]
+        let did = {
+            use crate::probe::{
+                Event,
+                local,
+            };
+            || local(Event::Retired) + local(Event::Admitted) + local(Event::Departed)
+        };
+        #[cfg(probe)]
+        let before = did();
         self.shared.bell.looking();
         self.publish_terms();
         self.retire();
         self.admit(&mut now);
         let (departed, next) = self.depart(&mut now, dispatch);
+        #[cfg(probe)]
+        if did() == before {
+            probe!(PassIdle);
+        }
         Passed { departed, next }
     }
 
@@ -450,6 +465,7 @@ impl<P, A> Scheduler<P, A> {
             else {
                 continue;
             };
+            probe!(Retired);
             each_member(&self.shared, done.leader, done.last, |member| {
                 finish(&self.shared, member);
             });
@@ -487,6 +503,7 @@ impl<P, A> Scheduler<P, A> {
                 // Read before the grant: a member that takes it and finishes may free the link.
                 let next = node.next();
                 if offer(node, &departure) {
+                    probe!(WakeGrant);
                     node.wake();
                     return;
                 }
@@ -538,6 +555,7 @@ impl<P, A> Scheduler<P, A> {
     /// Seat one popped entry, act on its promotion, or skip it as stale.
     #[inline]
     fn admit_one(&mut self, urgency: Urgency, entry: Entry, now: &mut Now<'_>) {
+        probe!(Admitted);
         let index = entry.index;
         let Some((word, state)) = self.shared.requests.get(index).state_for(entry.serial) else {
             // The entry outlived its request: the index belongs to someone else now, or is
@@ -1208,6 +1226,7 @@ fn hand_over<P, A>(
     leased: bool,
     dispatch: &mut dyn FnMut(Departure),
 ) {
+    probe!(Departed);
     if !leased {
         dispatch(departure);
         return;
@@ -1216,6 +1235,7 @@ fn hand_over<P, A>(
     // is this claim's.
     let node = shared.requests.get(departure.leader);
     if node.lease().grant(&departure) {
+        probe!(WakeGrant);
         node.wake();
     } else {
         complete(shared, &departure, Ringer::Waits);
@@ -1330,6 +1350,7 @@ fn finish<P, A>(shared: &Shared<P, A>, index: u16) {
     if node.readers().finish().deserted() {
         release(shared, index);
     } else {
+        probe!(WakeFinish);
         node.wake();
     }
 }

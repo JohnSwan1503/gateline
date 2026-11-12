@@ -137,6 +137,7 @@ where
 {
     let (wake, timer) = wire(&scheduler);
     let ring = Arc::clone(&wake);
+    pool.hand_clock(Instant::now);
     pool.on_ring(move || wake_driver(&ring.waker));
     let seat = Own {
         scheduler,
@@ -176,6 +177,7 @@ where
         dispatch,
     }));
     let (ring, ringers) = (Arc::clone(&wake), Arc::clone(&seat));
+    pool.hand_clock(Instant::now);
     pool.on_ring_as(move |ringer| match ringer {
         Ringer::Waits => combine(&ringers, &ring.waker),
         // It has work of its own to get on with: the task's wake is cheaper to it than a pass.

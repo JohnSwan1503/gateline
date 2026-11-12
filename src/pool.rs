@@ -122,6 +122,7 @@ use std::{
 use crate::{
     arena::Arena,
     enter::Entering,
+    flights::Flights,
     lease::{
         self,
         Leasing,
@@ -178,7 +179,15 @@ pub struct Shared<P, A> {
     /// By trip index: the first member of the trip as it departed, whose cell its riders read.
     /// Written by the scheduler as the trip departs, before the grant a leader reads it after.
     pub(crate) heads: Box<[core::sync::atomic::AtomicU16]>,
+    /// The keys in flight on departures their callers formed; see [`flights`](crate::flights).
+    pub(crate) flights: Flights,
+    /// By request index: when the direct departure it leads went, in nanoseconds since the
+    /// pool began, if a rider may join it in flight. Written by its caller before the request
+    /// is published, read by the scheduler as it adopts it.
+    pub(crate) departed: Box<[core::sync::atomic::AtomicU64]>,
     wake: OnceLock<Box<dyn Fn(Ringer) + Send + Sync>>,
+    /// The clock the driver passes by, once it has handed it over; see [`Pool::hand_clock`].
+    pub(crate) clock: OnceLock<fn() -> Instant>,
 }
 
 /// What the thread that rings does next, for a driver that would have it do the scheduler's
@@ -412,8 +421,14 @@ impl<P, A> Pool<P, A> {
             heads: (0..=requests)
                 .map(|_| core::sync::atomic::AtomicU16::new(0))
                 .collect(),
+            flights: Flights::for_requests(requests),
+            departed: (0..=requests)
+                .map(|_| core::sync::atomic::AtomicU64::new(0))
+                .collect(),
             wake: OnceLock::new(),
+            clock: OnceLock::new(),
         });
+        shared.terms.publish_rides(policy.rides_in_flight());
         let scheduler = Scheduler::new(Arc::clone(&shared), policy, consumer, retired_head);
         (Pool { shared }, scheduler)
     }
@@ -427,6 +442,14 @@ impl<P, A> Pool<P, A> {
     /// A request entered and one submitted may share a trip. Whoever leads it runs it: the
     /// caller, if the leader was entered, and the dispatch closure's runner if it was
     /// submitted, in which case an entered member resolves to its answer like any other.
+    ///
+    /// Under a driver, a caller that finds room, nothing waiting at its urgency or above and
+    /// no trip open for its key takes its slot itself, as a [lease](Pool::lease) does, and
+    /// leads at once, with no pass and no wake. A request that comes for the key while it
+    /// flies rides it, as it would ride any trip in flight, so such a leader finds itself
+    /// alone among its [`members`](crate::Lead::members). Work that batches always waits for
+    /// the scheduler, which is the one that gathers a batch; so does keyed work under a policy
+    /// with a ride window of zero.
     ///
     /// A leader that goes away before finishing loses the trip, and the policy's
     /// [`on_lost`](Policy::on_lost) says whether the next entered member leads it or it ends
@@ -489,7 +512,19 @@ impl<P, A> Pool<P, A> {
         // SAFETY: the claimer of an index is its payload cell's one giver.
         let put = unsafe { record.payload.put_owned(submission.payload) };
         debug_assert!(put.is_ok(), "empty, and nobody else has the index");
-        shared.push(index, urgency);
+        // With room, nothing waiting at its urgency or above and no trip open for its key, the
+        // caller leads at once, and the scheduler never hears of it; see `depart_direct`.
+        let direct = lease::depart_direct(
+            shared,
+            index,
+            submission.profile,
+            submission.key,
+            submission.weight,
+            false,
+        );
+        if direct.is_err() {
+            shared.push(index, urgency);
+        }
         Ok(Entering::new(Ticket {
             pool: self,
             index,
@@ -509,6 +544,16 @@ impl<P, A> Pool<P, A> {
     #[cfg(feature = "tokio")]
     pub(crate) fn on_ring_as(&self, wake: impl Fn(Ringer) + Send + Sync + 'static) {
         let _ = self.shared.wake.set(Box::new(wake));
+    }
+
+    /// The clock the driver passes by: handing it over lets callers form departures of their
+    /// own, with no pass, when nothing is left to decide; see
+    /// [`depart_direct`](crate::lease::depart_direct). Such a departure notes when it went by
+    /// this clock, and the scheduler reads the note by the one its passes are given, so they
+    /// must be one clock. Set once, by a driver, before anything is submitted. A scheduler
+    /// nobody has handed a clock for decides everything in its passes.
+    pub(crate) fn hand_clock(&self, clock: fn() -> Instant) {
+        let _ = self.shared.clock.set(clock);
     }
 
     /// Submit a request. One arena claim, a few stores, one handoff, one push, one ring. No
@@ -836,6 +881,11 @@ impl<P, A> Pool<P, A> {
 /// scheduler re-leads it or ends it, by the policy. Above the trip index's sixteen bits.
 pub(crate) const LOST: u32 = 1 << 16;
 
+/// A retired-ring entry's mark for a direct departure the scheduler adopted: the entry names
+/// its leader, a request, where any other names a trip. Beside [`LED`] if its caller led it,
+/// and [`LOST`] if that caller went away.
+pub(crate) const DIRECT: u32 = 1 << 18;
+
 /// A retired-ring entry's mark for a trip completed from its caller's side: by the caller that
 /// ran it, or for it by the scheduler. A runner's [`Pool::complete`] pushes none. The scheduler
 /// retires a trip only on its own side's word, so a `complete` of a departure no runner was
@@ -863,6 +913,11 @@ pub(crate) fn complete<P, A>(shared: &Shared<P, A>, departure: &Departure, ringe
 /// What [`complete`] and a runner's [`Pool::complete`] both do, with the mark that says which
 /// side it is from: [`LED`], or none.
 fn conclude<P, A>(shared: &Shared<P, A>, departure: &Departure, side: u32, ringer: Ringer) {
+    if departure.trip == 0 {
+        // A departure its caller formed, with no trip: its lease word says who ends it.
+        lease::end_direct(shared, departure, side != LED, false, ringer);
+        return;
+    }
     let trip = shared.trips.get(departure.trip);
     trip.close();
     let weight = trip.finish().weight();
@@ -1106,6 +1161,24 @@ impl<P, A: PartialEq> PartialEq for Answer<'_, P, A> {
 }
 
 impl<P, A: Eq> Eq for Answer<'_, P, A> {}
+
+/// The request's trip is over, or it never had one: whoever decides that is done with it. One
+/// `fetch_or` on the reader word, the only move that finishes a request. If nobody was
+/// reading, the request is released here, its waker with it; otherwise its caller is woken in
+/// place, by reference, and whoever is last out releases it, waker and all. The wake holds the
+/// waker slot while the waker's `wake_by_ref` runs; see `AtomicWaker`.
+///
+/// By the scheduler, of every request it seats; and by whoever ends a direct departure nobody
+/// joined, of its one request. One finisher a request either way.
+pub(crate) fn finish<P, A>(shared: &Shared<P, A>, index: u16) {
+    let node = shared.requests.get(index);
+    if node.readers().finish().deserted() {
+        release(shared, index);
+    } else {
+        probe!(WakeFinish);
+        node.wake();
+    }
+}
 
 /// One reader out of `index`, by the holder of one claim on it: one load if that settles it,
 /// as it does for the last reader of a finished request, and one `fetch_sub` otherwise; see

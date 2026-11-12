@@ -9,7 +9,7 @@
 //! and a ring only if the scheduler waits for a slot this one could fill: a fence draining, or
 //! a rank it has marked whose take the slot would let through.
 //!
-//! Otherwise the request goes through the scheduler as any other does: it queues at its
+//! Otherwise the request goes through the scheduler as whatever waits does: it queues at its
 //! urgency, is seated on a trip of its own, and departs when the scheduler finds it a slot, in
 //! urgency order with everything else that waits. The departure is handed to the caller rather
 //! than to the dispatch closure: the scheduler writes it into the request's lease word and
@@ -42,12 +42,16 @@ use core::{
     fmt,
     future::Future,
     pin::Pin,
-    sync::atomic::AtomicPtr,
+    sync::atomic::{
+        AtomicBool,
+        AtomicPtr,
+    },
     task::{
         Context,
         Poll,
     },
 };
+use std::time::Instant;
 
 use crate::{
     ledger::{
@@ -57,18 +61,27 @@ use crate::{
     },
     node::Node,
     pool::{
+        DIRECT as RETIRED_DIRECT,
+        LED,
+        LOST,
         Pool,
         Ringer,
         Shared,
         complete,
+        finish,
         leave,
     },
     profile::{
         Effect,
         Profile,
+        Sharing,
         Urgency,
     },
-    request::State,
+    request::{
+        Request,
+        Role,
+        State,
+    },
     scheduler::Departure,
     sync::{
         AtomicU64,
@@ -86,6 +99,14 @@ const GONE: u64 = 2;
 const GRANTED: u64 = 0b100;
 const EXCLUSIVE: u64 = 0b1000;
 const PASSING: u64 = 0b1_0000;
+/// The grant is of a departure the request's own caller formed, with no trip; see
+/// [`depart_direct`].
+const DIRECT: u64 = 0b10_0000;
+/// That departure is over: whoever ran it has ended it. The rest of the word stays, for a
+/// scheduler that adopted the departure to read its slot from.
+const ENDED: u64 = 0b100_0000;
+/// That departure is a runner's to perform, not its caller's.
+const RUNNER: u64 = 0b1000_0000;
 
 /// What the scheduler hands a caller that runs its own trip: a departure, less the leader,
 /// which is the caller's own request.
@@ -157,6 +178,51 @@ impl AtomicLease {
     pub(crate) fn leave(&self, leader: u16) -> Option<Departure> {
         decode(self.0.swap(GONE, Ordering::AcqRel), leader)
     }
+
+    /// The request at `leader` departs on `slot` with no trip, formed by its own caller: the
+    /// grant is in the word from the start. For the arena's claimer only, before the request is
+    /// published. One store.
+    #[inline]
+    pub(crate) fn reset_direct(&self, slot: u16, leader: u16, runner: bool) {
+        let side = if runner { RUNNER } else { 0 };
+        let word = GRANTED | DIRECT | side | u64::from(slot) << 32 | u64::from(leader) << 48;
+        self.0.store(word, Ordering::Release);
+    }
+
+    /// Does the word hold a direct departure? One load.
+    #[inline]
+    pub(crate) fn is_direct(&self) -> bool {
+        self.0.load(Ordering::Acquire) & DIRECT != 0
+    }
+
+    /// For the scheduler, of a direct departure it has just adopted, which therefore stands
+    /// until the scheduler ends it: the slot it holds, and whether a runner performs it. One
+    /// load. Its end, which may come meanwhile, leaves both in the word.
+    #[inline]
+    pub(crate) fn standing(&self) -> (u16, bool) {
+        let word = self.0.load(Ordering::Acquire);
+        debug_assert!(
+            word & (GRANTED | DIRECT) == GRANTED | DIRECT,
+            "a direct departure"
+        );
+        ((word >> 32) as u16, word & RUNNER != 0)
+    }
+
+    /// The direct departure in the word is over, says whoever ran it: its `runner`, or its
+    /// caller. One load and one compare-and-swap; nobody else moves the word of a departure in
+    /// flight. `false` if the word holds no direct departure of that side's still to end:
+    /// nothing to do.
+    #[inline]
+    pub(crate) fn conclude(&self, runner: bool) -> bool {
+        let side = if runner { RUNNER } else { 0 };
+        let word = self.0.load(Ordering::Acquire);
+        word & (GRANTED | DIRECT | ENDED) == GRANTED | DIRECT
+            && word & RUNNER == side
+            && self
+                .0
+                .compare_exchange(word, word | ENDED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    }
 }
 
 impl Default for AtomicLease {
@@ -175,6 +241,10 @@ pub(crate) struct Terms {
     limits: [AtomicU64; 4],
     /// `Policy::may_take`, as a pointer.
     may_take: AtomicPtr<()>,
+    /// Does the policy let a rider of every urgency join a trip in flight, for some while?
+    /// Only then may work that is ridden depart without the scheduler: whoever asks for the
+    /// same while it flies can still join it.
+    rides: AtomicBool,
 }
 
 impl Terms {
@@ -182,7 +252,20 @@ impl Terms {
         Terms {
             limits: limits.map(|limit| AtomicU64::new(limit.to_bits())),
             may_take: AtomicPtr::new(may_take as *mut ()),
+            rides: AtomicBool::new(false),
         }
+    }
+
+    /// What a direct departure goes by besides: whether the policy lets riders join in flight.
+    /// Stored as the limits are.
+    pub(crate) fn publish_rides(&self, rides: bool) {
+        self.rides
+            .store(rides, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn rides(&self) -> bool {
+        self.rides.load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// Store new terms. For the scheduler, at the start of a pass that finds its policy
@@ -220,7 +303,7 @@ impl Terms {
 /// `Err` sends the caller to the scheduler, and says whether it owes a ring: an add undone, or
 /// a count given back, that the scheduler may want; see [`wanted`]. The caller's submission
 /// rings anyway, after the undo, which settles it; a caller that cannot submit rings itself.
-#[inline]
+#[inline(always)]
 pub(crate) fn take<P, A>(
     shared: &Shared<P, A>,
     profile: Profile,
@@ -250,6 +333,159 @@ fn give_back<P, A>(shared: &Shared<P, A>, slot: u16, weight: u16) {
     shared.slots.release_home(slot);
     if wanted(shared.ledger.release(weight), weight, &shared.terms) {
         shared.ring_as(Ringer::RunsOn);
+    }
+}
+
+/// May a request with this key and profile share a trip: join one open for its key, or be
+/// joined on its own?
+#[inline]
+fn shares(profile: Profile, key: u64) -> bool {
+    key != 0 && profile.sharing() != Sharing::Singular
+}
+
+/// A direct departure: the request at `index`, which its caller has claimed and reset and not
+/// yet published, takes its slot as a lease's fast path does, [`take`], and departs at once
+/// with no trip, no pass and no wake. Its caller leads it, or its `runner` performs it. `Ok`
+/// is the slot. `Err` sends the request to the scheduler, with nothing changed.
+///
+/// What [`take`] asks, and for work that may share a trip three things more:
+///
+/// - no trip is open for its key, which its claim of the key's [slot](crate::flights) says in
+///   one compare-and-swap. A request that could join a trip must, and the scheduler seats it;
+/// - it does not batch. A batch forms before its trip departs, among requests the scheduler
+///   seats together, and a trip that departs the moment its leader asks would never have one;
+/// - the policy lets a rider of any urgency join a trip in flight, so whoever asks for the
+///   same while this flies still rides it.
+///
+/// So it passes what a lease may pass: a request pushed and not yet popped, for at most the
+/// scheduler's next pass. One pushed for its own key then finds this departure and rides it:
+/// what it would have found had the scheduler's pass come between the two.
+///
+/// Only once a driver has handed the pool its clock; see [`Pool::hand_clock`]. A scheduler
+/// passed by hand decides everything itself, pass by pass, by whatever clock it is given.
+///
+/// The request is seated as it stands, the leader of trip zero: no trip. The scheduler gives
+/// it one, [adopts](crate::scheduler) it, only if a request comes for a key in its key's slot,
+/// and the slot's word says which of them ends it; see [`end_direct`]. A departure a rider may
+/// join notes when it went, for the policy's ride window: the one clock read here, by the
+/// clock the driver handed over.
+#[inline]
+pub(crate) fn depart_direct<P, A>(
+    shared: &Shared<P, A>,
+    index: u16,
+    profile: Profile,
+    key: u64,
+    weight: u16,
+    runner: bool,
+) -> Result<u16, ()> {
+    match shared.clock.get() {
+        Some(&clock) => depart_by(shared, index, profile, key, weight, runner, clock),
+        None => Err(()),
+    }
+}
+
+/// What [`depart_direct`] does once it has the driver's clock. Out of line: [`take`] is a
+/// lease's fast path first, and is inlined there.
+#[inline(never)]
+fn depart_by<P, A>(
+    shared: &Shared<P, A>,
+    index: u16,
+    profile: Profile,
+    key: u64,
+    weight: u16,
+    runner: bool,
+    clock: fn() -> Instant,
+) -> Result<u16, ()> {
+    let shares = shares(profile, key);
+    if shares && (profile.sharing().needs().batch() || !shared.terms.rides()) {
+        return Err(());
+    }
+    // An undo that owes a ring is rung for by the push that follows.
+    let slot = take(shared, profile, weight).map_err(drop)?;
+    let node = shared.requests.get(index);
+    node.word()
+        .reset(Request::new(profile).seated(Role::Leader, 0));
+    if shares {
+        shared.departed[usize::from(index)]
+            .store(shared.nanos(clock()), core::sync::atomic::Ordering::Relaxed);
+    }
+    node.lease().reset_direct(slot, index, runner);
+    // The claim publishes it, so it comes last: the scheduler adopts what it finds there.
+    if shares && !shared.flights.claim(key, index) {
+        undo_direct(shared, index, profile, slot, weight, runner);
+        return Err(());
+    }
+    Ok(slot)
+}
+
+/// Take back a direct departure nobody has seen: the request waits again, as its caller reset
+/// it, and its slot goes back. The push that follows rings for it.
+#[inline]
+pub(crate) fn undo_direct<P, A>(
+    shared: &Shared<P, A>,
+    index: u16,
+    profile: Profile,
+    slot: u16,
+    weight: u16,
+    runner: bool,
+) {
+    let node = shared.requests.get(index);
+    node.lease().reset(!runner);
+    node.word().reset(Request::new(profile));
+    shared.slots.release(slot);
+    shared.ledger.release(weight);
+}
+
+/// A direct departure is over: finished or completed, or `lost` by a caller that led it and
+/// went away. By whoever ran it: its `runner`, or its caller.
+///
+/// Its key's slot says who ends it; see [`flights`](crate::flights). If a hold of the
+/// scheduler's saw it there, the scheduler adopted it, and something joined it or may have:
+/// the scheduler ends it, on a word pushed here, as it retires any trip. Otherwise nobody
+/// else is aboard and nobody can come: the slot's word goes back to zero in the same
+/// compare-and-swap that said so, its slot and its count go back here, as a lease gives its
+/// slot back, the request is finished, and no pass is made at all. A ring only if the
+/// scheduler waits for the slot; see [`wanted`]. Work that shares nothing has no key's slot,
+/// and always ends here.
+pub(crate) fn end_direct<P, A>(
+    shared: &Shared<P, A>,
+    departure: &Departure,
+    runner: bool,
+    lost: bool,
+    ringer: Ringer,
+) {
+    let leader = departure.leader;
+    let node = shared.requests.get(leader);
+    if !node.lease().conclude(runner) {
+        return;
+    }
+    let (key, weight) = (node.key(), node.weight());
+    if shares(node.word().load().profile(), key) && !shared.flights.end(key, leader) {
+        let mut entry = u32::from(leader) | RETIRED_DIRECT;
+        if !runner {
+            // Out of the request first, as a lease is; see `Lease`'s drop.
+            leave(shared, leader);
+            entry |= LED;
+        }
+        if lost {
+            entry |= LOST;
+        }
+        shared.retired.push(entry);
+        shared.ring_as(ringer);
+        return;
+    }
+    probe!(Direct);
+    shared.slots.release_home(departure.slot);
+    let prior = shared.ledger.release(weight);
+    if runner {
+        finish(shared, leader);
+    } else {
+        // The lead's claim is the one left: finished, then out, which frees the index.
+        node.readers().finish();
+        leave(shared, leader);
+    }
+    if wanted(prior, weight, &shared.terms) {
+        shared.ring_as(ringer);
     }
 }
 
@@ -553,6 +789,34 @@ mod loom_tests {
             exclusive: false,
             passing: true,
         }
+    }
+
+    /// A direct departure the scheduler adopted is ended by its caller, and by a second end
+    /// from the same side, while the scheduler reads what it stands on: one end takes, and the
+    /// slot is in the word whichever comes first.
+    #[test]
+    fn loom_a_direct_departure_ends_once_and_keeps_its_slot() {
+        loom::model(|| {
+            let word = Arc::new(AtomicLease::new());
+            word.reset_direct(2, 5, false);
+            let scheduler = {
+                let word = Arc::clone(&word);
+                thread::spawn(move || word.standing())
+            };
+            let again = {
+                let word = Arc::clone(&word);
+                thread::spawn(move || word.conclude(false))
+            };
+            let ended = word.conclude(false);
+            assert_eq!(
+                scheduler.join().unwrap(),
+                (2, false),
+                "its slot, ended or not"
+            );
+            assert!(ended != again.join().unwrap(), "ended exactly once");
+            assert!(!word.conclude(true), "and never from the runner's side");
+            assert_eq!(word.standing(), (2, false));
+        });
     }
 
     /// The scheduler grants while the caller gives up: exactly one of them completes the

@@ -111,6 +111,11 @@ impl Policy {
         Urgency::ALL.map(|urgency| self.limit(urgency))
     }
 
+    /// May a rider of every urgency join a trip in flight, for some while?
+    pub(crate) fn rides_in_flight(&self) -> bool {
+        self.ride_window.iter().all(|window| !window.is_zero())
+    }
+
     /// How long after a trip departs a rider at `urgency` may still join it.
     #[inline]
     pub const fn ride_window(&self, urgency: Urgency) -> Duration {

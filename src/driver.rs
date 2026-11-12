@@ -117,6 +117,7 @@ where
     };
     let wake = thread.thread().clone();
     let stamp = Arc::clone(&control);
+    pool.hand_clock(Instant::now);
     pool.on_ring(move || {
         // Only the ring that found the thread parked comes here, and it is about to make a
         // futex call: one clock read and one store beside it are nothing.

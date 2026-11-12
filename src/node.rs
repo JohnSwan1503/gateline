@@ -225,7 +225,9 @@ impl Node {
     /// state read from a claimer's reader word is followed by a load that finds the claimer's
     /// serial. A state read from the request's own reader word stays the request's: if it says
     /// finished, the scheduler leaves the request be, and if not, nothing can free the index
-    /// while the scheduler acts on it, since only the scheduler finishes requests.
+    /// while the scheduler acts on it, since only the scheduler finishes a request that was
+    /// pushed to it. One whose caller formed its departure itself was never pushed; see
+    /// `lease::depart_direct`.
     ///
     /// The serial is sixteen bits, so an entry that outlives 65,536 claims of its index passes
     /// both looks and reads the claimer's request as its own. The claimer stores the reader
@@ -332,9 +334,9 @@ impl Node {
 
     /// The word, and the state it and the reader word give: for the scheduler, of a request it
     /// knows is claimed. Two loads, where the word and then [`state`](Node::state) are three.
-    /// The scheduler alone seats, unseats and finishes, so for it the role in the word and the
-    /// finished bit are of one moment in whichever order they are read; a caller's promotion or
-    /// cancel moves neither.
+    /// Of a request that was pushed to it, the scheduler alone seats, unseats and finishes, so
+    /// for it the role in the word and the finished bit are of one moment in whichever order
+    /// they are read; a caller's promotion or cancel moves neither.
     #[inline]
     pub(crate) fn seat_and_state(&self) -> (Request, State) {
         let word = self.word.load();

@@ -1,12 +1,14 @@
-//! A waker slot with no lock, which keeps its waker. The one poller registers, the one finisher
+//! A waker slot with no lock, which keeps its waker. The one poller registers, a finisher
 //! wakes, and a wake that crosses a registration is never lost: whoever finds the other's bit set
 //! does the other's job. The finisher wakes the waker in place, by reference, and leaves it
 //! registered, so a poller that polls again with a waker of the same task registers nothing: one
 //! read of the slot and one comparison, no atomic. Whoever is done with the slot for good takes
 //! the waker out; the pool does as it frees a request index.
 //!
-//! That slot asks for one finisher at a time. The tokio driver's slot has many, every producer
-//! whose ring finds the scheduler parked and the host that stops it, so it is a
+//! That slot asks for one finisher at a time, and a finisher that finds another still at it
+//! waits for it to let go: a spin, the one wait in the pool's own words, and a prototype's
+//! answer; see [`AtomicWaker`]. The tokio driver's slot has many wakers at once, every
+//! producer whose ring finds the scheduler parked and the host that stops it, so it is a
 //! `SharedWaker`, the protocol `futures` uses: each wake takes the waker out and wakes it
 //! after letting go of the slot.
 
@@ -64,7 +66,7 @@ impl Attendance {
 // Recording is OR: the lane is closed under it.
 records!(Attendance);
 
-/// One poller, one finisher. [`wake`] is one `fetch_or` and one `fetch_and` around a
+/// One poller, one finisher at a time. [`wake`] is one `fetch_or` and one `fetch_and` around a
 /// `wake_by_ref` of the waker in the slot, which stays there. [`register`] reads the slot, and if
 /// the waker in it wakes the same task, as `Waker::will_wake` says, it is done: no atomic at all.
 /// Otherwise it clones the new waker, takes the slot with one compare-and-swap in and one out, and
@@ -88,11 +90,19 @@ records!(Attendance);
 /// [`take`]s it, or the slot is dropped. A wake with nobody new registered therefore wakes the last
 /// one registered, which is spurious for it and harmless, as a `Future` must allow.
 ///
-/// One finisher at a time: wakes must not overlap. A wake that finds another under way does
-/// nothing, and leaves the wake to that one; but that one may have woken the waker already,
-/// before whatever the second is for, and the poller, back and registered with no write, waits
-/// for a wake that never comes. The pool's finisher is the scheduler's one thread. A slot with
-/// many wakers wants the crate's `SharedWaker`.
+/// One finisher at a time. A wake that found another under way and left the wake to it would
+/// lose it: that one may have woken the waker already, before whatever the second is for, and
+/// the poller, back and registered with no write, would wait for a wake that never comes. So a
+/// wake that finds another under way waits for it to let go, and then wakes: a spin, for as
+/// long as the other's `wake_by_ref` runs.
+///
+/// A request has one finisher for each life of its index: the scheduler, or whoever ends a
+/// departure its caller formed. They are different threads, one after another, and a wake
+/// overlaps the next only if its thread is still inside it when the index has been freed,
+/// claimed again and finished again. That is rare, and the wait is still a wait: the one place
+/// the pool's own words wait on another thread, and a prototype's answer. A finisher that left
+/// word for the one at the slot to wake again would wait for nobody. A slot with many wakers
+/// at once wants the crate's `SharedWaker`.
 ///
 /// ## The hold
 ///
@@ -279,11 +289,22 @@ impl AtomicWaker {
     #[inline]
     pub fn wake(&self) {
         let waking = Attendance::Waking.discriminant();
-        let found = Attendance::from_bits(self.0.state.fetch_or(waking, Ordering::AcqRel));
-        if found != Attendance::Idle {
-            // A registration is under way and will see `Crossed` and wake itself, or another
-            // wake already holds the slot.
-            return;
+        loop {
+            match Attendance::from_bits(self.0.state.fetch_or(waking, Ordering::AcqRel)) {
+                Attendance::Idle => break,
+                // A registration is under way and will see `Crossed` and wake itself.
+                Attendance::Registering | Attendance::Crossed => return,
+                // Another finisher's wake holds the slot, and may have woken the waker before
+                // whatever this wake is for. With runners finishing requests there is more
+                // than one finisher, one after another on a request index, so wait for it to
+                // let go. A prototype's answer: a finisher that waits on another.
+                Attendance::Waking => {
+                    #[cfg(loom)]
+                    loom::thread::yield_now();
+                    #[cfg(not(loom))]
+                    core::hint::spin_loop();
+                }
+            }
         }
         // Lets go of `Waking` on the way out, even if the waker's wake panics.
         let _hold = Hold(&self.0.state);
@@ -954,12 +975,12 @@ mod loom_tests {
 
     /// A slot with two wakers, each raising its own flag before it wakes, and a poller that
     /// registers, then reads both flags, and while it has not seen both waits for a wake that
-    /// came after its registration. With wakes that may overlap, the in-place slot can lose
-    /// one: the first wakes the poller in place and still holds the slot when the second comes,
-    /// which leaves the wake to it, after the poller, back and registered with no write, has
-    /// read the second flag unset. Loom finds the wait that never ends. So the in-place slot
-    /// asks one finisher at a time, and a slot with many wakers is a [`SharedWaker`], which
-    /// passes the same model.
+    /// came after its registration. With wakes that may overlap, an in-place slot whose second
+    /// wake left the wake to the first would lose one: the first wakes the poller in place and
+    /// still holds the slot when the second comes, after the poller, back and registered with
+    /// no write, has read the second flag unset. Loom found the wait that never ends. So a
+    /// wake of the in-place slot that finds another under way waits for it, and then wakes; a
+    /// [`SharedWaker`] takes the waker out first, and needs no wait. Both pass the model.
     fn two_wakers_and_a_poller(shared: bool) {
         loom::model(move || {
             enum Slot {
@@ -1023,9 +1044,10 @@ mod loom_tests {
         two_wakers_and_a_poller(true);
     }
 
+    /// It lost one, while a wake that found another under way did nothing: this model
+    /// panicked. A finisher that waits for the other to let go loses none.
     #[test]
-    #[should_panic]
-    fn loom_overlapping_wakes_of_an_in_place_waker_can_lose_one() {
+    fn loom_overlapping_wakes_of_an_in_place_waker_lose_none() {
         two_wakers_and_a_poller(false);
     }
 

@@ -410,3 +410,332 @@ fn a_held_batch_departs_when_the_timer_says_its_hold_is_up() {
         handle.join().await.unwrap();
     });
 }
+
+/// Under the driver whose ringers pass in its place, a submission that leaves nothing to
+/// decide is dispatched on the thread that submits, with no pass: a dispatch that answers and
+/// completes has done both by the time `submit` returns, on a runtime whose one thread has
+/// not polled the task since it was spawned.
+#[test]
+fn a_submission_with_nothing_to_decide_is_dispatched_by_its_caller() {
+    block_on(async {
+        COMBINING.set(true);
+        let (pool, handle) = serve(2);
+        COMBINING.set(false);
+        let mut cx = Context::from_waker(Waker::noop());
+        for i in 0..4u64 {
+            let mut ticket = pool.submit(Submission::new(Profile::write(), i)).unwrap();
+            assert_eq!(
+                pool.ledger().busy(),
+                0,
+                "run, and its slot back, before it returned"
+            );
+            let Poll::Ready(outcome) = ticket.poll(&mut cx) else {
+                panic!("answered already")
+            };
+            assert_eq!(answer(outcome), 2 * i);
+        }
+        handle.stop();
+        handle.join().await.unwrap();
+        assert_eq!(pool.ledger().busy(), 0);
+    });
+}
+
+/// A ride of a submission its caller dispatched itself: the scheduler adopts the departure, if
+/// it still flies, and the ride reads its answer either way.
+#[test]
+fn a_ride_of_a_submission_its_caller_dispatched_reads_its_answer() {
+    block_on(async {
+        let (pool, scheduler) = Pool::<u64, u64>::new(2, 8, Policy::for_slots(2));
+        let (runner, flown) = (
+            pool.clone(),
+            Arc::new(std::sync::Mutex::new(VecDeque::new())),
+        );
+        let kept = Arc::clone(&flown);
+        // The dispatch keeps each departure for the test to complete when it likes.
+        let handle = spawn_combining(pool.clone(), scheduler, move |departure| {
+            kept.lock().unwrap().push_back(departure);
+        });
+        // Ridden while it flies.
+        let ticket = pool.submit(Submission::new(Profile::write(), 5)).unwrap();
+        assert_eq!(pool.ledger().busy(), 1, "departed as it was submitted");
+        let ride = pool.ride(&ticket).unwrap();
+        tokio::task::yield_now().await;
+        let departure = flown.lock().unwrap().pop_front().expect("dispatched");
+        let _ = runner.answer(departure.leader, 50);
+        runner.complete(&departure);
+        assert_eq!(answer(ride.await), 50);
+        assert_eq!(answer(ticket.await), 50);
+        // Ridden after it ended, with no pass between.
+        let ticket = pool.submit(Submission::new(Profile::write(), 6)).unwrap();
+        let departure = flown.lock().unwrap().pop_front().expect("dispatched");
+        let _ = runner.answer(departure.leader, 60);
+        runner.complete(&departure);
+        assert_eq!(pool.ledger().busy(), 0, "ended alone");
+        let ride = pool.ride(&ticket).unwrap();
+        assert_eq!(answer(ride.await), 60);
+        assert_eq!(answer(ticket.await), 60);
+        handle.stop();
+        handle.join().await.unwrap();
+        assert_eq!(pool.ledger().busy(), 0);
+    });
+}
+
+/// Callers on every worker submit at once under the driver whose dispatch any of them may
+/// call: each gets its own answer, and every slot comes back.
+#[test]
+fn callers_dispatch_at_once_and_each_gets_its_answer() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_time()
+        .build()
+        .expect("a runtime");
+    runtime.block_on(async {
+        let (pool, scheduler) = Pool::<u64, u64>::new(4, 64, Policy::for_slots(4));
+        let runner = pool.clone();
+        let handle = spawn_shared(pool.clone(), scheduler, move |departure| {
+            let pool = runner.clone();
+            tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                for member in pool.members(&departure) {
+                    if let Some(payload) = pool.payload(member) {
+                        let _ = pool.answer(member, payload * 2);
+                    }
+                }
+                pool.complete(&departure);
+            });
+        });
+        let tasks: Vec<_> = (0..16u64)
+            .map(|task| {
+                let pool = pool.clone();
+                tokio::spawn(async move {
+                    for i in 0..2_000u64 {
+                        let ticket = loop {
+                            match pool.submit(Submission::new(Profile::write(), task * 10_000 + i))
+                            {
+                                Ok(ticket) => break ticket,
+                                Err(_) => tokio::task::yield_now().await,
+                            }
+                        };
+                        assert_eq!(answer(ticket.await), 2 * (task * 10_000 + i));
+                    }
+                })
+            })
+            .collect();
+        for task in tasks {
+            tokio::time::timeout(Duration::from_secs(60), task)
+                .await
+                .expect("a caller was stranded")
+                .unwrap();
+        }
+        handle.stop();
+        handle.join().await.unwrap();
+        assert_eq!(pool.ledger().busy(), 0);
+    });
+}
+
+/// Is every request index of `pool`, which has `requests` of them, free?
+fn nothing_claimed(pool: &Pool<u64, u64>, requests: u16) -> bool {
+    (1..=requests).all(|index| !pool.shared().requests.is_claimed(index))
+}
+
+/// What a ticket, a ride of it and a promotion of it come to, in the order a caller made
+/// them, with the dispatch keeping each departure until the script completes it: under the
+/// driver whose callers dispatch for themselves, if `direct`, and under the task driver, which
+/// dispatches every departure from a pass, if not.
+fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
+    block_on(async move {
+        let (pool, scheduler) = Pool::<u64, u64>::new(2, 8, Policy::for_slots(2));
+        let flown = Arc::new(std::sync::Mutex::new(VecDeque::new()));
+        let kept = Arc::clone(&flown);
+        let dispatch = move |departure| kept.lock().unwrap().push_back(departure);
+        let handle = if direct {
+            spawn_combining(pool.clone(), scheduler, dispatch)
+        } else {
+            spawn(pool.clone(), scheduler, dispatch)
+        };
+        let perform = |times: u64| {
+            let departure = flown.lock().unwrap().pop_front().expect("dispatched");
+            for member in pool.members(&departure) {
+                if let Some(payload) = pool.payload(member) {
+                    let _ = pool.answer(member, payload * times);
+                }
+            }
+            pool.complete(&departure);
+        };
+        let pass = || tokio::task::yield_now();
+        let mut read = Vec::new();
+
+        // Promoted while it flies, and again once it is over.
+        let ticket = pool.submit(Submission::new(Profile::write(), 1)).unwrap();
+        pass().await;
+        ticket.promote(Urgency::Critical);
+        pass().await;
+        assert_eq!(flown.lock().unwrap().len(), 1, "dispatched once");
+        perform(10);
+        pass().await;
+        ticket.promote(Urgency::Critical);
+        pass().await;
+        read.push(format!("promoted: {:?}", ticket.await));
+
+        // Dropped while it flies: the runner performs it all the same.
+        let ticket = pool.submit(Submission::new(Profile::write(), 2)).unwrap();
+        pass().await;
+        drop(ticket);
+        pass().await;
+        perform(10);
+        pass().await;
+        read.push(format!("dropped: busy {}", pool.ledger().busy()));
+
+        // Ridden, and the ticket dropped before the ride is seated, and after.
+        for seated_first in [false, true] {
+            let ticket = pool.submit(Submission::new(Profile::write(), 3)).unwrap();
+            pass().await;
+            let ride = pool.ride(&ticket).unwrap();
+            if seated_first {
+                pass().await;
+            }
+            drop(ticket);
+            pass().await;
+            perform(10);
+            pass().await;
+            read.push(format!("ride of a dropped ticket: {:?}", ride.await));
+        }
+
+        // Ridden, and the ride dropped while it flies.
+        let ticket = pool.submit(Submission::new(Profile::write(), 4)).unwrap();
+        pass().await;
+        let ride = pool.ride(&ticket).unwrap();
+        pass().await;
+        drop(ride);
+        pass().await;
+        perform(10);
+        read.push(format!("ride dropped: {:?}", ticket.await));
+
+        // A ride of a ride, the first made before the departure ends and the second after.
+        let ticket = pool.submit(Submission::new(Profile::write(), 5)).unwrap();
+        pass().await;
+        let ride = pool.ride(&ticket).unwrap();
+        pass().await;
+        perform(10);
+        pass().await;
+        let again = pool.ride(&ride).unwrap();
+        read.push(format!("a ride's ride: {:?}", again.await));
+        read.push(format!("the ride: {:?}", ride.await));
+        read.push(format!("the ticket: {:?}", ticket.await));
+
+        pass().await;
+        handle.stop();
+        handle.join().await.unwrap();
+        assert_eq!(pool.ledger().busy(), 0, "every slot back");
+        assert!(nothing_claimed(&pool, 8), "and every request index");
+        read
+    })
+}
+
+/// A submission its caller dispatched is ridden, promoted and dropped as one the scheduler
+/// sent is: the same answers, nothing dispatched twice, nothing kept.
+#[test]
+fn a_submission_its_caller_dispatched_reads_as_one_the_scheduler_sent() {
+    let sent = ridden_promoted_and_dropped(false);
+    let direct = ridden_promoted_and_dropped(true);
+    assert_eq!(direct, sent);
+    assert_eq!(
+        sent.first().map(String::as_str),
+        Some("promoted: Done(10)"),
+        "{sent:?}"
+    );
+}
+
+/// Callers on every worker submit, ride, promote and drop at once, under each driver whose
+/// callers may dispatch for themselves: every ticket still held reads its own answer, nobody
+/// is left waiting, and every slot and request index comes back.
+#[test]
+fn callers_that_dispatch_ride_promote_and_drop_at_once() {
+    for shared in [false, true] {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_time()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async move {
+            let (pool, scheduler) = Pool::<u64, u64>::new(4, 64, Policy::for_slots(4));
+            let runner = pool.clone();
+            let dispatch = move |departure| {
+                let pool = runner.clone();
+                tokio::spawn(async move {
+                    tokio::task::yield_now().await;
+                    for member in pool.members(&departure) {
+                        if let Some(payload) = pool.payload(member) {
+                            let _ = pool.answer(member, payload * 2);
+                        }
+                    }
+                    pool.complete(&departure);
+                });
+            };
+            let handle = if shared {
+                spawn_shared(pool.clone(), scheduler, dispatch)
+            } else {
+                spawn_combining(pool.clone(), scheduler, dispatch)
+            };
+            let tasks: Vec<_> = (0..16u64)
+                .map(|task| {
+                    let pool = pool.clone();
+                    tokio::spawn(async move {
+                        for i in 0..4_000u64 {
+                            let payload = task * 10_000 + i;
+                            let ticket = loop {
+                                match pool.submit(Submission::new(Profile::write(), payload)) {
+                                    Ok(ticket) => break ticket,
+                                    Err(_) => tokio::task::yield_now().await,
+                                }
+                            };
+                            match (i + task) % 6 {
+                                0 => assert_eq!(answer(ticket.await), 2 * payload),
+                                1 => {
+                                    if let Ok(ride) = pool.ride(&ticket) {
+                                        assert_eq!(answer(ride.await), 2 * payload);
+                                    }
+                                    assert_eq!(answer(ticket.await), 2 * payload);
+                                }
+                                2 => {
+                                    let ride = pool.ride(&ticket);
+                                    drop(ticket);
+                                    if let Ok(ride) = ride {
+                                        let _ = ride.await;
+                                    }
+                                }
+                                3 => {
+                                    ticket.promote(Urgency::Critical);
+                                    assert_eq!(answer(ticket.await), 2 * payload);
+                                }
+                                4 => drop(ticket),
+                                _ => {
+                                    let ride = pool.ride(&ticket);
+                                    assert_eq!(answer(ticket.await), 2 * payload);
+                                    drop(ride);
+                                }
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for task in tasks {
+                tokio::time::timeout(Duration::from_secs(60), task)
+                    .await
+                    .expect("a caller was stranded")
+                    .unwrap();
+            }
+            // Runners of tickets nobody waited for may still be at work.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while (pool.ledger().busy() != 0 || !nothing_claimed(&pool, 64))
+                && Instant::now() < deadline
+            {
+                tokio::task::yield_now().await;
+            }
+            handle.stop();
+            handle.join().await.unwrap();
+            assert_eq!(pool.ledger().busy(), 0, "every slot back");
+            assert!(nothing_claimed(&pool, 64), "and every request index");
+        });
+    }
+}

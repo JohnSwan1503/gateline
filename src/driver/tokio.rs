@@ -24,6 +24,10 @@
 //! Only that one ring does it. While the task is awake nobody else passes, so under load the
 //! scheduler is one task, as it is without combining, and nobody queues for it.
 //!
+//! Under it a submission that leaves nothing to decide makes no pass at all: with room, and
+//! nothing waiting at its urgency or above, its caller takes the slot and calls the dispatch
+//! closure itself, if no other thread is at it; see [`Pool::submit`].
+//!
 //! And only a caller that would wait anyway: one that submits, rides, promotes, queues for a
 //! lease or enters, and a runner that completes a trip and returns. A caller with work of its
 //! own to get on with, one giving a lease back or finishing a trip it led, wakes the task and
@@ -153,6 +157,8 @@ where
 /// So `dispatch` runs in the task or on a thread that submits or completes a trip. Never on two
 /// at once. If it needs the runtime, to spawn a
 /// runner say, every such thread must be inside it; and whatever it does, a caller waits for.
+/// A caller whose submission leaves nothing to decide calls it without a pass, and a
+/// [`Departure`] it is handed that way names no trip.
 /// With callers that run their own work, [`Pool::lease`] and [`Pool::enter`], it is never
 /// called at all, and this is the driver to use.
 ///
@@ -183,8 +189,40 @@ where
         // It has work of its own to get on with: the task's wake is cheaper to it than a pass.
         Ringer::RunsOn => wake_driver(&ring.waker),
     });
+    // A caller that forms its own departure dispatches it too, if nobody else is at it.
+    let direct = Arc::clone(&seat);
+    pool.on_direct(move |departure| match direct.try_lock() {
+        Ok(mut held) => {
+            (held.dispatch)(departure);
+            true
+        }
+        Err(_) => false,
+    });
     let task = tokio::spawn(serve(Shared(seat), Arc::clone(&wake), timer));
     Handle { wake, task }
+}
+
+/// As [`spawn_combining`], with a dispatch that any number of threads may call at once: a
+/// caller whose submission leaves nothing to decide dispatches it itself, with no pass, while
+/// other callers do the same. A prototype for the cost study, not an API.
+#[doc(hidden)]
+pub fn spawn_shared<P, A>(
+    pool: Pool<P, A>,
+    scheduler: Scheduler<P, A>,
+    dispatch: impl Fn(Departure) + Send + Sync + 'static,
+) -> Handle
+where
+    P: Send + 'static,
+    A: Send + 'static,
+{
+    let dispatch = Arc::new(dispatch);
+    let direct = Arc::clone(&dispatch);
+    // Set first, so it is the one that stands.
+    pool.on_direct(move |departure| {
+        direct(departure);
+        true
+    });
+    spawn_combining(pool, scheduler, move |departure| dispatch(departure))
 }
 
 /// What both drivers start from: the stop flag and waker slot, and the one timer, if the

@@ -4,7 +4,10 @@
 //! A caller [`submit`]s a payload and gets a [`Ticket`]. That is one arena claim, a few
 //! relaxed stores, one handoff, one push and one ring, and no reference count and no clock:
 //! wait-free. The scheduler thread forms trips and takes slots, and hands each trip to a runner
-//! as a [`Departure`]. The runner walks its [`members`], takes each one's [`payload`], performs the
+//! as a [`Departure`]. Under a driver that lets a caller call its dispatch, a submission that
+//! shares nothing and finds room, with nothing waiting at its urgency or above, skips the push
+//! and the pass: its caller takes the slot and hands the departure over itself; see `submit`.
+//! The runner walks its [`members`], takes each one's [`payload`], performs the
 //! trip, puts an [`answer`] for each, and calls [`complete`], which is one close, one record,
 //! one release and one push: wait-free too. The caller polls the ticket, which registers a
 //! waker and reads the word, until it reads done or refused, and gets its answer as an
@@ -186,6 +189,9 @@ pub struct Shared<P, A> {
     /// is published, read by the scheduler as it adopts it.
     pub(crate) departed: Box<[core::sync::atomic::AtomicU64]>,
     wake: OnceLock<Box<dyn Fn(Ringer) + Send + Sync>>,
+    /// A driver's dispatch, for a thread that submits to call itself; see
+    /// [`Pool::on_direct`].
+    direct: OnceLock<Box<dyn Fn(Departure) -> bool + Send + Sync>>,
     /// The clock the driver passes by, once it has handed it over; see [`Pool::hand_clock`].
     pub(crate) clock: OnceLock<fn() -> Instant>,
 }
@@ -426,6 +432,7 @@ impl<P, A> Pool<P, A> {
                 .map(|_| core::sync::atomic::AtomicU64::new(0))
                 .collect(),
             wake: OnceLock::new(),
+            direct: OnceLock::new(),
             clock: OnceLock::new(),
         });
         shared.terms.publish_rides(policy.rides_in_flight());
@@ -556,9 +563,27 @@ impl<P, A> Pool<P, A> {
         let _ = self.shared.clock.set(clock);
     }
 
+    /// How a thread that submits hands a departure it formed itself to the driver's dispatch:
+    /// `true` if it was dispatched, `false` if the dispatch is busy and the request should
+    /// queue for the scheduler after all. Set once, by a driver whose dispatch may run on a
+    /// caller's thread. Without it every submission goes through the scheduler.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn on_direct(&self, dispatch: impl Fn(Departure) -> bool + Send + Sync + 'static) {
+        let _ = self.shared.direct.set(Box::new(dispatch));
+    }
+
     /// Submit a request. One arena claim, a few stores, one handoff, one push, one ring. No
     /// clock: deferred work's patience and a batch's hold count from the pass that admits the
     /// request, which reads the time only for those.
+    ///
+    /// Under a driver whose dispatch a caller may call, the tokio driver's `spawn_combining`,
+    /// a submission that shares nothing departs here and now if there is room and nothing
+    /// waits at its urgency or above: the caller takes the slot, as a [lease](Pool::lease)
+    /// does, and calls the dispatch itself, with no push, no pass and no wake. Its
+    /// [`Departure`] names no trip,
+    /// and its runner's [`complete`](Pool::complete) gives the slot back and finishes the
+    /// request there and then. If another thread is at the dispatch, the request queues after
+    /// all.
     ///
     /// The index's cells are empty: whoever released it dropped a payload no runner took or
     /// an answer no caller took. So the payload goes in with a load and two stores.
@@ -577,6 +602,33 @@ impl<P, A> Pool<P, A> {
         // holds.
         let put = unsafe { record.payload.put_owned(submission.payload) };
         debug_assert!(put.is_ok(), "empty, and nobody else has the index");
+        // Work that shares nothing, with room and nothing waiting at its urgency or above,
+        // departs here and now, if the driver lets its dispatch run on this thread; see
+        // `depart_direct`.
+        let profile = submission.profile;
+        if (submission.key == 0 || profile.sharing() == Sharing::Singular)
+            && let Some(dispatch) = shared.direct.get()
+            && let Ok(slot) =
+                lease::depart_direct(shared, index, profile, 0, submission.weight, true)
+        {
+            let departure = Departure {
+                trip: 0,
+                slot,
+                leader: index,
+                last: index,
+                exclusive: false,
+                passing: false,
+            };
+            if dispatch(departure) {
+                return Ok(Ticket {
+                    pool: self,
+                    index,
+                    seen: Seen::Live,
+                });
+            }
+            // The dispatch is busy on another thread: back to the queue.
+            lease::undo_direct(shared, index, profile, slot, submission.weight, true);
+        }
         shared.push(index, submission.profile.urgency());
         Ok(Ticket {
             pool: self,
@@ -819,7 +871,9 @@ impl<P, A> Pool<P, A> {
     }
 
     /// The runner is done with a trip. One close, one record, one release, one push, one
-    /// ring; the scheduler finishes the members on its next pass.
+    /// ring; the scheduler finishes the members on its next pass. A departure that names no
+    /// trip, one its caller dispatched, is ended here whole unless something rode it: its
+    /// slot and its count back and its request finished, with no pass.
     ///
     /// Once per departure, and only one the scheduler handed to the dispatch closure. Nothing
     /// here can tell, and anything else is a bug, though never undefined behaviour: members
@@ -831,8 +885,8 @@ impl<P, A> Pool<P, A> {
     ///
     /// ## Panics
     ///
-    /// Panics if `departure` names a trip or slot index of zero or past the pool's; a slot
-    /// after the ledger has moved.
+    /// Panics if `departure` names a trip or slot index past the pool's, a slot of zero, or no
+    /// trip and a leader that is no request of the pool's; a slot after the ledger has moved.
     pub fn complete(&self, departure: &Departure) {
         conclude(&self.shared, departure, 0, Ringer::Waits);
     }

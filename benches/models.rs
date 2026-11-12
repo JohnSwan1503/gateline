@@ -2,22 +2,65 @@
 //! tokio`. Tasks on a multi-thread runtime each take a slot, hold it across one yield, and give
 //! it back, as work that awaits something under its slot does.
 //!
-//! - `semaphore`: `tokio::sync::Semaphore`, for scale. It orders nothing by urgency.
-//! - `dispatch`: `Pool::submit`, and a runner task the dispatch closure spawns per departure.
+//! The pool's three ways in, each under both tokio drivers:
+//!
 //! - `lease`: `Pool::lease`; the caller runs under the slot.
 //! - `enter`: `Pool::enter` with a key of the caller's own, so every caller leads.
+//! - `dispatch`: `Pool::submit`, and a runner task the dispatch closure spawns per departure.
 //!
-//! With one caller, where the scheduler sleeps between requests and every request that goes
-//! through it pays for the wake; with two callers for one slot; and with sixteen, for a slot
-//! each, where a lease never meets the scheduler, and for four, where most requests queue.
-//! `ns/op` is wall time over operations, all tasks together: throughput, not latency. Medians
-//! over rounds.
+//! What each is read against:
 //!
-//! Every pool model runs under both tokio drivers: `spawn`, whose task does every pass, and
-//! `spawn_combining`, where the caller whose ring finds the scheduler asleep passes for it.
+//! - `bare`: the loop with no primitive in it, one yield an operation: the column's floor.
+//! - `semaphore`: `tokio::sync::Semaphore`, which orders nothing by urgency.
+//! - `baton`: a fair permit at its least, a counter and a lock-free queue of waiters: what a
+//!   handover costs on this runtime with nothing else decided.
+//! - `stack: flight`: what a user writes in place of `enter`: a semaphore, and a map of keys in
+//!   flight behind a mutex, each a shared once-cell. `stack: flight, sharded` is the same with
+//!   the map in sixty-four parts, a mutex each, as a concurrent map has.
+//! - `stack: oneshot` and `stack: join`: what a user writes in place of `submit`: a semaphore, a
+//!   task spawned to do the work under the permit, and its answer back through a oneshot channel
+//!   or the task's own handle.
+//! - `spawn, join`: a task spawned to do the work and awaited, with no permit: the floor for
+//!   work that a runner performs.
+//!
+//! And rows that switch a part of a pool row off: `enter, unkeyed` shares nothing, `dispatch,
+//! inline` completes each trip inside the dispatch closure with no runner, and `dispatch,
+//! runners` hands departures to tasks that live as long as the pool.
+//!
+//! With one caller, where the scheduler sleeps between requests; with two callers for one slot;
+//! and with sixteen, for a slot each and for four. `ns/op` is wall time over operations, all
+//! tasks together: throughput, not latency. The median over rounds, with the least and the most;
+//! `cpu` and `sys` are the process's processor time over operations, every thread together, and
+//! `vcsw` how often a thread went to sleep, each for the median round.
+//!
+//! Words after `--` pick rows by a part of their name, or all of it after `=`; a word like
+//! `16/4` picks a column. `ROUNDS` and `OPS` in the environment change the defaults.
+//!
+//! Built with `--cfg probe`, against a tokio that counts, a second line gives what happened per
+//! operation; see `probe`.
 
 use std::{
-    sync::Arc,
+    collections::HashMap,
+    future::{
+        Future,
+        poll_fn,
+    },
+    hint::spin_loop,
+    sync::{
+        Arc,
+        Mutex,
+        OnceLock,
+        atomic::{
+            AtomicBool,
+            AtomicIsize,
+            AtomicUsize,
+            Ordering,
+        },
+    },
+    task::{
+        Poll,
+        Waker,
+    },
     time::{
         Duration,
         Instant,
@@ -37,39 +80,326 @@ use gateline::{
 };
 use tokio::{
     runtime::Runtime,
-    sync::Semaphore,
-    task::yield_now,
+    sync::{
+        OnceCell,
+        Semaphore,
+        mpsc,
+        oneshot,
+    },
+    task::{
+        JoinHandle,
+        yield_now,
+    },
 };
 
+/// Worker threads, unless `WORKERS` in the environment says otherwise.
 const WORKERS: usize = 4;
-const OPS: u64 = 20_000;
-const ROUNDS: usize = 5;
+
+fn workers() -> usize {
+    static WORKERS_SET: OnceLock<usize> = OnceLock::new();
+    *WORKERS_SET.get_or_init(|| setting("WORKERS", WORKERS as u64) as usize)
+}
+
+/// A number from the environment, or `default`.
+fn setting(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Operations per task.
+fn ops() -> u64 {
+    static OPS: OnceLock<u64> = OnceLock::new();
+    *OPS.get_or_init(|| setting("OPS", 20_000))
+}
 
 fn runtime() -> Runtime {
     tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(WORKERS)
+        .worker_threads(workers())
         .enable_time()
         .build()
         .expect("a runtime")
 }
 
-/// The median over rounds of the time `round` takes, per operation.
-fn measure(
-    name: &str,
-    tasks: u64,
-    slots: u16,
-    combining: bool,
-    round: fn(u64, u16, bool) -> Duration,
-) {
-    let mut times: Vec<Duration> = (0..ROUNDS)
-        .map(|_| round(tasks, slots, combining))
-        .collect();
-    times.sort_unstable();
-    let ns = times[ROUNDS / 2].as_nanos() as f64 / (tasks * OPS) as f64;
-    println!(
-        "{name:<36} {tasks:>5} {slots:>5} {ns:>10.1} {:>10.2}",
-        1e3 / ns
-    );
+/// The process's processor time and sleeps so far, every thread together.
+#[derive(Clone, Copy, Default)]
+struct Usage {
+    cpu: Duration,
+    sys: Duration,
+    /// Voluntary context switches: a thread that went to sleep.
+    sleeps: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn usage() -> Usage {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Timeval {
+        sec: i64,
+        usec: i64,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Rusage {
+        user: Timeval,
+        system: Timeval,
+        /// `ru_maxrss` to `ru_nsignals`.
+        other: [i64; 12],
+        voluntary: i64,
+        involuntary: i64,
+    }
+    unsafe extern "C" {
+        fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+    }
+    let mut raw = Rusage::default();
+    // SAFETY: `Rusage` is the C `struct rusage` of 64-bit Linux, and zero is `RUSAGE_SELF`.
+    let failed = unsafe { getrusage(0, &mut raw) } != 0;
+    if failed {
+        return Usage::default();
+    }
+    let time = |t: &Timeval| Duration::new(t.sec as u64, t.usec as u32 * 1_000);
+    Usage {
+        cpu: time(&raw.user) + time(&raw.system),
+        sys: time(&raw.system),
+        sleeps: raw.voluntary as u64,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn usage() -> Usage {
+    Usage::default()
+}
+
+/// What happened, counted: by the pool, by the runtime, and by the tasks themselves. Only in a
+/// build made with `--cfg probe`, against a tokio patched to count.
+#[cfg(probe)]
+mod probe {
+    use std::{
+        future::Future,
+        pin::Pin,
+        sync::{
+            Arc,
+            atomic::{
+                AtomicU64,
+                AtomicUsize,
+                Ordering::Relaxed,
+            },
+        },
+        task::{
+            Context,
+            Poll,
+            Wake,
+            Waker,
+        },
+    };
+
+    /// Wakes of the bench's own tasks that were polled next, and those polled on another
+    /// thread than the one that woke them.
+    static WOKEN: AtomicU64 = AtomicU64::new(0);
+    static CROSSED: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Clone)]
+    pub struct Counts {
+        pool: [u64; gateline::probe::EVENTS],
+        tokio: [u64; tokio::probe::EVENTS],
+        woken: u64,
+        crossed: u64,
+    }
+
+    pub fn snapshot() -> Counts {
+        Counts {
+            pool: gateline::probe::snapshot(),
+            tokio: tokio::probe::snapshot(),
+            woken: WOKEN.load(Relaxed),
+            crossed: CROSSED.load(Relaxed),
+        }
+    }
+
+    impl Counts {
+        pub fn since(&self, before: &Counts) -> Counts {
+            let mut counts = self.clone();
+            for (now, then) in counts.pool.iter_mut().zip(&before.pool) {
+                *now -= then;
+            }
+            for (now, then) in counts.tokio.iter_mut().zip(&before.tokio) {
+                *now -= then;
+            }
+            counts.woken -= before.woken;
+            counts.crossed -= before.crossed;
+            counts
+        }
+
+        /// Every count that is not nothing, per operation.
+        pub fn print(&self, ops: u64) {
+            let per = |count: u64| count as f64 / ops as f64;
+            let mut line = format!(
+                "    task_wake={:.3} task_wake_crossed={:.3}",
+                per(self.woken),
+                per(self.crossed)
+            );
+            let named = gateline::probe::NAMES
+                .iter()
+                .zip(&self.pool)
+                .chain(tokio::probe::NAMES.iter().zip(&self.tokio));
+            for (name, &count) in named {
+                if per(count) >= 0.0005 {
+                    line.push_str(&format!(" {name}={:.3}", per(count)));
+                }
+            }
+            println!("{line}");
+        }
+    }
+
+    /// The waker a probed task is polled with: it notes which thread woke it.
+    struct Tracker {
+        task: Waker,
+        by: AtomicUsize,
+    }
+
+    impl Wake for Tracker {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.by.store(tokio::probe::thread(), Relaxed);
+            self.task.wake_by_ref();
+        }
+    }
+
+    /// A task that counts its wakes, and those that crossed threads. The counts go to the
+    /// totals when the task ends, so counting moves no shared line while it runs.
+    pub struct Probed<F> {
+        future: F,
+        tracker: Option<(Arc<Tracker>, Waker)>,
+        woken: u64,
+        crossed: u64,
+    }
+
+    impl<F> Probed<F> {
+        pub fn new(future: F) -> Probed<F> {
+            Probed {
+                future,
+                tracker: None,
+                woken: 0,
+                crossed: 0,
+            }
+        }
+    }
+
+    impl<F> Drop for Probed<F> {
+        fn drop(&mut self) {
+            WOKEN.fetch_add(self.woken, Relaxed);
+            CROSSED.fetch_add(self.crossed, Relaxed);
+        }
+    }
+
+    impl<F: Future> Future for Probed<F> {
+        type Output = F::Output;
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+            // SAFETY: the future is never moved out of the pin; the rest is `Unpin`.
+            let this = unsafe { self.get_unchecked_mut() };
+            if let Some((tracker, _)) = &this.tracker {
+                let by = tracker.by.swap(0, Relaxed);
+                if by != 0 {
+                    this.woken += 1;
+                    if by != tokio::probe::thread() {
+                        this.crossed += 1;
+                    }
+                }
+            }
+            let kept = this
+                .tracker
+                .as_ref()
+                .is_some_and(|(tracker, _)| tracker.task.will_wake(cx.waker()));
+            if !kept {
+                let tracker = Arc::new(Tracker {
+                    task: cx.waker().clone(),
+                    by: AtomicUsize::new(0),
+                });
+                let waker = Waker::from(Arc::clone(&tracker));
+                this.tracker = Some((tracker, waker));
+            }
+            let (_, waker) = this.tracker.as_ref().expect("made above");
+            // SAFETY: pinned with `self`, and not moved.
+            let future = unsafe { Pin::new_unchecked(&mut this.future) };
+            future.poll(&mut Context::from_waker(waker))
+        }
+    }
+}
+
+/// Spawn a task of the bench's own: counted, in a build that counts.
+fn spawn<F>(future: F) -> JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    #[cfg(probe)]
+    {
+        tokio::spawn(probe::Probed::new(future))
+    }
+    #[cfg(not(probe))]
+    {
+        tokio::spawn(future)
+    }
+}
+
+/// One round of a row.
+struct Round {
+    wall: Duration,
+    cpu: Duration,
+    sys: Duration,
+    sleeps: u64,
+    #[cfg(probe)]
+    counts: probe::Counts,
+}
+
+/// The span of a round, begun.
+struct Meter {
+    usage: Usage,
+    #[cfg(probe)]
+    counts: probe::Counts,
+    began: Instant,
+}
+
+impl Meter {
+    fn begin() -> Meter {
+        Meter {
+            usage: usage(),
+            #[cfg(probe)]
+            counts: probe::snapshot(),
+            began: Instant::now(),
+        }
+    }
+
+    fn end(self) -> Round {
+        let wall = self.began.elapsed();
+        let after = usage();
+        Round {
+            wall,
+            cpu: after.cpu.saturating_sub(self.usage.cpu),
+            sys: after.sys.saturating_sub(self.usage.sys),
+            sleeps: after.sleeps - self.usage.sleeps,
+            #[cfg(probe)]
+            counts: probe::snapshot().since(&self.counts),
+        }
+    }
+}
+
+/// Run `tasks` tasks, each made by `task` from its number, and time them from the first spawn
+/// to the last one's end.
+async fn timed<F>(tasks: u64, task: impl Fn(u64) -> F) -> Round
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let meter = Meter::begin();
+    let handles: Vec<_> = (0..tasks).map(|n| spawn(task(n))).collect();
+    for handle in handles {
+        handle.await.expect("ran");
+    }
+    meter.end()
 }
 
 /// The tokio driver, of one kind or the other.
@@ -86,164 +416,573 @@ fn drive<P: Send + 'static, A: Send + 'static>(
     }
 }
 
-fn semaphore(tasks: u64, slots: u16, _: bool) -> Duration {
+/// The loop with no primitive in it.
+fn bare(tasks: u64, _: u16, _: bool) -> Round {
+    runtime().block_on(timed(tasks, |_| async {
+        for _ in 0..ops() {
+            yield_now().await;
+        }
+    }))
+}
+
+fn semaphore(tasks: u64, slots: u16, _: bool) -> Round {
     runtime().block_on(async {
         let permits = Arc::new(Semaphore::new(usize::from(slots)));
-        let began = Instant::now();
-        let tasks: Vec<_> = (0..tasks)
-            .map(|_| {
-                let permits = Arc::clone(&permits);
-                tokio::spawn(async move {
-                    for _ in 0..OPS {
-                        let permit = permits.acquire().await.expect("open");
+        timed(tasks, |_| {
+            let permits = Arc::clone(&permits);
+            async move {
+                for _ in 0..ops() {
+                    let permit = permits.acquire().await.expect("open");
+                    yield_now().await;
+                    drop(permit);
+                }
+            }
+        })
+        .await
+    })
+}
+
+/// A bounded queue of small numbers with many producers and many consumers, after Vyukov: a
+/// sequence number per cell, and a compare-and-swap of the end a thread works at.
+struct Fifo {
+    cells: Box<[(AtomicUsize, AtomicUsize)]>,
+    mask: usize,
+    tail: AtomicUsize,
+    head: AtomicUsize,
+}
+
+impl Fifo {
+    fn new(capacity: usize) -> Fifo {
+        let capacity = capacity.next_power_of_two().max(2);
+        Fifo {
+            cells: (0..capacity)
+                .map(|seq| (AtomicUsize::new(seq), AtomicUsize::new(0)))
+                .collect(),
+            mask: capacity - 1,
+            tail: AtomicUsize::new(0),
+            head: AtomicUsize::new(0),
+        }
+    }
+
+    /// Never full here: there is a cell for every task.
+    fn push(&self, value: usize) {
+        let mut tail = self.tail.load(Ordering::Relaxed);
+        loop {
+            let (seq, cell) = &self.cells[tail & self.mask];
+            let seen = seq.load(Ordering::Acquire);
+            if seen == tail {
+                match self.tail.compare_exchange_weak(
+                    tail,
+                    tail + 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        cell.store(value, Ordering::Relaxed);
+                        seq.store(tail + 1, Ordering::Release);
+                        return;
+                    }
+                    Err(now) => tail = now,
+                }
+            } else {
+                spin_loop();
+                tail = self.tail.load(Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn pop(&self) -> Option<usize> {
+        let mut head = self.head.load(Ordering::Relaxed);
+        loop {
+            let (seq, cell) = &self.cells[head & self.mask];
+            let seen = seq.load(Ordering::Acquire);
+            if seen == head + 1 {
+                match self.head.compare_exchange_weak(
+                    head,
+                    head + 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        let value = cell.load(Ordering::Relaxed);
+                        seq.store(head + self.mask + 1, Ordering::Release);
+                        return Some(value);
+                    }
+                    Err(now) => head = now,
+                }
+            } else if seen == head {
+                return None;
+            } else {
+                head = self.head.load(Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// A fair permit at its least. The count of permits goes below zero by the number of waiters;
+/// a waiter leaves its waker in a cell of its own and queues its number; whoever gives a permit
+/// back to a count below zero takes the first waiter off the queue and hands it the permit.
+/// Two atomic instructions with room, as a lease's fast path is, and one wake a handover.
+struct Baton {
+    permits: AtomicIsize,
+    waiting: Fifo,
+    /// By task: whether it has been handed a permit, and whom to wake when it is.
+    waiters: Box<[(AtomicBool, Mutex<Option<Waker>>)]>,
+}
+
+impl Baton {
+    fn new(permits: u16, tasks: u64) -> Baton {
+        Baton {
+            permits: AtomicIsize::new(isize::from(permits as i16)),
+            waiting: Fifo::new(tasks as usize),
+            waiters: (0..tasks)
+                .map(|_| (AtomicBool::new(false), Mutex::new(None)))
+                .collect(),
+        }
+    }
+
+    /// Take a permit, as the task numbered `me`.
+    async fn acquire(&self, me: usize) {
+        if self.permits.fetch_sub(1, Ordering::AcqRel) > 0 {
+            return;
+        }
+        let (handed, waker) = &self.waiters[me];
+        let mut queued = false;
+        poll_fn(|cx| {
+            if !queued {
+                // The waker goes in before the number is queued, so whoever takes the number
+                // finds it. An uncontended lock: nobody else looks until then.
+                *waker.lock().expect("unpoisoned") = Some(cx.waker().clone());
+                self.waiting.push(me);
+                queued = true;
+            }
+            if handed.swap(false, Ordering::AcqRel) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    fn release(&self) {
+        if self.permits.fetch_add(1, Ordering::AcqRel) >= 0 {
+            return;
+        }
+        // A waiter counted itself before this: its number is queued, or about to be.
+        let next = loop {
+            match self.waiting.pop() {
+                Some(next) => break next,
+                None => spin_loop(),
+            }
+        };
+        let (handed, waker) = &self.waiters[next];
+        handed.store(true, Ordering::Release);
+        let waker = waker.lock().expect("unpoisoned").take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+fn baton(tasks: u64, slots: u16, _: bool) -> Round {
+    runtime().block_on(async {
+        let permits = Arc::new(Baton::new(slots, tasks));
+        timed(tasks, |task| {
+            let permits = Arc::clone(&permits);
+            async move {
+                for _ in 0..ops() {
+                    permits.acquire(task as usize).await;
+                    yield_now().await;
+                    permits.release();
+                }
+            }
+        })
+        .await
+    })
+}
+
+/// One part of the keys in flight: each key's once-cell, behind a mutex.
+type Part = Mutex<HashMap<u64, Arc<OnceCell<u64>>>>;
+
+/// What a user writes in place of `Pool::enter`: the keys in flight in a map behind a mutex,
+/// each a once-cell the first caller fills under a permit and the rest read.
+struct Flights {
+    permits: Semaphore,
+    /// The keys in flight, in as many parts as the row asks: one, or a part by key.
+    flying: Box<[Part]>,
+}
+
+impl Flights {
+    fn new(slots: u16, parts: usize) -> Flights {
+        Flights {
+            permits: Semaphore::new(usize::from(slots)),
+            flying: (0..parts).map(|_| Mutex::new(HashMap::new())).collect(),
+        }
+    }
+
+    async fn lookup(&self, key: u64) -> u64 {
+        // By the key's high bits after a multiply, as a hash map picks a bucket.
+        let part = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize % self.flying.len();
+        let flying = &self.flying[part];
+        let flight = Arc::clone(flying.lock().expect("unpoisoned").entry(key).or_default());
+        let answer = *flight
+            .get_or_init(|| async {
+                let _permit = self.permits.acquire().await.expect("open");
+                // The work, done once for everyone waiting on the key.
+                yield_now().await;
+                key
+            })
+            .await;
+        // Landed: the next caller for the key flies again.
+        let mut flying = flying.lock().expect("unpoisoned");
+        if flying
+            .get(&key)
+            .is_some_and(|now| Arc::ptr_eq(now, &flight))
+        {
+            flying.remove(&key);
+        }
+        answer
+    }
+}
+
+fn stack_flight(tasks: u64, slots: u16, _: bool) -> Round {
+    stack_flight_in(tasks, slots, 1)
+}
+
+fn stack_flight_sharded(tasks: u64, slots: u16, _: bool) -> Round {
+    stack_flight_in(tasks, slots, 64)
+}
+
+fn stack_flight_in(tasks: u64, slots: u16, parts: usize) -> Round {
+    runtime().block_on(async {
+        let flights = Arc::new(Flights::new(slots, parts));
+        timed(tasks, |task| {
+            let flights = Arc::clone(&flights);
+            async move {
+                let key = task + 1;
+                for _ in 0..ops() {
+                    assert_eq!(flights.lookup(key).await, key);
+                }
+            }
+        })
+        .await
+    })
+}
+
+/// A task spawned to do the work and awaited, with no permit: the least that work a runner
+/// performs can cost here.
+fn spawn_join(tasks: u64, _: u16, _: bool) -> Round {
+    runtime().block_on(timed(tasks, |task| async move {
+        for _ in 0..ops() {
+            let runner = tokio::spawn(async move {
+                yield_now().await;
+                task
+            });
+            assert_eq!(runner.await.expect("ran"), task);
+        }
+    }))
+}
+
+/// What a user writes in place of `Pool::submit`: take a permit, spawn a task to do the work
+/// under it, and await the answer it sends back.
+fn stack_oneshot(tasks: u64, slots: u16, _: bool) -> Round {
+    runtime().block_on(async {
+        let permits = Arc::new(Semaphore::new(usize::from(slots)));
+        timed(tasks, |task| {
+            let permits = Arc::clone(&permits);
+            async move {
+                for _ in 0..ops() {
+                    let permit = Arc::clone(&permits).acquire_owned().await.expect("open");
+                    let (answer, answered) = oneshot::channel();
+                    tokio::spawn(async move {
+                        yield_now().await;
+                        let _ = answer.send(task);
+                        drop(permit);
+                    });
+                    assert_eq!(answered.await.expect("answered"), task);
+                }
+            }
+        })
+        .await
+    })
+}
+
+/// The same, with the answer back through the task's own handle.
+fn stack_join(tasks: u64, slots: u16, _: bool) -> Round {
+    runtime().block_on(async {
+        let permits = Arc::new(Semaphore::new(usize::from(slots)));
+        timed(tasks, |task| {
+            let permits = Arc::clone(&permits);
+            async move {
+                for _ in 0..ops() {
+                    let permit = Arc::clone(&permits).acquire_owned().await.expect("open");
+                    let runner = tokio::spawn(async move {
                         yield_now().await;
                         drop(permit);
-                    }
-                })
-            })
-            .collect();
-        for task in tasks {
-            task.await.expect("ran");
-        }
-        began.elapsed()
+                        task
+                    });
+                    assert_eq!(runner.await.expect("ran"), task);
+                }
+            }
+        })
+        .await
     })
 }
 
-fn dispatch(tasks: u64, slots: u16, combining: bool) -> Duration {
+/// How a `dispatch` row runs its trips.
+#[derive(Clone, Copy)]
+enum Runner {
+    /// A task spawned per departure, which yields under the slot.
+    Spawned,
+    /// No runner: the dispatch closure answers and completes, with no yield.
+    Inline,
+    /// Tasks that live as long as the pool, a departure sent to each in turn.
+    Kept,
+}
+
+fn dispatch_with(tasks: u64, slots: u16, combining: bool, runner: Runner) -> Round {
     runtime().block_on(async {
         let (pool, scheduler) = Pool::<u64, u64>::new(slots, 256, Policy::for_slots(slots));
-        let runner = pool.clone();
-        let handle = drive(combining, pool.clone(), scheduler, move |departure| {
-            let pool = runner.clone();
-            tokio::spawn(async move {
-                yield_now().await;
-                for member in pool.members(&departure) {
-                    if let Some(payload) = pool.payload(member) {
-                        let _ = pool.answer(member, payload);
-                    }
+        let run = pool.clone();
+        let perform = |pool: &Pool<u64, u64>, departure: &Departure| {
+            for member in pool.members(departure) {
+                if let Some(payload) = pool.payload(member) {
+                    let _ = pool.answer(member, payload);
                 }
-                pool.complete(&departure);
-            });
-        });
-        let began = Instant::now();
-        let tasks: Vec<_> = (0..tasks)
-            .map(|task| {
+            }
+            pool.complete(departure);
+        };
+        let mut kept: Vec<mpsc::UnboundedSender<Departure>> = Vec::new();
+        if let Runner::Kept = runner {
+            for _ in 0..usize::from(slots).min(workers()) {
+                let (send, mut departures) = mpsc::unbounded_channel::<Departure>();
                 let pool = pool.clone();
                 tokio::spawn(async move {
-                    for _ in 0..OPS {
-                        let ticket = loop {
-                            match pool.submit(Submission::new(Profile::write(), task)) {
-                                Ok(ticket) => break ticket,
-                                Err(_) => yield_now().await,
-                            }
-                        };
-                        assert!(matches!(ticket.await, Outcome::Done(_)));
+                    while let Some(departure) = departures.recv().await {
+                        yield_now().await;
+                        perform(&pool, &departure);
                     }
-                })
-            })
-            .collect();
-        for task in tasks {
-            task.await.expect("ran");
+                });
+                kept.push(send);
+            }
         }
-        let elapsed = began.elapsed();
+        let mut turn = 0;
+        let handle = drive(
+            combining,
+            pool.clone(),
+            scheduler,
+            move |departure| match runner {
+                Runner::Spawned => {
+                    let pool = run.clone();
+                    tokio::spawn(async move {
+                        yield_now().await;
+                        perform(&pool, &departure);
+                    });
+                }
+                Runner::Inline => perform(&run, &departure),
+                Runner::Kept => {
+                    turn = (turn + 1) % kept.len();
+                    let _ = kept[turn].send(departure);
+                }
+            },
+        );
+        let round = timed(tasks, |task| {
+            let pool = pool.clone();
+            async move {
+                for _ in 0..ops() {
+                    let ticket = loop {
+                        match pool.submit(Submission::new(Profile::write(), task)) {
+                            Ok(ticket) => break ticket,
+                            Err(_) => yield_now().await,
+                        }
+                    };
+                    assert!(matches!(ticket.await, Outcome::Done(_)));
+                }
+            }
+        })
+        .await;
         handle.stop();
         handle.join().await.expect("stopped");
-        elapsed
+        round
     })
 }
 
-fn lease(tasks: u64, slots: u16, combining: bool) -> Duration {
+fn dispatch(tasks: u64, slots: u16, combining: bool) -> Round {
+    dispatch_with(tasks, slots, combining, Runner::Spawned)
+}
+
+fn dispatch_inline(tasks: u64, slots: u16, combining: bool) -> Round {
+    dispatch_with(tasks, slots, combining, Runner::Inline)
+}
+
+fn dispatch_kept(tasks: u64, slots: u16, combining: bool) -> Round {
+    dispatch_with(tasks, slots, combining, Runner::Kept)
+}
+
+fn lease(tasks: u64, slots: u16, combining: bool) -> Round {
     runtime().block_on(async {
         let (pool, scheduler) = Pool::<(), ()>::new(slots, 256, Policy::for_slots(slots));
         let handle = drive(combining, pool.clone(), scheduler, |_| {
             unreachable!("callers run their own work")
         });
-        let began = Instant::now();
-        let tasks: Vec<_> = (0..tasks)
-            .map(|_| {
-                let pool = pool.clone();
-                tokio::spawn(async move {
-                    for _ in 0..OPS {
-                        let leasing = loop {
-                            match pool.lease(Profile::write()) {
-                                Ok(leasing) => break leasing,
-                                Err(_) => yield_now().await,
-                            }
-                        };
-                        let lease = leasing.await.expect("not refused");
-                        yield_now().await;
-                        drop(lease);
-                    }
-                })
-            })
-            .collect();
-        for task in tasks {
-            task.await.expect("ran");
-        }
-        let elapsed = began.elapsed();
+        let round = timed(tasks, |_| {
+            let pool = pool.clone();
+            async move {
+                for _ in 0..ops() {
+                    let leasing = loop {
+                        match pool.lease(Profile::write()) {
+                            Ok(leasing) => break leasing,
+                            Err(_) => yield_now().await,
+                        }
+                    };
+                    let lease = leasing.await.expect("not refused");
+                    yield_now().await;
+                    drop(lease);
+                }
+            }
+        })
+        .await;
         handle.stop();
         handle.join().await.expect("stopped");
-        elapsed
+        round
     })
 }
 
-fn enter(tasks: u64, slots: u16, combining: bool) -> Duration {
+fn enter_with(tasks: u64, slots: u16, combining: bool, keyed: bool) -> Round {
     runtime().block_on(async {
         let (pool, scheduler) = Pool::<u64, u64>::new(slots, 256, Policy::for_slots(slots));
         let handle = drive(combining, pool.clone(), scheduler, |_| {
             unreachable!("callers run their own work")
         });
-        let began = Instant::now();
-        let tasks: Vec<_> = (0..tasks)
-            .map(|task| {
-                let pool = pool.clone();
-                tokio::spawn(async move {
-                    let key = task + 1;
-                    for _ in 0..OPS {
-                        let entering = loop {
-                            match pool.enter(Submission::new(Profile::read(), key).keyed(key)) {
-                                Ok(entering) => break entering,
-                                Err(_) => yield_now().await,
-                            }
-                        };
-                        match entering.await {
-                            Turn::Lead(lead) => {
-                                yield_now().await;
-                                let _ = lead.answer(key);
-                                lead.finish();
-                            }
-                            _ => panic!("a key of its own: it leads"),
+        let round = timed(tasks, |task| {
+            let pool = pool.clone();
+            async move {
+                let key = task + 1;
+                for _ in 0..ops() {
+                    let entering = loop {
+                        let asked = Submission::new(Profile::read(), key);
+                        let asked = if keyed { asked.keyed(key) } else { asked };
+                        match pool.enter(asked) {
+                            Ok(entering) => break entering,
+                            Err(_) => yield_now().await,
                         }
+                    };
+                    match entering.await {
+                        Turn::Lead(lead) => {
+                            yield_now().await;
+                            let _ = lead.answer(key);
+                            lead.finish();
+                        }
+                        _ => panic!("a key of its own: it leads"),
                     }
-                })
-            })
-            .collect();
-        for task in tasks {
-            task.await.expect("ran");
-        }
-        let elapsed = began.elapsed();
+                }
+            }
+        })
+        .await;
         handle.stop();
         handle.join().await.expect("stopped");
-        elapsed
+        round
     })
 }
 
-fn main() {
-    println!("workers {WORKERS}, ops per task {OPS}, rounds {ROUNDS}\n");
+fn enter(tasks: u64, slots: u16, combining: bool) -> Round {
+    enter_with(tasks, slots, combining, true)
+}
+
+fn enter_unkeyed(tasks: u64, slots: u16, combining: bool) -> Round {
+    enter_with(tasks, slots, combining, false)
+}
+
+type Model = fn(u64, u16, bool) -> Round;
+
+/// Every row: its name, whether it runs under the combining driver, and what it runs.
+const ROWS: [(&str, bool, Model); 23] = [
+    ("bare", false, bare),
+    ("semaphore", false, semaphore),
+    ("baton", false, baton),
+    ("lease", false, lease),
+    ("lease, combining", true, lease),
+    ("stack: flight", false, stack_flight),
+    ("stack: flight, sharded", false, stack_flight_sharded),
+    ("enter", false, enter),
+    ("enter, combining", true, enter),
+    ("enter, unkeyed", false, enter_unkeyed),
+    ("enter, unkeyed, combining", true, enter_unkeyed),
+    ("spawn, join", false, spawn_join),
+    ("stack: oneshot", false, stack_oneshot),
+    ("stack: join", false, stack_join),
+    ("dispatch", false, dispatch),
+    ("dispatch, combining", true, dispatch),
+    ("dispatch, inline", false, dispatch_inline),
+    ("dispatch, inline, combining", true, dispatch_inline),
+    ("dispatch, runners", false, dispatch_kept),
+    ("dispatch, runners, combining", true, dispatch_kept),
+    // Kept last, so the rows above stand where they stood in a build without them.
+    ("bare, again", false, bare),
+    ("semaphore, again", false, semaphore),
+    ("lease, again", false, lease),
+];
+
+/// The median over rounds of the time `model` takes, per operation, with the spread.
+fn measure(name: &str, tasks: u64, slots: u16, combining: bool, model: Model, rounds: usize) {
+    let mut rounds: Vec<Round> = (0..rounds)
+        .map(|_| model(tasks, slots, combining))
+        .collect();
+    rounds.sort_unstable_by_key(|round| round.wall);
+    let total = tasks * ops();
+    let per = |time: Duration| time.as_nanos() as f64 / total as f64;
+    let median = &rounds[rounds.len() / 2];
     println!(
-        "{:<36} {:>5} {:>5} {:>10} {:>10}",
-        "model", "tasks", "slots", "ns/op", "Mops/s"
+        "{name:<30} {tasks:>5} {slots:>5} {:>8.1} {:>8.1} {:>8.1} {:>8.1} {:>7.1} {:>7.3}",
+        per(median.wall),
+        per(rounds[0].wall),
+        per(rounds[rounds.len() - 1].wall),
+        per(median.cpu),
+        per(median.sys),
+        median.sleeps as f64 / total as f64,
+    );
+    #[cfg(probe)]
+    median.counts.print(total);
+}
+
+fn main() {
+    // Cargo passes `--bench` too; a row is picked by a word, not a flag.
+    let words: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|arg| !arg.starts_with('-'))
+        .collect();
+    let (columns, names): (Vec<&String>, Vec<&String>) =
+        words.iter().partition(|word| word.contains('/'));
+    let picked = |name: &str| {
+        names.is_empty()
+            || names.iter().any(|word| match word.strip_prefix('=') {
+                Some(whole) => name == whole,
+                None => name.contains(word.as_str()),
+            })
+    };
+    let rounds = setting("ROUNDS", 5) as usize;
+    println!(
+        "workers {}, ops per task {}, rounds {rounds}\n",
+        workers(),
+        ops()
+    );
+    println!(
+        "{:<30} {:>5} {:>5} {:>8} {:>8} {:>8} {:>8} {:>7} {:>7}",
+        "model", "tasks", "slots", "ns/op", "least", "most", "cpu", "sys", "vcsw"
     );
     // One caller, so the scheduler sleeps between requests; two for one slot; then a slot per
     // task and a quarter as many, under load.
     for (tasks, slots) in [(1, 1), (2, 1), (16, 16), (16, 4)] {
-        measure("semaphore", tasks, slots, false, semaphore);
-        measure("dispatch", tasks, slots, false, dispatch);
-        measure("dispatch, combining", tasks, slots, true, dispatch);
-        measure("lease", tasks, slots, false, lease);
-        measure("lease, combining", tasks, slots, true, lease);
-        measure("enter", tasks, slots, false, enter);
-        measure("enter, combining", tasks, slots, true, enter);
+        let column = format!("{tasks}/{slots}");
+        if !columns.is_empty() && !columns.iter().any(|word| **word == column) {
+            continue;
+        }
+        for (name, combining, model) in ROWS {
+            if picked(name) {
+                measure(name, tasks, slots, combining, model, rounds);
+            }
+        }
         println!();
     }
 }

@@ -27,10 +27,10 @@
 //! Under it a submission that leaves nothing to decide makes no pass at all: with room, and
 //! nothing waiting at its urgency or above, its caller takes the slot and calls the dispatch
 //! closure itself, if no other thread is at it; see [`Pool::submit`]. The runner that completes
-//! such a submission finishes its request, which otherwise only the scheduler does, and a
-//! request's waker slot takes one finisher at a time: one that finds another still waking the
-//! caller of the same request index waits for it to let go, a spin. That is the one wait in
-//! the crate besides this driver's mutex, and it is to be replaced; see `AtomicWaker`.
+//! such a submission finishes its request, which otherwise only the scheduler does, so a
+//! request index has finishers on different threads, one after another. One that finds the
+//! last still waking the caller of the same index waits for nobody: it leaves word for that
+//! one to wake again, and goes; see `AtomicWaker`.
 //!
 //! And only a caller that would wait anyway: one that submits, rides, promotes, queues for a
 //! lease or enters, and a runner that completes a trip and returns. A caller with work of its
@@ -90,8 +90,8 @@ const BUDGET: usize = 128;
 /// The task's stop flag and the waker its ring wakes, under one `Arc`. Many wake it, each
 /// producer whose ring finds the bell parked and the host's stop, at once if they like: so a
 /// [`SharedWaker`], whose wakes take the waker out before they wake it, not the request
-/// slots' [`AtomicWaker`](crate::waker::AtomicWaker), which wakes in place and asks one
-/// finisher at a time.
+/// slots' [`AtomicWaker`](crate::waker::AtomicWaker), which wakes in place and is held
+/// while it does.
 struct Wake {
     stop: AtomicBool,
     waker: SharedWaker,

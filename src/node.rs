@@ -344,9 +344,9 @@ impl Node {
         unsafe { self.waker.register(waker) };
     }
 
-    /// Wake whoever registered, and leave them registered. By the scheduler, as it finishes
-    /// the request: one `fetch_or`, one `wake_by_ref`, one `fetch_and`, holding the slot for
-    /// the `wake_by_ref`; see [`AtomicWaker`'s hold](AtomicWaker#the-hold).
+    /// Wake whoever registered, and leave them registered. By whoever finishes the request,
+    /// or grants it something: one `fetch_or`, one `wake_by_ref`, one compare-and-swap,
+    /// holding the slot for the `wake_by_ref`; see [`AtomicWaker`'s hold](AtomicWaker#the-hold).
     #[inline]
     pub fn wake(&self) {
         self.waker.wake();

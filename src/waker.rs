@@ -5,12 +5,13 @@
 //! read of the slot and one comparison, no atomic. Whoever is done with the slot for good takes
 //! the waker out; the pool does as it frees a request index.
 //!
-//! That slot asks for one finisher at a time, and a finisher that finds another still at it
-//! waits for it to let go: a spin, the one wait in the pool's own words, and a prototype's
-//! answer; see [`AtomicWaker`]. The tokio driver's slot has many wakers at once, every
-//! producer whose ring finds the scheduler parked and the host that stops it, so it is a
-//! `SharedWaker`, the protocol `futures` uses: each wake takes the waker out and wakes it
-//! after letting go of the slot.
+//! Finishers may overlap, and none waits for another: a wake that finds one still at the slot
+//! leaves word for it, a third bit, and goes, and the one at the slot wakes again before it
+//! lets go; see [`AtomicWaker`]. The tokio driver's slot is the other kind, a `SharedWaker`,
+//! the protocol `futures` uses: every producer whose ring finds the scheduler parked wakes
+//! it, and the host that stops it, and each wake takes the waker out and wakes it after
+//! letting go of the slot, so the slot is held for two instructions and a wake with nobody
+//! registered wakes nobody.
 
 use core::task::Waker;
 
@@ -66,8 +67,17 @@ impl Attendance {
 // Recording is OR: the lane is closed under it.
 records!(Attendance);
 
-/// One poller, one finisher at a time. [`wake`] is one `fetch_or` and one `fetch_and` around a
-/// `wake_by_ref` of the waker in the slot, which stays there. [`register`] reads the slot, and if
+/// Word left for the finisher at the slot: wake again. A third bit, beside the lane's two and
+/// never without `Waking`. A wake that finds another finisher holding the slot sets it, by a
+/// compare-and-swap from `Waking` alone, which lands only while the slot is still held; and
+/// whoever holds the slot clears it as it lets go, in the same instruction: a wake, which
+/// then wakes again, or a take, which has nobody to wake. So nothing but a holder ever reads
+/// it, and [`Attendance::from_bits`] reads a slot with word left as `Waking`, which is what
+/// it is to everyone else.
+const AGAIN: u8 = 0b100;
+
+/// One poller, and finishers that may overlap. [`wake`] is one `fetch_or` and one swap
+/// around a `wake_by_ref` of the waker in the slot, which stays there. [`register`] reads the slot, and if
 /// the waker in it wakes the same task, as `Waker::will_wake` says, it is done: no atomic at all.
 /// Otherwise it clones the new waker, takes the slot with one compare-and-swap in and one out, and
 /// drops the old waker once it is out. Neither loops. The protocol for a registration that writes
@@ -90,19 +100,34 @@ records!(Attendance);
 /// [`take`]s it, or the slot is dropped. A wake with nobody new registered therefore wakes the last
 /// one registered, which is spurious for it and harmless, as a `Future` must allow.
 ///
-/// One finisher at a time. A wake that found another under way and left the wake to it would
-/// lose it: that one may have woken the waker already, before whatever the second is for, and
-/// the poller, back and registered with no write, would wait for a wake that never comes. So a
-/// wake that finds another under way waits for it to let go, and then wakes: a spin, for as
-/// long as the other's `wake_by_ref` runs.
+/// ## Wakes that overlap
+///
+/// A wake that found another under way and did nothing would be lost: that one may have woken
+/// the waker already, before whatever the second is for, and the poller, back and registered
+/// with no write, would wait for a wake that never comes. So a wake that finds another
+/// finisher at the slot leaves word for it and goes: one compare-and-swap, from held to held
+/// with word left, which lands only while the slot is still held. If it fails because the
+/// slot was let go, the wake starts over and most likely holds the slot itself. And a wake
+/// lets go by a swap, which hands it any word left as it frees the slot: if there was word,
+/// it wakes once more, from the top, as any wake does. That wake comes after the word, and
+/// the word after whatever its wake is for, so nothing is lost; several wakes that leave word
+/// with one holder share one wake, which comes after them all.
+///
+/// Nobody waits. A wake's thread is never held up by another's: it leaves in a bounded
+/// number of its own steps, unless slots are let go and taken under it, each time by a wake
+/// that got through. What a finisher taken off its processor in the middle of a wake delays
+/// is the wakes left with it, until it runs again, and no thread. A waker whose `wake_by_ref`
+/// wakes this same slot is no trouble either: the inner wake leaves word, and the outer one
+/// wakes again.
 ///
 /// A request has one finisher for each life of its index: the scheduler, or whoever ends a
 /// departure its caller formed. They are different threads, one after another, and a wake
 /// overlaps the next only if its thread is still inside it when the index has been freed,
-/// claimed again and finished again. That is rare, and the wait is still a wait: the one place
-/// the pool's own words wait on another thread, and a prototype's answer. A finisher that left
-/// word for the one at the slot to wake again would wait for nobody. A slot with many wakers
-/// at once wants the crate's `SharedWaker`.
+/// claimed again and finished again. That is rare.
+///
+/// Word left with a [`take`] is dropped: a take is for a slot whose poller has gone, so a
+/// wake that overlaps it is for nobody. And word left with a wake whose waker panics goes
+/// with the panic, as that wake's own waking did.
 ///
 /// ## The hold
 ///
@@ -187,7 +212,8 @@ impl Slot {
 
     /// Take the registered waker out, if any. One `fetch_or` and one `fetch_and`. `None` if a
     /// wake holds the slot, or a registration is under way, which will see `Crossed` and wake
-    /// itself.
+    /// itself. Word an [`AtomicWaker`]'s wake leaves meanwhile is dropped as the slot is let
+    /// go: the take has nobody to wake.
     ///
     /// ## Safety
     ///
@@ -201,10 +227,54 @@ impl Slot {
                 // SAFETY: we hold `Waking`, which keeps every other finisher out and any
                 // registration from entering, and by the caller's promise nothing else reads.
                 let waker = self.waker.with_mut(|slot| unsafe { (*slot).take() });
-                self.state.fetch_and(!waking, Ordering::Release);
+                self.state.fetch_and(!(waking | AGAIN), Ordering::Release);
                 waker
             }
             _ => None,
+        }
+    }
+
+    /// Take the slot to wake in: one `fetch_or`. `false` if someone at the slot does the
+    /// waking instead: a registration under way, which will see `Crossed` and wake itself, or
+    /// another finisher, with whom word is left to wake again.
+    #[inline]
+    fn hold(&self) -> bool {
+        let found = self
+            .state
+            .fetch_or(Attendance::Waking.discriminant(), Ordering::AcqRel);
+        found == Attendance::Idle.discriminant() || self.leave_word(found)
+    }
+
+    /// The slot was not idle, but `found`. Leave the wake to whoever is at it, and `false`; or
+    /// `true` if they let go meanwhile and the slot is the caller's after all.
+    ///
+    /// Another finisher's wake may have woken the waker before whatever this wake is for, so
+    /// it is told to wake again: `Waking` to `Waking` with [`AGAIN`], by a compare-and-swap,
+    /// which fails if the slot was let go since, where a `fetch_or` would leave word for
+    /// nobody and the slot held for ever. Word already left will do for this wake too: the
+    /// holder clears it after this, and wakes after that.
+    #[cold]
+    fn leave_word(&self, mut found: u8) -> bool {
+        let waking = Attendance::Waking.discriminant();
+        loop {
+            if found & Attendance::Registering.discriminant() != 0 || found & AGAIN != 0 {
+                return false;
+            }
+            match self.state.compare_exchange(
+                waking,
+                waking | AGAIN,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return false,
+                Err(now) if now == waking | AGAIN => return false,
+                // Let go meanwhile, and perhaps taken again by a registration: from the top.
+                Err(_) => {}
+            }
+            found = self.state.fetch_or(waking, Ordering::AcqRel);
+            if found == Attendance::Idle.discriminant() {
+                return true;
+            }
         }
     }
 }
@@ -282,46 +352,54 @@ impl AtomicWaker {
         }
     }
 
-    /// Wake whoever registered, and leave them registered. By the finisher. One `fetch_or`
-    /// and one `fetch_and`, and a `wake_by_ref` between them, which takes no reference to the
-    /// task: the slot's is enough. The slot is held for the length of that call; see
-    /// [the hold](AtomicWaker#the-hold).
+    /// Wake whoever registered, and leave them registered. By a finisher. One `fetch_or`
+    /// and one swap, and a `wake_by_ref` between them, which takes no reference to the task:
+    /// the slot's is enough. The slot is held for the length of that call; see
+    /// [the hold](AtomicWaker#the-hold). A wake that finds another finisher at the slot
+    /// leaves the waking to it, and one that is left such word wakes once more; see
+    /// [wakes that overlap](AtomicWaker#wakes-that-overlap).
     #[inline]
     pub fn wake(&self) {
-        let waking = Attendance::Waking.discriminant();
-        loop {
-            match Attendance::from_bits(self.0.state.fetch_or(waking, Ordering::AcqRel)) {
-                Attendance::Idle => break,
-                // A registration is under way and will see `Crossed` and wake itself.
-                Attendance::Registering | Attendance::Crossed => return,
-                // Another finisher's wake holds the slot, and may have woken the waker before
-                // whatever this wake is for. With runners finishing requests there is more
-                // than one finisher, one after another on a request index, so wait for it to
-                // let go. A prototype's answer: a finisher that waits on another.
-                Attendance::Waking => {
-                    #[cfg(loom)]
-                    loom::thread::yield_now();
-                    #[cfg(not(loom))]
-                    core::hint::spin_loop();
-                }
-            }
+        if self.wake_once() {
+            self.wake_again();
         }
-        // Lets go of `Waking` on the way out, even if the waker's wake panics.
-        let _hold = Hold(&self.0.state);
+    }
+
+    /// One wake. `true` if word was left with it meanwhile: the slot is let go, and a wake is
+    /// owed.
+    #[inline(always)]
+    fn wake_once(&self) -> bool {
+        if !self.0.hold() {
+            return false;
+        }
+        // Lets go of the slot if the waker's wake panics.
+        let hold = Hold(&self.0.state);
         // SAFETY: we hold `Waking`, which keeps the poller from writing: a registration that
         // writes sees it and wakes its own waker instead of entering, and one that does not
-        // only reads, as this does.
+        // only reads, as this does, and as another finisher never does: it leaves word and
+        // goes.
         self.0.waker.with(|slot| {
             if let Some(waker) = unsafe { &*slot } {
                 waker.wake_by_ref();
             }
         });
+        hold.let_go()
+    }
+
+    /// Word was left with a wake that has let go: wake again, as often as word is left.
+    #[cold]
+    fn wake_again(&self) {
+        while self.wake_once() {}
     }
 
     /// Take the registered waker, if any, without waking it. One `fetch_or` and one `fetch_and`.
     ///
     /// `None` if a wake holds the slot: the waker stays registered then, for whoever takes it
     /// next, or for the next registration that replaces it.
+    ///
+    /// A [`wake`](AtomicWaker::wake) that overlaps the take wakes nobody: it finds the slot
+    /// empty, or leaves word with the take, which drops it. Whatever that wake was for is
+    /// there to be read by a poll that registers after the take.
     ///
     /// ## Safety
     ///
@@ -408,14 +486,32 @@ impl SharedWaker {
     }
 }
 
-/// The finisher's hold on the slot, let go when dropped: one `fetch_and`.
+/// A finisher's hold on the slot. Let go with [`let_go`](Hold::let_go); dropped only by a
+/// waker's wake that panics.
 struct Hold<'a>(&'a AtomicU8);
 
+impl Hold<'_> {
+    /// Let go of the slot, and say whether word was left to wake again: one swap to idle,
+    /// which takes the word with the hold, so no word is ever left with nobody.
+    ///
+    /// A swap acquires, as a registrar's swap out of `Crossed` does. Every wake that left
+    /// word, or found it left, moved the state before this, so the poll the owed wake brings
+    /// about sees what each of them was for.
+    #[inline(always)]
+    fn let_go(self) -> bool {
+        let state = self.0;
+        core::mem::forget(self);
+        state.swap(Attendance::Idle.discriminant(), Ordering::AcqRel) & AGAIN != 0
+    }
+}
+
 impl Drop for Hold<'_> {
-    #[inline]
+    /// The waker's wake panicked: let go of the slot, and of any word left, which wanted the
+    /// same waker woken.
+    #[cold]
     fn drop(&mut self) {
         self.0
-            .fetch_and(!Attendance::Waking.discriminant(), Ordering::Release);
+            .swap(Attendance::Idle.discriminant(), Ordering::AcqRel);
     }
 }
 
@@ -656,6 +752,157 @@ mod tests {
         PANICS.store(false, Ordering::Release);
         let (counter, other) = counting();
         // SAFETY: as above.
+        unsafe { slot.register(&other) };
+        slot.wake();
+        assert_eq!(woken(&counter), 1);
+    }
+
+    /// A waker that wakes the slot it is registered in from inside its own wake, as often as
+    /// its script says for each time it is woken: wakes that find another under way, on one
+    /// thread. It notes what the slot's state read after each.
+    struct Nested {
+        slot: Arc<AtomicWaker>,
+        script: Vec<usize>,
+        woken: AtomicUsize,
+        states: std::sync::Mutex<Vec<u8>>,
+        panics: bool,
+    }
+
+    impl Nested {
+        fn registered(script: &[usize], panics: bool) -> (Arc<AtomicWaker>, Arc<Nested>) {
+            let slot = Arc::new(AtomicWaker::new());
+            let nested = Arc::new(Nested {
+                slot: Arc::clone(&slot),
+                script: script.to_vec(),
+                woken: AtomicUsize::new(0),
+                states: std::sync::Mutex::new(Vec::new()),
+                panics,
+            });
+            // SAFETY: one poller, the test's thread.
+            unsafe { slot.register(&Waker::from(Arc::clone(&nested))) };
+            (slot, nested)
+        }
+    }
+
+    impl Wake for Nested {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            let call = self.woken.fetch_add(1, Ordering::AcqRel);
+            for _ in 0..self.script.get(call).copied().unwrap_or(0) {
+                self.slot.wake();
+                self.states
+                    .lock()
+                    .unwrap()
+                    .push(self.slot.0.state.load(Ordering::Acquire));
+            }
+            if self.panics {
+                panic!("a wake that panics");
+            }
+        }
+    }
+
+    const WAKING: u8 = Attendance::Waking.discriminant();
+
+    /// A wake that finds another at the slot leaves word and returns, and the one at the slot
+    /// wakes again for it before it lets go: here the other is the wake's own caller, which
+    /// a wake that waited would wait on for ever.
+    #[test]
+    fn a_wake_during_a_wake_leaves_word_and_is_woken_for() {
+        let (slot, nested) = Nested::registered(&[1], false);
+        slot.wake();
+        assert_eq!(woken_times(&nested), 2, "once, and again for the word left");
+        assert_eq!(*nested.states.lock().unwrap(), [WAKING | AGAIN]);
+        assert_eq!(slot.0.state.load(Ordering::Acquire), 0, "let go, no word");
+
+        // Word left during the wake that word was left for: another round.
+        let (again, nested_again) = Nested::registered(&[1, 1], false);
+        again.wake();
+        assert_eq!(woken_times(&nested_again), 3);
+        assert_eq!(again.0.state.load(Ordering::Acquire), 0);
+
+        // Two wakes that leave word with one holder share one wake, which comes after both.
+        let (shared, nested_shared) = Nested::registered(&[2], false);
+        shared.wake();
+        assert_eq!(woken_times(&nested_shared), 2);
+        assert_eq!(
+            *nested_shared.states.lock().unwrap(),
+            [WAKING | AGAIN, WAKING | AGAIN]
+        );
+        assert_eq!(shared.0.state.load(Ordering::Acquire), 0);
+
+        // The slots hold their wakers, which hold the slots: take them out.
+        for slot in [slot, again, shared] {
+            // SAFETY: one poller, this thread, which registers no more.
+            drop(unsafe { slot.take() });
+        }
+    }
+
+    fn woken_times(nested: &Nested) -> usize {
+        nested.woken.load(Ordering::Acquire)
+    }
+
+    /// With word left the slot is held as before to everyone but its holder: a registration
+    /// that writes wakes itself, a take takes nothing, and more wakes add nothing. The holder
+    /// finds the word as it lets go, once.
+    #[test]
+    fn word_left_is_the_holders_alone() {
+        let slot = AtomicWaker::new();
+        let (counter, waker) = counting();
+        // SAFETY: one poller, this thread, which takes too.
+        unsafe { slot.register(&waker) };
+        // A finisher is mid-wake.
+        slot.0.state.store(WAKING, Ordering::Release);
+        slot.wake();
+        assert_eq!(slot.0.state.load(Ordering::Acquire), WAKING | AGAIN);
+        slot.wake();
+        assert_eq!(slot.0.state.load(Ordering::Acquire), WAKING | AGAIN);
+        assert_eq!(woken(&counter), 0, "left to the holder");
+        assert_eq!(slot.load(), Attendance::Waking, "held, to anyone else");
+
+        let (other, other_waker) = counting();
+        // SAFETY: as above.
+        unsafe { slot.register(&other_waker) };
+        assert_eq!(
+            (woken(&other), Arc::strong_count(&other)),
+            (1, 2),
+            "another task: woken rather than stored"
+        );
+        // SAFETY: as above.
+        assert!(unsafe { slot.take() }.is_none(), "held: nothing taken");
+        assert_eq!(slot.0.state.load(Ordering::Acquire), WAKING | AGAIN);
+
+        // The holder, letting go.
+        assert!(
+            Hold(&slot.0.state).let_go(),
+            "word was left: a wake is owed"
+        );
+        assert_eq!(
+            slot.0.state.load(Ordering::Acquire),
+            0,
+            "and taken with the hold"
+        );
+        // SAFETY: as above.
+        assert!(unsafe { slot.take() }.is_some(), "and the waker comes out");
+    }
+
+    /// A wake whose waker panics lets go of the slot and of the word left with it: a slot
+    /// with word and no holder would keep every registration and take out for good.
+    #[test]
+    fn a_wake_that_panics_drops_the_word_left_with_it() {
+        let (slot, nested) = Nested::registered(&[1], true);
+        assert!(catch_unwind(AssertUnwindSafe(|| slot.wake())).is_err());
+        assert_eq!(
+            woken_times(&nested),
+            1,
+            "the word's wake went with the panic"
+        );
+        assert_eq!(*nested.states.lock().unwrap(), [WAKING | AGAIN]);
+        assert_eq!(slot.0.state.load(Ordering::Acquire), 0, "not wedged");
+        let (counter, other) = counting();
+        // SAFETY: one poller, this thread.
         unsafe { slot.register(&other) };
         slot.wake();
         assert_eq!(woken(&counter), 1);
@@ -976,11 +1223,12 @@ mod loom_tests {
     /// A slot with two wakers, each raising its own flag before it wakes, and a poller that
     /// registers, then reads both flags, and while it has not seen both waits for a wake that
     /// came after its registration. With wakes that may overlap, an in-place slot whose second
-    /// wake left the wake to the first would lose one: the first wakes the poller in place and
-    /// still holds the slot when the second comes, after the poller, back and registered with
-    /// no write, has read the second flag unset. Loom found the wait that never ends. So a
-    /// wake of the in-place slot that finds another under way waits for it, and then wakes; a
-    /// [`SharedWaker`] takes the waker out first, and needs no wait. Both pass the model.
+    /// wake did nothing on finding the first would lose one: the first wakes the poller in
+    /// place and still holds the slot when the second comes, after the poller, back and
+    /// registered with no write, has read the second flag unset. Loom found the wait that
+    /// never ends. So a wake of the in-place slot that finds another under way leaves word
+    /// for it, and that one wakes again before it lets go; a [`SharedWaker`] takes the waker
+    /// out first, and needs no word. Both pass the model.
     fn two_wakers_and_a_poller(shared: bool) {
         loom::model(move || {
             enum Slot {
@@ -1045,10 +1293,205 @@ mod loom_tests {
     }
 
     /// It lost one, while a wake that found another under way did nothing: this model
-    /// panicked. A finisher that waits for the other to let go loses none.
+    /// panicked. A finisher that leaves word for the other to wake again loses none.
     #[test]
     fn loom_overlapping_wakes_of_an_in_place_waker_lose_none() {
         two_wakers_and_a_poller(false);
+    }
+
+    /// Wakes at once and nobody else. If two overlap, the second leaves word and the first
+    /// wakes again; if the first lets go as the second comes, the second's compare-and-swap
+    /// fails and it takes the slot itself. Either way the waker is woken after each wake
+    /// began: twice for two, and for three at least twice, since two that leave word with one
+    /// holder share a wake. And the slot ends idle with no word in it. Word left with a wake
+    /// that had let go would be read by nobody, and would keep every registration and take
+    /// out for good.
+    fn wakes_at_once(wakes: usize) {
+        loom::model(move || {
+            let slot = Shared::new(AtomicWaker::new());
+            let (counter, waker) = counting();
+            // SAFETY: one poller, this thread, which takes too, after every wake.
+            unsafe { slot.register(&waker) };
+            let wakers: Vec<_> = (0..wakes)
+                .map(|_| {
+                    let slot = Shared::clone(&slot);
+                    thread::spawn(move || slot.wake())
+                })
+                .collect();
+            for waker in wakers {
+                waker.join().unwrap();
+            }
+            let woken = counter.0.load(Ordering::Acquire);
+            assert!(
+                (2..=wakes).contains(&woken),
+                "woken {woken} times by {wakes} wakes"
+            );
+            assert_eq!(
+                slot.0.state.load(Ordering::Acquire),
+                0,
+                "idle, and no word left"
+            );
+            // SAFETY: as above.
+            assert!(unsafe { slot.take() }.is_some(), "and the waker comes out");
+        });
+    }
+
+    #[test]
+    fn loom_two_wakes_at_once_wake_twice_and_leave_no_word() {
+        wakes_at_once(2);
+    }
+
+    #[test]
+    fn loom_three_wakes_at_once_leave_no_word() {
+        wakes_at_once(3);
+    }
+
+    /// A take among overlapping wakes, as the release of a request index is among the finish
+    /// of its last claim and a lingering finish of the one before. A wake that finds the take
+    /// at the slot leaves word with it, and the take drops the word as it lets go: it has
+    /// nobody to wake. Whoever held the slot when, it ends idle with no word in it, the waker
+    /// came out exactly once, and the next claim's registration goes in and is woken.
+    #[test]
+    fn loom_a_take_among_overlapping_wakes_leaves_no_word() {
+        loom::model(|| {
+            let slot = Shared::new(AtomicWaker::new());
+            let (counter, waker) = counting();
+            // SAFETY: one poller at a time, this thread: the last claim's, then the next one's,
+            // which program order puts after every take here.
+            unsafe { slot.register(&waker) };
+            let wakers: Vec<_> = (0..2)
+                .map(|_| {
+                    let slot = Shared::clone(&slot);
+                    thread::spawn(move || slot.wake())
+                })
+                .collect();
+            // SAFETY: the last claim's poller is done; the next registers after this.
+            let taken = unsafe { slot.take() };
+            for waker in wakers {
+                waker.join().unwrap();
+            }
+            assert!(counter.0.load(Ordering::Acquire) <= 2);
+            assert_eq!(
+                slot.0.state.load(Ordering::Acquire),
+                0,
+                "idle, and no word left"
+            );
+            // SAFETY: as above.
+            let left = unsafe { slot.take() };
+            assert!(
+                taken.is_some() != left.is_some(),
+                "the waker comes out once: at the take, or after a wake that held the slot"
+            );
+            let (next, next_waker) = counting();
+            // SAFETY: as above.
+            unsafe { slot.register(&next_waker) };
+            slot.wake();
+            assert_eq!(
+                next.0.load(Ordering::Acquire),
+                1,
+                "the next claim's is woken"
+            );
+        });
+    }
+
+    /// Two claims of a request index and a finisher for each, on threads of their own, as a
+    /// runner that ends a departure and the scheduler are. The first finish's wake may still
+    /// hold the slot when the last reader has released the index, the next claimer has
+    /// registered, and the second finisher comes to wake it: it leaves word, and the first
+    /// wakes again. The next claimer, the same task or another, never waits for ever: each
+    /// poll that reads pending is followed by a wake that came after the poll began, or
+    /// reads finished. And nothing is left behind: no word, and once the next claim is
+    /// released, no waker.
+    fn finishes_of_two_claims_that_overlap(same_task: bool) {
+        loom::model(move || {
+            let slot = Shared::new(AtomicWaker::new());
+            let (old, old_waker) = counting();
+            let (new, new_waker) = if same_task {
+                (Arc::clone(&old), old_waker.clone())
+            } else {
+                counting()
+            };
+            // SAFETY: one poller at a time, this thread: the last claim's, then the next one's,
+            // which program order puts after every take here.
+            unsafe { slot.register(&old_waker) };
+            let finished = Shared::new(AtomicBool::new(false));
+            let claimed = Shared::new(AtomicBool::new(false));
+            let finished_next = Shared::new(AtomicBool::new(false));
+            let first = {
+                let (slot, finished) = (Shared::clone(&slot), Shared::clone(&finished));
+                thread::spawn(move || {
+                    finished.store(true, Ordering::Release);
+                    slot.wake();
+                })
+            };
+            let second = {
+                let (slot, claimed, finished_next) = (
+                    Shared::clone(&slot),
+                    Shared::clone(&claimed),
+                    Shared::clone(&finished_next),
+                );
+                thread::spawn(move || {
+                    while !claimed.load(Ordering::Acquire) {
+                        thread::yield_now();
+                    }
+                    finished_next.store(true, Ordering::Release);
+                    slot.wake();
+                })
+            };
+            // The last reader sees the finish and releases the index: the take may find the
+            // first wake still holding the slot.
+            while !finished.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            // SAFETY: the last claim's poller is done; the next registers after this.
+            drop(unsafe { slot.take() });
+            claimed.store(true, Ordering::Release);
+            loop {
+                let before = new.0.load(Ordering::Acquire);
+                // SAFETY: the one poller now.
+                unsafe { slot.register(&new_waker) };
+                if finished_next.load(Ordering::Acquire) {
+                    break;
+                }
+                // Pending: an executor waits for a wake after `before`, then polls again. It
+                // yields at least once, as a real one returns to its run queue.
+                loop {
+                    thread::yield_now();
+                    if new.0.load(Ordering::Acquire) != before {
+                        break;
+                    }
+                }
+            }
+            first.join().unwrap();
+            second.join().unwrap();
+            assert_eq!(
+                slot.0.state.load(Ordering::Acquire),
+                0,
+                "idle, and no word left"
+            );
+            // The next claim's release, with nothing lingering, so its take takes.
+            // SAFETY: as above.
+            drop(unsafe { slot.take() });
+            // The test's own handles: `old` and `old_waker`, and for the same task `new` and
+            // `new_waker` too.
+            let mine = if same_task { 4 } else { 2 };
+            assert_eq!(
+                Arc::strong_count(&old),
+                mine,
+                "nothing of the old claim is left"
+            );
+            drop((old_waker, new_waker));
+        });
+    }
+
+    #[test]
+    fn loom_finishes_of_two_claims_that_overlap_for_another_task() {
+        finishes_of_two_claims_that_overlap(false);
+    }
+
+    #[test]
+    fn loom_finishes_of_two_claims_that_overlap_for_the_same_task() {
+        finishes_of_two_claims_that_overlap(true);
     }
 
     /// The original model, for the shared slot: a registration races a wake, and exactly one of

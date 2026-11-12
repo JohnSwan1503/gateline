@@ -291,9 +291,7 @@ away part way, the next request aboard calls, for a read.
   lock. One driver does: `driver::tokio::spawn_combining` keeps the scheduler behind a mutex,
   so that a caller who finds it asleep can pass in its place, and callers only ever
   `try_lock` it. Under that driver a caller also dispatches its own submission when nothing
-  is left to decide, and its runner finishes it. One wait is left there, for now: a finisher
-  that finds another still waking the caller of the same request index spins until it lets
-  go.
+  is left to decide, and its runner finishes it.
 - **No allocation after `Pool::new`.** Every table is sized when the pool is made. The
   benchmarks count allocations, and every row reads zero per operation.
 - **One scheduler.** One thread or task forms every trip and finds a slot for whatever has to

@@ -251,6 +251,17 @@ impl<T> Arena<T> {
         debug_assert!(prior & (1 << bit) != 0, "released an index nobody held");
     }
 
+    /// [`release`](Arena::release), by a thread that may claim again soon: the index becomes
+    /// this thread's home, so its next [`claim_home`](Arena::claim_home) tries it first. A
+    /// task that holds an index across an await leaves its thread's home taken, and the tasks
+    /// that run there meanwhile scan for another; the index a thread has just given back is
+    /// the one it knows is free. One thread-local store beside the `fetch_and`.
+    #[inline]
+    pub fn release_home(&self, index: u16) {
+        self.release(index);
+        HOMES.with(|homes| homes[self.id & 1].set((self.id, index)));
+    }
+
     /// Is `index` claimed right now?
     ///
     /// ## Panics

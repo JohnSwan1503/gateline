@@ -24,28 +24,29 @@ use tower_service::Service;
 use super::*;
 use crate::{
     Policy,
+    Pool,
     Scheduler,
     profile::Urgency,
 };
 
 /// What the service behind the pool sees, shared by its clones.
 #[derive(Default)]
-struct Seen {
+pub(super) struct Seen {
     /// Requests under way now, and the most there have been at once.
-    flying: AtomicUsize,
-    most: AtomicUsize,
+    pub(super) flying: AtomicUsize,
+    pub(super) most: AtomicUsize,
     /// Every request, in the order the service was called with it.
-    called: Mutex<Vec<u32>>,
+    pub(super) called: Mutex<Vec<u32>>,
     /// While set, a response stays pending.
-    held: AtomicBool,
+    pub(super) held: AtomicBool,
 }
 
 /// A service that answers a request with twice it, once `held` is lowered, and fails an odd
 /// one. Each clone knows whether it was polled ready, as a service that reserves something
 /// does, and refuses a call it was not polled ready for.
-struct Double {
-    seen: Arc<Seen>,
-    ready: bool,
+pub(super) struct Double {
+    pub(super) seen: Arc<Seen>,
+    pub(super) ready: bool,
 }
 
 impl Clone for Double {
@@ -58,7 +59,7 @@ impl Clone for Double {
     }
 }
 
-struct Doubling {
+pub(super) struct Doubling {
     seen: Arc<Seen>,
     request: u32,
     counted: bool,
@@ -130,7 +131,7 @@ fn pass(scheduler: &mut Scheduler<(), ()>) {
     });
 }
 
-fn cx() -> Context<'static> {
+pub(super) fn cx() -> Context<'static> {
     Context::from_waker(Waker::noop())
 }
 
@@ -146,7 +147,7 @@ fn admit(pool: &Pooled) -> (Admitting, Arc<Seen>) {
 }
 
 /// Poll the service ready and call it.
-fn call<S: Service<u32>>(service: &mut S, request: u32) -> Pin<Box<S::Future>> {
+pub(super) fn call<S: Service<u32>>(service: &mut S, request: u32) -> Pin<Box<S::Future>> {
     assert!(service.poll_ready(&mut cx()).is_ready());
     Box::pin(service.call(request))
 }

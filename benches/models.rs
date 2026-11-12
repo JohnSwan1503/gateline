@@ -28,8 +28,9 @@
 //! runners` hands departures to tasks that live as long as the pool. `dispatch, shared` is the
 //! combining driver with a dispatch closure any number of callers may call at once.
 //!
-//! With the `tower` feature too, `lease, tower layer`: the same loop through
-//! `gateline::tower::Admit` around a service that yields once.
+//! With the `tower` feature too, `lease, tower layer` and `enter, tower layer`: the same loops
+//! through `gateline::tower::Admit` and `gateline::tower::Share` around a service that yields
+//! once.
 //!
 //! In a build made with `--cfg rivals`, the crates a user would reach for, each in the same
 //! loop: `crate: async-lock`, `crate: asyncband`, `crate: saa` and `crate: tower limit` in
@@ -1025,6 +1026,51 @@ fn layered(tasks: u64, slots: u16, combining: bool) -> Round {
     })
 }
 
+/// The pool as a tower layer that shares: `gateline::tower::Share` around a service that
+/// yields once, each task with a clone of it and a key of its own, so every request leads, as
+/// in the `enter` rows.
+#[cfg(feature = "tower")]
+fn layered_share(tasks: u64, slots: u16, combining: bool) -> Round {
+    use tower::{
+        Service,
+        ServiceExt,
+    };
+    runtime().block_on(async {
+        let (pool, scheduler) = Pool::<(), u64>::new(slots, 256, Policy::for_slots(slots));
+        let handle = drive(combining, pool.clone(), scheduler, |_| {
+            unreachable!("callers run their own work")
+        });
+        let service = gateline::tower::Share::new(
+            tower::service_fn(|key: u64| async move {
+                yield_now().await;
+                Ok::<u64, std::convert::Infallible>(key)
+            }),
+            pool.clone(),
+            |key: &u64| Submission::new(Profile::read(), ()).keyed(*key),
+        );
+        let round = timed(tasks, |task| {
+            let mut service = service.clone();
+            async move {
+                let key = task + 1;
+                for _ in 0..ops() {
+                    loop {
+                        let ready = service.ready().await.expect("ready");
+                        match ready.call(key).await {
+                            Ok(answer) => break assert_eq!(answer, key),
+                            Err(gateline::tower::Error::Full) => yield_now().await,
+                            Err(other) => panic!("{other:?}"),
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        handle.stop();
+        handle.join().await.expect("stopped");
+        round
+    })
+}
+
 /// The crates a user would reach for, in a build made with `--cfg rivals`.
 #[cfg(rivals)]
 #[path = "models/rivals.rs"]
@@ -1064,9 +1110,11 @@ const ROWS: [(&str, bool, Model); 25] = [
 
 /// More rows with the `tower` feature: the pool as a tower layer.
 #[cfg(feature = "tower")]
-const LAYERED: [(&str, bool, Model); 2] = [
+const LAYERED: [(&str, bool, Model); 4] = [
     ("lease, tower layer", false, layered),
     ("lease, tower layer, combining", true, layered),
+    ("enter, tower layer", false, layered_share),
+    ("enter, tower layer, combining", true, layered_share),
 ];
 #[cfg(not(feature = "tower"))]
 const LAYERED: [(&str, bool, Model); 0] = [];

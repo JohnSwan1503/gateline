@@ -1,0 +1,409 @@
+Counters for gateline's cost study, added to tokio 1.54.1 (MIT, the Tokio contributors): what
+each worker polls, schedules, steals and parks, counted per thread. Nothing tokio does is
+changed. Applied to a copy of the source by counted.sh, for the counting build only.
+
+diff --git a/src/lib.rs b/src/lib.rs
+index 8e125a2..372a1c4 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -575,6 +575,9 @@ pub mod net;
+ 
+ mod loom;
+ 
++#[allow(missing_docs)]
++pub mod probe;
++
+ cfg_process! {
+     pub mod process;
+ }
+diff --git b/src/probe.rs b/src/probe.rs
+new file mode 100644
+index 0000000..751a8b3
+--- /dev/null
++++ b/src/probe.rs
+@@ -0,0 +1,121 @@
++//! Counters added for the gateline cost study. Not part of tokio.
++//!
++//! Each thread counts on a line of its own, so counting moves no shared line.
++
++use std::cell::Cell;
++use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
++use std::sync::Mutex;
++
++/// The events counted.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[repr(usize)]
++#[allow(missing_docs)]
++pub enum Event {
++    Poll,
++    LifoRun,
++    SchedLifo,
++    LifoDisplaced,
++    SchedRunq,
++    SchedRemote,
++    NotifyLocal,
++    UnparkLocal,
++    UnparkRemote,
++    Park,
++    ParkYield,
++    Maintenance,
++    Search,
++    StealOk,
++    ParkCondvar,
++    ParkDriver,
++    DriverPoll0,
++    YieldNoDriver,
++    UnparkCondvar,
++    UnparkDriver,
++    DeferWake,
++    WakeCall,
++    WakeNoop,
++    ParkNoop,
++    InjectPop,
++    Spawn,
++}
++
++/// How many events there are.
++pub const EVENTS: usize = 26;
++
++/// Their names, by index.
++pub const NAMES: [&str; EVENTS] = [
++    "poll",
++    "lifo_run",
++    "sched_lifo",
++    "lifo_displaced",
++    "sched_runq",
++    "sched_remote",
++    "notify_local",
++    "unpark_local",
++    "unpark_remote",
++    "park",
++    "park_yield",
++    "maintenance",
++    "search",
++    "steal_ok",
++    "park_condvar",
++    "park_driver",
++    "driver_poll0",
++    "yield_nodriver",
++    "unpark_condvar",
++    "unpark_driver",
++    "defer_wake",
++    "wake_call",
++    "wake_noop",
++    "park_noop",
++    "inject_pop",
++    "spawn",
++];
++
++#[repr(align(128))]
++struct Local([AtomicU64; EVENTS]);
++
++static ALL: Mutex<Vec<&'static Local>> = Mutex::new(Vec::new());
++static NEXT: AtomicUsize = AtomicUsize::new(1);
++
++thread_local! {
++    static LOCAL: &'static Local = {
++        let local: &'static Local = Box::leak(Box::new(Local(std::array::from_fn(|_| AtomicU64::new(0)))));
++        ALL.lock().unwrap().push(local);
++        local
++    };
++    static ORDINAL: Cell<usize> = const { Cell::new(0) };
++}
++
++/// Count one `event` on this thread.
++#[inline]
++pub fn count(event: Event) {
++    let _ = LOCAL.try_with(|local| {
++        let cell = &local.0[event as usize];
++        cell.store(cell.load(Relaxed) + 1, Relaxed);
++    });
++}
++
++/// Every thread's counts, summed.
++pub fn snapshot() -> [u64; EVENTS] {
++    let mut sum = [0; EVENTS];
++    for local in ALL.lock().unwrap().iter() {
++        for (total, cell) in sum.iter_mut().zip(&local.0) {
++            *total += cell.load(Relaxed);
++        }
++    }
++    sum
++}
++
++/// A small number for this thread, never zero.
++#[inline]
++pub fn thread() -> usize {
++    ORDINAL.with(|ordinal| {
++        let mut n = ordinal.get();
++        if n == 0 {
++            n = NEXT.fetch_add(1, Relaxed);
++            ordinal.set(n);
++        }
++        n
++    })
++}
+diff --git a/src/runtime/scheduler/defer.rs b/src/runtime/scheduler/defer.rs
+index bc962c7..b05848b 100644
+--- a/src/runtime/scheduler/defer.rs
++++ b/src/runtime/scheduler/defer.rs
+@@ -31,6 +31,7 @@ impl Defer {
+ 
+     pub(crate) fn wake(&self) {
+         while let Some(waker) = self.deferred.borrow_mut().pop() {
++            crate::probe::count(crate::probe::Event::DeferWake);
+             waker.wake();
+         }
+     }
+diff --git a/src/runtime/scheduler/multi_thread/handle.rs b/src/runtime/scheduler/multi_thread/handle.rs
+index 0fb757b..c2a453e 100644
+--- a/src/runtime/scheduler/multi_thread/handle.rs
++++ b/src/runtime/scheduler/multi_thread/handle.rs
+@@ -88,6 +88,7 @@ impl Handle {
+         T: Future + Send + 'static,
+         T::Output: Send + 'static,
+     {
++        crate::probe::count(crate::probe::Event::Spawn);
+         let (handle, notified) = me.shared.owned.bind(future, me.clone(), id, spawned_at);
+ 
+         me.task_hooks.spawn(&TaskMeta {
+diff --git a/src/runtime/scheduler/multi_thread/park.rs b/src/runtime/scheduler/multi_thread/park.rs
+index efe0ff0..42fee96 100644
+--- a/src/runtime/scheduler/multi_thread/park.rs
++++ b/src/runtime/scheduler/multi_thread/park.rs
+@@ -3,6 +3,7 @@
+ //! A combination of the various resource driver park handles.
+ 
+ use crate::loom::sync::atomic::AtomicUsize;
++use crate::probe::{count, Event};
+ use crate::loom::sync::{Arc, Condvar, Mutex};
+ use crate::runtime::driver::{self, Driver};
+ use crate::util::TryLock;
+@@ -93,6 +94,7 @@ impl Parker {
+             self.inner.park_condvar(Some(duration));
+             HadDriver::No
+         } else {
++            count(Event::YieldNoDriver);
+             // https://github.com/tokio-rs/tokio/issues/6536
+             // Hacky, but it's just for loom tests. The counter gets incremented during
+             // `park_timeout`, but we still have to increment the counter if we can't acquire the
+@@ -179,6 +181,7 @@ impl Inner {
+             Err(actual) => panic!("inconsistent park state; actual = {actual}"),
+         }
+ 
++        count(Event::ParkCondvar);
+         let timeout_at = duration.map(|d| {
+             Instant::now()
+                 .checked_add(d)
+@@ -234,6 +237,7 @@ impl Inner {
+         if duration.as_ref().is_some_and(Duration::is_zero) {
+             // zero duration doesn't actually park the thread, it just
+             // polls the I/O events, timers, etc.
++            count(Event::DriverPoll0);
+             driver.park_timeout(handle, Duration::ZERO);
+             return HadDriver::Yes;
+         }
+@@ -258,6 +262,7 @@ impl Inner {
+             Err(actual) => panic!("inconsistent park state; actual = {actual}"),
+         }
+ 
++        count(Event::ParkDriver);
+         if let Some(duration) = duration {
+             debug_assert_ne!(duration, Duration::ZERO);
+             driver.park_timeout(handle, duration);
+@@ -283,8 +288,14 @@ impl Inner {
+         match self.state.swap(NOTIFIED, SeqCst) {
+             EMPTY => {}    // no one was waiting
+             NOTIFIED => {} // already unparked
+-            PARKED_CONDVAR => self.unpark_condvar(),
+-            PARKED_DRIVER => driver.unpark(),
++            PARKED_CONDVAR => {
++                count(Event::UnparkCondvar);
++                self.unpark_condvar()
++            }
++            PARKED_DRIVER => {
++                count(Event::UnparkDriver);
++                driver.unpark()
++            }
+             actual => panic!("inconsistent state in unpark; actual = {actual}"),
+         }
+     }
+diff --git a/src/runtime/scheduler/multi_thread/worker.rs b/src/runtime/scheduler/multi_thread/worker.rs
+index e942036..6df300d 100644
+--- a/src/runtime/scheduler/multi_thread/worker.rs
++++ b/src/runtime/scheduler/multi_thread/worker.rs
+@@ -57,6 +57,7 @@
+ //! leak.
+ 
+ use crate::loom::sync::{Arc, Mutex};
++use crate::probe::{count, Event};
+ use crate::runtime;
+ use crate::runtime::scheduler::multi_thread::{
+     idle, park, queue, Counters, Handle, Idle, Overflow, Parker, Stats, TraceStatus, Unparker,
+@@ -702,6 +703,7 @@ impl Context {
+                 .task_hooks
+                 .poll_start_callback(&task_meta);
+ 
++            count(Event::Poll);
+             task.run();
+ 
+             #[cfg(tokio_unstable)]
+@@ -788,6 +790,8 @@ impl Context {
+                     .task_hooks
+                     .poll_start_callback(&task_meta);
+ 
++                count(Event::Poll);
++                count(Event::LifoRun);
+                 task.run();
+ 
+                 #[cfg(tokio_unstable)]
+@@ -810,6 +814,7 @@ impl Context {
+     fn maintenance(&self, mut core: Box<Core>) -> Box<Core> {
+         if core.tick % self.worker.handle.shared.config.event_interval == 0 {
+             super::counters::inc_num_maintenance();
++            count(Event::Maintenance);
+ 
+             core.stats.end_processing_scheduled_tasks();
+ 
+@@ -845,6 +850,7 @@ impl Context {
+         if core.transition_to_parked(&self.worker) {
+             while !core.is_shutdown && !core.is_traced {
+                 core.stats.about_to_park();
++                count(Event::Park);
+                 core.stats
+                     .submit(&self.worker.handle.shared.worker_metrics[self.worker.index]);
+ 
+@@ -868,6 +874,7 @@ impl Context {
+     }
+ 
+     fn park_yield(&self, core: Box<Core>) -> Box<Core> {
++        count(Event::ParkYield);
+         self.park_internal(core, Some(Duration::from_millis(0)))
+     }
+ 
+@@ -1169,6 +1176,7 @@ impl Core {
+         if !self.transition_to_searching(worker) {
+             return None;
+         }
++        count(Event::Search);
+ 
+         let num = worker.handle.shared.remotes.len();
+         // Start from a random worker
+@@ -1187,6 +1195,7 @@ impl Core {
+                 .steal
+                 .steal_into(&mut self.run_queue, &mut self.stats)
+             {
++                count(Event::StealOk);
+                 return Some(task);
+             }
+         }
+@@ -1278,6 +1287,7 @@ impl Core {
+             .idle
+             .is_parked(&worker.handle.shared, worker.index)
+         {
++            count(Event::ParkNoop);
+             return false;
+         }
+ 
+@@ -1371,6 +1381,7 @@ impl Handle {
+             }
+ 
+             // Otherwise, use the inject queue.
++            count(Event::SchedRemote);
+             self.push_remote_task(task);
+             self.notify_parked_remote();
+         });
+@@ -1391,13 +1402,18 @@ impl Handle {
+         // tasks to be executed. If **not** a yield, then there is more
+         // flexibility and the task may go to the front of the queue.
+         let should_notify = if is_yield || !core.lifo_enabled {
++            count(Event::SchedRunq);
+             core.run_queue
+                 .push_back_or_overflow(task, self, &mut core.stats);
+             true
+         } else {
+             // Push to the LIFO slot
++            count(Event::SchedLifo);
+             let prev = core.lifo_slot.take();
+             let ret = prev.is_some();
++            if ret {
++                count(Event::LifoDisplaced);
++            }
+ 
+             if let Some(prev) = prev {
+                 core.run_queue
+@@ -1418,7 +1434,11 @@ impl Handle {
+     }
+ 
+     fn next_remote_task(&self) -> Option<Notified> {
+-        self.shared.inject.pop()
++        let task = self.shared.inject.pop();
++        if task.is_some() {
++            count(Event::InjectPop);
++        }
++        task
+     }
+ 
+     fn push_remote_task(&self, task: Notified) {
+@@ -1459,9 +1479,11 @@ impl Handle {
+     /// Returns `true` if a worker was notified, `false` otherwise.
+     fn notify_parked_local(&self) -> bool {
+         super::counters::inc_num_inc_notify_local();
++        count(Event::NotifyLocal);
+ 
+         if let Some(index) = self.shared.idle.worker_to_notify(&self.shared) {
+             super::counters::inc_num_unparks_local();
++            count(Event::UnparkLocal);
+             self.shared.remotes[index].unpark.unpark(&self.driver);
+             true
+         } else {
+@@ -1471,6 +1493,7 @@ impl Handle {
+ 
+     fn notify_parked_remote(&self) {
+         if let Some(index) = self.shared.idle.worker_to_notify(&self.shared) {
++            count(Event::UnparkRemote);
+             self.shared.remotes[index].unpark.unpark(&self.driver);
+         }
+     }
+diff --git a/src/runtime/task/harness.rs b/src/runtime/task/harness.rs
+index 467449f..5db8081 100644
+--- a/src/runtime/task/harness.rs
++++ b/src/runtime/task/harness.rs
+@@ -68,6 +68,7 @@ impl RawTask {
+     pub(super) fn wake_by_val(&self) {
+         use super::state::TransitionToNotifiedByVal;
+ 
++        crate::probe::count(crate::probe::Event::WakeCall);
+         match self.state().transition_to_notified_by_val() {
+             TransitionToNotifiedByVal::Submit => {
+                 // The caller has given us a ref-count, and the transition has
+@@ -86,7 +87,9 @@ impl RawTask {
+             TransitionToNotifiedByVal::Dealloc => {
+                 self.dealloc();
+             }
+-            TransitionToNotifiedByVal::DoNothing => {}
++            TransitionToNotifiedByVal::DoNothing => {
++                crate::probe::count(crate::probe::Event::WakeNoop);
++            }
+         }
+     }
+ 
+@@ -96,6 +99,7 @@ impl RawTask {
+     pub(super) fn wake_by_ref(&self) {
+         use super::state::TransitionToNotifiedByRef;
+ 
++        crate::probe::count(crate::probe::Event::WakeCall);
+         match self.state().transition_to_notified_by_ref() {
+             TransitionToNotifiedByRef::Submit => {
+                 // The transition above incremented the ref-count for a new task
+@@ -104,7 +108,9 @@ impl RawTask {
+                 // is dropped before `schedule` returns.
+                 self.schedule();
+             }
+-            TransitionToNotifiedByRef::DoNothing => {}
++            TransitionToNotifiedByRef::DoNothing => {
++                crate::probe::count(crate::probe::Event::WakeNoop);
++            }
+         }
+     }
+ 

@@ -155,6 +155,42 @@ fn identical_reads_ride_one_trip() {
 }
 
 #[test]
+fn keys_made_by_hashing_agree_across_threads_and_share_a_trip() {
+    let (pool, mut scheduler) = pool(1);
+    let now = Instant::now();
+    let read = |path: &str| Submission::new(Profile::read(), "work").keyed_by(path);
+    // The same key from another thread, and from an owned string, is the same number.
+    let elsewhere = std::thread::spawn(move || read(&String::from("rows/7")).key)
+        .join()
+        .unwrap();
+    assert_eq!(read("rows/7").key, elsewhere);
+    assert_ne!(read("rows/7").key, read("rows/8").key);
+    assert_ne!(read("").key, 0, "zero is no key");
+
+    let same: Vec<Ticket<'_, P, A>> = (0..3)
+        .map(|_| pool.submit(read("rows/7")).unwrap())
+        .collect();
+    let other = pool.submit(read("rows/8")).unwrap();
+    let departures = pass(&mut scheduler, now);
+    assert_eq!(departures.len(), 1, "one slot, and one trip for the key");
+    assert_eq!(pool.members(&departures[0]).count(), 3);
+    assert_eq!(
+        other.request().role(),
+        Role::Leader,
+        "another key rides nothing"
+    );
+    assert!(
+        same.iter()
+            .all(|t| t.request().trip() == departures[0].trip)
+    );
+    pool.complete(&departures[0]);
+    let departures = pass(&mut scheduler, now);
+    pool.complete(&departures[0]);
+    pass(&mut scheduler, now);
+    assert_eq!(other.state(), State::Done);
+}
+
+#[test]
 fn distinct_writes_batch_up_to_the_smallest_cap() {
     let (pool, mut scheduler) = pool(2);
     let now = Instant::now();

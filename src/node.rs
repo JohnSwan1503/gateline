@@ -4,12 +4,20 @@
 //! reads its answer.
 
 use core::{
+    hash::{
+        BuildHasher,
+        Hash,
+    },
     sync::atomic::{
         AtomicU16,
         AtomicU64,
         Ordering,
     },
     task::Waker,
+};
+use std::{
+    hash::RandomState,
+    sync::OnceLock,
 };
 
 use crate::{
@@ -67,10 +75,44 @@ impl<P> Submission<P> {
 
     /// Keyed to `key`: it may share a trip with whatever else carries the key, as its
     /// profile's [`Sharing`](crate::profile::Sharing) allows. Zero is no key.
+    ///
+    /// The key is all the pool knows of what the work is. Two requests whose keys are equal
+    /// are the same work to it, whatever they carry: one may ride the other's trip and read
+    /// its answer. Keys are compared whole, so two that differ never share. A key that is a
+    /// number already, a row's id, is exact. One made by hashing something longer is as
+    /// distinct as the hash, and a hash that someone outside can predict lets them aim two
+    /// requests at one answer; [`keyed_by`](Submission::keyed_by) hashes under a key of the
+    /// process's own.
     // Not `const`: moving the payload out of `self` leaves a remainder whose drop a const fn
     // may not evaluate, since `P` may have one.
     pub fn keyed(self, key: u64) -> Submission<P> {
         Submission { key, ..self }
+    }
+
+    /// Keyed by `key` itself: [`keyed`](Submission::keyed) with what it hashes to, for a key
+    /// that is not a number already, a path, or a tenant and a row.
+    ///
+    /// The hash is the one a `HashMap` uses, under a key drawn at random once a process. So
+    /// equal keys agree anywhere in a process, and not between two, and nobody outside can
+    /// choose keys that collide. Two different keys in flight together share an answer only
+    /// if all sixty-four bits of their hashes agree: once in 2^64 for a pair. Work that cannot
+    /// have that is named by a number with no hash between, through
+    /// [`keyed`](Submission::keyed).
+    ///
+    /// ```
+    /// use gateline::{
+    ///     Submission,
+    ///     profile::Profile,
+    /// };
+    ///
+    /// let read = |path: &str| Submission::new(Profile::read(), ()).keyed_by(path);
+    /// assert_eq!(read("users/7").key, read("users/7").key);
+    /// assert_ne!(read("users/7").key, read("users/8").key);
+    /// // Never zero, which is no key.
+    /// assert_ne!(read("").key, 0);
+    /// ```
+    pub fn keyed_by<K: Hash + ?Sized>(self, key: &K) -> Submission<P> {
+        self.keyed(hashed(key))
     }
 
     /// Weighing `weight` rather than one.
@@ -89,6 +131,17 @@ impl<P> Submission<P> {
     /// leads a trip nothing else is batched into.
     pub fn carrying_at_most(self, weight_max: u16) -> Submission<P> {
         Submission { weight_max, ..self }
+    }
+}
+
+/// What `key` hashes to under the process's own hasher, the one every
+/// [`Submission::keyed_by`] goes through, so equal keys agree whichever thread hashes them.
+/// Never zero, which is no key.
+fn hashed<K: Hash + ?Sized>(key: &K) -> u64 {
+    static HASHER: OnceLock<RandomState> = OnceLock::new();
+    match HASHER.get_or_init(RandomState::new).hash_one(key) {
+        0 => 1,
+        hash => hash,
     }
 }
 

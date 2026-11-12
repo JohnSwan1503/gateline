@@ -232,9 +232,11 @@ impl<P, A> Shared<P, A> {
     /// [`ring`](Shared::ring), saying what the ringer does next.
     #[inline]
     pub(crate) fn ring_as(&self, ringer: Ringer) {
+        probe!(Ring);
         if self.bell.ring()
             && let Some(wake) = self.wake.get()
         {
+            probe!(RingParked);
             wake(ringer);
         }
     }
@@ -658,9 +660,13 @@ impl<P, A> Pool<P, A> {
     pub fn lease_weighing(&self, profile: Profile, weight: u16) -> Result<Leasing<'_, P, A>, Full> {
         let shared = &*self.shared;
         let owed = match lease::take(shared, profile, weight) {
-            Ok(slot) => return Ok(Leasing::ready(self, slot, weight)),
+            Ok(slot) => {
+                probe!(LeaseFast);
+                return Ok(Leasing::ready(self, slot, weight));
+            }
             Err(owed) => owed,
         };
+        probe!(LeaseQueued);
         let Some(index) = shared.requests.claim() else {
             // The ring the fast path's undo owed, with no submission to make it; the caller
             // runs on with the error.

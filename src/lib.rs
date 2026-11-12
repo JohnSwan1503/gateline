@@ -129,6 +129,14 @@
 // and are not held to it.
 #![cfg_attr(not(feature = "internals"), warn(missing_docs))]
 
+/// Count an event, in a build made with `--cfg probe`; nothing otherwise.
+macro_rules! probe {
+    ($event:ident) => {
+        #[cfg(probe)]
+        $crate::probe::count($crate::probe::Event::$event);
+    };
+}
+
 mod arena;
 pub mod driver;
 mod enter;
@@ -140,6 +148,9 @@ mod line;
 mod node;
 mod policy;
 mod pool;
+#[cfg(probe)]
+#[doc(hidden)]
+pub mod probe;
 pub mod profile;
 mod queue;
 mod readers;

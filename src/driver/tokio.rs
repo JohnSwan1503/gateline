@@ -137,7 +137,7 @@ where
 {
     let (wake, timer) = wire(&scheduler);
     let ring = Arc::clone(&wake);
-    pool.on_ring(move || ring.waker.wake());
+    pool.on_ring(move || wake_driver(&ring.waker));
     let seat = Own {
         scheduler,
         dispatch,
@@ -179,7 +179,7 @@ where
     pool.on_ring_as(move |ringer| match ringer {
         Ringer::Waits => combine(&ringers, &ring.waker),
         // It has work of its own to get on with: the task's wake is cheaper to it than a pass.
-        Ringer::RunsOn => ring.waker.wake(),
+        Ringer::RunsOn => wake_driver(&ring.waker),
     });
     let task = tokio::spawn(serve(Shared(seat), Arc::clone(&wake), timer));
     Handle { wake, task }
@@ -198,6 +198,14 @@ fn wire<P, A>(scheduler: &Scheduler<P, A>) -> (Arc<Wake>, Option<Sleep>) {
         waker: SharedWaker::new(),
     });
     (wake, timer)
+}
+
+/// Wake the driver's task.
+#[inline]
+fn wake_driver(waker: &SharedWaker) {
+    #[cfg(probe)]
+    crate::probe::driver_woken();
+    waker.wake();
 }
 
 /// The most passes a ringer runs before it hands back to the task, so a caller is kept from
@@ -219,7 +227,8 @@ where
     D: FnMut(Departure),
 {
     let Ok(mut held) = seat.try_lock() else {
-        waker.wake();
+        probe!(CombineBusy);
+        wake_driver(waker);
         return;
     };
     let Own {
@@ -227,6 +236,7 @@ where
         dispatch,
     } = &mut *held;
     for _ in 0..COMBINE {
+        probe!(PassCaller);
         if scheduler.pass(Instant::now, dispatch).next.is_some() {
             break;
         }
@@ -236,7 +246,7 @@ where
     }
     scheduler.ring();
     drop(held);
-    waker.wake();
+    wake_driver(waker);
 }
 
 /// The scheduler and its dispatch: what a pass needs.
@@ -300,6 +310,7 @@ async fn serve<P, A>(mut seat: impl Seat<P, A>, wake: Arc<Wake>, timer: Option<S
     let mut armed: Option<Instant> = None;
     loop {
         let (passed, rung) = seat.with(|scheduler, dispatch| {
+            probe!(PassDriver);
             let passed = scheduler.pass(Instant::now, dispatch);
             (passed, scheduler.rung())
         });
@@ -338,6 +349,8 @@ async fn serve<P, A>(mut seat: impl Seat<P, A>, wake: Arc<Wake>, timer: Option<S
             }
         })
         .await;
+        #[cfg(probe)]
+        crate::probe::driver_resumed();
     }
 }
 

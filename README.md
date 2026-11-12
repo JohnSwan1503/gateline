@@ -160,7 +160,18 @@ let submission = Submission::new(batched, "row")
 assert_eq!(read.urgency(), write.urgency());
 assert_eq!(REPORT.urgency(), Urgency::Deferred);
 assert_eq!(submission.weight, 3);
+
+// A key that is not a number already is hashed: equal keys agree anywhere in the process.
+let by_path = |path: &str| Submission::new(read, ()).keyed_by(path);
+assert_eq!(by_path("users/7").key, by_path("users/7").key);
 ```
+
+A key is all the pool knows of what the work is. Requests with equal keys are the same work to
+it, and one may read another's answer; keys are compared whole, so two that differ never
+share. `keyed` takes a number that names the work already, a row's id. `keyed_by` takes
+anything that hashes, a path or a tenant and a row, and keys by its hash under a key the
+process draws at random: nobody outside can choose keys that collide, and two different keys
+in flight together share an answer once in 2^64.
 
 The scheduler decides by a `Policy`: plain data, built with `Policy::for_slots` and changed
 field by field. It holds each urgency's share of the slots and its weight mark, the patience

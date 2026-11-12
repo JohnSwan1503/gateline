@@ -26,11 +26,12 @@
 //!
 //! Under it a submission that leaves nothing to decide makes no pass at all: with room, and
 //! nothing waiting at its urgency or above, its caller takes the slot and calls the dispatch
-//! closure itself, if no other thread is at it; see [`Pool::submit`]. The runner that completes
-//! such a submission finishes its request, which otherwise only the scheduler does, so a
-//! request index has finishers on different threads, one after another. One that finds the
-//! last still waking the caller of the same index waits for nobody: it leaves word for that
-//! one to wake again, and goes; see `AtomicWaker`.
+//! closure itself, whoever else is calling it; see [`Pool::submit`]. So the closure is one any
+//! number of threads may call at once, `Fn` and `Sync`, and takes no lock of the driver's.
+//! The runner that completes such a submission finishes its request, which otherwise only the
+//! scheduler does, so a request index has finishers on different threads, one after another.
+//! One that finds the last still waking the caller of the same index waits for nobody: it
+//! leaves word for that one to wake again, and goes; see `AtomicWaker`.
 //!
 //! And only a caller that would wait anyway: one that submits, rides, promotes, queues for a
 //! lease or enters, and a runner that completes a trip and returns. A caller with work of its
@@ -158,11 +159,17 @@ where
 /// As [`spawn`], and the caller whose ring finds the scheduler asleep passes in its place; see
 /// [combining](self#combining).
 ///
-/// So `dispatch` runs in the task or on a thread that submits or completes a trip. Never on two
-/// at once. If it needs the runtime, to spawn a
-/// runner say, every such thread must be inside it; and whatever it does, a caller waits for.
-/// A caller whose submission leaves nothing to decide calls it without a pass, and a
-/// [`Departure`] it is handed that way names no trip.
+/// So `dispatch` runs in the task, or on a thread that submits or completes a trip, and on
+/// several of them at once: a caller whose submission leaves nothing to decide calls it with
+/// no pass and no lock, while others do the same and while a pass calls it too. That is why
+/// it is `Fn` and `Sync`, where [`spawn`] takes any `FnMut`: what it keeps between calls it
+/// keeps as anything shared between threads is kept. A [`Departure`] handed over by its own
+/// caller names no trip. If the closure needs the runtime, to spawn a runner say, every
+/// thread that submits must be inside it; and whatever it does, a caller waits for. If it
+/// panics on a caller's thread, the panic unwinds through that caller's [`Pool::submit`] and
+/// leaves the scheduler as it was, but the departure is not taken back: unless the closure
+/// passed it on first, its slot stays taken.
+///
 /// With callers that run their own work, [`Pool::lease`] and [`Pool::enter`], it is never
 /// called at all, and this is the driver to use.
 ///
@@ -175,16 +182,18 @@ where
 pub fn spawn_combining<P, A>(
     pool: Pool<P, A>,
     scheduler: Scheduler<P, A>,
-    dispatch: impl FnMut(Departure) + Send + 'static,
+    dispatch: impl Fn(Departure) + Send + Sync + 'static,
 ) -> Handle
 where
     P: Send + 'static,
     A: Send + 'static,
 {
     let (wake, timer) = wire(&scheduler);
+    let dispatch = Arc::new(dispatch);
+    let passes = Arc::clone(&dispatch);
     let seat = Arc::new(Mutex::new(Own {
         scheduler,
-        dispatch,
+        dispatch: move |departure| passes(departure),
     }));
     let (ring, ringers) = (Arc::clone(&wake), Arc::clone(&seat));
     pool.hand_clock(Instant::now);
@@ -193,40 +202,11 @@ where
         // It has work of its own to get on with: the task's wake is cheaper to it than a pass.
         Ringer::RunsOn => wake_driver(&ring.waker),
     });
-    // A caller that forms its own departure dispatches it too, if nobody else is at it.
-    let direct = Arc::clone(&seat);
-    pool.on_direct(move |departure| match direct.try_lock() {
-        Ok(mut held) => {
-            (held.dispatch)(departure);
-            true
-        }
-        Err(_) => false,
-    });
+    // A caller that forms its own departure dispatches it too, with no lock: the scheduler
+    // has no part in it.
+    pool.on_direct(move |departure| dispatch(departure));
     let task = tokio::spawn(serve(Shared(seat), Arc::clone(&wake), timer));
     Handle { wake, task }
-}
-
-/// As [`spawn_combining`], with a dispatch that any number of threads may call at once: a
-/// caller whose submission leaves nothing to decide dispatches it itself, with no pass, while
-/// other callers do the same. A prototype for the cost study, not an API.
-#[doc(hidden)]
-pub fn spawn_shared<P, A>(
-    pool: Pool<P, A>,
-    scheduler: Scheduler<P, A>,
-    dispatch: impl Fn(Departure) + Send + Sync + 'static,
-) -> Handle
-where
-    P: Send + 'static,
-    A: Send + 'static,
-{
-    let dispatch = Arc::new(dispatch);
-    let direct = Arc::clone(&dispatch);
-    // Set first, so it is the one that stands.
-    pool.on_direct(move |departure| {
-        direct(departure);
-        true
-    });
-    spawn_combining(pool, scheduler, move |departure| dispatch(departure))
 }
 
 /// What both drivers start from: the stop flag and waker slot, and the one timer, if the

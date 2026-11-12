@@ -458,7 +458,7 @@ fn depart_by<P, A>(
 /// Take back a direct departure nobody has seen: the request waits again, as its caller reset
 /// it, and its slot goes back. The push that follows rings for it.
 #[inline]
-pub(crate) fn undo_direct<P, A>(
+fn undo_direct<P, A>(
     shared: &Shared<P, A>,
     index: u16,
     profile: Profile,

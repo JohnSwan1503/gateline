@@ -65,10 +65,18 @@ const BITS: usize = u64::BITS as usize;
 static ARENAS: AtomicUsize = AtomicUsize::new(1);
 
 thread_local! {
-    /// The arenas this thread last claimed from, by the low bit of their number, and its home
-    /// in each. Two, so that the two arenas a pool makes one after the other, its trips and
-    /// its slots, which the scheduler claims from in turn, keep a home each.
-    static HOMES: [Cell<(usize, u16)>; 2] = const { [Cell::new((0, 0)), Cell::new((0, 0))] };
+    /// The arenas this thread last claimed from, by the low two bits of their number, and its
+    /// home in each. Four, so that the three arenas a pool makes one after the other, its
+    /// requests, its trips and its slots, keep a home each: the scheduler claims from the last
+    /// two in turn, and a caller that takes its own slot from the first and the last.
+    static HOMES: [Cell<(usize, u16)>; 4] = const {
+        [
+            Cell::new((0, 0)),
+            Cell::new((0, 0)),
+            Cell::new((0, 0)),
+            Cell::new((0, 0)),
+        ]
+    };
 }
 
 impl<T> Arena<T> {
@@ -199,12 +207,12 @@ impl<T> Arena<T> {
     /// bit of it. In a spread arena, successive threads take successive words instead, and the
     /// next bit of each once every word has one. Worked out once per thread and arena and
     /// kept, so a claim pays one thread-local read for it, and no division. A thread keeps
-    /// two, by the low bit of the arena's number; one that claims from two arenas of the same
-    /// bit in turn works its home out each time, a division.
+    /// four, by the low two bits of the arena's number; one that claims from two arenas of the
+    /// same bits in turn works its home out each time, a division.
     #[inline]
     pub(crate) fn home(&self) -> u16 {
         HOMES.with(|homes| {
-            let kept = &homes[self.id & 1];
+            let kept = &homes[self.id & 3];
             match kept.get() {
                 (arena, home) if arena == self.id => home,
                 _ => {
@@ -259,7 +267,7 @@ impl<T> Arena<T> {
     #[inline]
     pub fn release_home(&self, index: u16) {
         self.release(index);
-        HOMES.with(|homes| homes[self.id & 1].set((self.id, index)));
+        HOMES.with(|homes| homes[self.id & 3].set((self.id, index)));
     }
 
     /// Is `index` claimed right now?

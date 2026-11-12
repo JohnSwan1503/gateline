@@ -112,7 +112,9 @@ use crate::{
 /// `Copy` and handing one over allocates nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Departure {
-    /// The trip's index: what [`Pool::complete`](crate::pool::Pool::complete) retires.
+    /// The trip's index: what [`Pool::complete`](crate::pool::Pool::complete) retires. Zero
+    /// for a submission its own caller dispatched, which has no trip unless something comes to
+    /// ride it; `complete` ends that one by its leader.
     pub trip: u16,
     /// The slot it holds, `1..=slots`: which connection or worker, say, performs it. Nothing
     /// else holds the slot until the trip is completed.
@@ -603,6 +605,21 @@ impl<P, A> Scheduler<P, A> {
         trip
     }
 
+    /// For a ride of the request at `owner`, which is seated on no trip: the trip of the
+    /// direct departure it leads, adopted here if it still flies, or `None` if its end came
+    /// first. Work that shares nothing, so its lease word arbitrates; a ticket holds the
+    /// request, so the index is still its own.
+    #[cold]
+    #[inline(never)]
+    fn adopt_ridden(&mut self, owner: u16) -> Option<u16> {
+        self.shared
+            .requests
+            .get(owner)
+            .lease()
+            .adopt()
+            .then(|| self.adopt(owner))
+    }
+
     /// The caller leading `trip` went away before finishing it. If the policy re-leads the
     /// leader's profile, grant the trip, slot and all, to the next member aboard whose caller
     /// runs its own work and has not gone: one swap on its lease word, which a member giving up
@@ -959,7 +976,24 @@ impl<P, A> Scheduler<P, A> {
         } else if state == State::Done {
             finish(shared, index);
         } else {
-            let trip = seat.trip();
+            // Seated on trip zero is a direct departure, which has no trip until something
+            // comes to ride it: this does. If its end came first, its answer is in its cell
+            // already, put before the completion that ended it, and the ride reads it as the
+            // ride of a finished request does.
+            let trip = match seat.trip() {
+                0 => {
+                    let owner = shared.requests.get(index).leader();
+                    match self.adopt_ridden(owner) {
+                        Some(trip) => trip,
+                        None => {
+                            finish(&self.shared, index);
+                            return true;
+                        }
+                    }
+                }
+                trip => trip,
+            };
+            let shared = &self.shared;
             let standing = self.trips[trip as usize]
                 .as_mut()
                 .expect("a seated request's trip stands");
@@ -1454,7 +1488,9 @@ fn seat_word<P, A>(
 /// The add comes first: the ride holds a claim on `target`, so `target` is not released and
 /// holds its claim on the leader, so the leader is not released under the add, finished or
 /// not. The leave comes last, and may be the last out of a finished `target`, which this then
-/// releases. The leader's word and state are the scheduler's to move, so they stay as read.
+/// releases. The leader's word and state are the scheduler's to move, so they stay as read;
+/// but for a leader whose caller dispatched it, which its runner may finish meanwhile, and
+/// `seat_ride` asks its lease word which came first.
 fn follow<P, A>(shared: &Shared<P, A>, index: u16, target: u16, refused: bool) -> (Request, State) {
     let node = shared.requests.get(target);
     let (seat, state) = node.seat_and_state();

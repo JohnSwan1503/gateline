@@ -227,7 +227,9 @@ impl Node {
     /// finished, the scheduler leaves the request be, and if not, nothing can free the index
     /// while the scheduler acts on it, since only the scheduler finishes a request that was
     /// pushed to it. One whose caller formed its departure itself was never pushed; see
-    /// `lease::depart_direct`.
+    /// `lease::depart_direct`. A promotion of it is, and that entry finds it on trip zero,
+    /// which is no trip, or on the trip the scheduler gave it, already departed, or finished:
+    /// the scheduler does nothing to it in any of them.
     ///
     /// The serial is sixteen bits, so an entry that outlives 65,536 claims of its index passes
     /// both looks and reads the claimer's request as its own. The claimer stores the reader
@@ -336,7 +338,10 @@ impl Node {
     /// knows is claimed. Two loads, where the word and then [`state`](Node::state) are three.
     /// Of a request that was pushed to it, the scheduler alone seats, unseats and finishes, so
     /// for it the role in the word and the finished bit are of one moment in whichever order
-    /// they are read; a caller's promotion or cancel moves neither.
+    /// they are read; a caller's promotion or cancel moves neither. A departure its caller
+    /// formed is seated before anything can name it, and finished once, by whoever ran it: a
+    /// finish that lands between the two loads reads as seated, the state before it, and the
+    /// scheduler settles which it is by the departure's lease word; see `seat_ride`.
     #[inline]
     pub(crate) fn seat_and_state(&self) -> (Request, State) {
         let word = self.word.load();

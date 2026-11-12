@@ -812,6 +812,61 @@ fn dispatch(tasks: u64, slots: u16, combining: bool) -> Round {
     dispatch_with(tasks, slots, combining, Runner::Spawned)
 }
 
+/// As `dispatch_with`, under the driver whose dispatch any thread may call at once: a
+/// submission that leaves nothing to decide is dispatched by its own caller. A task spawned
+/// per departure, or the closure itself if `inline`.
+fn dispatch_shared_with(tasks: u64, slots: u16, inline: bool) -> Round {
+    fn perform(pool: &Pool<u64, u64>, departure: &Departure) {
+        for member in pool.members(departure) {
+            if let Some(payload) = pool.payload(member) {
+                let _ = pool.answer(member, payload);
+            }
+        }
+        pool.complete(departure);
+    }
+    runtime().block_on(async {
+        let (pool, scheduler) = Pool::<u64, u64>::new(slots, 256, Policy::for_slots(slots));
+        let run = pool.clone();
+        let handle = driver::tokio::spawn_shared(pool.clone(), scheduler, move |departure| {
+            if inline {
+                perform(&run, &departure);
+            } else {
+                let pool = run.clone();
+                tokio::spawn(async move {
+                    yield_now().await;
+                    perform(&pool, &departure);
+                });
+            }
+        });
+        let round = timed(tasks, |task| {
+            let pool = pool.clone();
+            async move {
+                for _ in 0..ops() {
+                    let ticket = loop {
+                        match pool.submit(Submission::new(Profile::write(), task)) {
+                            Ok(ticket) => break ticket,
+                            Err(_) => yield_now().await,
+                        }
+                    };
+                    assert!(matches!(ticket.await, Outcome::Done(_)));
+                }
+            }
+        })
+        .await;
+        handle.stop();
+        handle.join().await.expect("stopped");
+        round
+    })
+}
+
+fn dispatch_shared(tasks: u64, slots: u16, _: bool) -> Round {
+    dispatch_shared_with(tasks, slots, false)
+}
+
+fn dispatch_inline_shared(tasks: u64, slots: u16, _: bool) -> Round {
+    dispatch_shared_with(tasks, slots, true)
+}
+
 fn dispatch_inline(tasks: u64, slots: u16, combining: bool) -> Round {
     dispatch_with(tasks, slots, combining, Runner::Inline)
 }
@@ -897,7 +952,7 @@ fn enter_unkeyed(tasks: u64, slots: u16, combining: bool) -> Round {
 type Model = fn(u64, u16, bool) -> Round;
 
 /// Every row: its name, whether it runs under the combining driver, and what it runs.
-const ROWS: [(&str, bool, Model); 23] = [
+const ROWS: [(&str, bool, Model); 25] = [
     ("bare", false, bare),
     ("semaphore", false, semaphore),
     ("baton", false, baton),
@@ -916,6 +971,8 @@ const ROWS: [(&str, bool, Model); 23] = [
     ("dispatch, combining", true, dispatch),
     ("dispatch, inline", false, dispatch_inline),
     ("dispatch, inline, combining", true, dispatch_inline),
+    ("dispatch, shared", true, dispatch_shared),
+    ("dispatch, inline, shared", true, dispatch_inline_shared),
     ("dispatch, runners", false, dispatch_kept),
     ("dispatch, runners, combining", true, dispatch_kept),
     // Kept last, so the rows above stand where they stood in a build without them.

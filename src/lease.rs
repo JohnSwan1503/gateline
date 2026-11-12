@@ -107,6 +107,9 @@ const DIRECT: u64 = 0b10_0000;
 const ENDED: u64 = 0b100_0000;
 /// That departure is a runner's to perform, not its caller's.
 const RUNNER: u64 = 0b1000_0000;
+/// The scheduler has given that departure a trip, for a ride of it, and ends it. Only for work
+/// that shares nothing, which has no key's slot to say so.
+const ADOPTED: u64 = 0b1_0000_0000;
 
 /// What the scheduler hands a caller that runs its own trip: a departure, less the leader,
 /// which is the caller's own request.
@@ -208,20 +211,41 @@ impl AtomicLease {
         ((word >> 32) as u16, word & RUNNER != 0)
     }
 
-    /// The direct departure in the word is over, says whoever ran it: its `runner`, or its
-    /// caller. One load and one compare-and-swap; nobody else moves the word of a departure in
-    /// flight. `false` if the word holds no direct departure of that side's still to end:
-    /// nothing to do.
+    /// For the scheduler, for a ride of work that shares nothing: adopt the direct departure
+    /// in the word, if one stands there neither adopted nor over. One load and one
+    /// compare-and-swap. `true`, and whoever ends it finds it adopted, and ends it through the
+    /// scheduler. `false` if its end came first.
     #[inline]
-    pub(crate) fn conclude(&self, runner: bool) -> bool {
-        let side = if runner { RUNNER } else { 0 };
+    pub(crate) fn adopt(&self) -> bool {
         let word = self.0.load(Ordering::Acquire);
-        word & (GRANTED | DIRECT | ENDED) == GRANTED | DIRECT
-            && word & RUNNER == side
+        word & (GRANTED | DIRECT | ADOPTED | ENDED) == GRANTED | DIRECT
             && self
                 .0
-                .compare_exchange(word, word | ENDED, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(word, word | ADOPTED, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
+    }
+
+    /// The direct departure in the word is over, says whoever ran it: its `runner`, or its
+    /// caller. One compare-and-swap, and one more if the scheduler adopted it between the load
+    /// and the swap, which it does once. `Some(adopted)`: whether the scheduler adopted it by
+    /// this word. `None` if the word holds no direct departure of that side's still to end:
+    /// nothing to do.
+    #[inline]
+    pub(crate) fn conclude(&self, runner: bool) -> Option<bool> {
+        let side = if runner { RUNNER } else { 0 };
+        let mut word = self.0.load(Ordering::Acquire);
+        loop {
+            if word & (GRANTED | DIRECT | ENDED) != GRANTED | DIRECT || word & RUNNER != side {
+                return None;
+            }
+            match self
+                .0
+                .compare_exchange(word, word | ENDED, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Some(word & ADOPTED != 0),
+                Err(now) => word = now,
+            }
+        }
     }
 }
 
@@ -456,11 +480,11 @@ pub(crate) fn end_direct<P, A>(
 ) {
     let leader = departure.leader;
     let node = shared.requests.get(leader);
-    if !node.lease().conclude(runner) {
+    let Some(adopted) = node.lease().conclude(runner) else {
         return;
-    }
+    };
     let (key, weight) = (node.key(), node.weight());
-    if shares(node.word().load().profile(), key) && !shared.flights.end(key, leader) {
+    if adopted || (shares(node.word().load().profile(), key) && !shared.flights.end(key, leader)) {
         let mut entry = u32::from(leader) | RETIRED_DIRECT;
         if !runner {
             // Out of the request first, as a lease is; see `Lease`'s drop.
@@ -813,9 +837,35 @@ mod loom_tests {
                 (2, false),
                 "its slot, ended or not"
             );
-            assert!(ended != again.join().unwrap(), "ended exactly once");
-            assert!(!word.conclude(true), "and never from the runner's side");
+            assert!(
+                ended.is_some() != again.join().unwrap().is_some(),
+                "ended exactly once"
+            );
+            assert!(
+                word.conclude(true).is_none(),
+                "and never from the runner's side"
+            );
             assert_eq!(word.standing(), (2, false));
+        });
+    }
+
+    /// The scheduler adopts a direct departure of work that shares nothing, for a ride, while
+    /// its runner ends it: the end finds it adopted exactly when the adoption took. Never a
+    /// departure both ended alone and ridden, never one neither of them ends.
+    #[test]
+    fn loom_a_ridden_departure_is_adopted_or_ended_alone_never_both() {
+        loom::model(|| {
+            let word = Arc::new(AtomicLease::new());
+            word.reset_direct(2, 5, true);
+            let scheduler = {
+                let word = Arc::clone(&word);
+                thread::spawn(move || word.adopt())
+            };
+            let ended = word.conclude(true);
+            let adopted = scheduler.join().unwrap();
+            assert_eq!(ended, Some(adopted), "ended {ended:?}, adopted {adopted}");
+            assert!(!word.adopt(), "over: nothing to adopt");
+            assert_eq!(word.standing(), (2, true));
         });
     }
 

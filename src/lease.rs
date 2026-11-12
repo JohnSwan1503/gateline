@@ -681,6 +681,85 @@ impl<P, A> fmt::Debug for Lease<'_, P, A> {
     }
 }
 
+/// A [`Lease`] with its borrow of the pool taken off: what it holds, as plain data, for a
+/// holder that owns its pool handle and so cannot also borrow it, as the response of a
+/// [tower service](crate::tower) does. The slot stays held until the lease is put back
+/// together, by [`Lease::from_raw`], and dropped.
+#[cfg(feature = "tower")]
+pub(crate) struct RawLease {
+    slot: u16,
+    weight: u16,
+    granted: Option<Departure>,
+}
+
+#[cfg(feature = "tower")]
+impl<'a, P, A> Lease<'a, P, A> {
+    /// Take the borrow off. Nothing is given back: whoever has the raw lease owes it.
+    pub(crate) fn into_raw(self) -> RawLease {
+        let raw = RawLease {
+            slot: self.slot,
+            weight: self.weight,
+            granted: self.granted,
+        };
+        core::mem::forget(self);
+        raw
+    }
+
+    /// Put the borrow back on.
+    ///
+    /// ## Safety
+    ///
+    /// `raw` came from [`into_raw`](Lease::into_raw) on a lease of `pool`, and is put back
+    /// together once: a lease made twice gives its slot back twice, and one of another pool
+    /// gives back a slot nobody took.
+    pub(crate) unsafe fn from_raw(pool: &'a Pool<P, A>, raw: RawLease) -> Lease<'a, P, A> {
+        Lease {
+            shared: pool.shared(),
+            slot: raw.slot,
+            weight: raw.weight,
+            granted: raw.granted,
+        }
+    }
+}
+
+/// A [`Leasing`] with its borrow of the pool taken off, as a [`RawLease`] is a lease's.
+#[cfg(feature = "tower")]
+pub(crate) struct RawLeasing {
+    ready: Option<RawLease>,
+    index: u16,
+}
+
+#[cfg(feature = "tower")]
+impl<'a, P, A> Leasing<'a, P, A> {
+    /// Take the borrow off. Nothing is given up: the request keeps its place, and whoever has
+    /// the raw leasing owes its poll or its drop.
+    pub(crate) fn into_raw(mut self) -> RawLeasing {
+        let raw = RawLeasing {
+            ready: self.ready.take().map(Lease::into_raw),
+            index: self.index,
+        };
+        core::mem::forget(self);
+        raw
+    }
+
+    /// Put the borrow back on.
+    ///
+    /// ## Safety
+    ///
+    /// `raw` came from [`into_raw`](Leasing::into_raw) on a leasing of `pool`, and is put back
+    /// together once: the request it names has one poller, and is given up once.
+    pub(crate) unsafe fn from_raw(pool: &'a Pool<P, A>, raw: RawLeasing) -> Leasing<'a, P, A> {
+        Leasing {
+            pool,
+            // SAFETY: a raw lease inside a raw leasing came from that leasing's own, of `pool`.
+            ready: raw
+                .ready
+                .map(|lease| unsafe { Lease::from_raw(pool, lease) }),
+            index: raw.index,
+        }
+    }
+}
+
 /// A lease on its way: ready at once if the fast path took a slot, otherwise a request the
 /// scheduler will grant a departure or refuse. Poll it, or await it, for `Some(lease)`, or
 /// `None` if the scheduler refused the request (a cancelled one, one the policy will not take,

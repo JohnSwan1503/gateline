@@ -28,6 +28,9 @@
 //! runners` hands departures to tasks that live as long as the pool. `dispatch, shared` is the
 //! combining driver with a dispatch closure any number of callers may call at once.
 //!
+//! With the `tower` feature too, `lease, tower layer`: the same loop through
+//! `gateline::tower::Admit` around a service that yields once.
+//!
 //! In a build made with `--cfg rivals`, the crates a user would reach for, each in the same
 //! loop: `crate: async-lock`, `crate: asyncband`, `crate: saa` and `crate: tower limit` in
 //! place of `lease`, and `crate: asyncband flight` in place of `enter`. No other build compiles
@@ -977,6 +980,51 @@ fn enter_unkeyed(tasks: u64, slots: u16, combining: bool) -> Round {
     enter_with(tasks, slots, combining, false)
 }
 
+/// The pool as a tower layer: `gateline::tower::Admit` around a service that yields once,
+/// each task with a clone of it, as `crate: tower limit` has tower's own limit around the same
+/// service. A lease, a clone of the pool's handle a request, and the service's future inside
+/// the layer's.
+#[cfg(feature = "tower")]
+fn layered(tasks: u64, slots: u16, combining: bool) -> Round {
+    use tower::{
+        Service,
+        ServiceExt,
+    };
+    runtime().block_on(async {
+        let (pool, scheduler) = Pool::<(), ()>::new(slots, 256, Policy::for_slots(slots));
+        let handle = drive(combining, pool.clone(), scheduler, |_| {
+            unreachable!("callers run their own work")
+        });
+        let service = gateline::tower::Admit::new(
+            tower::service_fn(|()| async {
+                yield_now().await;
+                Ok::<(), std::convert::Infallible>(())
+            }),
+            pool.clone(),
+            |_: &()| Profile::write(),
+        );
+        let round = timed(tasks, |_| {
+            let mut service = service.clone();
+            async move {
+                for _ in 0..ops() {
+                    loop {
+                        let ready = service.ready().await.expect("ready");
+                        match ready.call(()).await {
+                            Ok(()) => break,
+                            Err(gateline::tower::Error::Full) => yield_now().await,
+                            Err(other) => panic!("{other:?}"),
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        handle.stop();
+        handle.join().await.expect("stopped");
+        round
+    })
+}
+
 /// The crates a user would reach for, in a build made with `--cfg rivals`.
 #[cfg(rivals)]
 #[path = "models/rivals.rs"]
@@ -1013,6 +1061,15 @@ const ROWS: [(&str, bool, Model); 25] = [
     ("semaphore, again", false, semaphore),
     ("lease, again", false, lease),
 ];
+
+/// More rows with the `tower` feature: the pool as a tower layer.
+#[cfg(feature = "tower")]
+const LAYERED: [(&str, bool, Model); 2] = [
+    ("lease, tower layer", false, layered),
+    ("lease, tower layer, combining", true, layered),
+];
+#[cfg(not(feature = "tower"))]
+const LAYERED: [(&str, bool, Model); 0] = [];
 
 /// More rows in a build made with `--cfg rivals`: a crate in place of a way in.
 #[cfg(rivals)]
@@ -1081,7 +1138,7 @@ fn main() {
         if !columns.is_empty() && !columns.iter().any(|word| **word == column) {
             continue;
         }
-        for (name, combining, model) in ROWS.into_iter().chain(RIVALS) {
+        for (name, combining, model) in ROWS.into_iter().chain(LAYERED).chain(RIVALS) {
             if picked(name) {
                 measure(name, tasks, slots, combining, model, rounds);
             }

@@ -123,6 +123,8 @@
 //! ## Features
 //!
 //! - `tokio`: the task driver, [`driver::tokio`](crate::driver). Nothing else depends on tokio.
+//! - `tower`: the module `tower`, a layer that takes a slot for each request of a tower
+//!   service. It depends on `tower-layer`, `tower-service` and `pin-project-lite`.
 //! - `internals`: opens the crate's own modules to its benchmarks and layout tests. Not an API;
 //!   anything behind it may change without notice.
 
@@ -162,6 +164,8 @@ mod record;
 mod request;
 mod scheduler;
 mod sync;
+#[cfg(feature = "tower")]
+pub mod tower;
 mod trip;
 mod waker;
 
@@ -200,8 +204,9 @@ pub use scheduler::{
     Scheduler,
 };
 
-/// The README's examples, compiled and run with the doctests. The tour needs the tokio driver.
-#[cfg(all(doctest, feature = "tokio"))]
+/// The README's examples, compiled and run with the doctests. The tour needs the tokio driver,
+/// and the layer's example the `tower` feature.
+#[cfg(all(doctest, feature = "tokio", feature = "tower"))]
 #[doc = include_str!("../README.md")]
 struct Readme;
 

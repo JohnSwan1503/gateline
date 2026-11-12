@@ -7,17 +7,23 @@ publish = false
 [features]
 # The tokio driver in `driver::tokio`. Nothing else pulls tokio in.
 tokio = ["dep:tokio"]
+# The layer in `tower`: a slot for each request of a tower service.
+tower = ["dep:pin-project-lite", "dep:tower-layer", "dep:tower-service"]
 # Opens the crate's own modules as `gateline::internals`, for the benchmarks and the tests
 # that pin layout and auto traits. Not an API.
 internals = []
 
 [dependencies]
+pin-project-lite = { version = "0.2.17", optional = true }
 tokio = { version = "1.54.1", optional = true, features = ["rt", "time"] }
+tower-layer = { version = "0.3.3", optional = true }
+tower-service = { version = "0.3.3", optional = true }
 
 # The lost-wake stress tests run the tokio driver on a multi-thread runtime. Not under loom,
-# whose cfg tokio reads as its own.
+# whose cfg tokio reads as its own. And tower itself, for the layer's examples and tests.
 [target.'cfg(not(loom))'.dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time"] }
+tower = { version = "0.5.3", features = ["util"] }
 
 [[bench]]
 name = "words"
@@ -33,6 +39,10 @@ required-features = ["tokio"]
 name = "auto_traits"
 required-features = ["internals"]
 
+[[test]]
+name = "tower"
+required-features = ["tokio", "tower"]
+
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7"
 
@@ -42,7 +52,7 @@ loom = "0.7"
 async-lock = "3.5.0"
 asyncband = { version = "0.7.4", features = ["semaphore", "singleflight"] }
 saa = "5.6.4"
-tower = { version = "0.5.3", features = ["limit", "util"] }
+tower = { version = "0.5.3", features = ["limit"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(probe)', 'cfg(rivals)'] }

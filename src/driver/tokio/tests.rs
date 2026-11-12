@@ -7,6 +7,7 @@ use std::{
         OnceLock,
         atomic::{
             AtomicBool,
+            AtomicUsize,
             Ordering,
         },
     },
@@ -440,6 +441,55 @@ fn a_submission_with_nothing_to_decide_is_dispatched_by_its_caller() {
     });
 }
 
+/// Two threads submit at once, each with room and nothing to decide, and each is inside the
+/// dispatch while the other is: neither waits for the other, as it would behind a lock, and
+/// neither queues for a scheduler whose task, on a runtime whose one thread is busy here,
+/// would never send it.
+#[test]
+fn two_callers_are_inside_the_dispatch_at_once() {
+    block_on(async {
+        let (pool, scheduler) = Pool::<u64, u64>::new(2, 8, Policy::for_slots(2));
+        let runner = pool.clone();
+        let inside = Arc::new(AtomicUsize::new(0));
+        let met = Arc::new(AtomicUsize::new(0));
+        let (entered, both) = (Arc::clone(&inside), Arc::clone(&met));
+        let handle = spawn_combining(pool.clone(), scheduler, move |departure| {
+            entered.fetch_add(1, Ordering::AcqRel);
+            // Stay until the other caller is in here too, for as long as a test may take.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while entered.load(Ordering::Acquire) < 2 && Instant::now() < deadline {
+                thread::yield_now();
+            }
+            if entered.load(Ordering::Acquire) == 2 {
+                both.fetch_add(1, Ordering::AcqRel);
+            }
+            let payload = runner.payload(departure.leader).expect("its payload");
+            let _ = runner.answer(departure.leader, payload * 2);
+            runner.complete(&departure);
+        });
+        let callers: Vec<_> = (0..2u64)
+            .map(|i| {
+                let pool = pool.clone();
+                thread::spawn(move || {
+                    let mut ticket = pool.submit(Submission::new(Profile::write(), i)).unwrap();
+                    let mut cx = Context::from_waker(Waker::noop());
+                    let Poll::Ready(outcome) = ticket.poll(&mut cx) else {
+                        panic!("dispatched and answered before `submit` returned")
+                    };
+                    assert_eq!(answer(outcome), 2 * i);
+                })
+            })
+            .collect();
+        for caller in callers {
+            caller.join().unwrap();
+        }
+        assert_eq!(met.load(Ordering::Acquire), 2, "each saw the other inside");
+        handle.stop();
+        handle.join().await.unwrap();
+        assert_eq!(pool.ledger().busy(), 0);
+    });
+}
+
 /// A ride of a submission its caller dispatched itself: the scheduler adopts the departure, if
 /// it still flies, and the ride reads its answer either way.
 #[test]
@@ -481,7 +531,7 @@ fn a_ride_of_a_submission_its_caller_dispatched_reads_its_answer() {
 }
 
 /// Callers on every worker submit at once under the driver whose dispatch any of them may
-/// call: each gets its own answer, and every slot comes back.
+/// call, and does: each gets its own answer, and every slot comes back.
 #[test]
 fn callers_dispatch_at_once_and_each_gets_its_answer() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -492,7 +542,7 @@ fn callers_dispatch_at_once_and_each_gets_its_answer() {
     runtime.block_on(async {
         let (pool, scheduler) = Pool::<u64, u64>::new(4, 64, Policy::for_slots(4));
         let runner = pool.clone();
-        let handle = spawn_shared(pool.clone(), scheduler, move |departure| {
+        let handle = spawn_combining(pool.clone(), scheduler, move |departure| {
             let pool = runner.clone();
             tokio::spawn(async move {
                 tokio::task::yield_now().await;
@@ -646,12 +696,14 @@ fn a_submission_its_caller_dispatched_reads_as_one_the_scheduler_sent() {
     );
 }
 
-/// Callers on every worker submit, ride, promote and drop at once, under each driver whose
-/// callers may dispatch for themselves: every ticket still held reads its own answer, nobody
-/// is left waiting, and every slot and request index comes back.
+/// Callers on every worker submit, ride, promote and drop at once, under the driver whose
+/// callers dispatch for themselves, with a runner spawned for each departure and with a
+/// dispatch that performs it there and then, on whichever thread called: every ticket still
+/// held reads its own answer, nobody is left waiting, and every slot and request index comes
+/// back.
 #[test]
 fn callers_that_dispatch_ride_promote_and_drop_at_once() {
-    for shared in [false, true] {
+    for inline in [false, true] {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_time()
@@ -660,23 +712,25 @@ fn callers_that_dispatch_ride_promote_and_drop_at_once() {
         runtime.block_on(async move {
             let (pool, scheduler) = Pool::<u64, u64>::new(4, 64, Policy::for_slots(4));
             let runner = pool.clone();
-            let dispatch = move |departure| {
-                let pool = runner.clone();
-                tokio::spawn(async move {
-                    tokio::task::yield_now().await;
-                    for member in pool.members(&departure) {
-                        if let Some(payload) = pool.payload(member) {
-                            let _ = pool.answer(member, payload * 2);
-                        }
+            let perform = |pool: &Pool<u64, u64>, departure: &Departure| {
+                for member in pool.members(departure) {
+                    if let Some(payload) = pool.payload(member) {
+                        let _ = pool.answer(member, payload * 2);
                     }
-                    pool.complete(&departure);
-                });
+                }
+                pool.complete(departure);
             };
-            let handle = if shared {
-                spawn_shared(pool.clone(), scheduler, dispatch)
-            } else {
-                spawn_combining(pool.clone(), scheduler, dispatch)
-            };
+            let handle = spawn_combining(pool.clone(), scheduler, move |departure| {
+                if inline {
+                    perform(&runner, &departure);
+                } else {
+                    let pool = runner.clone();
+                    tokio::spawn(async move {
+                        tokio::task::yield_now().await;
+                        perform(&pool, &departure);
+                    });
+                }
+            });
             let tasks: Vec<_> = (0..16u64)
                 .map(|task| {
                     let pool = pool.clone();

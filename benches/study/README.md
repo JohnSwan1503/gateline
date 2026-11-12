@@ -174,7 +174,10 @@ in the other's, so read that column's gains less that much.
 
 ## Left to harden
 
-Most pressing first.
+Most pressing first. Two things have come off the list since the study. The waker's wait is
+gone: a finisher that finds another still waking the caller of the same request index leaves
+word for it to wake again, and goes. And `spawn_combining` takes a dispatch any thread may
+call, so the row the tables above call hidden is the combining driver's own.
 
 1. **A completion preempted mid-push stalls retirement.** A trip's completion takes a ticket
    in the retired ring and publishes it two stores later. A thread the system takes off its
@@ -188,38 +191,33 @@ Most pressing first.
    again on `Full`, and so must any caller. Not built: a list of retired trips that a
    completion joins by one compare-and-swap and the scheduler takes whole by one swap, which
    has no such window.
-2. **Who may call the dispatch.** `spawn_combining` takes `FnMut + Send` and keeps it behind
-   its mutex, which a caller only tries. With a slot for each of sixteen tasks half the
-   submissions find it taken and queue: 685 ns where a dispatch any thread may call reads
-   271. `spawn_shared` takes `Fn + Send + Sync` and is hidden. Shipping it means changing
-   `spawn_combining`'s bound or adding a constructor: a decision about the public surface.
-3. **`Departure::trip` is zero** for a submission its caller dispatched. A dispatch closure
+2. **`Departure::trip` is zero** for a submission its caller dispatched. A dispatch closure
    that keys anything by the trip sees it. `slot` and `leader` are as before.
-4. **The scheduler's side is not under loom.** The three new words are: a key's slot in
+3. **The scheduler's side is not under loom.** The three new words are: a key's slot in
    `flights` (two models), the lease word's direct states (two), and the waker. What the
    scheduler does on adopting a departure is tested pass by pass (eight tests in `enter.rs`),
    by a script that rides, promotes and drops a ticket under both drivers and compares, and
    by callers doing all three at once on four workers.
-5. **A key that falls back to the scheduler stays there** for as long as its task re-enters
+4. **A key that falls back to the scheduler stays there** for as long as its task re-enters
    before the pass that retires its last trip, because the scheduler still holds the key.
    With the slot hint the benches stopped triggering it, and the mechanism is still there.
    See [handing a granted trip over](#not-built).
-6. **The adoption path has tests and no number.** No bench row has callers sharing a key, so
+5. **The adoption path has tests and no number.** No bench row has callers sharing a key, so
    what a join of a direct departure costs is not measured.
-7. **A fast path that is tried and not taken costs.** With four slots for sixteen tasks
+6. **A fast path that is tried and not taken costs.** With four slots for sixteen tasks
    `enter` pays 3 to 9% keyed and 1 to 4% with no key. Builds with parts switched off put
    about 9 ns of the keyed cell on the attempt and 17 on the scheduler's hold and unhold of
    the key, and leave about 9 unplaced. A look at the ledger first takes the attempt's part
    back and costs more than it gives where there is room, 114 ns to 127 at 16/16, so `enter`
    does not look and `submit` does. Not tried: a word off the ledger's line that says
    something waits, and a thread that stops trying for a while after it fails.
-8. **A driver written outside the crate gets no direct path.** `Pool::hand_clock` is
+7. **A driver written outside the crate gets no direct path.** `Pool::hand_clock` is
    `pub(crate)`, called by the three drivers here.
-9. **A ride costs half a nanosecond more, alone on a thread.** 19.1 ns to 19.7 for a ride of
+8. **A ride costs half a nanosecond more, alone on a thread.** 19.1 ns to 19.7 for a ride of
    a request in flight, in seven alternating runs, and it comes with the commit that lets an
    entry lead at once, which a ride never goes near. Inlining `finish`, which that commit
    moved and gave another caller, does not take it back: 19.6. Not broken down further.
-10. **Comments on the direct paths are working comments**, true but not yet read as a whole.
+9. **Comments on the direct paths are working comments**, true but not yet read as a whole.
 
 ### Not built
 
@@ -253,7 +251,7 @@ Estimates, each with what it rests on.
   A caller that dispatches gets that for nothing: its runner is spawned on its own worker.
 - **Where tokio puts the pool's wakes.** A worker's wake lands in its own LIFO slot. Beyond
   the one more poll, no count tells the pool from what it is read against at 2/1.
-- **A look at the ledger before every attempt.** See 7 above. For `submit` alone it stays:
+- **A look at the ledger before every attempt.** See 6 above. For `submit` alone it stays:
   it gives back 32 to 39 ns with four slots for sixteen tasks, and costs 7 to 9 in 264 with a
   slot for each when any thread may dispatch, and 21 in 48 when that dispatch completes the
   trip inline, with no runner.
@@ -309,5 +307,5 @@ benches/study/counted.sh "=enter" 16/16
 benches/study/variants.py --runs 7 --features tokio,tower plain rivals=rivals -- crate lease
 ```
 
-A base from before the commit that lets a caller dispatch has no `spawn_shared`: take the two
-`shared` rows out of its copy of `benches/models.rs`.
+A base from before `spawn_combining` took a dispatch any thread may call still builds these
+rows; its `dispatch, combining` rows measure a dispatch one thread calls at a time.

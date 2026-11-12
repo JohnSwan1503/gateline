@@ -138,9 +138,9 @@
 //! clone of the handle, where a [`Lease`](crate::Lease) borrows it. With sixteen tasks on four
 //! workers sharing one pool that count is the whole difference: 66 ns a request to 85 with a
 //! slot for each task, where `tower::limit::ConcurrencyLimit` around the same service reads
-//! 209, and 321 to 353 against 584 with four slots for the sixteen. [`Share`] costs an entry,
+//! 212, and 321 to 355 against 586 with four slots for the sixteen. [`Share`] costs an entry,
 //! the same count, and a clone of the response for each request: with a key to each task, 108
-//! ns to 122 with a slot for each, and 424 to 463 with four for the sixteen. Neither
+//! ns to 122 with a slot for each, and 417 to 454 with four for the sixteen. Neither
 //! allocates.
 
 mod admit;

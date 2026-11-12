@@ -24,7 +24,9 @@
 //!   but in urgency order with everything else, and behind a fence. With room and nothing
 //!   waiting it is two atomic instructions and never reaches the scheduler.
 //! - [`Pool::enter`] is keyed work the callers run themselves: the first caller for a key leads
-//!   and runs it once for everyone waiting on that key, and the rest read its answer.
+//!   and runs it once for everyone waiting on that key, and the rest read its answer. With
+//!   room, nothing waiting and no trip open for its key, the caller leads at once, as a lease
+//!   would, and never reaches the scheduler either.
 //!
 //! ## Example
 //!
@@ -101,7 +103,7 @@
 //! ## The parts
 //!
 //! - [`Pool`] is what callers and runners hold, and [`Scheduler`] is the one thread that forms
-//!   trips and takes slots. [`Pool::new`] makes both.
+//!   trips and finds a slot for whatever has to wait. [`Pool::new`] makes both.
 //! - [`driver`] runs the scheduler: on a thread, or, with the `tokio` feature, on a task. The
 //!   core itself never sleeps, spawns or reads a clock it was not handed; see
 //!   [`Scheduler::pass`].
@@ -140,6 +142,7 @@ macro_rules! probe {
 mod arena;
 pub mod driver;
 mod enter;
+mod flights;
 mod handoff;
 mod lane;
 mod lease;

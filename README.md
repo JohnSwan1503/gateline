@@ -206,42 +206,65 @@ Nanoseconds per operation, so lower is better.
 
 Tokio tasks on four workers each take a slot, hold it across one yield, and give it back
 (`cargo bench --bench models --features tokio`, medians of seven runs). Each way in is read
-against what a user would build in its place from a semaphore:
+against the crates a user would reach for in its place, and against what one would build from
+tokio's semaphore:
 
 | tasks / slots | 1 / 1 | 2 / 1 | 16 / 16 | 16 / 4 |
 |---|---:|---:|---:|---:|
-| the loop with nothing in it | 282 | 140 | 52 | 52 |
-| `tokio::sync::Semaphore` | 289 | 334 | 184 | 516 |
-| `Pool::lease` | 299 | 490 | 66 | 319 |
-| `Pool::lease`, combining driver | 283 | 438 | 66 | 326 |
-| a semaphore, and a map of keys in flight behind a mutex | 366 | 381 | 468 | 693 |
-| the same, the map in sixty-four parts | 374 | 386 | 211 | 623 |
-| `Pool::enter` | 373 | 508 | 108 | 417 |
-| `Pool::enter`, combining driver | 352 | 487 | 109 | 419 |
-| a permit, a spawned task, and its answer through a oneshot | 444 | 390 | 292 | 747 |
-| the same, its answer through the task's handle | 428 | 529 | 275 | 518 |
-| `Pool::submit` | 657 | 617 | 838 | 663 |
-| `Pool::submit`, combining driver | 412 | 492 | 685 | 614 |
+| the loop with nothing in it | 271 | 139 | 52 | 52 |
+| **A slot to work under** | | | | |
+| `tokio::sync::Semaphore` | 286 | 334 | 186 | 522 |
+| `async_lock::Semaphore` | 286 | 310 | 220 | 214 |
+| `asyncband::semaphore::Semaphore` | 293 | 325 | 194 | 605 |
+| `saa::Semaphore` | 294 | 39,750 | 106 | 8,555 |
+| `tower::limit::ConcurrencyLimit` | 294 | 353 | 211 | 588 |
+| `Pool::lease` | 302 | 466 | 66 | 324 |
+| `Pool::lease`, combining driver | 290 | 438 | 66 | 327 |
+| **Keyed work, run once for everyone who asks** | | | | |
+| a tokio semaphore, and a map of keys in flight behind a mutex | 352 | 385 | 462 | 672 |
+| the same, the map in sixty-four parts | 355 | 386 | 211 | 622 |
+| `asyncband`'s semaphore and its single-flight `Group` | 356 | 384 | 430 | 840 |
+| `Pool::enter` | 351 | 488 | 108 | 418 |
+| `Pool::enter`, combining driver | 341 | 485 | 108 | 425 |
+| **Work a runner performs** | | | | |
+| a tokio permit, a spawned task, and its answer through a oneshot | 449 | 396 | 287 | 728 |
+| the same, its answer through the task's handle | 435 | 535 | 271 | 514 |
+| `Pool::submit` | 662 | 619 | 836 | 682 |
+| `Pool::submit`, combining driver | 410 | 499 | 693 | 628 |
 
 - With one task, every row is mostly the task's own yield: the loop with nothing in it
-  reads 282 ns.
-- With a slot for every task, a lease and an entry never meet the scheduler: a lease is 66 ns
-  against the semaphore's 184, and an entry 108 against 211 to 468.
-- With four slots for sixteen tasks, most requests queue: a lease is 319 to 326 ns against
-  516, an entry 417 against 623 to 693, and a submission 614 to 663 against 518 to 747.
-- With two tasks for one slot, the semaphore is faster, 334 ns against 438 to 490, and so is
-  what is built on it for a key, 381 to 386 against 487 to 508. Every handover goes through
-  the scheduler.
-- With a slot for every task, `submit` costs 685 to 838 ns where a permit and a spawned task
-  cost 275 to 292. Its dispatch closure runs on one thread at a time, and its runners are
+  reads 271 ns.
+- With a slot for every task, a lease and an entry never meet the scheduler. A lease is 66 ns;
+  `saa`'s semaphore, which is one word too, is 106, and the others 186 to 220. An entry is 108
+  against 211 to 462.
+- With four slots for sixteen tasks, most requests queue. A lease is 324 to 327 ns against 522
+  to 605 for tokio's semaphore, `asyncband`'s and tower's limit, which hand a permit to
+  whoever has waited longest as the pool does; an entry 418 to 425 against 622 to 840; and a
+  submission 628 to 682 against 514 to 728.
+- `async_lock::Semaphore` reads 214 ns there because it hands nothing over: a permit given
+  back goes to whoever asks next, and 95 acquires in 100 find one free at once, with twelve
+  tasks waiting. With two tasks for one slot, one task takes the permit for all its 20,000
+  operations while the other waits; in every other row here the two end together.
+- With two tasks for one slot, every crate but `saa` is faster than a lease, 310 to 353 ns
+  against 438 to 466, and so is what is built on a semaphore for a key, 384 to 386 against
+  485 to 488. Every handover goes through the scheduler.
+- `saa::Semaphore` reads 39,750 ns there, and 8,555 with four slots for sixteen tasks. A
+  waiter of its spins for a fixed time before it sleeps, which suits a permit held for
+  nanoseconds and not one held across a yield: on one worker every acquire that waits costs
+  about 45,000 ns.
+- With a slot for every task, `submit` costs 693 to 836 ns where a permit and a spawned task
+  cost 271 to 287. Its dispatch closure runs on one thread at a time, and its runners are
   spawned from wherever that is.
 
-The semaphore is there for scale: it orders nothing by urgency, weighs nothing, and shares
-nothing. Read small differences with care. The first two columns move from run to run: over
-those seven runs the loop with nothing in it read between 258 and 290 ns with one task. And
-the semaphore's row, which has none of this crate's code in it, has read 184 ns at sixteen
-tasks in one build and 225 in another. `benches/study/` has where the time goes, cell by
-cell, and the scripts that compare two trees.
+The crates are there for scale: none of them orders anything by urgency, and only
+`asyncband`'s group shares anything. They are tokio 1.54.1, async-lock 3.5.0, asyncband 0.7.4,
+saa 5.6.4 and tower 0.5.3, and all but tokio are compiled only into a build made with
+`--cfg rivals`, which `benches/study/variants.py --runs 7 rivals=rivals` makes and runs; the
+table is from that build. Read small differences with care. The first two columns
+move from run to run: over those seven runs the loop with nothing in it read between 246 and
+295 ns with one task. And the semaphore's row, which has none of this crate's code in it, has
+read 184 ns at sixteen tasks in one build and 225 in another. `benches/study/` has where the
+time goes, cell by cell, and the scripts that compare two trees.
 
 The parts, on their own (`cargo bench --bench words --features internals`):
 

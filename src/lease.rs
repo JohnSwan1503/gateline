@@ -424,6 +424,19 @@ fn depart_by<P, A>(
     if shares && (profile.sharing().needs().batch() || !shared.terms.rides()) {
         return Err(());
     }
+    // A runner's work looks before it takes: one load of the ledger, and no take that would be
+    // undone. With every slot busy a submission's add and undo cost it far more than the two
+    // instructions, measured at 40 to 50 ns in 650 with four slots for sixteen tasks, and the
+    // look takes most of that back for a few nanoseconds where there is room. A caller that
+    // leads its own work does not look: its undone take costs it under 10 ns, less than the
+    // look costs it with room, where the load and the add are two visits to a contended line.
+    if runner {
+        let urgency = profile.urgency();
+        let limit = shared.terms.limit(urgency);
+        if !shared.ledger.load().admits_lease(urgency, limit) {
+            return Err(());
+        }
+    }
     // An undo that owes a ring is rung for by the push that follows.
     let slot = take(shared, profile, weight).map_err(drop)?;
     let node = shared.requests.get(index);

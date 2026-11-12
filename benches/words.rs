@@ -34,6 +34,7 @@ use std::{
     },
     task::{
         Context,
+        Poll,
         Wake,
         Waker,
     },
@@ -54,6 +55,7 @@ use gateline::{
     State,
     Submission,
     Ticket,
+    Turn,
     internals::{
         Arena,
         AtomicLedger,
@@ -703,6 +705,156 @@ fn measure_rides() -> Vec<Row> {
         .collect()
 }
 
+/// What a caller-runs row does once, with the passes it needs made inline. It returns how many
+/// operations that was.
+type Calls = fn(&Pool<u64, u64>, &mut Scheduler<u64, u64>, &mut Context<'_>) -> usize;
+
+/// How many operations a caller-runs row does at a time.
+const CALLS: usize = 64;
+
+fn pass(scheduler: &mut Scheduler<u64, u64>) {
+    scheduler.pass(Instant::now, &mut |_| {
+        unreachable!("callers run their own work")
+    });
+}
+
+/// A lease taken with room and given back: the fast path, which meets no scheduler.
+fn leases_with_room(
+    pool: &Pool<u64, u64>,
+    _: &mut Scheduler<u64, u64>,
+    cx: &mut Context<'_>,
+) -> usize {
+    for _ in 0..CALLS {
+        let Poll::Ready(Some(lease)) = pool.lease(Profile::write()).expect("room").poll(cx) else {
+            panic!("room")
+        };
+        drop(black_box(lease));
+    }
+    CALLS
+}
+
+/// One slot, held by one lease while the next waits for it, over and over: each give-back hands
+/// the slot to the lease that waits, and a new one queues behind. A handover is a lease that
+/// queues, the pass that admits it, a give-back, the pass that retires that and grants the
+/// slot, and the poll that takes the grant.
+fn leases_handed_over(
+    pool: &Pool<u64, u64>,
+    scheduler: &mut Scheduler<u64, u64>,
+    cx: &mut Context<'_>,
+) -> usize {
+    let Poll::Ready(Some(mut held)) = pool.lease(Profile::write()).expect("room").poll(cx) else {
+        panic!("the one slot, free")
+    };
+    for _ in 0..CALLS {
+        let mut next = pool.lease(Profile::write()).expect("room");
+        assert!(next.poll(cx).is_pending());
+        pass(scheduler);
+        drop(held);
+        pass(scheduler);
+        let Poll::Ready(Some(granted)) = next.poll(cx) else {
+            panic!("handed the slot")
+        };
+        held = granted;
+    }
+    drop(held);
+    pass(scheduler);
+    CALLS
+}
+
+/// A caller enters with a key of its own, leads, answers and finishes: the pass that seats it
+/// and grants it the slot, and the pass that retires its trip.
+fn enters(
+    pool: &Pool<u64, u64>,
+    scheduler: &mut Scheduler<u64, u64>,
+    cx: &mut Context<'_>,
+) -> usize {
+    enters_as(pool, scheduler, cx, true)
+}
+
+/// The same with no key: it shares nothing.
+fn enters_unkeyed(
+    pool: &Pool<u64, u64>,
+    scheduler: &mut Scheduler<u64, u64>,
+    cx: &mut Context<'_>,
+) -> usize {
+    enters_as(pool, scheduler, cx, false)
+}
+
+fn enters_as(
+    pool: &Pool<u64, u64>,
+    scheduler: &mut Scheduler<u64, u64>,
+    cx: &mut Context<'_>,
+    keyed: bool,
+) -> usize {
+    for _ in 0..CALLS {
+        let asked = Submission::new(Profile::read(), 7);
+        let asked = if keyed { asked.keyed(7) } else { asked };
+        let mut entering = pool.enter(asked).expect("room");
+        pass(scheduler);
+        let Poll::Ready(Turn::Lead(lead)) = entering.poll(cx) else {
+            panic!("a key of its own: it leads")
+        };
+        let _ = lead.answer(7);
+        lead.finish();
+        pass(scheduler);
+    }
+    CALLS
+}
+
+/// The ways in where the caller runs its own work, on one thread that also makes the passes, so
+/// a row is what the path costs with nobody else on its lines and no task woken.
+fn measure_callers() -> Vec<Row> {
+    const BATCHES: usize = 200;
+    let rows: [(&'static str, u16, Calls); 4] = [
+        ("Pool: lease with room, give back", 4, leases_with_room),
+        (
+            "Pool: lease handed over (passes inline)",
+            1,
+            leases_handed_over,
+        ),
+        ("Pool: enter, lead, finish (passes inline)", 4, enters),
+        (
+            "Pool: enter with no key, lead, finish (passes inline)",
+            4,
+            enters_unkeyed,
+        ),
+    ];
+    rows.into_iter()
+        .filter(|(name, ..)| picked(name))
+        .map(|(name, slots, batch)| {
+            let mut rounds = Vec::with_capacity(ROUNDS);
+            let mut ops = 0;
+            for _ in 0..ROUNDS {
+                let (pool, mut scheduler) =
+                    Pool::<u64, u64>::new(slots, 4096, Policy::for_slots(slots));
+                let mut cx = Context::from_waker(Waker::noop());
+                // Once before the span, so the first batch is not the one that touches every
+                // line for the first time.
+                batch(&pool, &mut scheduler, &mut cx);
+                let before = tally();
+                let start = Instant::now();
+                ops = 0;
+                for _ in 0..BATCHES {
+                    ops += batch(&pool, &mut scheduler, &mut cx);
+                }
+                rounds.push(Round {
+                    wall: start.elapsed(),
+                    allocated: tally().since(before),
+                });
+            }
+            let round = median(rounds);
+            Row {
+                name,
+                threads: 1,
+                ns_per_op: round.wall.as_nanos() as f64 / ops as f64,
+                mops: ops as f64 / round.wall.as_secs_f64() / 1e6,
+                allocations_per_op: round.allocated.allocations as f64 / ops as f64,
+                bytes_per_op: round.allocated.bytes as f64 / ops as f64,
+            }
+        })
+        .collect()
+}
+
 /// Between rounds, leave the word as it is.
 fn nothing<S>(_: &mut S) {}
 
@@ -877,6 +1029,7 @@ fn main() {
     rows.extend(measure_pool(&threads));
     rows.extend(measure_pool_woken(&threads));
     rows.extend(measure_rides());
+    rows.extend(measure_callers());
 
     println!(
         "cpus {cpus}, rounds {ROUNDS}, iterations per thread {ITERS} (trip joins {trip_iters})"

@@ -26,7 +26,11 @@
 //!
 //! Under it a submission that leaves nothing to decide makes no pass at all: with room, and
 //! nothing waiting at its urgency or above, its caller takes the slot and calls the dispatch
-//! closure itself, if no other thread is at it; see [`Pool::submit`].
+//! closure itself, if no other thread is at it; see [`Pool::submit`]. The runner that completes
+//! such a submission finishes its request, which otherwise only the scheduler does, and a
+//! request's waker slot takes one finisher at a time: one that finds another still waking the
+//! caller of the same request index waits for it to let go, a spin. That is the one wait in
+//! the crate besides this driver's mutex, and it is to be replaced; see `AtomicWaker`.
 //!
 //! And only a caller that would wait anyway: one that submits, rides, promotes, queues for a
 //! lease or enters, and a runner that completes a trip and returns. A caller with work of its

@@ -1,9 +1,13 @@
 //! Atomics and cells from `core`, or from `loom` under `--cfg loom`, so the lock-free parts
 //! can be model-checked as the code they ship as. Only the primitives loom checks go through
-//! here: the bell, the ring, the waker, the handoff, the readers, the node's serial,
+//! here: the bell, the ring, the pile, the waker, the handoff, the readers, the node's serial,
 //! leader and link, which loom checks against the reader word, the node's lease word, the
 //! ledger, which loom checks against the bell for leases, and the limits leases go by, which loom
 //! checks against the ledger. The other words use `core` directly.
+//!
+//! One instruction is not the one shipped: the read of the top that a put on the pile begins
+//! with is a load, and under loom a `fetch_or` of no bits, since loom cannot follow a load
+//! ahead of a compare-and-swap. Any value serves a put there, as `queue::pile` says.
 //!
 //! Check with:
 //!

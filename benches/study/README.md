@@ -175,66 +175,56 @@ in the other's, so read that column's gains less that much.
 
 ## Left to harden
 
-Most pressing first. Two things have come off the list since the study. The waker's wait is
+Most pressing first. Three things have come off the list since the study. The waker's wait is
 gone: a finisher that finds another still waking the caller of the same request index leaves
-word for it to wake again, and goes. And `spawn_combining` takes a dispatch any thread may
-call, so the row the tables above call hidden is the combining driver's own.
+word for it to wake again, and goes. `spawn_combining` takes a dispatch any thread may
+call, so the row the tables above call hidden is the combining driver's own. And a
+completion the system takes off its processor no longer stalls retirement, which was first
+on this list: see [what has ended](#what-has-ended).
 
 And one thing the study left unbuilt is built, for leases: [a waiter of one](#a-waiter-of-one).
 With two tasks for one slot a lease is handed its slot by whoever gives it back: 336 to 346 ns
 against 443 to 445 before, in five alternating runs in which the semaphore read 334 to 338.
-Items 10 to 14 are what that left.
+Items 9 to 13 are what that left.
 
-1. **A completion preempted mid-push stalls retirement.** A trip's completion takes a ticket
-   in the retired ring and publishes it two stores later. A thread the system takes off its
-   processor between the two holds the front of the ring, and the scheduler can retire
-   nothing behind it. Slots still go round, since a completion gives its slot back itself,
-   but each finished request keeps its place in the table until that thread runs again, and
-   a caller that needs a place is told `Full`. Found on 2026-11-12 with eight busy threads
-   beside four workers on eight cores: sixteen tasks leasing three slots filled a table of
-   sixty-four, with 50 to 56 retired entries behind an unpublished front each of the three
-   times it was caught, after 12 to 49 rounds of 2,000 leases a task. The bench loops ask
-   again on `Full`, and so must any caller. Not built: a list of retired trips that a
-   completion joins by one compare-and-swap and the scheduler takes whole by one swap, which
-   has no such window.
-2. **`Departure::trip` is zero** for a submission its caller dispatched. A dispatch closure
+1. **`Departure::trip` is zero** for a submission its caller dispatched. A dispatch closure
    that keys anything by the trip sees it. `slot` and `leader` are as before.
-3. **The scheduler's side is not under loom.** The three new words are: a key's slot in
+2. **The scheduler's side is not under loom.** The three new words are: a key's slot in
    `flights` (two models), the lease word's direct states (two), and the waker. What the
    scheduler does on adopting a departure is tested pass by pass (eight tests in `enter.rs`),
    by a script that rides, promotes and drops a ticket under both drivers and compares, and
    by callers doing all three at once on four workers.
-4. **A key that falls back to the scheduler stays there** for as long as its task re-enters
+3. **A key that falls back to the scheduler stays there** for as long as its task re-enters
    before the pass that retires its last trip, because the scheduler still holds the key.
    With the slot hint the benches stopped triggering it, and the mechanism is still there.
    See [handing a granted trip over](#not-built).
-5. **The adoption path has tests and no number.** No bench row has callers sharing a key, so
+4. **The adoption path has tests and no number.** No bench row has callers sharing a key, so
    what a join of a direct departure costs is not measured.
-6. **A fast path that is tried and not taken costs.** With four slots for sixteen tasks
+5. **A fast path that is tried and not taken costs.** With four slots for sixteen tasks
    `enter` pays 3 to 9% keyed and 1 to 4% with no key. Builds with parts switched off put
    about 9 ns of the keyed cell on the attempt and 17 on the scheduler's hold and unhold of
    the key, and leave about 9 unplaced. A look at the ledger first takes the attempt's part
    back and costs more than it gives where there is room, 114 ns to 127 at 16/16, so `enter`
    does not look and `submit` does. Not tried: a word off the ledger's line that says
    something waits, and a thread that stops trying for a while after it fails.
-7. **A driver written outside the crate gets no direct path.** `Pool::hand_clock` is
+6. **A driver written outside the crate gets no direct path.** `Pool::hand_clock` is
    `pub(crate)`, called by the three drivers here.
-8. **A ride costs half a nanosecond more, alone on a thread.** 19.1 ns to 19.7 for a ride of
+7. **A ride costs half a nanosecond more, alone on a thread.** 19.1 ns to 19.7 for a ride of
    a request in flight, in seven alternating runs, and it comes with the commit that lets an
    entry lead at once, which a ride never goes near. Inlining `finish`, which that commit
    moved and gave another caller, does not take it back: 19.6. Not broken down further.
-9. **Comments on the direct paths are working comments**, true but not yet read as a whole.
-10. **A waiter of one is a lease's alone.** An entry or a submission that is the only thing
-    waiting is still seated, granted and retired: with two tasks for one slot `enter` reads
-    486 to 488 against 382 to 385 for a semaphore and a map of keys. See [not built](#not-built).
-11. **Under the thread driver a lease seldom writes itself in.** It may only while the
+8. **Comments on the direct paths are working comments**, true but not yet read as a whole.
+9. **A waiter of one is a lease's alone.** An entry or a submission that is the only thing
+   waiting is still seated, granted and retired: with two tasks for one slot `enter` reads
+   486 to 488 against 382 to 385 for a semaphore and a map of keys. See [not built](#not-built).
+10. **Under the thread driver a lease seldom writes itself in.** It may only while the
     scheduler sleeps with nothing rung, and `driver::spawn`'s thread spins between passes,
     for 2 to 50 microseconds, so under callers in a closed loop it never sleeps. Each waiter
     is pushed, and the pass leaves it in the place for one or hands it a slot: no trip and
     nothing to retire, but a pass for each handover. A third state of the bell, set by a
     thread that spins with nothing to do, would let a lease tell that from a pass under way.
     The tokio drivers do not spin.
-12. **What the place costs everything else, alone on a thread.** A give-back loads the
+11. **What the place costs everything else, alone on a thread.** A give-back loads the
     waiter's word before the slot goes back and after: 9.0 ns to 9.8 for a lease with room and
     its give-back. A pass loads it once, and each entry's lease word once: 45.9 to 47.6 for a
     submission scheduled and completed, 20.3 to 21.4 for a ride of a request in flight. A lease
@@ -244,18 +234,59 @@ Items 10 to 14 are what that left.
     build's layout alone, and with functions and blocks aligned the first two read 9.0 to
     10.0 and 45.6 to 45.8 on an earlier form of the change. With sixteen tasks on four
     workers none of it shows: `lease` 66.7 before and after with a slot for each and 323.9 to 326.3 with four.
-13. **A waiter no give-back can serve brings a pass for each one that tries.** A lease that
+12. **A waiter no give-back can serve brings a pass for each one that tries.** A lease that
     waits alone for another weight than the holders' is told of to the scheduler by every
     give-back that cannot hand it the slot, and the pass hands it one or leaves it where it
     was. Seated, it would be rung for only when a slot could serve it.
-14. **Loom explores by the last access to each word.** A thread's read of a word ahead of
+13. **Loom explores by the last access to each word.** A thread's read of a word ahead of
     its own write to it hides that write's race with another thread's earlier read. Two
     mutants of the rule that keeps a waiter of one in the order it came survived for that
     reason, while the waiter read a stamp out of the word it was about to compare-and-swap;
     every move on that word is now one instruction from a word already known, and both are
     caught. A model that passes is only as good as the mutants it has been shown to catch:
     `lease.rs`'s six for the waiter of one catch seven, and the older words' models have
-    not all been put to that.
+    not all been put to that. And one instruction is shipped that is not the one modelled,
+    for the same reason: a put on the pile of what has ended reads the top first by a load,
+    and under loom by a `fetch_or` of no bits. With the load the model of two putters and
+    the taker ran 36 executions, and with the other 328,739. Any first guess is a right one
+    there, since the compare-and-swap that follows checks it.
+
+### What has ended
+
+A trip's completion took a ticket in a ring and published it two stores later. A thread the
+system took off its processor between the two held the front of the ring, and the scheduler
+could retire nothing behind it. Slots still went round, since a completion gives its slot
+back itself, but each finished request kept its place in the table until that thread ran
+again, and a caller that needed a place was told `Full`. Found on 2026-11-12 with eight busy
+threads beside four workers on eight cores: sixteen tasks leasing three slots filled a table
+of sixty-four, with 50 to 56 retired entries behind an unpublished front each of the three
+times it was caught, after 12 to 49 rounds of 2,000 leases a task. It needed less: two of
+the tokio driver's tests on two processors, with nothing else running, were told `Full` in
+one round of 300, each of the two times that was tried, and in one of nine beside two busy
+threads. A dump of one showed 62 places of a table of sixty-four held by leases given back
+and not yet retired.
+
+Now whoever ends a trip puts it on a pile, `queue::Pile`: one read of the top, one
+compare-and-swap, and between them, when the pile is not empty, one store to a place of its
+own. The scheduler takes the pile whole by one swap. A thread caught before its
+compare-and-swap has put nothing yet, and holds up nobody. None in the same 300 rounds, run
+turn about with the ring's; none in 150 runs of the whole suite on two processors; and none
+in 4,000 runs of two tasks handing one slot to each other.
+
+What it costs, in five alternating runs against the commit before. Alone on a thread, a
+submission scheduled and completed, sixty-four at a time, reads 47.2 ns before and 48.4
+after, and a lease queued, granted by a pass and given back 83.6 and 81.9, which is what a
+build's layout moves those rows. With sixteen tasks for four slots on four workers a lease
+reads 324.6 and 325.2, an entry 417.6 and 426.5, and a submission 675.3 and 654.5; with a
+slot for each task nothing moves.
+
+Three things about the pile's form keep it there, each measured against the pile without
+it: sixteen tasks submitting to four slots, 663 ns a request as it is, and 693 with the ring
+in the same tree. The value at the bottom of the pile is in the top word whole, so a pile
+of one costs whoever puts it and the scheduler the top's line and no other: 680 with every
+value in a place. A pass takes the pile once, and what ends meanwhile waits for the next:
+689 with a second look at the top. And a put reads the top first by a load: 675 by a read
+that writes, and for one thread putting while another takes, 50 ns a value against 14.
 
 ### Not built
 

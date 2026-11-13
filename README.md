@@ -295,13 +295,14 @@ away part way, the next request aboard calls, for a read.
 - **No allocation after `Pool::new`.** Every table is sized when the pool is made. The
   benchmarks count allocations, and every row reads zero per operation.
 - **One scheduler.** One thread or task forms every trip and orders whatever waits. Callers
-  and runners hand it work through lock-free rings and are woken through their own wakers. A
-  caller that leaves it nothing to decide, with room, nothing waiting at its urgency or above
-  and no trip open for its key, takes its own slot, as a lease always has. If a request then
-  comes to share that work, the scheduler gives it a trip as it stands. And one lease that
-  waits with nothing else waiting leaves it nothing to order: whoever gives a slot back
-  hands it that slot, if the scheduler would have, and a second waiter puts both in the
-  scheduler's hands, in the order they came.
+  hand it work through lock-free rings, whoever ends a trip puts it on a pile the scheduler
+  takes whole, and each is woken through its own waker. A caller that leaves it nothing to
+  decide, with room, nothing waiting at its urgency or above and no trip open for its key,
+  takes its own slot, as a lease always has. If a request then comes to share that work,
+  the scheduler gives it a trip as it stands. And one lease that waits with nothing else
+  waiting leaves it nothing to order: whoever gives a slot back hands it that slot, if the
+  scheduler would have, and a second waiter puts both in the scheduler's hands, in the order
+  they came.
 - **Answers read in place.** A runner puts an answer once, and every reader holds a reference
   into that one cell. The answer type need not be `Clone`.
 - **No dependencies** unless a feature asks: `tokio` for tokio, and `tower` for
@@ -309,7 +310,7 @@ away part way, the next request aboard calls, for a read.
 
 It uses `unsafe`, for the cells that hold payloads and answers and for the waker slots. Each
 block says what it relies on. The words are checked under [loom](https://github.com/tokio-rs/loom),
-48 models of their interleavings; the pool and scheduler are tested pass by pass; and the
+52 models of their interleavings; the pool and scheduler are tested pass by pass; and the
 drivers are tested on real threads and on a multi-thread tokio runtime.
 
 ## What it costs

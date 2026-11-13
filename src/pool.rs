@@ -146,8 +146,8 @@ use crate::{
     queue::{
         AtomicBell,
         Entry,
+        Pile,
         Queue,
-        Ring,
     },
     record::Records,
     request::State,
@@ -174,7 +174,8 @@ pub struct Shared<P, A> {
     pub(crate) slots: Arena<()>,
     pub(crate) ledger: AtomicLedger,
     pub(crate) queue: Queue,
-    pub(crate) retired: Arc<Ring>,
+    /// What has ended, for the scheduler to retire; see [`Shared::retire`].
+    pub(crate) retired: Arc<Pile>,
     pub(crate) bell: Line<AtomicBell>,
     pub(crate) epoch: Instant,
     /// The scheduler's limits and `may_take`, for leases taken without it.
@@ -227,6 +228,39 @@ impl<P, A> Shared<P, A> {
             return None;
         }
         self.epoch.checked_add(Duration::from_nanos(nanos))
+    }
+
+    /// Put `entry` on the pile of what has ended, for the scheduler to retire: a trip's index,
+    /// or with [`DIRECT`] its leader's, and the marks that say whose word it is.
+    ///
+    /// A [`Pile`] wants a place for each entry that nobody else puts at while the entry lies
+    /// there. There are three rows of them, a place for every index in each, and whoever puts
+    /// at one is alone in it. The first row is a runner's, by the trip it completes: of all
+    /// the completions of one trip only the first to record the trip over puts there, and the
+    /// scheduler has popped it before the index names another trip. The second is a leader's,
+    /// by the trip it ends or leaves, [`LED`] or [`LOST`]: a trip has one leader at a time,
+    /// and the next is given the lead by the pass that popped the last one's entry. The third
+    /// is for a departure its caller formed, by its leader: its lease word lets one side end
+    /// it, once. So a runner's `complete` of a departure it was never handed, which safe code
+    /// can write, lands in the first row whatever trip it names, and never under a leader's
+    /// own entry for that trip.
+    ///
+    /// Inlined where it is called: left to the compiler, an entry that leads at once and ends
+    /// read 86.3 ns against 84.7 before there was a pile, and 84.9 with this, in builds with
+    /// functions and blocks aligned. It puts nothing on the pile, and ends beside a call that
+    /// does.
+    #[inline(always)]
+    pub(crate) fn retire(&self, entry: u32) {
+        let row = if entry & DIRECT != 0 {
+            2
+        } else if entry & (LED | LOST) != 0 {
+            1
+        } else {
+            0
+        };
+        let places = usize::from(self.requests.capacity()) + 1;
+        self.retired
+            .put(row * places + usize::from(entry as u16), entry);
     }
 
     /// Queue the request at `index` for the scheduler, at `urgency`: one push and one ring.
@@ -413,7 +447,7 @@ impl<P, A> Pool<P, A> {
     /// `requests` of them in flight, the next is turned away with [`Full`].
     pub fn new(slots: u16, requests: u16, policy: Policy) -> (Pool<P, A>, Scheduler<P, A>) {
         let (queue, consumer) = Queue::new(2 * requests as usize);
-        let (retired, retired_head) = Ring::new(2 * requests as usize);
+        let (retired, retired_head) = Pile::new(3 * (usize::from(requests) + 1));
         let shared = Arc::new(Shared {
             requests: Records::new(requests),
             trips: Arena::new(requests, |_| {
@@ -890,18 +924,19 @@ impl<P, A> Pool<P, A> {
         self.shared.requests.answer(index).put(answer)
     }
 
-    /// The runner is done with a trip. One close, one record, one release, one push, one
+    /// The runner is done with a trip. One close, one record, one release, one put, one
     /// ring; the scheduler finishes the members on its next pass. A departure that names no
     /// trip, one its caller dispatched, is ended here whole unless something rode it: its
     /// slot and its count back and its request finished, with no pass.
     ///
-    /// Once per departure, and only one the scheduler handed to the dispatch closure. Nothing
-    /// here can tell, and anything else is a bug, though never undefined behaviour: members
-    /// finished before their runner is done, so a late answer lands in the cell of whoever
-    /// claims the index next, a fence lowered early, a slot index handed out twice, counts
-    /// that stay wrong, so the pool admits too little or too much, and a push that waits on a
-    /// full ring. A trip a caller leads, under [`Pool::enter`], is never finished by this,
-    /// whatever departure it is given: only its leader ends it.
+    /// Once per departure, and only one the scheduler handed to the dispatch closure. A
+    /// second call for a trip not yet retired does nothing. Past that nothing here can tell,
+    /// and anything else is a bug, though never undefined behaviour: members finished before
+    /// their runner is done, so a late answer lands in the cell of whoever claims the index
+    /// next, a fence lowered early, a slot index handed out twice, and counts that stay
+    /// wrong, so the pool admits too little or too much. A trip a caller leads, under
+    /// [`Pool::enter`], is never finished by this, whatever departure it is given: only its
+    /// leader ends it.
     ///
     /// ## Panics
     ///
@@ -951,35 +986,36 @@ impl<P, A> Pool<P, A> {
     }
 }
 
-/// A retired-ring entry's mark for a trip whose leader went away before finishing it: the
-/// scheduler re-leads it or ends it, by the policy. Above the trip index's sixteen bits.
+/// The mark, on an entry of what has ended, for a trip whose leader went away before finishing
+/// it: the scheduler re-leads it or ends it, by the policy. Above the trip index's sixteen
+/// bits.
 pub(crate) const LOST: u32 = 1 << 16;
 
-/// A retired-ring entry's mark for a direct departure the scheduler adopted: the entry names
-/// its leader, a request, where any other names a trip. Beside [`LED`] if its caller led it,
-/// and [`LOST`] if that caller went away.
+/// The mark for a direct departure the scheduler adopted: the entry names its leader, a
+/// request, where any other names a trip. Beside [`LED`] if its caller led it, and [`LOST`] if
+/// that caller went away.
 pub(crate) const DIRECT: u32 = 1 << 18;
 
-/// A retired-ring entry's mark for a trip completed from its caller's side: by the caller that
-/// ran it, or for it by the scheduler. A runner's [`Pool::complete`] pushes none. The scheduler
+/// The mark for a trip completed from its caller's side: by the caller that ran it, or for it
+/// by the scheduler. A runner's [`Pool::complete`] puts none. The scheduler
 /// retires a trip only on its own side's word, so a `complete` of a departure no runner was
 /// handed, which is a bug but one safe code can write, never finishes the members of a trip a
 /// caller leads: their payloads may be lent to it; see [`enter`](crate::enter).
 pub(crate) const LED: u32 = 1 << 17;
 
-/// The caller leading `trip` went away mid-flight. One push and one ring; the scheduler does
+/// The caller leading `trip` went away mid-flight. One put and one ring; the scheduler does
 /// the rest on its next pass.
 pub(crate) fn lost<P, A>(shared: &Shared<P, A>, trip: u16, ringer: Ringer) {
-    shared.retired.push(u32::from(trip) | LOST);
+    shared.retire(u32::from(trip) | LOST);
     shared.ring_as(ringer);
 }
 
 /// A runner, or a lease's caller, or the scheduler for a lease whose caller gave up, is done
-/// with a trip: close it, record it over, give the slot back, push it for the scheduler to
-/// retire, ring. The slot's index goes back before its count, so a taker the count admits finds
-/// an index, as a lease taken without the scheduler counts on. An ordinary slot goes back with
-/// the weight it was taken with, the trip's, which the word its finish returns still holds:
-/// nothing adds weight to a trip once it has departed.
+/// with a trip: close it, record it over, give the slot back, put it where the scheduler
+/// finds it to retire, ring. The slot's index goes back before its count, so a taker the
+/// count admits finds an index, as a lease taken without the scheduler counts on. An ordinary
+/// slot goes back with the weight it was taken with, the trip's, which the word its finish
+/// returns still holds: nothing adds weight to a trip once it has departed.
 pub(crate) fn complete<P, A>(shared: &Shared<P, A>, departure: &Departure, ringer: Ringer) {
     conclude(shared, departure, LED, ringer);
 }
@@ -994,16 +1030,23 @@ fn conclude<P, A>(shared: &Shared<P, A>, departure: &Departure, side: u32, ringe
     }
     let trip = shared.trips.get(departure.trip);
     trip.close();
-    let weight = trip.finish().weight();
+    let prior = trip.finish();
+    if side != LED && prior.progress().over() {
+        // A runner's second `complete` of a trip, or one that comes after the trip's leader
+        // ended it: over already. Whoever recorded that gave the slot back, and may still lie
+        // where this would be put. A bug in whoever called, which a build that checks says.
+        debug_assert!(false, "a trip is completed once");
+        return;
+    }
     shared.slots.release(departure.slot);
     if departure.exclusive {
         shared.ledger.lower();
     } else if departure.passing {
         shared.ledger.release_passing();
     } else {
-        shared.ledger.release(weight);
+        shared.ledger.release(prior.weight());
     }
-    shared.retired.push(u32::from(departure.trip) | side);
+    shared.retire(u32::from(departure.trip) | side);
     shared.ring_as(ringer);
 }
 

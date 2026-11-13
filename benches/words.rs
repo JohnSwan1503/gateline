@@ -915,6 +915,108 @@ fn measure_callers() -> Vec<Row> {
         .collect()
 }
 
+/// A caller enters, leads, answers and finishes with a driver's clock handed to the pool and
+/// its scheduler asleep: the path that never meets the scheduler, alone on a thread. If
+/// `joined`, a second caller enters for the same key while the first flies, and reads its
+/// answer once the first has finished.
+fn enters_directly(
+    pool: &Pool<u64, u64>,
+    cx: &mut Context<'_>,
+    keyed: bool,
+    joined: bool,
+) -> usize {
+    for _ in 0..CALLS {
+        let asked = Submission::new(Profile::read(), 7);
+        let asked = if keyed { asked.keyed(7) } else { asked };
+        let mut entering = pool.enter(asked).expect("room");
+        // At once, unless its key is with the scheduler, whose thread then seats it.
+        let lead = loop {
+            match entering.poll(cx) {
+                Poll::Ready(Turn::Lead(lead)) => break lead,
+                Poll::Ready(_) => panic!("a key nobody else flies for: it leads"),
+                Poll::Pending => std::hint::spin_loop(),
+            }
+        };
+        let mut second = joined.then(|| pool.enter(asked).expect("room"));
+        let _ = lead.answer(7);
+        lead.finish();
+        if let Some(second) = second.as_mut() {
+            // Under a scheduler that seats it, its turn comes with a pass on that thread:
+            // the first caller's answer, or the lead, if the first had finished by then.
+            loop {
+                match second.poll(cx) {
+                    Poll::Ready(Turn::Lead(lead)) => {
+                        let _ = lead.answer(7);
+                        lead.finish();
+                    }
+                    Poll::Ready(_) => {}
+                    Poll::Pending => {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    CALLS * if joined { 2 } else { 1 }
+}
+
+/// The same ways in under a driver, whose thread sleeps while callers need nothing of it: a
+/// row is what a path that makes no pass costs, with nobody else on its lines.
+fn measure_direct() -> Vec<Row> {
+    const BATCHES: usize = 200;
+    let rows: [(&'static str, bool, bool); 3] = [
+        ("Pool: enter, lead, finish (a driver, no pass)", true, false),
+        (
+            "Pool: enter with no key, lead, finish (a driver, no pass)",
+            false,
+            false,
+        ),
+        (
+            "Pool: enter, lead, another joins, finish (a driver)",
+            true,
+            true,
+        ),
+    ];
+    rows.into_iter()
+        .filter(|(name, ..)| picked(name))
+        .map(|(name, keyed, joined)| {
+            let mut rounds = Vec::with_capacity(ROUNDS);
+            let mut ops = 0;
+            for _ in 0..ROUNDS {
+                let (pool, scheduler) = Pool::<u64, u64>::new(4, 4096, Policy::for_slots(4));
+                let handle = gateline::driver::spawn(pool.clone(), scheduler, |_| {
+                    unreachable!("callers run their own work")
+                });
+                let mut cx = Context::from_waker(Waker::noop());
+                enters_directly(&pool, &mut cx, keyed, joined);
+                let before = tally();
+                let start = Instant::now();
+                ops = 0;
+                for _ in 0..BATCHES {
+                    ops += enters_directly(&pool, &mut cx, keyed, joined);
+                }
+                rounds.push(Round {
+                    wall: start.elapsed(),
+                    allocated: tally().since(before),
+                });
+                handle.stop();
+                handle.join().expect("stopped");
+            }
+            let round = median(rounds);
+            Row {
+                name,
+                threads: 1,
+                ns_per_op: round.wall.as_nanos() as f64 / ops as f64,
+                mops: ops as f64 / round.wall.as_secs_f64() / 1e6,
+                allocations_per_op: round.allocated.allocations as f64 / ops as f64,
+                bytes_per_op: round.allocated.bytes as f64 / ops as f64,
+            }
+        })
+        .collect()
+}
+
 /// Between rounds, leave the word as it is.
 fn nothing<S>(_: &mut S) {}
 
@@ -1091,6 +1193,7 @@ fn main() {
     rows.extend(measure_pool_woken(&threads));
     rows.extend(measure_rides());
     rows.extend(measure_callers());
+    rows.extend(measure_direct());
 
     println!(
         "cpus {cpus}, rounds {ROUNDS}, iterations per thread {ITERS} (trip joins {trip_iters})"

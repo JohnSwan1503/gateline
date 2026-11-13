@@ -41,13 +41,30 @@
 //! its trip is abandoned and every request on it is unseated and refused, so each reads as
 //! refused, never as done.
 //!
-//! A caller under a driver may form a departure of its own, with no trip, when nothing is left
-//! to decide: room, nothing waiting at its urgency or above, and no trip open for its key; see
-//! `lease::depart_direct`. The scheduler hears of it only if a request comes for a key in its
-//! key's slot of the pool's [`flights`](crate::flights). Before it leads a trip for a key it
-//! has no trip open for, it holds that slot, and a departure the hold shows is given a trip
-//! there and then, as it stands: the request joins it or rides it, and its end is retired as
-//! any trip's is; see `adopt`.
+//! A caller under a driver may form a departure of its own, with no trip. Work that shares
+//! nothing does when nothing is left to decide: room, and nothing waiting at its urgency or
+//! above; see `lease::depart_direct`. The scheduler hears of it only if a request rides it by
+//! name, and then gives it a trip as it stands, whose end is retired as any trip's is; see
+//! `adopt`.
+//!
+//! Work that rides by its key leads or joins its key's *flight*, in the key's slot of the
+//! pool's [`flights`](crate::flights), and a flight's leader answers and wakes whoever
+//! joined it, with no pass; see `lease::fly`. The scheduler hears of a flight three ways:
+//!
+//! - Its leader found no room and comes for a slot. It is queued on a trip that is only its
+//!   place in line, and when that trip would depart, the slot is handed to the leader as a
+//!   grant and the trip forgotten; see `lead_flight` and `hand_flight`.
+//! - A request comes for the key that could not join the flight itself: submitted, or
+//!   entered with no driver's clock, or more urgent than a flight that waits, or too late
+//!   for one that left. Before the scheduler leads a trip for a key it has no trip open for,
+//!   it holds the key's slot, so that no caller leads or joins there. A flight the hold
+//!   shows is joined on the request's behalf, as its caller would have joined it, if the
+//!   policy lets it ride; see `ride_flight`. A slot the hold shows empty is given back to
+//!   the callers, with the request as the next flight's leader, if it is one that may lead;
+//!   see `Flights::cede`. Otherwise the request leads a trip here, and the key is the
+//!   scheduler's until that trip is retired.
+//! - Its leader went away with requests aboard. The flight is handed over whole, under a
+//!   hold, and given a trip, to be led again or ended as the policy says; see `adopt_lost`.
 //!
 //! Time is the pass's to read, not the caller's: a pass reads its [`Clock`] at most once, and
 //! only for a decision that needs it. Deferred work's patience and a batch's hold count from
@@ -55,8 +72,9 @@
 //! asked of it: a deferred trip, or a batch while the policy holds batches. A trip that becomes
 //! deferred by a promotion is stamped by the pass that moves it, unless it was already. So
 //! unkeyed, undeferred, unheld work costs no clock read anywhere, and a pass that has only such
-//! work reads none. The one read a caller makes is of the clock its driver handed the pool, as
-//! it forms a departure a rider may join: when it went, for the policy's ride window.
+//! work reads none. The one read a caller makes is of the clock its driver handed the pool:
+//! as it leads a flight, for when the flight left, or as it joins one that has left, for the
+//! policy's ride window.
 
 mod keys;
 
@@ -72,7 +90,12 @@ use std::{
 use keys::Keys;
 
 use crate::{
+    flights::{
+        CLOSED,
+        Seen,
+    },
     lease::{
+        self,
         Settled,
         adopt,
         hand_slot,
@@ -266,12 +289,29 @@ struct Standing {
     /// The departure as it was sent, for a trip that is re-led or ended after its leader went
     /// away.
     sent: Option<Departure>,
+    /// The trip is only its leader's place in the queue: the request leads the flight in its
+    /// key's [slot](crate::flights), where whoever shares it gathers, and waits here for a
+    /// slot of the pool. Nothing joins the trip, it names no key, and as it departs the slot
+    /// is handed to the leader and the trip forgotten; see `hand_flight`.
+    flight: bool,
+}
+
+/// Who a departed trip is handed to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Runs {
+    /// The dispatch closure's runner.
+    Runner,
+    /// The leader's own caller, through its lease word.
+    Caller,
+    /// The leader's own caller, as the leader of its key's flight: the slot alone, with the
+    /// trip forgotten.
+    Flight,
 }
 
 /// What came of trying to send a trip.
 enum Attempt {
-    /// It departed: hand it over, to its leader's caller if `leased`.
-    Sent(Departure, bool),
+    /// It departed: hand it over, to whoever runs it.
+    Sent(Departure, Runs),
     /// It cannot take a slot now, and waits.
     Blocked,
     /// Opportunistic work with no room: turn it away.
@@ -289,6 +329,11 @@ impl Standing {
         }
     }
 }
+
+/// What the scheduler publishes for callers that take a slot or join a flight without it:
+/// each urgency's limit and `may_take`, for leases, and each urgency's ride window in
+/// nanoseconds, for flights.
+type Published = ([Limit; 4], fn(crate::profile::Profile) -> bool, [u64; 4]);
 
 /// Owned by the one scheduler thread. Drive it with [`Scheduler::pass`], and between passes
 /// [`Scheduler::park`] says whether it may sleep. [`driver`](crate::driver) has that loop
@@ -320,12 +365,22 @@ pub struct Scheduler<P, A> {
     shares: [usize; 4],
     /// The ranks this scheduler has marked queued in the ledger, which it alone moves.
     queued: u8,
-    /// The limits and `may_take` last published for leases, to see the policy change, and
-    /// whether the policy lets riders join in flight, for direct departures.
-    published: ([Limit; 4], fn(crate::profile::Profile) -> bool, bool),
+    /// What was last published to callers, to see the policy change.
+    published: Published,
     /// By request index: the trip the scheduler gave the direct departure that request leads,
     /// when it adopted it, or zero; see `adopt`. Whoever ends the departure names the request.
     adopted: Vec<u16>,
+    /// By request index: the trip on which the leader of a flight waits for its slot, or
+    /// zero; see `lead_flight`.
+    leading: Vec<u16>,
+    /// By request index: the leader of the flight the scheduler joined that request to; see
+    /// `ride_flight`. Read only for a promotion of such a request, which only a request the
+    /// scheduler seated can have.
+    riding: Vec<u16>,
+    /// By request index: one more than the index of the highest urgency of a request the
+    /// scheduler joined to the flight that request leads before it had seated the leader
+    /// itself, or zero. The leader's trip is queued there when it is seated.
+    raised: Vec<u8>,
 }
 
 impl<P, A> Scheduler<P, A> {
@@ -357,12 +412,11 @@ impl<P, A> Scheduler<P, A> {
             first: Vec::with_capacity(requests),
             shares,
             queued: 0,
-            published: (
-                policy.every_limit(),
-                policy.may_take,
-                policy.rides_in_flight(),
-            ),
+            published: (policy.every_limit(), policy.may_take, policy.ride_windows()),
             adopted: vec![0; requests + 1],
+            leading: vec![0; requests + 1],
+            riding: vec![0; requests + 1],
+            raised: vec![0; requests + 1],
             policy,
         }
     }
@@ -481,14 +535,14 @@ impl<P, A> Scheduler<P, A> {
     /// reads the new limits, and one whose word came before is in the word this pass takes by.
     fn publish_terms(&mut self) {
         let (limits, may_take) = (self.policy.every_limit(), self.policy.may_take);
-        let rides = self.policy.rides_in_flight();
+        let windows = self.policy.ride_windows();
         if limits != self.published.0
             || !core::ptr::fn_addr_eq(may_take, self.published.1)
-            || rides != self.published.2
+            || windows != self.published.2
         {
             self.shared.terms.publish(limits, may_take);
-            self.shared.terms.publish_rides(rides);
-            self.published = (limits, may_take, rides);
+            self.shared.terms.publish_rides(windows);
+            self.published = (limits, may_take, windows);
             if self.queued != 0 {
                 self.shared.ledger.queue(self.queued);
             }
@@ -525,12 +579,16 @@ impl<P, A> Scheduler<P, A> {
             // A direct departure the scheduler adopted is named by its leader, since whoever
             // ends it was never told its trip.
             let direct = entry & DIRECT != 0;
-            let trip = if direct {
+            let mut trip = if direct {
                 core::mem::take(&mut self.adopted[usize::from(entry as u16)])
             } else {
                 entry as u16
             };
             if entry & LOST != 0 {
+                if direct && trip == 0 {
+                    // A flight lost with somebody aboard: it has no trip until now.
+                    trip = self.adopt_lost(entry as u16);
+                }
                 ended |= self.relead(trip);
                 continue;
             }
@@ -550,6 +608,7 @@ impl<P, A> Scheduler<P, A> {
                 self.shared.slots.release(sent.slot);
                 self.shared.ledger.release(weight);
             }
+            debug_assert!(!done.flight, "a flight's trip is forgotten as it departs");
             each_member(&self.shared, done.leader, done.last, |member| {
                 finish(&self.shared, member);
             });
@@ -565,18 +624,14 @@ impl<P, A> Scheduler<P, A> {
     }
 
     /// Give the direct departure the request at `leader` leads a trip of the scheduler's own,
-    /// as it stands, departed on its slot with its leader aboard, so that a request may join
-    /// it or ride it, and so that it is retired as any trip is. Returns the trip.
+    /// as it stands, departed on its slot with its leader aboard, so that an explicit ride of
+    /// it has a trip to be seated on, and so that it is retired as any trip is. Returns the
+    /// trip.
     ///
-    /// For a leader that a hold on a key's [slot](crate::flights) has just shown: the hold
-    /// adopted it, in one instruction, and this is the scheduler making good on that. The
-    /// departure stands until the scheduler ends it: whoever runs it can no longer end it
-    /// alone, and pushes its end here; so the request's fields are its own, and its lease word
-    /// keeps its slot. Its key may not be the one the hold asked after, two keys in one slot,
-    /// and it is adopted all the same, and is none the worse for it.
-    ///
-    /// Its key is named in the scheduler's own table, with the hold on the key's slot that
-    /// every key there has, and its leader's bits leave the slot: the scheduler has it now.
+    /// For work that shares nothing, whose lease word the scheduler has just marked adopted:
+    /// the departure stands until the scheduler ends it, since whoever runs it can no longer
+    /// end it alone, and puts its end where the scheduler finds it; so the request's fields
+    /// are its own, and its lease word keeps its slot. Nothing joins such a trip by key.
     #[cold]
     #[inline(never)]
     fn adopt(&mut self, leader: u16) -> u16 {
@@ -586,35 +641,13 @@ impl<P, A> Scheduler<P, A> {
         // Every trip has a leader, and no request leads two, so there is one for this leader.
         let trip = shared.trips.claim().expect("a trip for every leader");
         let (slot, runner) = node.lease().standing();
-        let (key, weight) = (node.key(), node.weight());
-        // The request leads trip zero; now it leads this one. A promotion or a cancel may
-        // move the word meanwhile, each once.
-        let mut word = node.word().load();
-        let profile = loop {
-            let seated = Request::try_new(word.profile(), word.history(), word.role(), trip)
-                .expect("a seat on a trip");
-            match node.word().compare_exchange(word, seated) {
-                Ok(_) => break word.profile(),
-                Err(now) => word = now,
-            }
-        };
-        let open = if key != 0 {
-            profile.sharing()
-        } else {
-            Sharing::Singular
-        };
-        shared.trips.get(trip).reset(Trip::new(open, weight));
+        let profile = reseat(node, trip);
+        shared
+            .trips
+            .get(trip)
+            .reset(Trip::new(Sharing::Singular, node.weight()));
         shared.trips.get(trip).depart(slot);
         shared.heads[usize::from(trip)].store(leader, core::sync::atomic::Ordering::Relaxed);
-        // When it went, if a rider may ask: its caller's note. Otherwise the pool's epoch, as
-        // an unkeyed trip is stamped.
-        let departed = if open != Sharing::Singular {
-            let nanos =
-                shared.departed[usize::from(leader)].load(core::sync::atomic::Ordering::Relaxed);
-            shared.at(nanos).unwrap_or(shared.epoch)
-        } else {
-            shared.epoch
-        };
         let departure = Departure {
             trip,
             slot,
@@ -624,28 +657,180 @@ impl<P, A> Scheduler<P, A> {
             passing: false,
         };
         self.trips[usize::from(trip)] = Some(Standing {
-            key,
+            key: 0,
             cap: node.batch_max(),
             weight_cap: node.weight_max(),
             leader,
             last: leader,
             urgency: profile.urgency(),
             since: None,
-            departed: Some(departed),
+            departed: Some(shared.epoch),
             exclusive: false,
             leased: !runner,
             sent: Some(departure),
+            flight: false,
         });
         self.adopted[usize::from(leader)] = trip;
-        if open != Sharing::Singular {
-            if self.open.get(key).is_none() {
-                shared.flights.hold(key);
+        trip
+    }
+
+    /// A flight was lost, its leader gone before finishing, with somebody aboard: give it a
+    /// trip of the scheduler's own, as it stands, departed on its slot, with its leader and
+    /// everyone on its list aboard, so that it is led again or ended as any lost trip is,
+    /// and retired as any trip is. Returns the trip.
+    ///
+    /// Its leader closed its list as it went, and left the head of it in its own link, with
+    /// a hold on the key in the scheduler's name, taken before the slot was freed: so no
+    /// flight for the key has begun since, the moment this one left is still in the slot,
+    /// and the trip is named for the key under that hold, as any trip the scheduler leads
+    /// for a key is. Each request on the list is seated on the trip as a rider, as the
+    /// scheduler seats any rider: one more reader of the leader's cell, whose answer it
+    /// reads, and a link from the member before. One whose key is not the leader's, two
+    /// keys with one tag, is sent back to be seated afresh.
+    #[cold]
+    #[inline(never)]
+    fn adopt_lost(&mut self, leader: u16) -> u16 {
+        probe!(Adopted);
+        let shared = &self.shared;
+        let node = shared.requests.get(leader);
+        let trip = shared.trips.claim().expect("a trip for every leader");
+        let (slot, passing) = node.lease().flown();
+        let (key, weight) = (node.key(), node.weight());
+        let profile = reseat(node, trip);
+        shared
+            .trips
+            .get(trip)
+            .reset(Trip::new(profile.sharing(), weight));
+        shared.trips.get(trip).depart(slot);
+        shared.heads[usize::from(trip)].store(leader, core::sync::atomic::Ordering::Relaxed);
+        let left = shared.flights.since(key);
+        shared.flights.stamp(key, CLOSED);
+        let mut last = leader;
+        let mut rider = lease::reversed(shared, node.next());
+        while rider != 0 {
+            let seat = shared.requests.get(rider);
+            let next = seat.next();
+            if seat.key() == key {
+                reseat(seat, trip);
+                // SAFETY: for this index's one claim through its leader, which it has not
+                // had. The leader is not finished while its trip stands.
+                unsafe { node.readers().add_unchecked() };
+                seat.set_leader(leader);
+                let _ = shared
+                    .trips
+                    .get(trip)
+                    .join(Grant::Ride, u16::MAX, 0, u16::MAX);
+                shared.requests.get(last).set_next(rider);
+                last = rider;
+            } else {
+                lease::send_on(shared, {
+                    seat.set_next(0);
+                    rider
+                });
             }
+            rider = next;
+        }
+        self.trips[usize::from(trip)] = Some(Standing {
+            key,
+            cap: u16::MAX,
+            weight_cap: node.weight_max(),
+            leader,
+            last,
+            urgency: profile.urgency(),
+            since: None,
+            departed: Some(shared.at(left).unwrap_or(shared.epoch)),
+            exclusive: false,
+            leased: true,
+            sent: Some(Departure {
+                trip,
+                slot,
+                leader,
+                last: leader,
+                exclusive: false,
+                passing,
+            }),
+            flight: false,
+        });
+        // One hold for each key named in the table: the leader's, unless a trip the
+        // scheduler leads for the key holds it already.
+        if self.open.get(key).is_some() {
+            shared.flights.unhold(key);
+        } else {
             let named = self.open.insert(key, trip);
             debug_assert!(named, "a slot for every trip");
-            shared.flights.leave(key);
         }
         trip
+    }
+
+    /// A request of `urgency` has been joined to the flight `leader` leads, which waits for
+    /// its slot of the pool: the flight moves up to that urgency if it is higher. The trip
+    /// its leader waits on moves; or, of a leader that has yet to come for its place in the
+    /// queue, the urgency is noted for the trip it will be given.
+    fn raise_flight(&mut self, leader: u16, urgency: Urgency, now: &mut Now<'_>) {
+        match self.leading[usize::from(leader)] {
+            0 => {
+                let raised = &mut self.raised[usize::from(leader)];
+                *raised = (*raised).max(urgency.index() as u8 + 1);
+            }
+            trip => self.raise(trip, urgency, now),
+        }
+    }
+
+    /// `index` is an explicit ride of `target`, a request the scheduler joined to the flight
+    /// in its key's slot ([`ride_flight`](Scheduler::ride_flight)), which is still on that
+    /// flight's list: it will read its leader's answer, and nothing says whose yet. The ride
+    /// is joined to the same flight, beside it, as one more request on the list for whoever
+    /// ends the flight to answer and wake; with no window, as a ride of a request on a trip
+    /// has none, and moving a flight that waits up to its own urgency. It keeps its claim
+    /// on `target`, and the word of it, until whoever ends the flight moves it to the
+    /// leader's cell (`lease::land`); so a ride that is sent back with a flight that will
+    /// not carry it is a ride of `target` still.
+    ///
+    /// Which flight that is, the scheduler noted as it joined `target`: by its leader, whose
+    /// key picks the slot. The note may be of a flight that is over, and the leader's index
+    /// another request's by now, leading another flight. So the list of the flight the hold
+    /// shows is walked for `target` first, and the swap that follows is from the word the
+    /// hold returned: it takes only if that flight stood all the while, with `target` on it.
+    ///
+    /// If the flight ended first, `target` is being answered at this instant, on another
+    /// thread, or has been handed on to the scheduler, and its entry is on its way: the
+    /// ride is pushed again, to be decided by the pass that finds `target` decided.
+    #[cold]
+    #[inline(never)]
+    fn ride_beside(&mut self, index: u16, word: Request, target: u16, now: &mut Now<'_>) {
+        let shared = &self.shared;
+        let cancelled = word.history().cancelled();
+        if cancelled || !self.policy.may_take(word.profile()) {
+            self.refused[usize::from(index)] = !cancelled;
+            refuse(shared, index);
+            return;
+        }
+        let node = shared.requests.get(index);
+        let leader = self.riding[usize::from(target)];
+        let key = shared.requests.get(leader).key();
+        let seen = shared.flights.hold(key);
+        if seen.flies() && seen.leader() == leader && listed(shared, seen.top(), target) {
+            if !seat_word(shared, index, word, Role::Rider, 0) {
+                // Cancelled at this instant.
+                shared.flights.unhold(key);
+                refuse(shared, index);
+                return;
+            }
+            node.set_next(seen.top());
+            if shared.flights.join(key, seen, index).is_ok() {
+                shared.flights.unhold(key);
+                self.refused[usize::from(index)] = false;
+                self.riding[usize::from(index)] = leader;
+                if seen.waits() != 0 {
+                    self.raise_flight(leader, word.profile().urgency(), now);
+                }
+                return;
+            }
+            node.word().unseat();
+            node.set_next(0);
+        }
+        shared.flights.unhold(key);
+        shared.push(index, word.profile().urgency());
     }
 
     /// For a ride of the request at `owner`, which is seated on no trip: the trip of the
@@ -905,8 +1090,18 @@ impl<P, A> Scheduler<P, A> {
                 }
                 self.seat(index, word, now);
             }
-            // A promotion of a request already on a trip: the trip moves up.
-            State::Seated => self.raise(word.trip(), word.profile().urgency(), now),
+            // A promotion of a request already on a trip: the trip moves up. One the
+            // scheduler joined to a flight is on no trip, and moves the trip its leader
+            // waits on, if it still waits.
+            State::Seated => {
+                let trip = match word.trip() {
+                    0 if word.role() == Role::Rider => {
+                        self.leading[usize::from(self.riding[usize::from(index)])]
+                    }
+                    trip => trip,
+                };
+                self.raise(trip, word.profile().urgency(), now);
+            }
             State::Refused | State::Done => {}
         }
     }
@@ -971,8 +1166,18 @@ impl<P, A> Scheduler<P, A> {
                 node.lease().leased(),
             )
         };
+        // The leader of its key's flight, come for a slot of the pool; see `lead_flight`.
+        // Only a request its caller runs leads one, so nothing more is read for the rest.
+        let flies = leased && self.shared.requests.get(index).lease().flies();
         if word.history().cancelled() || !self.policy.may_take(profile) {
+            if flies {
+                self.abandon(index);
+            }
             refuse(&self.shared, index);
+            return;
+        }
+        if flies {
+            self.lead_flight(index, word);
             return;
         }
         let open = if key != 0 {
@@ -989,18 +1194,30 @@ impl<P, A> Scheduler<P, A> {
                 }
             } else {
                 // No trip of the scheduler's is open for the key. Hold its slot: no caller
-                // forms a departure for the key from here, and the word that comes back names
-                // the one in flight, if any, to adopt and join.
+                // leads or joins a flight there from here, and the word that comes back
+                // shows the one in the air, if any, for this request to join.
                 held = true;
-                let leader = self.shared.flights.hold(key);
-                if leader != 0 {
-                    // The hold adopted it, whatever its key.
-                    let trip = self.adopt(leader);
-                    if self.open.get(key) == Some(trip) && self.join(trip, index, word, now) {
-                        // The adopted trip's entry has a hold of its own.
+                let seen = self.shared.flights.hold(key);
+                if seen.leader() != 0 {
+                    if self.ride_flight(seen, key, index, word, now) {
                         self.shared.flights.unhold(key);
                         return;
                     }
+                } else if seen.held() == 1
+                    && leased
+                    && batch_max == u16::MAX
+                    && self.leads_flights(profile)
+                    && self
+                        .shared
+                        .flights
+                        .cede(key, index, profile.urgency().index() as u8)
+                {
+                    // Nothing in the slot but this hold: the key goes back to its callers.
+                    // This request leads the flight kept there, and waits for its slot of
+                    // the pool as that flight's leader, so whoever comes for the key
+                    // meanwhile joins it with no pass.
+                    self.lead_flight(index, word);
+                    return;
                 }
             }
         }
@@ -1034,18 +1251,221 @@ impl<P, A> Scheduler<P, A> {
             exclusive: matches!(profile.effect(), Effect::Exclusive),
             leased,
             sent: None,
+            flight: false,
         });
         if open != Sharing::Singular {
             // Keyed, or it would be singular; and the table has room for every trip's key.
-            // One hold on the key's slot for each key named here: this call's, unless an
-            // adopted trip this request could not join left the key named already.
-            if held && self.open.get(key).is_some() {
-                self.shared.flights.unhold(key);
-            }
+            // One hold on the key's slot for each key named here: this call's, which is
+            // only taken while the key names no trip.
+            debug_assert!(!held || self.open.get(key).is_none());
             let named = self.open.insert(key, trip);
             debug_assert!(named, "a slot for every trip");
         }
         self.waiting[profile.urgency().index()].push_back(trip);
+    }
+
+    /// May a request with this profile lead the flight in its key's slot while it waits
+    /// for a slot of the pool? Work that rides and does not batch, that the scheduler would
+    /// simply hold until a slot came: interactive or critical, not exclusive. Under a
+    /// driver, whose clock the callers that join a flight read, and a policy that lets a
+    /// rider of every urgency join a trip in flight. What `lease::fly` asks of a caller.
+    fn leads_flights(&self, profile: crate::profile::Profile) -> bool {
+        // The clock first: a scheduler passed by hand has none, and asks nothing more.
+        self.shared.clock.get().is_some()
+            && profile.sharing() == Sharing::Rideable
+            && profile.urgency() >= Urgency::Interactive
+            && !matches!(profile.effect(), Effect::Exclusive)
+            && self.policy.rides_in_flight()
+    }
+
+    /// Seat the request at `index`, which leads the flight in its key's slot and found no
+    /// slot of the pool: on a trip of its own, which is only its place in the queue. The
+    /// trip names no key and nothing joins it: whoever comes for the key joins the flight,
+    /// in its slot, with no pass, or is joined to it by the scheduler ([`ride_flight`]).
+    /// When the trip departs the slot it took is handed to the leader, whose departure is
+    /// then as one it formed itself, and the trip is forgotten ([`hand_flight`]).
+    ///
+    /// Queued at the leader's urgency, or at that of the most urgent request the scheduler
+    /// joined to the flight before the leader came round.
+    ///
+    /// [`ride_flight`]: Scheduler::ride_flight
+    /// [`hand_flight`]: Scheduler::hand_flight
+    #[inline(never)]
+    fn lead_flight(&mut self, index: u16, word: Request) {
+        let shared = &self.shared;
+        let node = shared.requests.get(index);
+        let trip = shared.trips.claim().expect("a trip for every leader");
+        shared
+            .trips
+            .get(trip)
+            .reset(Trip::new(Sharing::Singular, node.weight()));
+        if !seat_word(shared, index, word, Role::Leader, trip) {
+            // Cancelled at this instant.
+            shared.trips.release(trip);
+            self.abandon(index);
+            refuse(&self.shared, index);
+            return;
+        }
+        let mut urgency = word.profile().urgency();
+        match core::mem::take(&mut self.raised[usize::from(index)]) {
+            0 => {}
+            raised => urgency = urgency.max(Urgency::ALL[usize::from(raised) - 1]),
+        }
+        self.trips[usize::from(trip)] = Some(Standing {
+            key: 0,
+            cap: u16::MAX,
+            weight_cap: node.weight_max(),
+            leader: index,
+            last: index,
+            urgency,
+            since: None,
+            departed: None,
+            exclusive: false,
+            leased: true,
+            sent: None,
+            flight: true,
+        });
+        self.leading[usize::from(index)] = trip;
+        self.waiting[urgency.index()].push_back(trip);
+    }
+
+    /// The request at `index` led the flight in its key's slot and is refused before any
+    /// trip: the flight is over before it left. Its list is closed, and whoever had joined
+    /// is sent back to be seated afresh, as if it had found no flight, the first to have
+    /// joined first.
+    #[cold]
+    #[inline(never)]
+    fn abandon(&mut self, index: u16) {
+        self.raised[usize::from(index)] = 0;
+        let key = self.shared.requests.get(index).key();
+        lease::send_on(&self.shared, self.shared.flights.end(key));
+    }
+
+    /// The request at `index`, which the scheduler is seating under the hold whose word is
+    /// `seen`, finds a flight in its key's slot. If the flight is one it may ride, it is
+    /// joined to it as its own caller would have joined it: seated as a rider of no trip,
+    /// linked, and swapped onto the flight's list, to be answered and woken by whoever ends
+    /// the flight. `true` if the request is decided, joined or refused. `false` if the
+    /// flight is not its to ride, or ended first, and the request leads a trip instead.
+    ///
+    /// What `join` asks of a trip in flight: the same key, whole; work that rides; nothing
+    /// capped; and the ride window of the request's own urgency, from the moment the flight
+    /// left. A flight whose leader still waits for a slot is joined whatever the window, as
+    /// a trip that waits is, and moves up to the request's urgency if that is higher: the
+    /// trip its leader waits on, or the one it will be given.
+    ///
+    /// The swap is from a word read under the hold, so it takes exactly if the flight had
+    /// not ended since: no caller joins a held slot, and its leader, which may come to wait
+    /// or be handed its slot of the pool by this scheduler alone, is looked at again here.
+    #[inline(never)]
+    fn ride_flight(
+        &mut self,
+        mut seen: Seen,
+        key: u64,
+        index: u16,
+        word: Request,
+        now: &mut Now<'_>,
+    ) -> bool {
+        let shared = &self.shared;
+        let node = shared.requests.get(index);
+        let profile = word.profile();
+        let leader = seen.leader();
+        if !seen.flies()
+            || !profile.sharing().needs().ride()
+            || node.batch_max() != u16::MAX
+            || shared.requests.get(leader).key() != key
+        {
+            return false;
+        }
+        // Does the flight wait for its slot? Its word says so. If not, it has left, and the
+        // moment in the slot is what the window counts from; or its leader has claimed the
+        // slot this instant and has yet to learn which, a few instructions.
+        let mut looks = 0;
+        let waits = loop {
+            if seen.waits() != 0 {
+                break true;
+            }
+            let left = shared.flights.since(key);
+            if left != CLOSED {
+                let window = nanos(self.policy.ride_window(profile.urgency()));
+                if now.nanos(shared).saturating_sub(left) > window {
+                    return false;
+                }
+                break false;
+            }
+            looks += 1;
+            if looks > LOOKS {
+                return false;
+            }
+            core::hint::spin_loop();
+            seen = shared.flights.look(key);
+            if !seen.flies() {
+                // Over, in that instant.
+                return false;
+            }
+        };
+        if !seat_word(shared, index, word, Role::Rider, 0) {
+            refuse(shared, index);
+            return true;
+        }
+        node.set_next(seen.top());
+        if shared.flights.join(key, seen, index).is_err() {
+            // The flight ended first: on no list, and waiting again.
+            node.word().unseat();
+            node.set_next(0);
+            return false;
+        }
+        // Published: the request is the flight's from here, and may be finished and its
+        // index claimed again at any moment. Nothing more is read of it.
+        self.riding[usize::from(index)] = leader;
+        if waits {
+            self.raise_flight(leader, profile.urgency(), now);
+        }
+        true
+    }
+
+    /// The trip a flight's leader waited on has departed: the slot it took is handed to the
+    /// leader, as the grant of a departure with no trip, which the leader ends itself as it
+    /// ends one it formed, answering whoever joined the flight; and the trip is forgotten.
+    /// The moment the flight left is stamped in its key's slot first, for the ride window
+    /// of whoever comes from here.
+    ///
+    /// A leader that gave up while it waited left word, and nobody will run the flight: it
+    /// is ended here, its slot given back, and whoever joined reads unanswered, as the
+    /// members of a trip whose leader went before its grant do.
+    #[inline(never)]
+    fn hand_flight(&mut self, departure: Departure, now: &mut Now<'_>) {
+        probe!(Departed);
+        let (leader, trip) = (departure.leader, departure.trip);
+        self.trips[usize::from(trip)] = None;
+        self.leading[usize::from(leader)] = 0;
+        let shared = &self.shared;
+        let weight = shared.trips.get(trip).finish().weight();
+        shared.trips.release(trip);
+        let node = shared.requests.get(leader);
+        let key = node.key();
+        // The leader of no trip again, as a caller that leads at once is.
+        reseat(node, 0);
+        shared.flights.depart(key, lease::stamp(now.nanos(shared)));
+        if node
+            .lease()
+            .grant_flight(departure.slot, leader, departure.passing)
+        {
+            probe!(WakeGrant);
+            node.wake();
+            return;
+        }
+        let riders = shared.flights.end(key);
+        shared.slots.release(departure.slot);
+        if departure.passing {
+            shared.ledger.release_passing();
+        } else {
+            shared.ledger.release(weight);
+        }
+        lease::land(shared, leader, key, riders);
+        finish(shared, leader);
+        // A slot is back that a trip passed over in this pass may want.
+        shared.bell.ring();
     }
 
     /// Join `index` to `trip` if the trip admits its kind of sharing. `true` if it did.
@@ -1157,6 +1577,11 @@ impl<P, A> Scheduler<P, A> {
         let (seat, state) = follow(shared, index, target, self.refused[usize::from(target)]);
         if state == State::Waiting {
             return false;
+        }
+        if state == State::Seated && seat.trip() == 0 && seat.role() == Role::Rider {
+            // What it rides is aboard a flight, and has yet to be told whose cell it reads.
+            self.ride_beside(index, word, target, now);
+            return true;
         }
         let cancelled = word.history().cancelled();
         // A request with an answer of its own is on a trip: seated or done, never refused.
@@ -1311,8 +1736,12 @@ impl<P, A> Scheduler<P, A> {
                     attempt = self.attempt(trip, urgency, fenced, now);
                 }
                 match attempt {
-                    Attempt::Sent(departure, leased) => {
-                        hand_over(&self.shared, departure, leased, dispatch);
+                    Attempt::Sent(departure, Runs::Flight) => {
+                        self.hand_flight(departure, now);
+                        departed += 1;
+                    }
+                    Attempt::Sent(departure, runs) => {
+                        hand_over(&self.shared, departure, runs == Runs::Caller, dispatch);
                         departed += 1;
                     }
                     Attempt::TurnAway => self.turn_away(trip),
@@ -1407,8 +1836,9 @@ impl<P, A> Scheduler<P, A> {
         // Drained, out of patience, or held already and short of a slot index last time.
         self.shared.ledger.hold();
         match self.send(trip, now, true, false) {
-            Some((departure, leased)) => {
-                hand_over(&self.shared, departure, leased, dispatch);
+            Some((departure, runs)) => {
+                debug_assert!(runs != Runs::Flight, "no flight is exclusive");
+                hand_over(&self.shared, departure, runs == Runs::Caller, dispatch);
                 1
             }
             None => 0,
@@ -1504,7 +1934,7 @@ impl<P, A> Scheduler<P, A> {
         };
         match taken {
             Ok(passing) => match self.send(trip, now, false, passing) {
-                Some((departure, leased)) => Attempt::Sent(departure, leased),
+                Some((departure, runs)) => Attempt::Sent(departure, runs),
                 None => {
                     // No slot index after all: give the count back and wait.
                     if passing {
@@ -1543,7 +1973,7 @@ impl<P, A> Scheduler<P, A> {
         now: &mut Now<'_>,
         exclusive: bool,
         passing: bool,
-    ) -> Option<(Departure, bool)> {
+    ) -> Option<(Departure, Runs)> {
         // When it went is read only for the ride window, which only a request joining by key
         // asks after: an unkeyed trip stamps the pool's epoch rather than read the clock. Read
         // before anything moves, so the trip word and the standing never disagree on whether
@@ -1570,7 +2000,12 @@ impl<P, A> Scheduler<P, A> {
         standing.sent = Some(departure);
         self.shared.heads[usize::from(trip)]
             .store(standing.leader, core::sync::atomic::Ordering::Relaxed);
-        Some((departure, standing.leased))
+        let runs = match (standing.leased, standing.flight) {
+            (_, true) => Runs::Flight,
+            (true, false) => Runs::Caller,
+            (false, false) => Runs::Runner,
+        };
+        Some((departure, runs))
     }
 
     /// Opportunistic work that found no room: the trip is abandoned and each member taken
@@ -1581,6 +2016,10 @@ impl<P, A> Scheduler<P, A> {
         let Some(gone) = self.trips[trip as usize].take() else {
             return;
         };
+        debug_assert!(
+            !gone.flight,
+            "only work that is never turned away leads a flight"
+        );
         self.shared.trips.get(trip).finish();
         each_member(&self.shared, gone.leader, gone.last, |member| {
             self.shared.requests.get(member).word().unseat();
@@ -1629,6 +2068,21 @@ fn sooner(next: &mut Option<Instant>, at: Option<Instant>) {
 /// A duration in whole nanoseconds, saturating.
 fn nanos(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// The seated request at `node` sits on `trip` from here, in the role it has: for a request
+/// whose departure the scheduler gives a trip, or takes one from. A promotion or a cancel
+/// may move the word meanwhile, each once. Returns its profile as the swap found it.
+fn reseat(node: &crate::node::Node, trip: u16) -> crate::profile::Profile {
+    let mut word = node.word().load();
+    loop {
+        let seated = Request::try_new(word.profile(), word.history(), word.role(), trip)
+            .expect("a seat on a trip");
+        match node.word().compare_exchange(word, seated) {
+            Ok(_) => return word.profile(),
+            Err(now) => word = now,
+        }
+    }
 }
 
 /// Seat `index` as `role` on `trip`, retrying past promotions. `false` if the
@@ -1730,6 +2184,24 @@ fn pop(consumer: &mut Consumer, left: &mut [usize; 4]) -> Option<(Urgency, Entry
 fn adopt_alone<P, A>(shared: &Shared<P, A>) -> Option<(Urgency, Entry)> {
     let (index, urgency, serial) = adopt(&shared.alone)?;
     Some((urgency, Entry { index, serial }))
+}
+
+/// Is `request` on the list `top` heads, the latest to join first? For the scheduler, of the
+/// list a hold's word shows. The links are read as they stand, and the flight may end
+/// meanwhile, its list turned round and its requests claimed again: the answer is good
+/// only if a swap from that word then takes, and the walk is no longer than the arena.
+fn listed<P, A>(shared: &Shared<P, A>, top: u16, request: u16) -> bool {
+    let mut at = top;
+    for _ in 0..shared.requests.capacity() {
+        if at == request {
+            return true;
+        }
+        if at == 0 {
+            return false;
+        }
+        at = shared.requests.get(at).next();
+    }
+    false
 }
 
 /// Hand `act` each member of a trip, from `leader` to `last`, in the order they joined. Each

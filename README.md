@@ -38,7 +38,8 @@ not stacked on top of each other and kept in step by hand.
 All three wait in one order. A lease takes its turn by urgency with everything submitted and
 entered, and stops at a fence like the rest. With room and nothing waiting, it is two atomic
 instructions and never reaches the scheduler. An entry that finds room, nothing waiting and
-no trip open for its key leads at once the same way.
+no trip open for its key leads at once the same way, and an entry that finds its key in
+flight joins that flight by one compare-and-swap.
 
 ## A tour
 
@@ -298,8 +299,12 @@ away part way, the next request aboard calls, for a read.
   hand it work through lock-free rings, whoever ends a trip puts it on a pile the scheduler
   takes whole, and each is woken through its own waker. A caller that leaves it nothing to
   decide, with room, nothing waiting at its urgency or above and no trip open for its key,
-  takes its own slot, as a lease always has. If a request then comes to share that work,
-  the scheduler gives it a trip as it stands. And one lease that waits with nothing else
+  takes its own slot, as a lease always has, and writes its request into its key's word. A
+  caller that finds its key in flight there, and may ride it by the policy, puts itself on
+  the flight's list by one compare-and-swap, and the leader answers it and wakes it as the
+  work ends: no ring and no pass for either. A leader that finds no room keeps its flight
+  and waits for a slot with the scheduler, and whoever comes meanwhile joins it by the word
+  just the same. And one lease that waits with nothing else
   waiting leaves it nothing to order: whoever gives a slot back hands it that slot, if the
   scheduler would have, and a second waiter puts both in the scheduler's hands, in the order
   they came.
@@ -310,7 +315,7 @@ away part way, the next request aboard calls, for a read.
 
 It uses `unsafe`, for the cells that hold payloads and answers and for the waker slots. Each
 block says what it relies on. The words are checked under [loom](https://github.com/tokio-rs/loom),
-52 models of their interleavings; the pool and scheduler are tested pass by pass; and the
+59 models of their interleavings; the pool and scheduler are tested pass by pass; and the
 drivers are tested on real threads and on a multi-thread tokio runtime.
 
 ## What it costs
@@ -373,11 +378,14 @@ tokio's semaphore:
   run is in or is not, and its median is the one more of the seven runs were in:
   `benches/study/` has it.
 - In the rows for keyed work every task has a key of its own, so nothing is shared: they
-  read what a key costs. With two tasks to each key, in a sitting of its own, the order
-  turns round. A caller that finds its key in flight goes through the scheduler, and so
-  does every caller of that key after it for as long as they keep asking: the pool reads
-  414 to 532 ns where the stacks built on a semaphore read 107 to 390. `benches/study/`
-  has those rows, and what is not built.
+  read what a key costs. With two tasks to each key, in a sitting of its own, a caller
+  that finds its key in flight joins it in the key's own word and waits for the answer,
+  with no pass of the scheduler. With a slot for every task the pool reads 79 to 81 ns
+  where a semaphore and a map of keys read 103 to 350. With two tasks for one slot it reads
+  226 to 246 against 216 to 226. With four slots for sixteen it reads 310 to 319: ahead of
+  the map behind one mutex, 360, and behind the map in sixty-four parts, 278.
+  `benches/study/` has those rows, the same with four tasks to a key and with all sixteen
+  on one, and what is not built.
 - As a tower layer the pool costs a lease and one count on its handle: 85 ns with a slot for
   every task against 212 for tower's own limit, 349 to 365 against 338 with two tasks for one
   slot, and 359 to 371 against 587 with four slots for sixteen. A call shared by key costs an

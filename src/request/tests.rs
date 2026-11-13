@@ -319,7 +319,7 @@ fn unseat_clears_the_seat_in_one_move_and_leaves_a_valid_word() {
 
 #[test]
 fn monotone_lanes_bound_the_retries() {
-    for _ in 0..50 {
+    for _ in 0..if cfg!(miri) { 5 } else { 50 } {
         let request = Arc::new(AtomicRequest::new(Request::new(COMMIT)));
         let movers: Vec<_> = [
             Box::new(|r: &AtomicRequest| r.promote(Urgency::Deferred))

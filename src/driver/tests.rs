@@ -90,7 +90,7 @@ fn callers_on_many_threads_share_one_driver() {
         for caller in 0..4u64 {
             let pool = &pool;
             scope.spawn(move || {
-                for i in 0..50u64 {
+                for i in 0..if cfg!(miri) { 6u64 } else { 50 } {
                     // Identical reads ride one another, so a read's payload is its key.
                     let (payload, submission) = if i % 2 == 0 {
                         (i % 4, Submission::new(Profile::read(), i % 4).keyed(i % 4))
@@ -158,19 +158,22 @@ fn woken_across(pool: &Pool<u64, u64>, handle: &Handle, requests: u64) -> u64 {
 #[test]
 fn a_closed_loop_keeps_the_driver_awake_and_a_ceiling_of_zero_parks_it() {
     let (pool, handle) = serve(1);
+    // Under Miri the loops run for what they touch and count nothing: its clock moves with
+    // the code it runs, so how long a spin lasts there says nothing about a processor.
+    let (many, few) = if cfg!(miri) { (30, 10) } else { (1000, 200) };
     // Spinning, it rings nobody: a caller straight back finds the bell quiet, not parked, and
     // wakes nothing. A loaded machine may preempt the caller past the spin now and then.
-    let woken = woken_across(&pool, &handle, 1000);
+    let woken = woken_across(&pool, &handle, many);
     assert!(
-        woken < 500,
-        "{woken} of 1000 requests woke a spinning driver"
+        woken < many / 2 || cfg!(miri),
+        "{woken} of {many} requests woke a spinning driver"
     );
     // Parking at once, as it did before it spun: nearly every request wakes it.
     handle.spin_up_to(Duration::ZERO);
-    let woken = woken_across(&pool, &handle, 200);
+    let woken = woken_across(&pool, &handle, few);
     assert!(
-        woken > 100,
-        "only {woken} of 200 requests woke a driver that parks at once"
+        woken > few / 2 || cfg!(miri),
+        "only {woken} of {few} requests woke a driver that parks at once"
     );
     handle.stop();
     handle.join().unwrap();

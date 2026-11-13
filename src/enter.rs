@@ -854,7 +854,7 @@ mod tests {
                         (Arc::clone(&led), Arc::clone(&lost_leads), Arc::clone(&rode));
                     tokio::spawn(async move {
                         let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ (task + 1);
-                        for _ in 0..2_000 {
+                        for _ in 0..if cfg!(miri) { 12 } else { 2_000 } {
                             seed ^= seed << 13;
                             seed ^= seed >> 7;
                             seed ^= seed << 17;
@@ -892,7 +892,9 @@ mod tests {
                 })
                 .collect();
             for task in tasks {
-                tokio::time::timeout(std::time::Duration::from_secs(60), task)
+                // Miri's clock moves with the code it runs: a minute of it is not long.
+                let patience = std::time::Duration::from_secs(if cfg!(miri) { 900 } else { 60 });
+                tokio::time::timeout(patience, task)
                     .await
                     .expect("a caller was stranded")
                     .unwrap();
@@ -934,18 +936,22 @@ mod direct_tests {
         Scheduler,
         Submission,
         profile::Profile,
+        scheduler::still,
     };
 
+    /// A pool whose clock stands still: a ride is in its window however long the test took.
     fn pool(slots: u16, policy: Policy) -> (Pool<u64, u64>, Scheduler<u64, u64>) {
         let (pool, scheduler) = Pool::<u64, u64>::new(slots, 8, policy);
-        pool.hand_clock(Instant::now);
+        pool.hand_clock(still);
         (pool, scheduler)
     }
 
     fn pass(scheduler: &mut Scheduler<u64, u64>) {
-        scheduler.pass(Instant::now, &mut |_| {
-            unreachable!("callers run their own work")
-        });
+        pass_at(scheduler, still());
+    }
+
+    fn pass_at(scheduler: &mut Scheduler<u64, u64>, now: Instant) {
+        scheduler.pass(now, &mut |_| unreachable!("callers run their own work"));
     }
 
     fn poll<'a>(entering: &mut Entering<'a, u64, u64>) -> Poll<Turn<'a, u64, u64>> {
@@ -1101,9 +1107,10 @@ mod direct_tests {
         let (pool, mut scheduler) = pool(2, policy);
         let mut a = pool.enter(read()).unwrap();
         let first = lead(&mut a);
-        std::thread::sleep(Duration::from_millis(2));
         let mut b = pool.enter(read()).unwrap();
-        pass(&mut scheduler);
+        // The pass comes two milliseconds after the departure went.
+        let later = still() + Duration::from_millis(2);
+        pass_at(&mut scheduler, later);
         let second = lead(&mut b);
         assert_ne!(
             second.slot(),
@@ -1113,7 +1120,7 @@ mod direct_tests {
         assert_eq!(pool.ledger().busy(), 2);
         first.finish();
         second.finish();
-        pass(&mut scheduler);
+        pass_at(&mut scheduler, later);
         at_rest(&pool);
     }
 

@@ -1138,15 +1138,17 @@ fn a_pass_takes_at_most_a_ring_from_each_ring_and_rings_for_the_rest() {
             thread::yield_now();
         }
         assert!(pass(&mut scheduler, now).is_empty(), "nothing live in it");
+        // Each pushes once the pass has made room: while it runs, or as soon after as the
+        // system gives its thread a processor.
+        let tickets: Vec<Ticket<'_, P, A>> = submitters
+            .into_iter()
+            .map(|submitter| submitter.join().unwrap())
+            .collect();
         assert_eq!(
             ring.len(),
             2,
             "a ring's worth taken and no more: the two pushed as the pass made room are left"
         );
-        let tickets: Vec<Ticket<'_, P, A>> = submitters
-            .into_iter()
-            .map(|submitter| submitter.join().unwrap())
-            .collect();
         assert!(!scheduler.park(), "rung: there is more to take");
         let departures = pass(&mut scheduler, now);
         assert_eq!(departures.len(), 2, "the next pass takes them");
@@ -1285,8 +1287,8 @@ fn a_pass_ends_under_a_flood_of_requests_submitted_and_dropped() {
             });
         }
         // Each pass returns, however fast the flood refills what it frees.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        for _ in 0..200 {
+        let deadline = Instant::now() + Duration::from_secs(if cfg!(miri) { 600 } else { 10 });
+        for _ in 0..if cfg!(miri) { 3 } else { 200 } {
             for departure in pass(&mut scheduler, Instant::now()) {
                 pool.complete(&departure);
             }
@@ -1955,6 +1957,10 @@ fn the_index_is_freed_when_the_last_answer_drops() {
 /// The ticket, an answer and 2^17 - 1 clones of it: more readers than sixteen bits hold, none of
 /// them forgotten, and as many as would have read as last out with a live answer in the cell.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "ten minutes of Miri for a count: the cell is freed the way a fan-out of two frees it"
+)]
 fn a_fan_out_past_sixteen_bits_keeps_its_answer_and_frees_it_once() {
     let (pool, mut scheduler) = Pool::<(), Box<u64>>::new(1, 1, Policy::for_slots(1));
     let now = Instant::now();

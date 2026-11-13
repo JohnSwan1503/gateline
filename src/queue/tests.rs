@@ -109,7 +109,7 @@ fn a_full_ring_makes_the_producer_wait_and_counts_it() {
 #[test]
 fn many_producers_one_consumer_keeps_each_producers_order() {
     const PRODUCERS: u32 = 8;
-    const EACH: u32 = 2000;
+    const EACH: u32 = if cfg!(miri) { 50 } else { 2000 };
     let (ring, mut head) = Ring::new((PRODUCERS * EACH) as usize);
     let producers: Vec<_> = (0..PRODUCERS)
         .map(|producer| {
@@ -231,7 +231,7 @@ fn bell_wakes_once_per_idle_period_and_never_loses_a_ring() {
 
 #[test]
 fn bell_hands_off_between_real_threads() {
-    for _ in 0..50 {
+    for _ in 0..if cfg!(miri) { 5 } else { 50 } {
         let bell = Arc::new(AtomicBell::new());
         let (queue, mut consumer) = Queue::new(64);
         let queue = Arc::new(queue);

@@ -52,6 +52,7 @@ use std::{
     sync::{
         Arc,
         Mutex,
+        PoisonError,
         atomic::{
             AtomicBool,
             Ordering,
@@ -173,8 +174,17 @@ where
 /// With callers that run their own work, [`Pool::lease`] and [`Pool::enter`], it is never
 /// called at all, and this is the driver to use.
 ///
+/// The pool keeps `dispatch` for as long as the pool lives, since a caller may call it at any
+/// time. So a `dispatch` that owns a handle to the pool, as one that answers and completes
+/// there and then does, keeps the pool that keeps it: neither is freed when the last handle
+/// outside it goes, nor anything a request still held. A pool that lasts as long as its
+/// process loses nothing by that. For one that is made and dropped again, have `dispatch` send
+/// each departure to a runner that owns the handle, over a channel say, and end the runner
+/// with the pool; or use [`spawn`], whose task owns its dispatch and drops it as it ends.
+///
 /// A pass a caller runs spends none of the task's cooperative budget, and the task may wait
-/// for a caller to finish a pass, a few at most, before its own.
+/// for a caller to finish a pass, a few at most, before its own. When the task ends it takes
+/// the scheduler with it, and no caller passes after that.
 ///
 /// ## Panics
 ///
@@ -191,10 +201,10 @@ where
     let (wake, timer) = wire(&scheduler);
     let dispatch = Arc::new(dispatch);
     let passes = Arc::clone(&dispatch);
-    let seat = Arc::new(Mutex::new(Own {
+    let seat = Arc::new(Mutex::new(Some(Own {
         scheduler,
         dispatch: move |departure| passes(departure),
-    }));
+    })));
     let (ring, ringers) = (Arc::clone(&wake), Arc::clone(&seat));
     pool.hand_clock(Instant::now);
     pool.on_ring_as(move |ringer| match ringer {
@@ -246,7 +256,9 @@ const COMBINE: usize = 4;
 /// the wake. A pass named a deadline: the task holds the timer. Or the passes are spent. In
 /// the last two the passes here have looked at the bell, so it is rung again first: a task
 /// woken to a quiet bell would park at once and pass nothing.
-fn combine<P, A, D>(seat: &Mutex<Own<P, A, D>>, waker: &SharedWaker)
+///
+/// Once the task has ended there is no scheduler to pass with, and nobody to wake.
+fn combine<P, A, D>(seat: &Mutex<Option<Own<P, A, D>>>, waker: &SharedWaker)
 where
     D: FnMut(Departure),
 {
@@ -255,10 +267,13 @@ where
         wake_driver(waker);
         return;
     };
-    let Own {
+    let Some(Own {
         scheduler,
         dispatch,
-    } = &mut *held;
+    }) = &mut *held
+    else {
+        return;
+    };
     for _ in 0..COMBINE {
         probe!(PassCaller);
         if scheduler.pass(Instant::now, dispatch).next.is_some() {
@@ -279,8 +294,22 @@ struct Own<P, A, D> {
     dispatch: D,
 }
 
-/// The same behind a lock, for a driver whose ringers may pass.
-struct Shared<P, A, D>(Arc<Mutex<Own<P, A, D>>>);
+/// The same behind a lock, for a driver whose ringers may pass. Held by the task, which
+/// empties it as it ends.
+struct Shared<P, A, D>(Arc<Mutex<Option<Own<P, A, D>>>>);
+
+impl<P, A, D> Drop for Shared<P, A, D> {
+    /// The pool keeps its ring as long as it lives, the ring keeps this lock, and the scheduler
+    /// behind the lock keeps the pool: left there, neither would ever be freed, nor anything a
+    /// request still held. So the task takes the scheduler out when it ends, however it ends,
+    /// as it takes its waker out of the slot. A ringer that comes after finds nothing to pass
+    /// with.
+    fn drop(&mut self) {
+        // Whatever state a pass that panicked left it in: it is dropped, not passed with.
+        let own = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        drop(own);
+    }
+}
 
 /// Where the task finds its scheduler: its own, or one it shares with ringers. The task's loop
 /// is the same either way, and the one that shares nothing takes no lock.
@@ -314,7 +343,7 @@ impl<P, A, D: FnMut(Departure)> Seat<P, A> for Shared<P, A, D> {
         let Own {
             scheduler,
             dispatch,
-        } = &mut *held;
+        } = held.as_mut().expect("the task's, until it ends");
         turn(scheduler, dispatch)
     }
 }

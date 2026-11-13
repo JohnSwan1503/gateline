@@ -148,7 +148,9 @@ in the other's, so read that column's gains less that much.
    worker the gap to `baton` is 70 to 90 ns, which is the pool's own work per handover: 86 ns
    alone on a thread against the baton's 16. It splits as queue 13, admit and block 28, give
    back 7, retire, grant and wake 32, polls 6. On four workers the same handover reads 120 to
-   170 ns over the semaphore, and the other 40 to 90 could not be put on any count.
+   170 ns over the semaphore, and the other 40 to 90 could not be put on any count. They
+   are on one now, and it is the runtime's: see
+   [two states of the runtime](#two-states-of-the-runtime).
 5. **`enter` with a slot for each.** It had no fast path. Every entry queued, was polled
    twice, and was granted by a wake from the driver's worker that another worker then stole:
    0.73 crossed wakes and 0.47 steals an operation. One worker shows the part that is the
@@ -261,6 +263,22 @@ Items 9 to 14 are what that left.
     state itself is as it was, for a pool that has had two leases waiting at once, until a
     moment when none waits. Not built: a pass that finds one lease waiting on a trip, and
     nothing else to order, takes it back off the trip and leaves it in the place for one.
+15. **Under `spawn_combining` a dispatch that owns a handle to its pool keeps the pool.**
+    The pool keeps the dispatch, since any caller may call it, so a dispatch that answers
+    and completes there and then, with a handle of its own, makes a ring of the two, and
+    neither is ever freed. Found on 2026-11-12 by the tokio driver's tests under Miri, with
+    a second ring that was the driver's own and is gone: the pool kept its ring closure,
+    the closure the lock, the lock the scheduler, and the scheduler the pool, so no pool
+    that driver had driven was freed, whatever its dispatch owned. The task now takes its
+    scheduler out of the lock as it ends. Not built, for the first: a dispatch that is
+    handed the pool it is called for, `Fn(&Pool<P, A>, Departure)`, and so owns nothing,
+    which changes every driver's signature; or a weak handle for it to hold, which costs
+    each call an add and a subtract on a word all callers share.
+16. **With one task or two, the runtime's state decides more than the pool does.** A run
+    in which no worker sleeps on tokio's driver reads 35 to 70 ns an operation more, on
+    every row, and the pool's rows are in such runs more often than a semaphore's: see
+    [two states of the runtime](#two-states-of-the-runtime). Not known: what puts a run
+    there, and whether the wake the pool's task takes for each pass is part of it.
 
 ### What has ended
 
@@ -298,6 +316,39 @@ of one costs whoever puts it and the scheduler the top's line and no other: 680 
 value in a place. A pass takes the pile once, and what ends meanwhile waits for the next:
 689 with a second look at the top. And a put reads the top first by a load: 675 by a read
 that writes, and for one thread putting while another takes, 50 ns a value against 14.
+
+### Two states of the runtime
+
+With one task or two, a row is one of two numbers, by a state of tokio's runtime that a run
+is in or is not. A task that yields parks its worker for no time. If another worker sleeps
+on tokio's own driver, the one for timers and I/O, that costs nothing. If none does, the
+worker that yields takes the driver and polls it, 0.5 to 0.9 times an operation, and the
+operation reads 35 to 70 ns more. Found on 2026-11-12, by the counting build's
+`driver_poll0`, in eight runs with two tasks for one slot:
+
+| | another worker sleeps on the driver | the worker that yields polls it | runs that polled |
+|---|---:|---:|---:|
+| `semaphore` | 310 to 342 | 377 to 381 | 2 of 8 |
+| `baton` | 292 to 315 | 334 to 349 | 2 of 8 |
+| `stack: flight` | 389 to 423 | 457 to 466 | 2 of 8 |
+| `lease` | 348 to 355 | 367 to 410 | 5 of 8 |
+| `enter` | 514 to 523 | 570 to 606 | 5 of 8 |
+| `enter`, combining | 517 to 519 | 567 to 599 | 6 of 8 |
+
+So the first two columns of every table here are a mix of the two, and a median over runs
+is whichever state more of them were in. The pool's rows were in the second more often than
+the semaphore's in that sample, and `enter` in another ten runs nine times. That is the
+40 to 90 ns of question 4: state for state, `enter` is 514 to 523 against 389 to 423 for a
+semaphore and a map of keys, and 570 to 606 against 457 to 466.
+
+Not known: what puts a run in one state or the other, and why the pool's rows fall in the
+second more often. One thing that moves it is known. The bench makes a pool for each round
+and drops it after, and under `spawn_combining` that pool leaked until the task was made to
+take its scheduler with it (item 15). With the pool freed, `enter, combining` polled in
+three runs of eight; with it leaked again behind a switch, in none of eight, and in nine
+alternating runs it read 542 ns (510 to 583) freed and 514 (509 to 519) leaked, against 511
+(510 to 514) on the commit before. What the pool and its driver do for an operation is the
+same in all three, count for count.
 
 ### Not built
 

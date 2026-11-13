@@ -1299,6 +1299,45 @@ fn a_pass_ends_under_a_flood_of_requests_submitted_and_dropped() {
     assert!(pool.shared().queue.is_empty());
 }
 
+/// A runner the system takes off its processor half way through putting its trip where the
+/// scheduler finds it has put nothing yet, and holds up nobody: a trip completed beside it is
+/// retired without it, and its request's place in the table comes back. The trips went in a
+/// ring once, where that runner held the front and everything completed behind it until it
+/// ran again; with tasks leasing a few slots in a loop the table filled with finished
+/// requests, and the next caller was told `Full`.
+#[test]
+fn a_completion_caught_half_way_holds_up_no_other() {
+    let (pool, mut scheduler) = pool(2);
+    let now = Instant::now();
+    let a = pool
+        .submit(Submission::new(Profile::write(), "work"))
+        .unwrap();
+    let b = pool
+        .submit(Submission::new(Profile::write(), "work"))
+        .unwrap();
+    let departures = pass(&mut scheduler, now);
+    assert_eq!(departures.len(), 2);
+    let (caught, done) = if departures[0].leader == a.index() {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    // The first trip's runner has seen the other's trip on top and written its place, and
+    // not yet put its own on.
+    pool.complete(&departures[1]);
+    pool.shared()
+        .retired
+        .begin_put(usize::from(departures[0].trip));
+    assert!(pass(&mut scheduler, now).is_empty());
+    assert_eq!(done.state(), State::Done, "retired past the one caught");
+    assert_eq!(caught.state(), State::Seated, "which is not over yet");
+    // It runs again.
+    pool.complete(&departures[0]);
+    assert!(pass(&mut scheduler, now).is_empty());
+    assert_eq!(caught.state(), State::Done);
+    assert_eq!(pool.ledger().busy(), 0);
+}
+
 #[test]
 fn open_ended_holds_are_refused_by_the_default_policy() {
     let (pool, mut scheduler) = pool(2);
@@ -1984,11 +2023,13 @@ fn a_request_at_the_limit_turns_readers_away_and_carries_on() {
 }
 
 /// A runner completes a trip it has already completed, and someone completes a trip that never
-/// was. Only a build with no debug assertions gets past the first: it finds wrong counts, still
-/// a pool, and a scheduler that goes on.
+/// was. Only a build with no debug assertions gets past either. The second complete of a trip
+/// finds it over and gives nothing back: the slot and the weight went with the first, and the
+/// trip is where the scheduler finds it already. The made-up one finds wrong counts, still a
+/// pool, and a scheduler that goes on.
 #[test]
 #[cfg(not(debug_assertions))] // a debug assertion catches it first
-fn a_second_or_a_made_up_complete_is_wrong_counts_and_nothing_worse() {
+fn a_second_complete_is_nothing_and_a_made_up_one_is_wrong_counts_and_nothing_worse() {
     /// The ledger's weight lane, full: thirty-one bits.
     const WEIGHT_ALL: u32 = (1 << 31) - 1;
     let opportunistic = Urgency::Opportunistic;
@@ -2001,14 +2042,13 @@ fn a_second_or_a_made_up_complete_is_wrong_counts_and_nothing_worse() {
         let departures = pass(&mut scheduler, now);
         pool.complete(&departures[0]);
         pool.complete(&departures[0]);
-        // The second gave back a slot and a weight nobody held, and each borrowed up the word.
-        assert_eq!(
-            pool.ledger(),
-            Ledger::of(u16::MAX, u8::MAX, opportunistic, Fence::Open, 2)
-                .with_weight(WEIGHT_ALL - 1)
-        );
+        assert_eq!(pool.ledger(), Ledger::new(2), "one slot back, not two");
         assert!(pass(&mut scheduler, now).is_empty());
         assert_eq!(ticket.state(), State::Done, "finished once");
+        // Nor after the trip is retired, while its index names no other.
+        pool.complete(&departures[0]);
+        assert_eq!(pool.ledger(), Ledger::new(2));
+        assert!(pass(&mut scheduler, now).is_empty());
     }
     let (pool, mut scheduler) = pool(2);
     pool.complete(&Departure {

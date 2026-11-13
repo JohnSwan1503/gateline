@@ -103,7 +103,7 @@ use crate::{
     queue::{
         Consumer,
         Entry,
-        Head,
+        Taker,
     },
     request::{
         Request,
@@ -280,7 +280,7 @@ pub struct Scheduler<P, A> {
     shared: Arc<Shared<P, A>>,
     policy: Policy,
     consumer: Consumer,
-    retired: Head,
+    retired: Taker,
     /// The open trip for each key, if any.
     open: Keys,
     /// By trip index.
@@ -316,7 +316,7 @@ impl<P, A> Scheduler<P, A> {
         shared: Arc<Shared<P, A>>,
         policy: Policy,
         consumer: Consumer,
-        retired: Head,
+        retired: Taker,
     ) -> Scheduler<P, A> {
         let capacity = shared.trips.capacity();
         let trips = (0..=capacity).map(|_| None).collect();
@@ -374,7 +374,9 @@ impl<P, A> Scheduler<P, A> {
     /// entries included, and only entries pushed while it runs can reach the bound: a flood
     /// of requests submitted and dropped as fast as the pass frees their indices. Then it
     /// leaves the rest for the next pass and rings the bell, so [`park`](Scheduler::park) says
-    /// to pass again, and departures and the driver's turn to yield are not held up.
+    /// to pass again, and departures and the driver's turn to yield are not held up. And it
+    /// retires what had ended when it came to that: a trip that ends later in the pass is the
+    /// next pass's, which whoever ended it rings for.
     ///
     /// The clock, like `dispatch`, is the caller's code running inside the pass. If either
     /// panics, the pass unwinds part-way through, and what it had begun stays half done: a
@@ -484,7 +486,22 @@ impl<P, A> Scheduler<P, A> {
     /// not. An entry from the other side is a runner's `complete` of a departure it was never
     /// handed: a bug, but one safe code can write, and acting on it would finish members whose
     /// payloads their leader may hold lent, and free them under it. It is dropped.
+    ///
+    /// A pass takes the pile once, and what ends while it goes through that waits for the
+    /// next pass, which whoever put it there rings for: a second look at the top is a second
+    /// claim on the line every putter writes, and sixteen tasks submitting to four slots
+    /// read 689 ns a request with it against 663 without. All but what the pass puts there
+    /// itself, a lost trip it ends with nobody left to lead it: for that it takes the pile
+    /// again, so a pass retires what it finds lost.
     fn retire(&mut self) {
+        while self.retire_taken() {}
+    }
+
+    /// Take the pile and retire what is on it. Returns whether this ended a trip itself, and
+    /// so put one there.
+    fn retire_taken(&mut self) -> bool {
+        self.retired.take();
+        let mut ended = false;
         // Bare trip indices, with no serial: a trip's index cannot be claimed again before it
         // is popped here, since only the scheduler frees trip indices, and only after this.
         while let Some(entry) = self.retired.pop() {
@@ -497,7 +514,7 @@ impl<P, A> Scheduler<P, A> {
                 entry as u16
             };
             if entry & LOST != 0 {
-                self.relead(trip);
+                ended |= self.relead(trip);
                 continue;
             }
             let led = entry & LED != 0;
@@ -527,6 +544,7 @@ impl<P, A> Scheduler<P, A> {
             }
             self.shared.trips.release(trip);
         }
+        ended
     }
 
     /// Give the direct departure the request at `leader` leads a trip of the scheduler's own,
@@ -632,12 +650,13 @@ impl<P, A> Scheduler<P, A> {
     /// runs its own work and has not gone: one swap on its lease word, which a member giving up
     /// at that instant finds, and loses the trip again. Otherwise, or with nobody to lead it,
     /// complete it, so its members read what the leader left them, and the slot comes back.
-    fn relead(&mut self, trip: u16) {
+    /// Returns whether it completed it.
+    fn relead(&mut self, trip: u16) -> bool {
         let Some(standing) = self.trips[trip as usize].as_ref() else {
-            return;
+            return false;
         };
         let Some(mut departure) = standing.sent else {
-            return;
+            return false;
         };
         let (head, last) = (standing.leader, standing.last);
         // Riders that joined in flight are aboard too.
@@ -653,7 +672,7 @@ impl<P, A> Scheduler<P, A> {
                 if offer(node, &departure) {
                     probe!(WakeGrant);
                     node.wake();
-                    return;
+                    return false;
                 }
                 if member == last {
                     break;
@@ -662,6 +681,7 @@ impl<P, A> Scheduler<P, A> {
             }
         }
         complete(shared, &departure, Ringer::Waits);
+        true
     }
 
     /// Requests callers have pushed: seat each on a trip, or act on its promotion, the most

@@ -961,7 +961,7 @@ pub(crate) fn end_direct<P, A>(
         if lost {
             entry |= LOST;
         }
-        shared.retired.push(entry);
+        shared.retire(entry);
         shared.ring_as(ringer);
         return;
     }

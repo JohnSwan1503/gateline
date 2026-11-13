@@ -27,6 +27,16 @@
 //! finished, its index freed and claimed again. So an entry carries the request's serial
 //! beside its index, and the scheduler skips one whose serial is not the node's.
 //!
+//! ## What has ended
+//!
+//! A trip that is over goes back to the scheduler too, to be retired, and not through a
+//! ring: a producer the system takes off its processor between its ticket and its stores
+//! holds a ring's front, and everything pushed behind it, and what waits behind a trip that
+//! is over is every request finished since, each keeping its place in the table. Those go on
+//! a [`Pile`], which a thread joins by one compare-and-swap and the scheduler takes whole by
+//! one swap, so that no thread can hold another's up. It keeps no order, and what has ended
+//! needs none.
+//!
 //! ## Waking the scheduler
 //!
 //! [`AtomicBell`]: parked, set by the scheduler before it sleeps; rung, set by a producer
@@ -70,6 +80,7 @@
 //! ```
 
 pub mod bell;
+pub mod pile;
 pub mod ring;
 
 #[cfg(all(test, not(loom)))]
@@ -80,6 +91,10 @@ use std::sync::Arc;
 pub use bell::AtomicBell;
 #[cfg(any(test, feature = "internals"))]
 pub use bell::Bell;
+pub use pile::{
+    Pile,
+    Taker,
+};
 pub use ring::{
     Head,
     Ring,

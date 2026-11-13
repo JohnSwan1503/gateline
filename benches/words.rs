@@ -61,6 +61,7 @@ use gateline::{
         AtomicLedger,
         AtomicRequest,
         AtomicTrip,
+        Pile,
         Request,
         Ring,
         Role,
@@ -237,6 +238,65 @@ fn measure<S: Sync>(
             name,
             threads: count,
             ns_per_op: round.wall.as_nanos() as f64 / iters as f64,
+            mops: ops as f64 / round.wall.as_secs_f64() / 1e6,
+            allocations_per_op: round.allocated.allocations as f64 / ops as f64,
+            bytes_per_op: round.allocated.bytes as f64 / ops as f64,
+        });
+    }
+    rows
+}
+
+/// One taker pops while `count` putters put, each at places of its own, one for every value,
+/// since a place is the putter's again only once the taker has popped what lay there. The
+/// span is the taker's, as [`measure_ring`]'s is the consumer's.
+fn measure_pile(threads: &[usize]) -> Vec<Row> {
+    const NAME: &str = "Pile::put + pop (N putters, 1 taker)";
+    let mut rows = Vec::new();
+    if !picked(NAME) {
+        return rows;
+    }
+    for &count in threads {
+        let mut rounds = Vec::with_capacity(ROUNDS);
+        for _ in 0..ROUNDS {
+            let (pile, mut taker) = Pile::new(count * ITERS);
+            let barrier = Barrier::new(count + 1);
+            let (pile, barrier) = (&pile, &barrier);
+            let (before, wall) = thread::scope(|scope| {
+                for putter in 0..count {
+                    scope.spawn(move || {
+                        barrier.wait();
+                        barrier.wait();
+                        for i in 0..ITERS {
+                            pile.put(putter * ITERS + i, 1);
+                        }
+                    });
+                }
+                barrier.wait();
+                let before = tally();
+                barrier.wait();
+                let start = Instant::now();
+                let mut received = 0;
+                while received < count * ITERS {
+                    taker.take();
+                    if taker.pop().is_some() {
+                        received += 1;
+                    } else {
+                        spin_loop();
+                    }
+                }
+                (before, start.elapsed())
+            });
+            rounds.push(Round {
+                wall,
+                allocated: tally().since(before),
+            });
+        }
+        let round = median(rounds);
+        let ops = count * ITERS;
+        rows.push(Row {
+            name: NAME,
+            threads: count,
+            ns_per_op: round.wall.as_nanos() as f64 / ops as f64,
             mops: ops as f64 / round.wall.as_secs_f64() / 1e6,
             allocations_per_op: round.allocated.allocations as f64 / ops as f64,
             bytes_per_op: round.allocated.bytes as f64 / ops as f64,
@@ -963,6 +1023,7 @@ fn main() {
         |(ring, _), _| ring.push(1),
     ));
     rows.extend(measure_ring(&threads));
+    rows.extend(measure_pile(&threads));
     rows.extend(measure(
         "Arena::claim + release",
         ITERS,

@@ -243,6 +243,59 @@ fn a_task_that_ends_leaves_no_waker_behind() {
     });
 }
 
+/// The pool keeps its ring for as long as it lives, and under the driver whose ringers pass,
+/// the ring keeps the lock the scheduler sits behind. The scheduler keeps the pool. So a task
+/// that ends takes its scheduler with it, however it ends: stopped, aborted, or dropped with
+/// its runtime. A pool whose handles are gone is then freed, and what it kept is dropped,
+/// which under that driver is the dispatch.
+#[test]
+fn a_task_that_ends_leaves_nothing_that_keeps_the_pool() {
+    #[derive(Debug, Clone, Copy)]
+    enum Ends {
+        Stopped,
+        Aborted,
+        WithItsRuntime,
+    }
+    for combining in [false, true] {
+        for ends in [Ends::Stopped, Ends::Aborted, Ends::WithItsRuntime] {
+            let kept = Arc::new(());
+            block_on(async {
+                let (pool, scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
+                let held = Arc::clone(&kept);
+                let dispatch = move |_: Departure| {
+                    let _ = &held;
+                };
+                let handle = if combining {
+                    spawn_combining(pool.clone(), scheduler, dispatch)
+                } else {
+                    spawn(pool.clone(), scheduler, dispatch)
+                };
+                // A lease that waits: something for the task, or a ringer, to have passed for.
+                let held = pool.lease(Profile::write()).unwrap().await;
+                let waited = pool.lease(Profile::write()).unwrap();
+                drop(held);
+                drop(waited.await);
+                match ends {
+                    Ends::Stopped => {
+                        handle.stop();
+                        handle.join().await.unwrap();
+                    }
+                    Ends::Aborted => {
+                        handle.task.abort();
+                        assert!(handle.join().await.unwrap_err().is_cancelled());
+                    }
+                    Ends::WithItsRuntime => drop(handle),
+                }
+            });
+            assert_eq!(
+                Arc::strong_count(&kept),
+                1,
+                "combining {combining}, {ends:?}: the pool, or its dispatch, outlived them"
+            );
+        }
+    }
+}
+
 /// End the process if `body` has not returned within `limit`: what a starved runtime does
 /// instead of failing is hang.
 fn within<T>(limit: Duration, what: &'static str, body: impl FnOnce() -> T) -> T {

@@ -580,6 +580,7 @@ impl<P, A> Scheduler<P, A> {
     #[cold]
     #[inline(never)]
     fn adopt(&mut self, leader: u16) -> u16 {
+        probe!(Adopted);
         let shared = &self.shared;
         let node = shared.requests.get(leader);
         // Every trip has a leader, and no request leads two, so there is one for this leader.

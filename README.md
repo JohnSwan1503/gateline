@@ -372,6 +372,12 @@ tokio's semaphore:
   this column is one of two numbers, 35 to 70 ns apart, by a state of the runtime's that a
   run is in or is not, and its median is the one more of the seven runs were in:
   `benches/study/` has it.
+- In the rows for keyed work every task has a key of its own, so nothing is shared: they
+  read what a key costs. With two tasks to each key, in a sitting of its own, the order
+  turns round. A caller that finds its key in flight goes through the scheduler, and so
+  does every caller of that key after it for as long as they keep asking: the pool reads
+  414 to 532 ns where the stacks built on a semaphore read 107 to 390. `benches/study/`
+  has those rows, and what is not built.
 - As a tower layer the pool costs a lease and one count on its handle: 85 ns with a slot for
   every task against 212 for tower's own limit, 349 to 365 against 338 with two tasks for one
   slot, and 359 to 371 against 587 with four slots for sixteen. A call shared by key costs an

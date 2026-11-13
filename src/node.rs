@@ -279,7 +279,10 @@ impl Node {
     /// serial. A state read from the request's own reader word stays the request's: if it says
     /// finished, the scheduler leaves the request be, and if not, nothing can free the index
     /// while the scheduler acts on it, since only the scheduler finishes a request that was
-    /// pushed to it. One whose caller formed its departure itself was never pushed; see
+    /// pushed to it. But for a lease it does not seat, which it hands a slot with no trip or
+    /// leaves to wait alone: that one is its caller's to finish from that moment, and the
+    /// scheduler has done with it by then, its one entry popped; see `lease::hand_slot`.
+    /// One whose caller formed its departure itself was never pushed; see
     /// `lease::depart_direct`. A promotion of it is, and that entry finds it on trip zero,
     /// which is no trip, or on the trip the scheduler gave it, already departed, or finished:
     /// the scheduler does nothing to it in any of them.

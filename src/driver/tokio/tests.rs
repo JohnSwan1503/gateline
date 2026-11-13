@@ -583,6 +583,121 @@ fn callers_dispatch_at_once_and_each_gets_its_answer() {
     });
 }
 
+/// Tasks on four workers share fewer slots, each holding one across a yield, as the
+/// benchmark's rows do, and some give up a lease they have polled once. Returns how many
+/// leases that had to wait were handed their slot by whoever gave it back, and how many the
+/// scheduler granted. Never more holders than slots, and nothing left behind: no slot, no
+/// request, no waiter's word.
+fn tasks_that_share_slots(slots: u16, tasks: usize, combining: bool) -> (usize, usize) {
+    const ROUNDS: usize = if cfg!(miri) { 20 } else { 3_000 };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_time()
+        .build()
+        .expect("a runtime");
+    runtime.block_on(async move {
+        let (pool, scheduler) = Pool::<u64, u64>::new(slots, 64, Policy::for_slots(slots));
+        let dispatch = |departure| unreachable!("{departure:?}: leases are not dispatched");
+        let handle = if combining {
+            spawn_combining(pool.clone(), scheduler, dispatch)
+        } else {
+            spawn(pool.clone(), scheduler, dispatch)
+        };
+        let holding = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let handed = Arc::new(AtomicUsize::new(0));
+        let granted = Arc::new(AtomicUsize::new(0));
+        let joins: Vec<_> = (0..tasks)
+            .map(|task| {
+                let pool = pool.clone();
+                let (holding, peak) = (Arc::clone(&holding), Arc::clone(&peak));
+                let (handed, granted) = (Arc::clone(&handed), Arc::clone(&granted));
+                tokio::spawn(async move {
+                    for round in 0..ROUNDS {
+                        let mut leasing = pool.lease(Profile::write()).expect("room to wait");
+                        let waited = leasing.index() != 0;
+                        if (round + task) % 13 == 5 {
+                            // Polled once, and given up if that was not enough.
+                            let once = std::future::poll_fn(|cx| Poll::Ready(leasing.poll(cx)));
+                            if let Poll::Ready(lease) = once.await {
+                                drop(lease.expect("nothing here is refused"));
+                            }
+                            continue;
+                        }
+                        let lease = leasing.await.expect("nothing here is refused");
+                        if lease.queued() {
+                            granted.fetch_add(1, Ordering::Relaxed);
+                        } else if waited {
+                            handed.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let now = holding.fetch_add(1, Ordering::AcqRel) + 1;
+                        peak.fetch_max(now, Ordering::AcqRel);
+                        tokio::task::yield_now().await;
+                        holding.fetch_sub(1, Ordering::AcqRel);
+                        drop(lease);
+                    }
+                })
+            })
+            .collect();
+        for join in joins {
+            tokio::time::timeout(Duration::from_secs(120), join)
+                .await
+                .expect("every lease is granted in the end")
+                .unwrap();
+        }
+        // A granted lease is completed by its caller and retired on a pass after that.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while pool.ledger() != crate::ledger::Ledger::new(slots) || !nothing_claimed(&pool, 64) {
+            assert!(
+                Instant::now() < deadline,
+                "never settled: {:?}",
+                pool.ledger()
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        handle.stop();
+        handle.join().await.unwrap();
+        assert!(
+            peak.load(Ordering::Acquire) <= usize::from(slots),
+            "never over"
+        );
+        assert_eq!(pool.shared().alone.waiter(), 0, "nobody left waiting alone");
+        (
+            handed.load(Ordering::Relaxed),
+            granted.load(Ordering::Relaxed),
+        )
+    })
+}
+
+/// Two tasks and one slot: the one that waits is alone, the driver sleeps, and whoever gives
+/// the slot back hands it on, with no pass. Under each driver.
+#[test]
+fn two_tasks_hand_one_slot_to_each_other() {
+    for combining in [false, true] {
+        let (handed, granted) = tasks_that_share_slots(1, 2, combining);
+        eprintln!("2 tasks, 1 slot, combining {combining}: handed on {handed}, granted {granted}");
+        assert!(
+            handed > 0 || cfg!(miri),
+            "combining {combining}: no slot was ever handed on, of {granted} that were waited for"
+        );
+    }
+}
+
+/// More tasks than one can wait alone behind: the scheduler orders them, and takes the one
+/// that waited alone with the rest. Under each driver.
+#[test]
+fn many_tasks_share_few_slots_with_one_or_none_waiting_alone() {
+    for combining in [false, true] {
+        for (slots, tasks) in [(1, 3), (2, 3), (2, 6)] {
+            let (handed, granted) = tasks_that_share_slots(slots, tasks, combining);
+            eprintln!(
+                "{tasks} tasks, {slots} slots, combining {combining}: handed on {handed}, granted \
+                 {granted}"
+            );
+        }
+    }
+}
+
 /// Is every request index of `pool`, which has `requests` of them, free?
 fn nothing_claimed(pool: &Pool<u64, u64>, requests: u16) -> bool {
     (1..=requests).all(|index| !pool.shared().requests.is_claimed(index))

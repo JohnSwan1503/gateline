@@ -294,11 +294,14 @@ away part way, the next request aboard calls, for a read.
   is left to decide, behind no lock, and its runner finishes it.
 - **No allocation after `Pool::new`.** Every table is sized when the pool is made. The
   benchmarks count allocations, and every row reads zero per operation.
-- **One scheduler.** One thread or task forms every trip and finds a slot for whatever has to
-  wait. Callers and runners hand it work through lock-free rings and are woken through their
-  own wakers. A caller that leaves it nothing to decide, with room, nothing waiting at its
-  urgency or above and no trip open for its key, takes its own slot, as a lease always has.
-  If a request then comes to share that work, the scheduler gives it a trip as it stands.
+- **One scheduler.** One thread or task forms every trip and orders whatever waits. Callers
+  and runners hand it work through lock-free rings and are woken through their own wakers. A
+  caller that leaves it nothing to decide, with room, nothing waiting at its urgency or above
+  and no trip open for its key, takes its own slot, as a lease always has. If a request then
+  comes to share that work, the scheduler gives it a trip as it stands. And one lease that
+  waits with nothing else waiting leaves it nothing to order: whoever gives a slot back
+  hands it that slot, if the scheduler would have, and a second waiter puts both in the
+  scheduler's hands, in the order they came.
 - **Answers read in place.** A runner puts an answer once, and every reader holds a reference
   into that one cell. The answer type need not be `Clone`.
 - **No dependencies** unless a feature asks: `tokio` for tokio, and `tower` for
@@ -306,7 +309,7 @@ away part way, the next request aboard calls, for a read.
 
 It uses `unsafe`, for the cells that hold payloads and answers and for the waker slots. Each
 block says what it relies on. The words are checked under [loom](https://github.com/tokio-rs/loom),
-37 models of their interleavings; the pool and scheduler are tested pass by pass; and the
+48 models of their interleavings; the pool and scheduler are tested pass by pass; and the
 drivers are tested on real threads and on a multi-thread tokio runtime.
 
 ## What it costs
@@ -321,61 +324,63 @@ tokio's semaphore:
 
 | tasks / slots | 1 / 1 | 2 / 1 | 16 / 16 | 16 / 4 |
 |---|---:|---:|---:|---:|
-| the loop with nothing in it | 264 | 139 | 52 | 52 |
+| the loop with nothing in it | 285 | 139 | 52 | 52 |
 | **A slot to work under** | | | | |
-| `tokio::sync::Semaphore` | 284 | 325 | 184 | 518 |
-| `async_lock::Semaphore` | 283 | 309 | 211 | 214 |
-| `asyncband::semaphore::Semaphore` | 302 | 340 | 194 | 614 |
-| `saa::Semaphore` | 299 | 40,416 | 104 | 8,580 |
-| `Pool::lease` | 276 | 456 | 66 | 321 |
-| `Pool::lease`, combining driver | 268 | 432 | 66 | 328 |
+| `tokio::sync::Semaphore` | 301 | 318 | 186 | 518 |
+| `async_lock::Semaphore` | 275 | 310 | 211 | 214 |
+| `asyncband::semaphore::Semaphore` | 288 | 336 | 193 | 606 |
+| `saa::Semaphore` | 296 | 40,366 | 100 | 8,546 |
+| `Pool::lease` | 299 | 330 | 67 | 324 |
+| `Pool::lease`, combining driver | 282 | 323 | 67 | 331 |
 | **The same, as a tower layer round a service** | | | | |
-| `tower::limit::ConcurrencyLimit` | 287 | 358 | 212 | 586 |
-| `gateline::tower::Admit` | 284 | 449 | 85 | 355 |
-| `gateline::tower::Admit`, combining driver | 287 | 449 | 85 | 362 |
+| `tower::limit::ConcurrencyLimit` | 287 | 346 | 212 | 585 |
+| `gateline::tower::Admit` | 301 | 345 | 85 | 358 |
+| `gateline::tower::Admit`, combining driver | 286 | 338 | 85 | 368 |
 | **Keyed work, run once for everyone who asks** | | | | |
-| a tokio semaphore, and a map of keys in flight behind a mutex | 358 | 383 | 441 | 668 |
-| the same, the map in sixty-four parts | 367 | 376 | 211 | 621 |
-| `asyncband`'s semaphore and its single-flight `Group` | 342 | 389 | 432 | 860 |
-| `Pool::enter` | 352 | 479 | 108 | 417 |
-| `Pool::enter`, combining driver | 343 | 482 | 108 | 422 |
-| `gateline::tower::Share` | 358 | 527 | 122 | 454 |
-| `gateline::tower::Share`, combining driver | 357 | 506 | 122 | 461 |
+| a tokio semaphore, and a map of keys in flight behind a mutex | 355 | 382 | 440 | 664 |
+| the same, the map in sixty-four parts | 357 | 385 | 211 | 620 |
+| `asyncband`'s semaphore and its single-flight `Group` | 352 | 402 | 429 | 844 |
+| `Pool::enter` | 367 | 486 | 108 | 421 |
+| `Pool::enter`, combining driver | 340 | 488 | 108 | 427 |
+| `gateline::tower::Share` | 369 | 521 | 123 | 462 |
+| `gateline::tower::Share`, combining driver | 353 | 507 | 122 | 469 |
 | **Work a runner performs** | | | | |
-| a tokio permit, a spawned task, and its answer through a oneshot | 424 | 375 | 284 | 735 |
-| the same, its answer through the task's handle | 436 | 529 | 269 | 517 |
-| `Pool::submit` | 647 | 608 | 829 | 671 |
-| `Pool::submit`, combining driver | 408 | 489 | 264 | 626 |
+| a tokio permit, a spawned task, and its answer through a oneshot | 419 | 396 | 289 | 732 |
+| the same, its answer through the task's handle | 427 | 533 | 267 | 516 |
+| `Pool::submit` | 661 | 617 | 833 | 684 |
+| `Pool::submit`, combining driver | 406 | 493 | 263 | 632 |
 
 - With one task, every row is mostly the task's own yield: the loop with nothing in it
-  reads 264 ns.
-- With a slot for every task, a lease and an entry never meet the scheduler. A lease is 66 ns;
-  `saa`'s semaphore, which is one word too, is 104, and the others 184 to 211. An entry is 108
-  against 211 to 441.
+  reads 285 ns.
+- With a slot for every task, a lease and an entry never meet the scheduler. A lease is 67 ns;
+  `saa`'s semaphore, which is one word too, is 100, and the others 186 to 211. An entry is 108
+  against 211 to 440.
 - With a slot for every task, a submission under the combining driver never meets it
   either: its caller takes the slot and calls the dispatch closure itself, and its runner is
-  spawned on the caller's own worker. 264 ns, where a permit and a spawned task cost 269 to
-  284. Under the task driver, whose dispatch runs in the task alone, it is 829.
-- With four slots for sixteen tasks, most requests queue. A lease is 321 to 328 ns against 518
-  for tokio's semaphore and 614 for `asyncband`'s, which hand a permit to whoever has waited
-  longest as the pool does; an entry 417 to 422 against 621 to 860; and a submission 626 to
-  671 against 517 to 735.
+  spawned on the caller's own worker. 263 ns, where a permit and a spawned task cost 267 to
+  289. Under the task driver, whose dispatch runs in the task alone, it is 833.
+- With four slots for sixteen tasks, most requests queue. A lease is 324 to 331 ns against 518
+  for tokio's semaphore and 606 for `asyncband`'s, which hand a permit to whoever has waited
+  longest as the pool does; an entry 421 to 427 against 620 to 844; and a submission 632 to
+  684 against 516 to 732.
+- With two tasks for one slot, the lease that waits is all that waits, and whoever gives the
+  slot back hands it on with no pass of the scheduler: 323 to 330 ns, among the semaphores'
+  310 to 336. So does the scheduler, of a lease it finds alone, so a pool with one waiter at
+  a time comes to rest there. An entry still goes through the scheduler, and what is built
+  on a semaphore for a key is faster, 382 to 402 against 486 to 488.
 - As a tower layer the pool costs a lease and one count on its handle: 85 ns with a slot for
-  every task against 212 for tower's own limit, and 355 to 362 against 586 with four slots for
-  sixteen. A call shared by key costs an entry and a clone of the response: 122, and 454 to
-  461.
+  every task against 212 for tower's own limit, 338 to 345 against 346 with two tasks for one
+  slot, and 358 to 368 against 585 with four slots for sixteen. A call shared by key costs an
+  entry and a clone of the response: 122 to 123, and 462 to 469.
 - `async_lock::Semaphore` reads 214 ns with four slots for sixteen tasks because it hands
   nothing over: a permit given back goes to whoever asks next, and 95 acquires in 100 find one
   free at once, with twelve tasks waiting. With two tasks for one slot, one task takes the
   permit for all its 20,000 operations while the other waits; in every other row here the two
   end together.
-- With two tasks for one slot, every crate but `saa` is faster than a lease, 309 to 358 ns
-  against 432 to 456, and so is what is built on a semaphore for a key, 376 to 389 against
-  479 to 482. Every handover goes through the scheduler.
-- `saa::Semaphore` reads 40,416 ns there, and 8,580 with four slots for sixteen tasks. A
-  waiter of its spins for a fixed time before it sleeps, which suits a permit held for
-  nanoseconds and not one held across a yield: on one worker every acquire that waits costs
-  about 45,000 ns.
+- `saa::Semaphore` reads 40,366 ns with two tasks for one slot, and 8,546 with four slots
+  for sixteen tasks. A waiter of its spins for a fixed time before it sleeps, which suits a
+  permit held for nanoseconds and not one held across a yield: on one worker every acquire
+  that waits costs about 45,000 ns.
 
 The crates are there for scale: none of them orders anything by urgency, and only
 `asyncband`'s group shares anything. They are tokio 1.54.1, async-lock 3.5.0, asyncband 0.7.4,
@@ -383,7 +388,7 @@ saa 5.6.4 and tower 0.5.3, and all but tokio are compiled only into a build made
 `--cfg rivals`, which `benches/study/variants.py --runs 7 --features tokio,tower rivals=rivals`
 makes and runs; the table is from that build. Read small differences with care. The first
 two columns move from run to run: over those seven runs the loop with nothing in it read
-between 244 and 277 ns with one task. And the semaphore's row, which has none of this crate's
+between 239 and 292 ns with one task. And the semaphore's row, which has none of this crate's
 code in it, has read 184 ns at sixteen tasks in one build and 225 in another.
 `benches/study/` has where the time goes, cell by cell, and the scripts that compare two
 trees.
@@ -394,14 +399,14 @@ The parts, on their own (`cargo bench --bench words --features internals`):
 |---|---:|
 | `AtomicU64::fetch_add`, one thread, for scale | 1.6 |
 | take a slot from the ledger and give it back | 3.2 |
-| claim an index and release it | 3.3 |
-| push to a ring and pop it | 3.8 |
-| take a lease with room and give it back | 9.0 |
-| ride a request already in flight, on one thread that also schedules | 20 |
-| submit a request, schedule it, complete it, on one thread | 44 |
-| queue for a lease, be handed the slot, give it back, on one thread | 77 |
-| submit, schedule, complete, from one caller's thread to a scheduler thread and back | 361 |
-| the same with four callers, per request | 171 |
+| claim an index and release it | 3.4 |
+| push to a ring and pop it | 3.7 |
+| take a lease with room and give it back | 9.8 |
+| ride a request already in flight, on one thread that also schedules | 21 |
+| submit a request, schedule it, complete it, on one thread | 48 |
+| queue for a lease, be granted the slot by a pass, give it back, on one thread | 84 |
+| submit, schedule, complete, from one caller's thread to a scheduler thread and back | 370 |
+| the same with four callers, per request | 170 |
 
 On aarch64 Linux these need `-C target-feature=+lse`, which this repository sets in
 `.cargo/config.toml`. Without it every atomic read-modify-write is a call to a helper, and a
@@ -431,7 +436,7 @@ The toolchain is pinned in `rust-toolchain.toml`, and the edition is 2024.
 ```sh
 cargo test --features tokio,tower,internals
 cargo test --release --features tokio,tower,internals   # three tests pin exact words in release
-RUSTFLAGS="--cfg loom" cargo test --lib loom_           # the models; about six minutes
+RUSTFLAGS="--cfg loom" cargo test --lib loom_           # the models; about twelve minutes
 cargo clippy --all-targets --features tokio,tower,internals -- -D warnings
 cargo +nightly fmt                                      # rustfmt.toml uses unstable options
 ```

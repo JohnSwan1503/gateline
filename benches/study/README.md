@@ -17,7 +17,8 @@ slots for sixteen tasks they are ahead of what they are read against. For `submi
 one task under the combining driver; with four slots for sixteen it beats one stack and
 trails the other; with a slot for every task only when any thread may call the dispatch
 closure, which is not public yet. With two tasks for one slot, no, for all three: every
-handover goes through the scheduler, and nothing merged here changes that.
+handover goes through the scheduler, and nothing merged here changes that. (Two of those
+have changed since; see [left to harden](#left-to-harden).)
 
 Four workers, ns an operation, medians of seven alternating runs of the tree as merged
 against a copy of `1967e3d`. Columns are tasks / slots.
@@ -170,7 +171,7 @@ in the other's, so read that column's gains less that much.
   With one scheduler ordering the waiters, each acquire that waits costs at least a push, a
   pop and a seat, and each release a grant: a pass for every request that waits, 0.96 passes
   an operation at 16/4. Getting under that means a releaser that can see a waiter without
-  the scheduler; see [a waiter of one](#not-built).
+  the scheduler. A lease has that now; see [a waiter of one](#a-waiter-of-one).
 
 ## Left to harden
 
@@ -178,6 +179,11 @@ Most pressing first. Two things have come off the list since the study. The wake
 gone: a finisher that finds another still waking the caller of the same request index leaves
 word for it to wake again, and goes. And `spawn_combining` takes a dispatch any thread may
 call, so the row the tables above call hidden is the combining driver's own.
+
+And one thing the study left unbuilt is built, for leases: [a waiter of one](#a-waiter-of-one).
+With two tasks for one slot a lease is handed its slot by whoever gives it back: 336 to 346 ns
+against 443 to 445 before, in five alternating runs in which the semaphore read 334 to 338.
+Items 10 to 14 are what that left.
 
 1. **A completion preempted mid-push stalls retirement.** A trip's completion takes a ticket
    in the retired ring and publishes it two stores later. A thread the system takes off its
@@ -218,6 +224,38 @@ call, so the row the tables above call hidden is the combining driver's own.
    entry lead at once, which a ride never goes near. Inlining `finish`, which that commit
    moved and gave another caller, does not take it back: 19.6. Not broken down further.
 9. **Comments on the direct paths are working comments**, true but not yet read as a whole.
+10. **A waiter of one is a lease's alone.** An entry or a submission that is the only thing
+    waiting is still seated, granted and retired: with two tasks for one slot `enter` reads
+    486 to 488 against 382 to 385 for a semaphore and a map of keys. See [not built](#not-built).
+11. **Under the thread driver a lease seldom writes itself in.** It may only while the
+    scheduler sleeps with nothing rung, and `driver::spawn`'s thread spins between passes,
+    for 2 to 50 microseconds, so under callers in a closed loop it never sleeps. Each waiter
+    is pushed, and the pass leaves it in the place for one or hands it a slot: no trip and
+    nothing to retire, but a pass for each handover. A third state of the bell, set by a
+    thread that spins with nothing to do, would let a lease tell that from a pass under way.
+    The tokio drivers do not spin.
+12. **What the place costs everything else, alone on a thread.** A give-back loads the
+    waiter's word before the slot goes back and after: 9.0 ns to 9.8 for a lease with room and
+    its give-back. A pass loads it once, and each entry's lease word once: 45.9 to 47.6 for a
+    submission scheduled and completed, 20.3 to 21.4 for a ride of a request in flight. A lease
+    through the scheduler in a pool with no driver, which can use none of it,
+    77.3 to 84.1; an entry that leads at once, 80.5 to 84.7 keyed and 61.7 to 65.2 with no
+    key. Five alternating runs against the commit before; these rows move 3 ns with a
+    build's layout alone, and with functions and blocks aligned the first two read 9.0 to
+    10.0 and 45.6 to 45.8 on an earlier form of the change. With sixteen tasks on four
+    workers none of it shows: `lease` 66.7 before and after with a slot for each and 323.9 to 326.3 with four.
+13. **A waiter no give-back can serve brings a pass for each one that tries.** A lease that
+    waits alone for another weight than the holders' is told of to the scheduler by every
+    give-back that cannot hand it the slot, and the pass hands it one or leaves it where it
+    was. Seated, it would be rung for only when a slot could serve it.
+14. **Loom explores by the last access to each word.** A thread's read of a word ahead of
+    its own write to it hides that write's race with another thread's earlier read. Two
+    mutants of the rule that keeps a waiter of one in the order it came survived for that
+    reason, while the waiter read a stamp out of the word it was about to compare-and-swap;
+    every move on that word is now one instruction from a word already known, and both are
+    caught. A model that passes is only as good as the mutants it has been shown to catch:
+    `lease.rs`'s six for the waiter of one catch seven, and the older words' models have
+    not all been put to that.
 
 ### Not built
 
@@ -228,13 +266,18 @@ Estimates, each with what it rests on.
   no trip, so the leader ends alone. Perhaps 10 to 20 ns off each keyed operation that
   waited, from the 17 ns the hold and unhold cost and the 14 ns the retire costs alone on a
   thread, and it ends the stickiness above.
-- <a id="a-waiter-of-one"></a>**A waiter of one.** A request that finds no room and nothing
-  queued publishes itself in one word; whoever gives a slot back grants to it directly; the
-  scheduler adopts it when a second waiter comes. For `lease` with two tasks for one slot
-  that would be the baton's cost and two to four read-modify-writes, within about 10% of the
-  semaphore. It rests on the `baton` row. The riskiest thing here: a new shared word, the
-  share and weight checks on the releaser's side, models with three parties, and keys make
-  it harder.
+- <a id="a-waiter-of-one"></a>**A waiter of one, for entries and submissions.** Built for
+  leases on 2026-11-12. A lease that finds no room, the scheduler asleep and no rank marked
+  writes itself into one word; whoever gives a slot back hands it that slot, count and all;
+  and the scheduler, of a lease that is all that waits, hands it a slot with no trip or
+  leaves it in that word, so a pool with one waiter at a time comes to rest there whatever
+  went before. With three tasks for two slots, 6,800 to 8,100 of 8,100 waits are handed on;
+  before the scheduler kept that rule too, 33 to 146 were, since a slot held on a trip is
+  the scheduler's to take back. An entry would need more: whoever hands it the slot makes it
+  the leader of a departure, which for a keyed entry means claiming the key's flight slot
+  and stamping when it left, and a member that joins meanwhile is the scheduler's to seat.
+  A submission would need a dispatch any thread may call, which the combining driver has
+  and the others do not.
 
 ## Ruled out
 
@@ -258,11 +301,11 @@ Estimates, each with what it rests on.
 
 ## Where parity is not reached
 
-- **Two tasks for one slot, all three.** `lease` 438 to 490 against the semaphore's 334;
-  `enter` 487 to 508 against 381 to 386; `submit` 492 to 617 against 390 through a oneshot,
-  though the combining driver is ahead of the stack that answers through a task's handle,
-  529. One scheduler ordering the waiters costs 70 to 90 ns a handover on one worker and 100
-  to 170 on four.
+- **Two tasks for one slot, `enter` and `submit`.** `enter` 486 to 488 against 382 to 385;
+  `submit` 493 to 617 against 396 through a oneshot, though the combining driver is ahead
+  of the stack that answers through a task's handle, 533. One scheduler ordering the
+  waiters costs 70 to 90 ns a handover on one worker and 100 to 170 on four. A lease is
+  handed its slot instead, and reads 323 to 330 against the semaphore's 318.
 - **One worker, whatever waits.** With four slots for sixteen tasks, `lease` 152 against 79,
   `enter` 177 against 118, `submit` 197 against 166 to 172.
 - **`submit` with a slot for every task, under the drivers that are public.** 685 to 838

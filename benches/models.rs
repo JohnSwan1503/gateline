@@ -23,6 +23,12 @@
 //! - `spawn, join`: a task spawned to do the work and awaited, with no permit: the floor for
 //!   work that a runner performs.
 //!
+//! And rows whose callers share: `enter, pairs`, `stack: flight, pairs` and `stack: flight,
+//! sharded, pairs` are the same loops with two tasks for each key, so a caller finds its key in
+//! flight about as often as not, and then waits for that flight's answer in place of running
+//! the work. The pool gives a caller that leads at once no trip, and the scheduler gives it
+//! one when the other comes to share: a counting build says how often, as `adopted`.
+//!
 //! And rows that switch a part of a pool row off: `enter, unkeyed` shares nothing, `dispatch,
 //! inline` completes each trip inside the dispatch closure with no runner, and `dispatch,
 //! runners` hands departures to tasks that live as long as the pool. `dispatch, shared` is the
@@ -34,8 +40,9 @@
 //!
 //! In a build made with `--cfg rivals`, the crates a user would reach for, each in the same
 //! loop: `crate: async-lock`, `crate: asyncband`, `crate: saa` and `crate: tower limit` in
-//! place of `lease`, and `crate: asyncband flight` in place of `enter`. No other build compiles
-//! them; `models/rivals.rs` has the rows, and what each crate does with a waiter.
+//! place of `lease`, and `crate: asyncband flight` in place of `enter`, with `crate: asyncband
+//! flight, pairs` for two tasks to a key. No other build compiles them; `models/rivals.rs` has
+//! the rows, and what each crate does with a waiter.
 //!
 //! With one caller, where the scheduler sleeps between requests; with two callers for one slot;
 //! and with sixteen, for a slot each and for four. `ns/op` is wall time over operations, all
@@ -703,6 +710,32 @@ fn stack_flight_in(tasks: u64, slots: u16, parts: usize) -> Round {
     })
 }
 
+fn stack_flight_pairs(tasks: u64, slots: u16, _: bool) -> Round {
+    stack_flight_pairs_in(tasks, slots, 1)
+}
+
+fn stack_flight_sharded_pairs(tasks: u64, slots: u16, _: bool) -> Round {
+    stack_flight_pairs_in(tasks, slots, 64)
+}
+
+/// The same with two tasks for each key: a caller that finds its key in flight waits on the
+/// key's cell, and reads what the first caller put there.
+fn stack_flight_pairs_in(tasks: u64, slots: u16, parts: usize) -> Round {
+    runtime().block_on(async {
+        let flights = Arc::new(Flights::new(slots, parts));
+        timed(tasks, |task| {
+            let flights = Arc::clone(&flights);
+            async move {
+                let key = task / 2 + 1;
+                for _ in 0..ops() {
+                    assert_eq!(flights.lookup(key).await, key);
+                }
+            }
+        })
+        .await
+    })
+}
+
 /// A task spawned to do the work and awaited, with no permit: the least that work a runner
 /// performs can cost here.
 fn spawn_join(tasks: u64, _: u16, _: bool) -> Round {
@@ -923,6 +956,45 @@ fn enter(tasks: u64, slots: u16, combining: bool) -> Round {
     enter_with(tasks, slots, combining, true)
 }
 
+/// `Pool::enter` with two tasks for each key. A caller whose key is not in flight leads, as
+/// in `enter`; one whose key is in flight is seated on that trip, and reads its leader's
+/// answer.
+fn enter_pairs(tasks: u64, slots: u16, combining: bool) -> Round {
+    runtime().block_on(async {
+        let (pool, scheduler) = Pool::<u64, u64>::new(slots, 256, Policy::for_slots(slots));
+        let handle = drive(combining, pool.clone(), scheduler, |_| {
+            unreachable!("callers run their own work")
+        });
+        let round = timed(tasks, |task| {
+            let pool = pool.clone();
+            async move {
+                let key = task / 2 + 1;
+                for _ in 0..ops() {
+                    let entering = loop {
+                        match pool.enter(Submission::new(Profile::read(), key).keyed(key)) {
+                            Ok(entering) => break entering,
+                            Err(_) => yield_now().await,
+                        }
+                    };
+                    match entering.await {
+                        Turn::Lead(lead) => {
+                            yield_now().await;
+                            let _ = lead.answer(key);
+                            lead.finish();
+                        }
+                        Turn::Done(answer) => assert_eq!(*answer, key),
+                        other => panic!("led or answered: {other:?}"),
+                    }
+                }
+            }
+        })
+        .await;
+        handle.stop();
+        handle.join().await.expect("stopped");
+        round
+    })
+}
+
 fn enter_unkeyed(tasks: u64, slots: u16, combining: bool) -> Round {
     enter_with(tasks, slots, combining, false)
 }
@@ -1065,15 +1137,33 @@ const LAYERED: [(&str, bool, Model); 0] = [];
 
 /// More rows in a build made with `--cfg rivals`: a crate in place of a way in.
 #[cfg(rivals)]
-const RIVALS: [(&str, bool, Model); 5] = [
+const RIVALS: [(&str, bool, Model); 6] = [
     ("crate: async-lock", false, rivals::async_lock),
     ("crate: asyncband", false, rivals::asyncband),
     ("crate: saa", false, rivals::saa),
     ("crate: tower limit", false, rivals::tower_limit),
     ("crate: asyncband flight", false, rivals::asyncband_flight),
+    (
+        "crate: asyncband flight, pairs",
+        false,
+        rivals::asyncband_flight_pairs,
+    ),
 ];
 #[cfg(not(rivals))]
 const RIVALS: [(&str, bool, Model); 0] = [];
+
+/// Rows whose callers share, two tasks to a key. After every other row, so that each of those
+/// runs where it ran in a build without these.
+const PAIRS: [(&str, bool, Model); 4] = [
+    ("stack: flight, pairs", false, stack_flight_pairs),
+    (
+        "stack: flight, sharded, pairs",
+        false,
+        stack_flight_sharded_pairs,
+    ),
+    ("enter, pairs", false, enter_pairs),
+    ("enter, pairs, combining", true, enter_pairs),
+];
 
 /// The median over rounds of the time `model` takes, per operation, with the spread.
 fn measure(name: &str, tasks: u64, slots: u16, combining: bool, model: Model, rounds: usize) {
@@ -1130,7 +1220,7 @@ fn main() {
         if !columns.is_empty() && !columns.iter().any(|word| **word == column) {
             continue;
         }
-        for (name, combining, model) in ROWS.into_iter().chain(LAYERED).chain(RIVALS) {
+        for (name, combining, model) in ROWS.into_iter().chain(LAYERED).chain(RIVALS).chain(PAIRS) {
             if picked(name) {
                 measure(name, tasks, slots, combining, model, rounds);
             }

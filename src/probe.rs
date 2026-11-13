@@ -48,10 +48,13 @@ pub enum Event {
     CombineBusy,
     /// A request decided on its caller's own thread, with no pass.
     Direct,
+    /// A departure its caller formed, given a trip by the scheduler for a request that came
+    /// to share it.
+    Adopted,
 }
 
 /// How many events there are.
-pub const EVENTS: usize = 18;
+pub const EVENTS: usize = 19;
 
 /// Their names, by index.
 pub const NAMES: [&str; EVENTS] = [
@@ -73,6 +76,7 @@ pub const NAMES: [&str; EVENTS] = [
     "lease_queued",
     "combine_busy",
     "direct",
+    "adopted",
 ];
 
 #[repr(align(128))]

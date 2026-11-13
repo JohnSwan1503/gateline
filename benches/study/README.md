@@ -199,9 +199,16 @@ Items 9 to 14 are what that left.
 3. **A key that falls back to the scheduler stays there** for as long as its task re-enters
    before the pass that retires its last trip, because the scheduler still holds the key.
    With the slot hint the benches stopped triggering it, and the mechanism is still there.
-   See [handing a granted trip over](#not-built).
-4. **The adoption path has tests and no number.** No bench row has callers sharing a key, so
-   what a join of a direct departure costs is not measured.
+   See [handing a granted trip over](#not-built). Callers that share a key trigger it all
+   the time: item 4.
+4. **Callers that share a key all go through the scheduler, and a stack built on a
+   semaphore is ahead of them.** No bench row had callers sharing a key, so what a join of
+   a direct departure costs had tests and no number. The `pairs` rows have two tasks to a
+   key: see [two tasks to a key](#two-tasks-to-a-key). With a slot for every task `enter`
+   reads 532 ns an operation where it reads 112 with a key for each task, and the stacks
+   107 to 350. Not built: a caller that finds its key in flight under a leader that left
+   on its own joins that leader with no pass, on a list the leader closes as it finishes;
+   and a key that goes back to its callers when its trip ends with nobody behind it.
 5. **A fast path that is tried and not taken costs.** With four slots for sixteen tasks
    `enter` pays 3 to 9% keyed and 1 to 4% with no key. Builds with parts switched off put
    about 9 ns of the keyed cell on the attempt and 17 on the scheduler's hold and unhold of
@@ -318,6 +325,44 @@ of one costs whoever puts it and the scheduler the top's line and no other: 680 
 value in a place. A pass takes the pile once, and what ends meanwhile waits for the next:
 689 with a second look at the top. And a put reads the top first by a load: 675 by a read
 that writes, and for one thread putting while another takes, 50 ns a value against 14.
+
+### Two tasks to a key
+
+Every other row for keyed work gives each task a key of its own, so nothing is shared and
+every caller leads: those rows read what a key costs. The `pairs` rows, added on 2026-11-12,
+have two tasks to each key, so a caller finds its key in flight about as often as not, and
+then waits for that flight's answer in place of running the work. Seven runs in one sitting,
+with the rows for a key each beside them:
+
+| tasks / slots | 2 / 1 | 16 / 16 | 16 / 4 |
+|---|---:|---:|---:|
+| **A key for each task** | | | |
+| `stack: flight` | 416 | 457 | 701 |
+| `stack: flight, sharded` | 420 | 213 | 718 |
+| `crate: asyncband flight` | 407 | 451 | 865 |
+| `enter` | 514 | 112 | 435 |
+| `enter`, combining | 511 | 112 | 447 |
+| **Two tasks to a key** | | | |
+| `stack: flight, pairs` | 230 | 350 | 340 |
+| `stack: flight, sharded, pairs` | 230 | 107 | 277 |
+| `crate: asyncband flight, pairs` | 237 | 305 | 390 |
+| `enter, pairs` | 441 | 532 | 416 |
+| `enter, pairs`, combining | 425 | 526 | 414 |
+
+Sharing halves the work, and the stacks read lower for it in every column. The pool reads
+lower by a sixth with two tasks for one slot, the same with four slots for sixteen, and
+nearly five times higher with a slot for every task, where a key for each task never meets
+the scheduler.
+
+The counts for `enter, pairs` with a slot for every task, an operation: 0.010 leave on
+their own, 0.034 are adopted, and 0.96 are admitted by the scheduler, half as leaders it
+grants a trip and half as members it seats, in 0.50 passes. So the adoption itself is
+rare. What the row reads is the scheduler's own path for a key, all the time: once a
+request has come to share a key the scheduler holds the key until the pass that retires
+the key's last trip (item 3), and two tasks that ask again as soon as they have their
+answer are back before that pass. A flight then costs a pass, a grant and three wakes of
+its callers' tasks, 1.7 of them across workers, about a microsecond for its two callers,
+where the stack's second caller takes a lock and waits on a cell.
 
 ### Two states of the runtime
 

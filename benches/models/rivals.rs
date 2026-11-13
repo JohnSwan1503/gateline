@@ -135,3 +135,31 @@ pub fn asyncband_flight(tasks: u64, slots: u16, _: bool) -> Round {
         .await
     })
 }
+
+/// The same with two tasks for each key, as in the `enter, pairs` rows: a caller that finds
+/// its key in flight waits for that flight's answer.
+pub fn asyncband_flight_pairs(tasks: u64, slots: u16, _: bool) -> Round {
+    runtime().block_on(async {
+        let permits = Arc::new(asyncband::semaphore::Semaphore::new(usize::from(slots)));
+        let flights = Arc::new(asyncband::singleflight::Group::<u64, u64>::new());
+        timed(tasks, |task| {
+            let permits = Arc::clone(&permits);
+            let flights = Arc::clone(&flights);
+            async move {
+                let key = task / 2 + 1;
+                for _ in 0..ops() {
+                    let answer = flights
+                        .work(key, async || {
+                            let _permit = permits.acquire(1).await;
+                            // The work, done once for everyone waiting on the key.
+                            yield_now().await;
+                            key
+                        })
+                        .await;
+                    assert_eq!(answer, key);
+                }
+            }
+        })
+        .await
+    })
+}

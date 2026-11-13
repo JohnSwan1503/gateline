@@ -183,12 +183,9 @@ pub struct Shared<P, A> {
     /// By trip index: the first member of the trip as it departed, whose cell its riders read.
     /// Written by the scheduler as the trip departs, before the grant a leader reads it after.
     pub(crate) heads: Box<[core::sync::atomic::AtomicU16]>,
-    /// The keys in flight on departures their callers formed; see [`flights`](crate::flights).
+    /// The keys in flight on trips no scheduler formed, and who joined each; see
+    /// [`flights`](crate::flights).
     pub(crate) flights: Flights,
-    /// By request index: when the direct departure it leads went, in nanoseconds since the
-    /// pool began, if a rider may join it in flight. Written by its caller before the request
-    /// is published, read by the scheduler as it adopts it.
-    pub(crate) departed: Box<[core::sync::atomic::AtomicU64]>,
     /// The lease that waits alone, if one does; see [`lease`]. A line of its
     /// own: it moves at every handover when two callers share a slot, and whoever gives a
     /// slot back reads it, so it must not ride on a line that moves for other reasons.
@@ -466,15 +463,12 @@ impl<P, A> Pool<P, A> {
                 .map(|_| core::sync::atomic::AtomicU16::new(0))
                 .collect(),
             flights: Flights::for_requests(requests),
-            departed: (0..=requests)
-                .map(|_| core::sync::atomic::AtomicU64::new(0))
-                .collect(),
             alone: Line(lease::Alone::new()),
             wake: OnceLock::new(),
             direct: OnceLock::new(),
             clock: OnceLock::new(),
         });
-        shared.terms.publish_rides(policy.rides_in_flight());
+        shared.terms.publish_rides(policy.ride_windows());
         let scheduler = Scheduler::new(Arc::clone(&shared), policy, consumer, retired_head);
         (Pool { shared }, scheduler)
     }
@@ -489,13 +483,16 @@ impl<P, A> Pool<P, A> {
     /// caller, if the leader was entered, and the dispatch closure's runner if it was
     /// submitted, in which case an entered member resolves to its answer like any other.
     ///
-    /// Under a driver, a caller that finds room, nothing waiting at its urgency or above and
-    /// no trip open for its key takes its slot itself, as a [lease](Pool::lease) does, and
-    /// leads at once, with no pass and no wake. A request that comes for the key while it
-    /// flies rides it, as it would ride any trip in flight, so such a leader finds itself
-    /// alone among its [`members`](crate::Lead::members). Work that batches always waits for
-    /// the scheduler, which is the one that gathers a batch; so does keyed work under a policy
-    /// with a ride window of zero.
+    /// Under a driver, the first caller for a key takes its slot itself, as a
+    /// [lease](Pool::lease) does, and leads at once, with no pass and no wake. A caller
+    /// that comes for the key while that work flies, within the policy's
+    /// [ride window](Policy::ride_window), joins it there, and the leader answers and wakes
+    /// it as it finishes, again with no pass; so such a leader finds itself alone among its
+    /// [`members`](crate::Lead::members). With no room, a leader waits for its slot as any
+    /// request does, and whoever comes for its key meanwhile joins it. Work that batches
+    /// always waits for the scheduler, which is the one that gathers a batch; so does work
+    /// that caps what it shares a trip with, and keyed work under a policy with a ride
+    /// window of zero.
     ///
     /// A leader that goes away before finishing loses the trip, and the policy's
     /// [`on_lost`](Policy::on_lost) says whether the next entered member leads it or it ends
@@ -558,17 +555,17 @@ impl<P, A> Pool<P, A> {
         // SAFETY: the claimer of an index is its payload cell's one giver.
         let put = unsafe { record.payload.put_owned(submission.payload) };
         debug_assert!(put.is_ok(), "empty, and nobody else has the index");
-        // With room, nothing waiting at its urgency or above and no trip open for its key, the
-        // caller leads at once, and the scheduler never hears of it; see `depart_direct`.
-        let direct = lease::depart_direct(
-            shared,
-            index,
-            submission.profile,
-            submission.key,
-            submission.weight,
-            false,
-        );
-        if direct.is_err() {
+        // Work that rides by its key takes its place in the key's flight: it leads it, or
+        // joins the one in the air, and the scheduler hears of it only if it must wait for a
+        // slot; see `fly`. Work that shares nothing leads at once with room and nothing
+        // waiting at its urgency or above; see `depart_direct`.
+        let (profile, key, weight) = (submission.profile, submission.key, submission.weight);
+        let settled = if lease::shares(profile, key) {
+            lease::fly(shared, index, profile, key, weight)
+        } else {
+            lease::depart_direct(shared, index, profile, weight, false).map(drop)
+        };
+        if settled.is_err() {
             shared.push(index, urgency);
         }
         Ok(Entering::new(Ticket {
@@ -593,11 +590,12 @@ impl<P, A> Pool<P, A> {
     }
 
     /// The clock the driver passes by: handing it over lets callers form departures of their
-    /// own, with no pass, when nothing is left to decide; see
-    /// [`depart_direct`](crate::lease::depart_direct). Such a departure notes when it went by
-    /// this clock, and the scheduler reads the note by the one its passes are given, so they
-    /// must be one clock. Set once, by a driver, before anything is submitted. A scheduler
-    /// nobody has handed a clock for decides everything in its passes.
+    /// own, with no pass, and join one another's; see
+    /// [`depart_direct`](crate::lease::depart_direct) and [`fly`](crate::lease::fly). A
+    /// flight notes when it left by this clock, a caller that joins it reads this clock, and
+    /// the scheduler reads the note by the one its passes are given, so they must be one
+    /// clock. Set once, by a driver, before anything is submitted. A scheduler nobody has
+    /// handed a clock for decides everything in its passes.
     pub(crate) fn hand_clock(&self, clock: fn() -> Instant) {
         let _ = self.shared.clock.set(clock);
     }
@@ -645,8 +643,7 @@ impl<P, A> Pool<P, A> {
         let profile = submission.profile;
         if (submission.key == 0 || profile.sharing() == Sharing::Singular)
             && let Some(dispatch) = shared.direct.get()
-            && let Ok(slot) =
-                lease::depart_direct(shared, index, profile, 0, submission.weight, true)
+            && let Ok(slot) = lease::depart_direct(shared, index, profile, submission.weight, true)
         {
             dispatch(Departure {
                 trip: 0,
@@ -991,9 +988,10 @@ impl<P, A> Pool<P, A> {
 /// bits.
 pub(crate) const LOST: u32 = 1 << 16;
 
-/// The mark for a direct departure the scheduler adopted: the entry names its leader, a
-/// request, where any other names a trip. Beside [`LED`] if its caller led it, and [`LOST`] if
-/// that caller went away.
+/// The mark for a direct departure whose end is the scheduler's to make: one it gave a trip
+/// for a request that rides it by name, or a flight lost with requests aboard. The entry
+/// names its leader, a request, where any other names a trip. Beside [`LED`] if its caller
+/// led it, and [`LOST`] if that caller went away.
 pub(crate) const DIRECT: u32 = 1 << 18;
 
 /// The mark for a trip completed from its caller's side: by the caller that ran it, or for it
@@ -1240,6 +1238,32 @@ impl<P, A> Drop for Ticket<'_, P, A> {
             shared.requests.get(self.index).word().cancel();
         }
         leave(shared, self.index);
+    }
+}
+
+impl<'a, P, A> Answer<'a, P, A> {
+    /// The answer in the cell of the finished request at `index`, if one was put: read on
+    /// the strength of a claim on that cell which the caller hands over to it, so that no
+    /// reader is counted in and none out. `None`, and the claim is still the caller's, if
+    /// the cell is empty.
+    ///
+    /// ## Safety
+    ///
+    /// The caller holds one claim on the cell at `index`, of a finished request, and gives
+    /// it up to the answer returned: it leaves that cell no more on its own account.
+    pub(crate) unsafe fn inheriting(shared: &'a Shared<P, A>, index: u16) -> Option<Self>
+    where
+        A: Sync,
+    {
+        // SAFETY: the caller's claim keeps the cell full and untaken, and the answer holds
+        // that claim from here.
+        let value = unsafe { shared.requests.answer(index).peek() }?;
+        Some(Answer {
+            value: NonNull::from(value),
+            shared,
+            index,
+            _value: PhantomData,
+        })
     }
 }
 

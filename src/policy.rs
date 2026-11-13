@@ -116,6 +116,15 @@ impl Policy {
         self.ride_window.iter().all(|window| !window.is_zero())
     }
 
+    /// Each urgency's ride window in whole nanoseconds, by its index, for callers that join
+    /// a flight without the scheduler: saturating, and never zero for a window that is not.
+    pub(crate) fn ride_windows(&self) -> [u64; 4] {
+        self.ride_window.map(|window| {
+            let nanos = u64::try_from(window.as_nanos()).unwrap_or(u64::MAX);
+            if window.is_zero() { 0 } else { nanos.max(1) }
+        })
+    }
+
     /// How long after a trip departs a rider at `urgency` may still join it.
     #[inline]
     pub const fn ride_window(&self, urgency: Urgency) -> Duration {

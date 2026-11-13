@@ -189,26 +189,37 @@ With two tasks for one slot a lease is handed its slot by whoever gives it back:
 against 443 to 445 before, in five alternating runs in which the semaphore read 334 to 338.
 Items 9 to 14 are what that left.
 
+And items 3 and 4 are built: [a flight in a word](#a-flight-in-a-word). Callers that share
+a key join the key's flight with no pass, and a key no longer sticks to the scheduler. With
+two tasks to a key and a slot for every task `enter` reads 79 ns where it read 539, and the
+stacks 103 to 350.
+
 1. **`Departure::trip` is zero** for a submission its caller dispatched. A dispatch closure
    that keys anything by the trip sees it. `slot` and `leader` are as before.
 2. **The scheduler's side is not under loom.** The three new words are: a key's slot in
-   `flights` (two models), the lease word's direct states (two), and the waker. What the
-   scheduler does on adopting a departure is tested pass by pass (eight tests in `enter.rs`),
-   by a script that rides, promotes and drops a ticket under both drivers and compares, and
-   by callers doing all three at once on four workers.
-3. **A key that falls back to the scheduler stays there** for as long as its task re-enters
-   before the pass that retires its last trip, because the scheduler still holds the key.
-   With the slot hint the benches stopped triggering it, and the mechanism is still there.
-   See [handing a granted trip over](#not-built). Callers that share a key trigger it all
-   the time: item 4.
+   `flights` (six models, and one in `lease.rs` for what a leader does with its list), the
+   lease word's direct states (two), and the waker. What the scheduler does with a key's
+   slot is not modelled: a hold, a request joined to a flight on its caller's behalf, a
+   held slot given to the request being seated, a ride put beside the request it rides, a
+   lost flight led again. It is tested pass by pass in `enter.rs`, by a script that rides,
+   promotes and drops a ticket under both drivers and compares, and by callers doing all
+   of it at once on four workers.
+3. **A key that falls back to the scheduler stays there.** Built, on 2026-11-13: the
+   scheduler holds a key only while a trip of its own is open for it, and a slot its hold
+   shows empty goes to the request it is seating, which leads the key's next flight. See
+   [a flight in a word](#a-flight-in-a-word). What is left of it: a request that comes too
+   late to join a flight leads a trip of the scheduler's beside it, and the key is the
+   scheduler's until that trip is retired.
 4. **Callers that share a key all go through the scheduler, and a stack built on a
    semaphore is ahead of them.** No bench row had callers sharing a key, so what a join of
    a direct departure costs had tests and no number. The `pairs` rows have two tasks to a
    key: see [two tasks to a key](#two-tasks-to-a-key). With a slot for every task `enter`
    reads 532 ns an operation where it reads 112 with a key for each task, and the stacks
-   107 to 350. Not built: a caller that finds its key in flight under a leader that left
-   on its own joins that leader with no pass, on a list the leader closes as it finishes;
-   and a key that goes back to its callers when its trip ends with nobody behind it.
+   107 to 350. Built, on 2026-11-13: a caller that finds its key in flight joins the
+   leader with no pass, on a list the leader closes as it finishes, and a key goes back
+   to its callers. See [a flight in a word](#a-flight-in-a-word), and
+   [where parity is not reached](#where-parity-is-not-reached) for the two cells that
+   still trail.
 5. **A fast path that is tried and not taken costs.** With four slots for sixteen tasks
    `enter` pays 3 to 9% keyed and 1 to 4% with no key. Builds with parts switched off put
    about 9 ns of the keyed cell on the attempt and 17 on the scheduler's hold and unhold of
@@ -364,6 +375,119 @@ answer are back before that pass. A flight then costs a pass, a grant and three 
 its callers' tasks, 1.7 of them across workers, about a microsecond for its two callers,
 where the stack's second caller takes a lock and waits on a cell.
 
+All of that is as it was on 2026-11-12. The next section is what was built for it.
+
+### A flight in a word
+
+Built on 2026-11-13, for items 3 and 4. A key's flight is kept in the key's slot of
+`flights`, in one word: who leads, the list of who has joined, how many keys the scheduler
+holds there, whether the leader still waits for a slot of the pool and at what urgency, and
+fourteen bits of the key's hash. A second word says when the flight left.
+
+- A caller that finds its key in flight judges the flight by that word, and puts itself on
+  the list by one compare-and-swap from the word it judged. A flight that has left is
+  joined within the policy's ride window; a flight that waits, by a caller no more urgent
+  than its leader.
+- The leader closes the list in the instruction that frees the slot, and answers and
+  wakes each request on it.
+- A leader that finds no room keeps its flight, and waits with the scheduler on a trip
+  that is only its place in the queue. A more urgent request for the key goes to the
+  scheduler, which joins it and moves the flight up.
+- The scheduler holds a key only while a trip of its own is open for it. A flight its hold
+  shows is joined on the request's behalf. A slot its hold shows empty is given to the
+  request being seated, which leads the key's next flight.
+- A flight lost with requests aboard goes to the scheduler whole, under a hold taken before
+  its slot is freed.
+
+Seven alternating runs against `43c251d`, four workers, ns an operation: the median, and
+for the tree as built the least and the most. The stacks' rows are from the same runs of
+the same tree. `fours` has four tasks to a key and `herd` has every task on one; with two
+tasks all three are two tasks on one key.
+
+| tasks / slots | 2 / 1 | 16 / 16 | 16 / 4 |
+|---|---:|---:|---:|
+| **A key for each task** | | | |
+| `stack: flight` | 412 | 456 | 788 |
+| `stack: flight, sharded` | 434 | 213 | 668 |
+| `enter`, before | 525 | 113 | 437 |
+| `enter`, now | 488 (463 to 532) | 111 (109 to 116) | 392 (388 to 396) |
+| `enter`, combining, before | 535 | 113 | 446 |
+| `enter`, combining, now | 525 (488 to 548) | 112 (109 to 116) | 404 (400 to 406) |
+| **Two tasks to a key** | | | |
+| `stack: flight, pairs` | 226 | 350 | 360 |
+| `stack: flight, sharded, pairs` | 216 (210 to 246) | 103 (100 to 138) | 278 (267 to 304) |
+| `enter, pairs`, before | 424 | 539 | 430 |
+| `enter, pairs`, now | 226 (223 to 252) | 79 (78 to 82) | 310 (301 to 312) |
+| `enter, pairs`, combining, before | 416 | 532 | 428 |
+| `enter, pairs`, combining, now | 246 (222 to 251) | 81 (78 to 87) | 319 (316 to 322) |
+| **Four tasks to a key** | | | |
+| `stack: flight, fours` | 217 | 341 | 334 |
+| `stack: flight, sharded, fours` | 214 | 184 | 179 |
+| `enter, fours`, before | 425 | 484 | 457 |
+| `enter, fours`, now | 226 (219 to 249) | 159 (158 to 160) | 158 (158 to 160) |
+| `enter, fours`, combining, before | 416 | 470 | 446 |
+| `enter, fours`, combining, now | 224 (216 to 230) | 159 (157 to 163) | 159 (159 to 163) |
+| **Every task on one key** | | | |
+| `stack: flight, herd` | 219 (195 to 237) | 131 (129 to 134) | 130 (129 to 133) |
+| `enter, herd`, before | 424 | 332 | 330 |
+| `enter, herd`, now | 237 (210 to 250) | 135 (134 to 136) | 135 (133 to 137) |
+| `enter, herd`, combining, before | 416 | 305 | 305 |
+| `enter, herd`, combining, now | 225 (223 to 248) | 135 (134 to 136) | 134 (133 to 135) |
+
+With callers sharing a key the pool is ahead of both stacks with a slot for every task and
+two or four tasks to a key, and with four slots for sixteen and four to a key. With two
+tasks for one slot it is within the runs' spread of them. It trails in two places: two
+tasks to a key with four slots for sixteen, 310 against 278 for the map in sixty-four
+parts, and every task on one key, 135 against 130 to 131. With a key for each task and
+four slots for sixteen it reads 437 to 392, since the scheduler no longer holds and
+unholds the key of each entry it seats (item 5).
+
+The counting build, for `enter, pairs` with four slots for sixteen: 0.44 passes and 0.37
+wakes of the driver's task an operation, where the stack has neither. They are the leaders
+that found no room: each is still seated, granted and retired by the scheduler.
+
+What it costs alone on a thread, `words`, seven alternating runs, ns:
+
+| | before | now |
+|---|---:|---:|
+| submit, schedule, complete | 48.0 | 46.1 |
+| ride a request in flight | 21.2 | 21.5 |
+| ride a waiting request | 70.0 | 68.5 |
+| lease handed over by a pass | 81.0 | 83.6 |
+| enter, lead, finish, the caller passing | 83.6 | 88.2 |
+| the same with no key | 64.9 | 68.1 |
+| enter, lead, finish, a driver's clock, no pass | 43.0 | 43.9 |
+| the same with no key | 23.6 | 22.5 |
+| enter, lead, another joins, finish, an operation | 777 | 41.3 |
+
+An entry or a lease that goes through the scheduler reads 3 to 5% more, 2.6 to 4.6 ns. It
+is not placed: not the future's poll and not the size of what the scheduler keeps for a
+request, by inspection, and these rows move 3 ns with a build's layout (item 11). With a
+slot for every task on four workers nothing shows: `enter` 113 to 111.
+
+What the pool decides is what it decided, with these exceptions:
+
+- A request capped in how many it shares with (`sharing_at_most`) neither leads nor joins
+  a flight in the word, which keeps no count. The scheduler seats it as before, and if it
+  meets such a flight it leads a trip of its own beside it, where before it rode.
+- Whoever joins a flight is not among its leader's `Lead::members()`, also when it joined
+  while the leader waited for a slot. Before, requests seated ahead of the departure were.
+- A request too late for a flight makes its key the scheduler's until the trip it then
+  leads is retired.
+- Two keys whose hashes share a slot and fourteen more bits: the second caller joins the
+  first's list, is found to have another key as the flight ends, and is sent to the
+  scheduler to be seated. It waits for a flight that was not its own, and gets no wrong
+  answer.
+- A scheduler that finds a flight between its leader's claim and the moment the leader
+  either has its slot or says it waits looks again a few times, and then leads a trip
+  beside it.
+
+Thirty-three mutants of the protocol are each caught, by a loom model or a test: the list
+is not in the tree. Two survived at first and were real. An end that left the moment of
+departure standing let a caller join the next flight in the slot by the last one's moment,
+which is why a waiting flight says so in the word. And a rider finished before its claim
+on the leader's cell was counted, which no caller could reach and the model now asserts.
+
 ### Two states of the runtime
 
 With one task or two, a row is one of two numbers, by a state of tokio's runtime that a run
@@ -401,11 +525,16 @@ same in all three, count for count.
 
 Estimates, each with what it rests on.
 
-- **Handing a granted trip over.** When the scheduler grants a keyed trip with one member to
-  a caller that leads it, it could swap its hold on the key for the leader's claim and keep
-  no trip, so the leader ends alone. Perhaps 10 to 20 ns off each keyed operation that
-  waited, from the 17 ns the hold and unhold cost and the 14 ns the retire costs alone on a
-  thread, and it ends the stickiness above.
+- **Handing a granted trip over.** Half built, on 2026-11-13. A leader that waits keeps
+  its own claim on its key, and the scheduler takes no hold for it, so the 17 ns of hold
+  and unhold are gone and so is the stickiness: `enter` with four slots for sixteen reads
+  437 to 392. The trip it waits on is still granted and retired, 14 ns alone on a thread.
+- **A leader handed its slot by whoever gives one back, when several wait.** With four
+  slots for sixteen tasks and two to a key, 0.44 passes an operation are left, one for
+  each leader that waited. The stack's waiters queue on the semaphore and are handed a
+  permit by the task that releases one. For the pool that is a queue of waiters a
+  give-back can serve in the order the scheduler would have, which a waiter of one is the
+  smallest case of.
 - <a id="a-waiter-of-one"></a>**A waiter of one, for entries and submissions.** Built for
   leases on 2026-11-12. A lease that finds no room, the scheduler asleep and no rank marked
   writes itself into one word; whoever gives a slot back hands it that slot, count and all;
@@ -453,6 +582,12 @@ Estimates, each with what it rests on.
 - **`submit` with four slots for sixteen, against the stack that answers through a handle.**
   614 to 663 against 518.
 - **A key costs `enter` a clock read.** 108 against 99 with no key, with a slot for each.
+- **Two tasks to a key, four slots for sixteen.** `enter` 310 against 278 for a semaphore
+  and a map in sixty-four parts; ahead of the map behind one mutex, 360.
+- **Every task on one key.** `enter` 135 against 130 to 131, with a slot for each task
+  and with four for sixteen, and 134 against 129 to 130 in the sitting before it. Not
+  broken down: fifteen of sixteen callers join one word, and the leader answers and wakes
+  each.
 
 ## Measuring
 

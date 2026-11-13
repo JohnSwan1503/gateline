@@ -415,7 +415,8 @@ fn the_floor_moves_both_ways_and_stays_an_urgency() {
 #[test]
 fn concurrent_takes_never_hold_more_than_the_limit() {
     const LIMIT: u16 = 4;
-    for _ in 0..20 {
+    let (rounds, takes) = if cfg!(miri) { (2, 50) } else { (20, 500) };
+    for _ in 0..rounds {
         let pool = Arc::new(AtomicLedger::new(Ledger::new(8)));
         let holding = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
@@ -425,7 +426,7 @@ fn concurrent_takes_never_hold_more_than_the_limit() {
                     (Arc::clone(&pool), Arc::clone(&holding), Arc::clone(&peak));
                 thread::spawn(move || {
                     let mut mine = 0;
-                    for _ in 0..500 {
+                    for _ in 0..takes {
                         if let Ok(prior) = pool.take(I, 1, Limit::slots(LIMIT)) {
                             assert!(prior.busy() < LIMIT, "a take that stuck saw room");
                             let now = holding.fetch_add(1, Ordering::AcqRel) + 1;
@@ -711,7 +712,8 @@ fn work_is_admitted_while_the_weight_in_flight_is_below_its_mark() {
 fn concurrent_weighted_takes_stay_within_a_trip_of_the_mark() {
     const MARK: u32 = 12;
     const HEAVIEST: u16 = 7;
-    for _ in 0..20 {
+    let (rounds, takes) = if cfg!(miri) { (2, 50) } else { (20, 500) };
+    for _ in 0..rounds {
         let pool = Arc::new(AtomicLedger::new(Ledger::new(8)));
         let carried = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
@@ -721,7 +723,7 @@ fn concurrent_weighted_takes_stay_within_a_trip_of_the_mark() {
                     (Arc::clone(&pool), Arc::clone(&carried), Arc::clone(&peak));
                 thread::spawn(move || {
                     let mut mine = 0;
-                    for _ in 0..500 {
+                    for _ in 0..takes {
                         if let Ok(prior) = pool.take(I, weight, Limit::new(8, MARK)) {
                             assert!(prior.weight() < MARK, "a take that stuck saw room");
                             let weight = usize::from(weight);

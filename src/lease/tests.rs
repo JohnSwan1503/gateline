@@ -31,7 +31,10 @@ use crate::{
         Hold,
         Sharing,
     },
-    scheduler::Scheduler,
+    scheduler::{
+        Scheduler,
+        still,
+    },
 };
 
 type P = &'static str;
@@ -47,10 +50,11 @@ fn at(urgency: Urgency) -> Profile {
     Profile::write().with_urgency(urgency)
 }
 
-/// A pass, collecting what it dispatches.
+/// A pass, collecting what it dispatches. By a clock that stands still: deferred work is
+/// overdue when a test says so, not when the machine was slow.
 fn pass(scheduler: &mut Scheduler<P, A>) -> Vec<Departure> {
     let mut departures = Vec::new();
-    scheduler.pass(Instant::now(), &mut |departure| departures.push(departure));
+    scheduler.pass(still(), &mut |departure| departures.push(departure));
     departures
 }
 
@@ -262,7 +266,7 @@ fn an_overdue_deferred_trip_holds_back_interactive_leases_too() {
     // An interactive lease may pass a deferred trip.
     drop(fast(&pool, Profile::write()));
     // Once the deferred trip has waited past the policy's patience, it goes first.
-    let later = Instant::now() + scheduler.policy().patience * 2;
+    let later = still() + scheduler.policy().patience * 2;
     scheduler.pass(later, &mut |_| unreachable!());
     assert_eq!(
         pool.ledger().queued(),
@@ -697,7 +701,7 @@ fn an_overdue_deferred_trip_holds_back_interactive_leases_only_when_next_in_line
     let mut held: Vec<_> = (0..7).map(|_| fast(&pool, Profile::write())).collect();
     let mut deferred = queued(&pool, at(Urgency::Deferred));
     pass(&mut scheduler);
-    let later = Instant::now() + scheduler.policy().patience * 2;
+    let later = still() + scheduler.policy().patience * 2;
     scheduler.pass(later, &mut |_| unreachable!());
     assert_eq!(
         pool.ledger().queued(),

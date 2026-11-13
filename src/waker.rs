@@ -944,7 +944,7 @@ mod tests {
     /// wakes overlap one another and the registrations.
     #[test]
     fn a_shared_waker_loses_no_wake_among_many_wakers() {
-        for _ in 0..200 {
+        for _ in 0..if cfg!(miri) { 10 } else { 200 } {
             let slot = Arc::new(SharedWaker::new());
             let (counter, waker) = counting();
             let flags: Arc<[AtomicBool; 3]> = Arc::new(Default::default());
@@ -981,7 +981,7 @@ mod tests {
     #[test]
     fn no_wake_is_lost_between_real_threads() {
         for kept in [None, Some(false), Some(true)] {
-            for _ in 0..200 {
+            for _ in 0..if cfg!(miri) { 10 } else { 200 } {
                 let slot = Arc::new(AtomicWaker::new());
                 let (counter, waker) = counting();
                 let (_, other) = counting();

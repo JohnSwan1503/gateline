@@ -273,7 +273,9 @@ Items 9 to 14 are what that left.
     scheduler out of the lock as it ends. Not built, for the first: a dispatch that is
     handed the pool it is called for, `Fn(&Pool<P, A>, Departure)`, and so owns nothing,
     which changes every driver's signature; or a weak handle for it to hold, which costs
-    each call an add and a subtract on a word all callers share.
+    each call an add and a subtract on a word all callers share. Until one is built the
+    tokio drivers' tests run under Miri with leaks ignored: five of them have such a
+    dispatch.
 16. **With one task or two, the runtime's state decides more than the pool does.** A run
     in which no worker sleeps on tokio's driver reads 35 to 70 ns an operation more, on
     every row, and the pool's rows are in such runs more often than a semaphore's: see

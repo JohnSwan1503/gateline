@@ -25,6 +25,7 @@ use crate::{
         Urgency,
     },
     request::Role,
+    scheduler::still,
 };
 
 type P = &'static str;
@@ -41,9 +42,10 @@ fn marked(weights: [u32; 4]) -> (Pool<P, A>, Scheduler<P, A>) {
     Pool::new(4, 32, policy)
 }
 
+/// A pass by a clock that stands still: a rider is in its window however long the test took.
 fn pass(scheduler: &mut Scheduler<P, A>) -> Vec<Departure> {
     let mut departures = Vec::new();
-    scheduler.pass(Instant::now(), &mut |departure| departures.push(departure));
+    scheduler.pass(still(), &mut |departure| departures.push(departure));
     departures
 }
 

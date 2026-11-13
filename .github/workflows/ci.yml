@@ -1,0 +1,104 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A push while a run is under way replaces it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+# `rustup toolchain install` with no name installs what `rust-toolchain.toml` pins, with
+# clippy. A job that wants another toolchain installs it and says so with `cargo +<toolchain>`.
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # x86-64 and aarch64: the words are the same, the instructions are not.
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install
+      - run: cargo test
+      - run: cargo test --features tokio
+      - run: cargo test --features tower
+      - run: cargo test --features tokio,tower,internals
+      # Three tests pin exact words, and only in release.
+      - run: cargo test --release --features tokio,tower,internals
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install
+      # rustfmt.toml uses unstable options.
+      - run: rustup toolchain install nightly --profile minimal --component rustfmt
+      - run: cargo +nightly fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --features tower -- -D warnings
+      - run: cargo clippy --all-targets --features tokio,tower,internals -- -D warnings
+      - run: cargo doc --no-deps --features tokio,tower
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: cargo bench --features tokio,tower,internals --no-run
+      # The rows that read the pool against other crates build only under this cfg.
+      - run: cargo clippy --bench models --features tokio,tower -- -D warnings
+        env:
+          RUSTFLAGS: --cfg rivals
+
+  # The models of the words' interleavings: twelve minutes on the machine they were written
+  # on. No optional features: tokio reads the cfg as its own and does not build under it.
+  loom:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install
+      - run: cargo test --lib loom_
+        env:
+          RUSTFLAGS: --cfg loom
+
+  # The unit tests under Miri, for the cells that hold payloads and answers and for the waker
+  # slots, which are the crate's `unsafe`: two minutes for the first step and a minute and a
+  # half for the second, where they were written. Tests too long for it are cut down or
+  # skipped under `cfg(miri)`, each where it stands.
+  miri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install nightly --profile minimal --component miri --component rust-src
+      # Leaks are errors here.
+      - run: cargo +nightly miri test --lib
+      # The tokio drivers and the tower layers. Not for leaks: under `spawn_combining` the pool
+      # keeps the dispatch, so a dispatch that owns a handle to its pool, as most of these
+      # tests' do, keeps the pool, and Miri calls that a leak. What the driver itself keeps is
+      # tested without Miri, in `a_task_that_ends_leaves_nothing_that_keeps_the_pool`.
+      - run: >-
+          cargo +nightly miri test --lib --features tokio,tower --
+          driver::tokio:: tower:: stress_leaders_that_go_away
+        env:
+          MIRIFLAGS: -Zmiri-ignore-leaks
+
+  # The oldest Rust the manifest says it builds with.
+  msrv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: cargo +1.95.0 test
+      - run: cargo +1.95.0 test --features tokio,tower,internals

@@ -283,7 +283,7 @@ fn finish_is_done_or_abandoned() {
 
 #[test]
 fn concurrent_joins_hand_out_distinct_tickets_up_to_the_cap() {
-    for _ in 0..20 {
+    for _ in 0..if cfg!(miri) { 2 } else { 20 } {
         let trip = Arc::new(AtomicTrip::new(Trip::new(Sharing::Any, 1)));
         let tickets: Vec<u16> = (0..16)
             .map(|i| {

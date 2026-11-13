@@ -320,6 +320,10 @@ fn within<T>(limit: Duration, what: &'static str, body: impl FnOnce() -> T) -> T
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "a budget of passes over a full ring for each turn: over six minutes of Miri"
+)]
 fn a_flood_from_other_threads_leaves_a_current_thread_runtime_to_its_other_tasks() {
     within(PATIENCE, "a starved runtime", || {
         block_on(async {
@@ -358,6 +362,11 @@ fn a_flood_from_other_threads_leaves_a_current_thread_runtime_to_its_other_tasks
 /// takes: Miri runs a thousand times slower.
 const PATIENCE: Duration = Duration::from_secs(if cfg!(miri) { 900 } else { 20 });
 const TURNS: usize = if cfg!(miri) { 3 } else { 100 };
+
+/// How long a task of callers is given before one of them is called stranded. Miri's clock
+/// moves with the code it runs, and jumps to the next deadline when every thread waits, so a
+/// caller that is stranded there still says so at once.
+const STRANDED: Duration = Duration::from_secs(if cfg!(miri) { 900 } else { 60 });
 
 #[test]
 fn a_task_that_always_finds_work_still_leaves_the_runtime_to_its_other_tasks() {
@@ -611,7 +620,7 @@ fn callers_dispatch_at_once_and_each_gets_its_answer() {
             .map(|task| {
                 let pool = pool.clone();
                 tokio::spawn(async move {
-                    for i in 0..2_000u64 {
+                    for i in 0..if cfg!(miri) { 8u64 } else { 2_000 } {
                         let ticket = loop {
                             match pool.submit(Submission::new(Profile::write(), task * 10_000 + i))
                             {
@@ -625,7 +634,7 @@ fn callers_dispatch_at_once_and_each_gets_its_answer() {
             })
             .collect();
         for task in tasks {
-            tokio::time::timeout(Duration::from_secs(60), task)
+            tokio::time::timeout(STRANDED, task)
                 .await
                 .expect("a caller was stranded")
                 .unwrap();
@@ -660,12 +669,17 @@ fn tasks_that_share_slots(slots: u16, tasks: usize, combining: bool) -> (usize, 
         let peak = Arc::new(AtomicUsize::new(0));
         let handed = Arc::new(AtomicUsize::new(0));
         let granted = Arc::new(AtomicUsize::new(0));
+        // From one moment, all of them: on a busy machine a task can run every round it has
+        // before the next is spawned, and then nobody waits for anything.
+        let start = Arc::new(tokio::sync::Barrier::new(tasks));
         let joins: Vec<_> = (0..tasks)
             .map(|task| {
                 let pool = pool.clone();
                 let (holding, peak) = (Arc::clone(&holding), Arc::clone(&peak));
                 let (handed, granted) = (Arc::clone(&handed), Arc::clone(&granted));
+                let start = Arc::clone(&start);
                 tokio::spawn(async move {
+                    start.wait().await;
                     for round in 0..ROUNDS {
                         let mut leasing = pool.lease(Profile::write()).expect("room to wait");
                         let waited = leasing.index() != 0;
@@ -903,7 +917,7 @@ fn callers_that_dispatch_ride_promote_and_drop_at_once() {
                 .map(|task| {
                     let pool = pool.clone();
                     tokio::spawn(async move {
-                        for i in 0..4_000u64 {
+                        for i in 0..if cfg!(miri) { 8u64 } else { 4_000 } {
                             let payload = task * 10_000 + i;
                             let ticket = loop {
                                 match pool.submit(Submission::new(Profile::write(), payload)) {
@@ -942,7 +956,7 @@ fn callers_that_dispatch_ride_promote_and_drop_at_once() {
                 })
                 .collect();
             for task in tasks {
-                tokio::time::timeout(Duration::from_secs(60), task)
+                tokio::time::timeout(STRANDED, task)
                     .await
                     .expect("a caller was stranded")
                     .unwrap();

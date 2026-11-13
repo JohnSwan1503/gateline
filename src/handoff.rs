@@ -375,7 +375,7 @@ mod tests {
 
     #[test]
     fn hands_across_threads() {
-        for _ in 0..200 {
+        for _ in 0..if cfg!(miri) { 10 } else { 200 } {
             let cell = Arc::new(Handoff::new());
             let giver = {
                 let cell = Arc::clone(&cell);

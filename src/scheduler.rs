@@ -191,6 +191,18 @@ impl<F: FnMut() -> Instant> Clock for F {
     }
 }
 
+/// A clock for tests, stopped: every reading is the same, a day after the first, which is
+/// later than the beginning of any pool a run of the tests makes. Handed to a pool and passed
+/// by, it keeps what a test decides from turning on how long the machine took over it. A
+/// millisecond's ride window is otherwise missed by a test the system takes off its processor
+/// between two lines, and always under Miri, whose clock moves with the code it runs. A test
+/// that wants time to have passed adds to it.
+#[cfg(test)]
+pub(crate) fn still() -> Instant {
+    static AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| Instant::now() + std::time::Duration::from_secs(86_400))
+}
+
 /// The time a pass decides by: read from its clock the first time a decision needs it, and
 /// the same for the rest of the pass.
 struct Now<'c> {

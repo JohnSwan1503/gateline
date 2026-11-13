@@ -653,10 +653,12 @@ pub(crate) fn hand_slot<P, A>(shared: &Shared<P, A>, index: u16, slot: u16) -> b
 
 /// For the scheduler, of a lease it has popped or adopted and not seated, which is the only
 /// thing waiting and has no slot to take: leave it in the place for a waiter of one, as it
-/// would have written itself in, by the same writing in and the same look ([`settle`]).
-/// `true` if it waits there now, and whoever gives a slot back hands it that slot. `false`
-/// if the place is taken, or the look found room or something for the scheduler to order:
-/// then it is taken back out, and is the scheduler's to seat.
+/// would have written itself in, by the same writing in and the same look ([`settle`]), and
+/// with the same three ends. [`Settled::Alone`] if it waits there now, and whoever gives a
+/// slot back hands it that slot. Otherwise it is out of the place again:
+/// [`Settled::Room`] if the look found a slot back in the pool, which the scheduler may take
+/// for it, and [`Settled::Queue`] if the place is taken or there is something to order, and
+/// the lease is the scheduler's to seat.
 #[inline]
 pub(crate) fn leave_alone<P, A>(
     shared: &Shared<P, A>,
@@ -664,9 +666,9 @@ pub(crate) fn leave_alone<P, A>(
     urgency: Urgency,
     weight: u16,
     serial: u16,
-) -> bool {
+) -> Settled {
     let word = Alone::word(index, urgency, weight, serial);
-    settle(&shared.alone, &shared.ledger, &shared.terms, word) == Settled::Alone
+    settle(&shared.alone, &shared.ledger, &shared.terms, word)
 }
 
 /// [`hand_on`]'s decision and its claim, on the words they read and move: would the scheduler
@@ -762,7 +764,7 @@ fn write_in<P, A>(shared: &Shared<P, A>, index: u16, profile: Profile, weight: u
 
 /// Where a waiter stands once it has tried the pool's place for a waiter of one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Settled {
+pub(crate) enum Settled {
     /// Written in, with no room and nothing for the scheduler to order: it waits there. Or
     /// claimed from there already, by a give-back or by the scheduler, which see it through.
     Alone,

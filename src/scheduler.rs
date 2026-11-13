@@ -13,10 +13,12 @@
 //! when the rider joined; the cell lives while any reader count holds it, whatever the order
 //! of finishing, so the plain order asks nothing special of the common solo trip.
 //!
-//! Admitting a request means seating it on a trip. If its key names an open trip that admits
-//! its kind, it joins, riding if the work is identical or batching if it is merely to the same
-//! group, and is a rider or member of that trip. Otherwise it leads a new trip, which waits
-//! for a slot in the order it came, by urgency. A promotion is a request pushed again into a
+//! Admitting a request means seating it on a trip, but for a lease that is all that waits,
+//! which gets a slot with no trip or waits where a give-back finds it; see `settle_sole`. If
+//! a request's key names an open trip that admits its kind, it joins, riding if the work is
+//! identical or batching if it is merely to the same group, and is a rider or member of that
+//! trip. Otherwise it leads a new trip, which waits for a slot in the order it came, by
+//! urgency. A promotion is a request pushed again into a
 //! higher ring: when it comes round, its trip moves up. An explicit ride, from
 //! [`Pool::ride`](crate::pool::Pool::ride), names the request it rides instead of a key. It is
 //! followed to the cell that request reads, and seated on the trip of the request whose cell
@@ -70,7 +72,12 @@ use std::{
 use keys::Keys;
 
 use crate::{
-    lease::offer,
+    lease::{
+        adopt,
+        hand_slot,
+        leave_alone,
+        offer,
+    },
     ledger::{
         Fence,
         Limit,
@@ -668,22 +675,37 @@ impl<P, A> Scheduler<P, A> {
     /// sure there is one: their producers ring after this pass looked, and so does this.
     fn admit(&mut self, now: &mut Now<'_>) {
         let mut left = self.shares;
+        // An entry popped to see whether a lease was all there was to seat, which waits its
+        // turn behind that lease.
+        let mut behind = None;
+        // Whether the lease that waits alone has been looked for: once a pass, when the rings
+        // have no more to give it.
+        let mut looked = false;
         loop {
-            let mut popped = None;
-            for urgency in Urgency::ALL.into_iter().rev() {
-                let left = &mut left[urgency.index()];
-                if *left != 0
-                    && let Some(entry) = self.consumer.pop_from(urgency)
-                {
-                    *left -= 1;
-                    popped = Some((urgency, entry));
-                    break;
+            let mut alone = false;
+            let next = behind.take().or_else(|| pop(&mut self.consumer, &mut left));
+            let (urgency, entry) = match next {
+                Some(next) => next,
+                None if looked => break,
+                None => {
+                    looked = true;
+                    let Some(waiter) = adopt_alone(&self.shared) else {
+                        break;
+                    };
+                    alone = true;
+                    waiter
                 }
-            }
-            let Some((urgency, entry)) = popped else {
-                break;
             };
+            if self.sole(urgency, entry) && self.settle_sole(urgency, entry, &mut left, &mut behind)
+            {
+                // It has its slot, or waits alone where this pass would only find it again;
+                // and there was nothing else to seat. What is pushed from here rings.
+                break;
+            }
             self.admit_one(urgency, entry, now);
+            if alone {
+                self.put_first(urgency, entry.index);
+            }
         }
         if Urgency::ALL
             .into_iter()
@@ -691,6 +713,113 @@ impl<P, A> Scheduler<P, A> {
         {
             self.shared.ring();
         }
+    }
+
+    /// The lease at `index` waited alone, and has just been seated at `urgency`: its trip
+    /// goes to the front of that rank. A waiter writes itself in only while the scheduler
+    /// sleeps with nothing rung, no rank marked and no fence up (see
+    /// [`lease`](crate::lease)), so nothing the rings have held since, and nothing left
+    /// waiting at any rank, came before it: whatever stands in its rank's queue was pushed
+    /// as it came or after, or is a batch held back to grow, which anything may pass. And
+    /// every pass takes the waiter, so nothing is seated in a pass before the one that
+    /// seats it.
+    fn put_first(&mut self, urgency: Urgency, index: u16) {
+        let queue = &mut self.waiting[urgency.index()];
+        if let Some(&trip) = queue.back()
+            && self.trips[trip as usize]
+                .as_ref()
+                .is_some_and(|standing| standing.leader == index)
+        {
+            queue.pop_back();
+            queue.push_front(trip);
+        }
+    }
+
+    /// Does nothing wait for a slot, no exclusive job hold the fence, and no rank stand marked
+    /// queued for leases? Then a pass has nothing to send, nothing timed, and no mark to clear.
+    #[inline]
+    fn quiet(&self) -> bool {
+        self.exclusive.is_none() && self.queued == 0 && self.waiting.iter().all(VecDeque::is_empty)
+    }
+
+    /// Is the request `entry` names, popped or adopted at `urgency`, a lease that would be the
+    /// only thing waiting, and one the scheduler would simply hold until a slot came:
+    /// interactive or critical, under a driver? Then it is not seated out of hand; see
+    /// `settle_sole`. One load says no for anything that is not a lease, which is nearly
+    /// everything a pass pops. The entry may be stale, and the rest is asked of the request
+    /// itself there.
+    #[inline]
+    fn sole(&self, urgency: Urgency, entry: Entry) -> bool {
+        self.shared.requests.get(entry.index).lease().bare()
+            && urgency >= Urgency::Interactive
+            && self.quiet()
+            && self.shared.clock.get().is_some()
+    }
+
+    /// A lease that is the only thing waiting is not seated: it leads no trip anybody joins,
+    /// and with nothing to order it against, a trip would only be something to retire. It is
+    /// handed a slot now, bare, if the pool admits it, as the fast path would have taken one;
+    /// and if there is none, it is left in the place for a waiter of one
+    /// ([`lease`](crate::lease)), where whoever gives a slot back hands it that slot with no
+    /// pass. Either way its lease, when it comes, is as one the fast path took, and gives
+    /// its slot back, or on, without the scheduler. So a pool with one waiter at a time
+    /// comes to rest there whatever went before, and the scheduler sleeps.
+    ///
+    /// Only if nothing else is to be seated in this pass: one more entry is popped to see,
+    /// and waits in `behind` while the lease is seated first, in the order they came; and
+    /// nobody may be waiting alone, who came before a lease that was pushed.
+    ///
+    /// `true` if the lease has its slot or waits alone. `false` if it is the scheduler's to
+    /// seat after all: one of two; stale, cancelled, exclusive, or work the policy will not
+    /// take; or not something a slot given back would serve, with the floor over it or more
+    /// weight in flight than one holder leaving would clear, which the scheduler waits out as
+    /// it always has; or a request that found the place taken, or room as it was left there.
+    #[inline(never)]
+    fn settle_sole(
+        &mut self,
+        urgency: Urgency,
+        entry: Entry,
+        left: &mut [usize; 4],
+        behind: &mut Option<(Urgency, Entry)>,
+    ) -> bool {
+        if behind.is_none() {
+            *behind = pop(&mut self.consumer, left);
+        }
+        if behind.is_some() || self.shared.alone.waiter() != 0 {
+            return false;
+        }
+        let node = self.shared.requests.get(entry.index);
+        let Some((word, State::Waiting)) = node.state_for(entry.serial) else {
+            return false;
+        };
+        let profile = word.profile();
+        if word.history().cancelled()
+            || profile.urgency() != urgency
+            || matches!(profile.effect(), Effect::Exclusive)
+            || !self.policy.may_take(profile)
+            || !node.lease().bare()
+        {
+            return false;
+        }
+        let weight = node.weight();
+        let limit = self.policy.limit(urgency);
+        if self.shared.ledger.take(urgency, weight, limit).is_ok() {
+            if let Some(slot) = self.shared.slots.claim() {
+                if !hand_slot(&self.shared, entry.index, slot) {
+                    // Its caller gave up first, and it is finished: the slot goes back.
+                    self.shared.slots.release(slot);
+                    self.shared.ledger.release(weight);
+                }
+                return true;
+            }
+            // Counted, but no index free at this instant: a releaser between its two moves.
+            self.shared.ledger.release(weight);
+        }
+        let pool = self.shared.ledger.load();
+        pool.busy() != 0
+            && pool.weight() >= u32::from(weight)
+            && pool.released(weight).admits(urgency, limit)
+            && leave_alone(&self.shared, entry.index, urgency, weight, entry.serial)
     }
 
     /// Seat one popped entry, act on its promotion, or skip it as stale.
@@ -1033,12 +1162,8 @@ impl<P, A> Scheduler<P, A> {
         now: &mut Now<'_>,
         dispatch: &mut dyn FnMut(Departure),
     ) -> (usize, Option<Instant>) {
-        if self.exclusive.is_none()
-            && self.queued == 0
-            && self.waiting.iter().all(VecDeque::is_empty)
-        {
-            // Nothing waits for a slot, no exclusive job holds the fence, and no rank is marked
-            // queued for leases: nothing to send, nothing timed, and no mark to clear.
+        if self.quiet() {
+            // Nothing to send, nothing timed, and no mark to clear.
             return (0, None);
         }
         let mut departed = 0;
@@ -1512,6 +1637,34 @@ fn follow<P, A>(shared: &Shared<P, A>, index: u16, target: u16, refused: bool) -
     shared.requests.get(index).set_leader(leader);
     leave(shared, target);
     node.seat_and_state()
+}
+
+/// The next entry callers have pushed, the most urgent ring first, while its ring has share
+/// left in this pass.
+#[inline]
+fn pop(consumer: &mut Consumer, left: &mut [usize; 4]) -> Option<(Urgency, Entry)> {
+    for urgency in Urgency::ALL.into_iter().rev() {
+        let left = &mut left[urgency.index()];
+        if *left != 0
+            && let Some(entry) = consumer.pop_from(urgency)
+        {
+            *left -= 1;
+            return Some((urgency, entry));
+        }
+    }
+    None
+}
+
+/// The lease that waits alone, if one does, as an entry of its rank's ring: taken out of the
+/// place it wrote itself into and the scheduler's from here; see [`adopt`]. Every pass asks,
+/// once, when its rings have no more to give it, so such a waiter stands only while the
+/// scheduler sleeps with nothing else to order, and whatever wakes the scheduler puts it in
+/// the scheduler's hands: a second waiter's push, a release it could not be handed, a floor
+/// lowered.
+#[inline]
+fn adopt_alone<P, A>(shared: &Shared<P, A>) -> Option<(Urgency, Entry)> {
+    let (index, urgency, serial) = adopt(&shared.alone)?;
+    Some((urgency, Entry { index, serial }))
 }
 
 /// Hand `act` each member of a trip, from `leader` to `last`, in the order they joined. Each

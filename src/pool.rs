@@ -188,6 +188,10 @@ pub struct Shared<P, A> {
     /// pool began, if a rider may join it in flight. Written by its caller before the request
     /// is published, read by the scheduler as it adopts it.
     pub(crate) departed: Box<[core::sync::atomic::AtomicU64]>,
+    /// The lease that waits alone, if one does; see [`lease`]. A line of its
+    /// own: it moves at every handover when two callers share a slot, and whoever gives a
+    /// slot back reads it, so it must not ride on a line that moves for other reasons.
+    pub(crate) alone: Line<lease::Alone>,
     wake: OnceLock<Box<dyn Fn(Ringer) + Send + Sync>>,
     /// A driver's dispatch, for a thread that submits to call itself; see
     /// [`Pool::on_direct`].
@@ -431,6 +435,7 @@ impl<P, A> Pool<P, A> {
             departed: (0..=requests)
                 .map(|_| core::sync::atomic::AtomicU64::new(0))
                 .collect(),
+            alone: Line(lease::Alone::new()),
             wake: OnceLock::new(),
             direct: OnceLock::new(),
             clock: OnceLock::new(),
@@ -641,12 +646,23 @@ impl<P, A> Pool<P, A> {
     /// to the dispatch closure. `Full` means that route needed a request index and there was
     /// none.
     ///
+    /// One request that waits is not the scheduler's to seat. Under a driver whose scheduler
+    /// sleeps with nothing to order, interactive or critical work that finds no room waits
+    /// in a place of its own, and whoever next gives a slot back hands it that slot, count
+    /// and all, if the scheduler would have: no pass, and no wake but the caller's. A second
+    /// waiter puts both in the scheduler's hands, in the order they came. And a lease the
+    /// scheduler finds to be all that waits, it treats the same: a slot at once if there is
+    /// one, with no trip to retire, or that place to wait in. Either needs a request index
+    /// too.
+    ///
     /// The fast path does not jump trips the scheduler is holding at this urgency or above:
     /// the scheduler marks their ranks in the ledger before it leaves them waiting, in the
     /// word the lease adds to. What it can pass is what the scheduler has not yet seen: a
     /// request pushed and not yet popped, for at most the scheduler's next pass; and a batch
     /// held back to grow, which the scheduler lets the queue behind pass too. An exclusive job
-    /// never takes the fast path, and nothing does while the fence is up.
+    /// never takes the fast path, and nothing does while the fence is up. A lease that waits
+    /// alone passes less: it takes that place only once the scheduler has seen everything
+    /// that rang for it, and gives it up to the scheduler when anything more is pushed.
     ///
     /// The fast path goes by the policy as of the scheduler's last pass: a change through
     /// [`Scheduler::policy_mut`] reaches it at the next pass, which a parked scheduler makes
@@ -768,12 +784,22 @@ impl<P, A> Pool<P, A> {
         };
         let node = shared.requests.get(index);
         node.reset_as(&Submission::new(profile, ()).weighing(weight), 0, true);
+        node.lease().want_slot();
         debug_assert!(
             !shared.requests.record(index).answer.is_full()
                 && !shared.requests.record(index).payload.is_full(),
             "a released index leaves its cells empty"
         );
-        shared.push(index, profile.urgency());
+        match lease::wait_alone(shared, index, profile, weight, owed) {
+            lease::Wait::Alone => {}
+            lease::Wait::Took(slot) => {
+                // Nobody ever saw the request: finished, then out, which frees the index.
+                node.readers().finish();
+                leave(shared, index);
+                return Ok(Leasing::ready(self, slot, weight));
+            }
+            lease::Wait::Queue => shared.push(index, profile.urgency()),
+        }
         Ok(Leasing::queued(self, index))
     }
 

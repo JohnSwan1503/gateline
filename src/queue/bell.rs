@@ -161,6 +161,15 @@ impl AtomicBell {
         self.load().parked()
     }
 
+    /// Is the scheduler asleep, or about to be, with nothing rung since it last looked? One
+    /// load and no write. Then no pass is under way, and every push that rang before this
+    /// was there for a pass that is over: the rings hold only what is being pushed now, or
+    /// what stands behind a push not yet finished.
+    #[inline]
+    pub fn is_asleep(&self) -> bool {
+        self.load() == Bell::Parked
+    }
+
     pub fn is_rung(&self) -> bool {
         self.load().rung()
     }

@@ -720,6 +720,17 @@ impl AtomicLedger {
 
 // Queue
 impl AtomicLedger {
+    /// Look at the pool by a move that changes nothing: one `fetch_or` of no bits. Unlike a
+    /// [`load`](AtomicLedger::load) it has a place among the word's moves: every release
+    /// before it is in the pool it returns, and whoever releases after it has acquired, with
+    /// the word their release moved, whatever the looker wrote before it looked. For a waiter
+    /// that writes itself somewhere a release looks only afterwards, and must not sleep
+    /// beside a slot that went back in between; see [`lease`](crate::lease).
+    #[inline]
+    pub(crate) fn look(&self) -> Ledger {
+        self.pool(self.word.fetch_or(0, Ordering::AcqRel))
+    }
+
     /// Mark these ranks queued: the scheduler is leaving trips at them waiting for a slot. One
     /// `fetch_or`. Returns the pool as it was, which counts every release before the mark:
     /// one after it finds the mark, and rings.

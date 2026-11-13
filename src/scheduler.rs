@@ -73,6 +73,7 @@ use keys::Keys;
 
 use crate::{
     lease::{
+        Settled,
         adopt,
         hand_slot,
         leave_alone,
@@ -112,6 +113,10 @@ use crate::{
     },
     trip::Trip,
 };
+
+/// How many times a pass looks for a slot for a lease that is all that waits, before it seats
+/// the lease as it would any other; see `settle_sole`.
+const LOOKS: usize = 4;
 
 /// A trip handed to a slot. The runner walks its members with
 /// [`Pool::members`](crate::pool::Pool::members), performs it, then calls
@@ -793,7 +798,18 @@ impl<P, A> Scheduler<P, A> {
     /// seat after all: one of two; stale, cancelled, exclusive, or work the policy will not
     /// take; or not something a slot given back would serve, with the floor over it or more
     /// weight in flight than one holder leaving would clear, which the scheduler waits out as
-    /// it always has; or a request that found the place taken, or room as it was left there.
+    /// it always has; or a request that found the place taken, or a rank marked as it was
+    /// left there.
+    ///
+    /// A slot may go back while this looks, and be gone again by the next look: whoever gave
+    /// it back takes it again, since nothing is marked as waiting. A lease seated for that
+    /// would wait on a trip with its rank marked, and the lease that came next would find
+    /// the mark and be seated behind it. With two tasks for one slot that is every handover
+    /// through the scheduler for as long as they both keep asking, and it was seen: three
+    /// times in 1,340 runs of two tasks on two processors, each from one such look. So it
+    /// judges by the word that refused its take, not by a later one, and when a slot goes
+    /// back as the lease is left in the place, it tries again, [`LOOKS`] times before it
+    /// seats the lease.
     #[inline(never)]
     fn settle_sole(
         &mut self,
@@ -823,23 +839,39 @@ impl<P, A> Scheduler<P, A> {
         }
         let weight = node.weight();
         let limit = self.policy.limit(urgency);
-        if self.shared.ledger.take(urgency, weight, limit).is_ok() {
-            if let Some(slot) = self.shared.slots.claim() {
-                if !hand_slot(&self.shared, entry.index, slot) {
-                    // Its caller gave up first, and it is finished: the slot goes back.
-                    self.shared.slots.release(slot);
+        for _ in 0..LOOKS {
+            let refused = match self.shared.ledger.take(urgency, weight, limit) {
+                Ok(_) => {
+                    if let Some(slot) = self.shared.slots.claim() {
+                        if !hand_slot(&self.shared, entry.index, slot) {
+                            // Its caller gave up first, and it is finished: the slot goes back.
+                            self.shared.slots.release(slot);
+                            self.shared.ledger.release(weight);
+                        }
+                        return true;
+                    }
+                    // Counted, but no index free at this instant: a releaser between its two
+                    // moves.
                     self.shared.ledger.release(weight);
+                    continue;
                 }
-                return true;
+                Err(refused) => refused,
+            };
+            // Would a slot given back serve it? By the pool that turned the take away.
+            if refused.busy() == 0
+                || refused.weight() < u32::from(weight)
+                || !refused.released(weight).admits(urgency, limit)
+            {
+                return false;
             }
-            // Counted, but no index free at this instant: a releaser between its two moves.
-            self.shared.ledger.release(weight);
+            match leave_alone(&self.shared, entry.index, urgency, weight, entry.serial) {
+                Settled::Alone => return true,
+                // A slot went back in between, and the lease is out of the place again.
+                Settled::Room => {}
+                Settled::Queue => return false,
+            }
         }
-        let pool = self.shared.ledger.load();
-        pool.busy() != 0
-            && pool.weight() >= u32::from(weight)
-            && pool.released(weight).admits(urgency, limit)
-            && leave_alone(&self.shared, entry.index, urgency, weight, entry.serial)
+        false
     }
 
     /// Seat one popped entry, act on its promotion, or skip it as stale.

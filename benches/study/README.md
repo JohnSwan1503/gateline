@@ -185,7 +185,7 @@ on this list: see [what has ended](#what-has-ended).
 And one thing the study left unbuilt is built, for leases: [a waiter of one](#a-waiter-of-one).
 With two tasks for one slot a lease is handed its slot by whoever gives it back: 336 to 346 ns
 against 443 to 445 before, in five alternating runs in which the semaphore read 334 to 338.
-Items 9 to 13 are what that left.
+Items 9 to 14 are what that left.
 
 1. **`Departure::trip` is zero** for a submission its caller dispatched. A dispatch closure
    that keys anything by the trip sees it. `slot` and `leader` are as before.
@@ -250,6 +250,17 @@ Items 9 to 13 are what that left.
     and under loom by a `fetch_or` of no bits. With the load the model of two putters and
     the taker ran 36 executions, and with the other 328,739. Any first guess is a right one
     there, since the compare-and-swap that follows checks it.
+14. **Two leases with the scheduler keep each other there.** A lease the scheduler seats
+    waits on a trip with its rank marked, and the lease that comes next finds the mark and
+    is seated behind it. With two tasks for one slot, each asking again as soon as it has
+    given the slot back, that is every handover through a pass for as long as both keep
+    asking, where a lease that waits alone is handed its slot by whoever gives it back. A
+    pass that seated a lease it could have left alone was a way in, seen three times in
+    1,340 runs of two tasks on two processors: a slot went back between two of its looks.
+    It looks again now, and judges by the word that refused it: none in 4,000 runs. The
+    state itself is as it was, for a pool that has had two leases waiting at once, until a
+    moment when none waits. Not built: a pass that finds one lease waiting on a trip, and
+    nothing else to order, takes it back off the trip and leaves it in the place for one.
 
 ### What has ended
 

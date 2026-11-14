@@ -9,14 +9,20 @@ use std::{
         AtomicUsize,
         Ordering,
     },
-    task::Wake,
+    task::{
+        Wake,
+        Waker,
+    },
     thread,
     time::Duration,
 };
 
 use super::*;
 use crate::{
-    ledger::Fence,
+    ledger::{
+        Fence,
+        queued_bit,
+    },
     profile::{
         Effect,
         Hold,
@@ -3244,4 +3250,214 @@ fn a_scheduler_thread_serves_callers_until_told_to_stop() {
         "{departed} trips for 20 reads on 4 keys"
     );
     assert_eq!(pool.ledger().busy(), 0);
+}
+
+/// A pool a driver has handed its clock, whose scheduler sleeps, as a driver's does between
+/// passes.
+fn driven(policy: Policy) -> (Pool<P, A>, Scheduler<P, A>) {
+    let (pool, scheduler) = Pool::new(policy.limits[Urgency::Critical.index()], 32, policy);
+    pool.hand_clock(Instant::now);
+    assert!(scheduler.park());
+    (pool, scheduler)
+}
+
+/// With no room the scheduler could only seat a submission and leave its trip waiting. So
+/// the submission marks its rank, as the scheduler would have, and rings nobody: whoever
+/// gives the slot back rings, and one pass seats the request and sends it off.
+#[test]
+fn a_submission_that_finds_no_room_marks_its_rank_and_rings_nobody() {
+    let (pool, mut scheduler) = driven(Policy::for_slots(1));
+    let now = Instant::now();
+    let rank = queued_bit(Profile::write().urgency());
+    let _first = pool.submit(Submission::new(Profile::write(), "a")).unwrap();
+    assert!(scheduler.rung(), "with room, there is a departure to make");
+    let running = pass(&mut scheduler, now);
+    assert_eq!(running.len(), 1);
+    assert!(scheduler.park());
+
+    let second = pool.submit(Submission::new(Profile::write(), "b")).unwrap();
+    assert!(!scheduler.rung(), "nothing to decide until a slot is back");
+    assert_eq!(pool.ledger().queued(), rank, "its rank is marked");
+    assert_eq!(pool.shared().queue.len(), 1, "and it waits in its ring");
+
+    pool.complete(&running[0]);
+    assert!(scheduler.rung(), "by whoever gave the slot back");
+    let next = pass(&mut scheduler, now);
+    assert_eq!(next.len(), 1, "seated and sent off by the one pass");
+    assert_eq!(next[0].leader, second.index());
+    assert_eq!(pool.ledger().queued(), 0, "and nothing waits at its rank");
+    pool.complete(&next[0]);
+    pass(&mut scheduler, now);
+    assert_eq!(pool.ledger().busy(), 0);
+}
+
+/// The slot may be a lease's, whose give-back rings only for what is marked.
+#[test]
+fn a_lease_given_back_rings_for_a_submission_that_marked_its_rank() {
+    let (pool, mut scheduler) = driven(Policy::for_slots(1));
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut leasing = pool.lease(Profile::write()).unwrap();
+    let Poll::Ready(Some(lease)) = Pin::new(&mut leasing).poll(&mut cx) else {
+        panic!("room")
+    };
+    // A pass since the lease took the slot has said that the pool is full.
+    assert!(pass(&mut scheduler, Instant::now()).is_empty());
+    assert!(scheduler.park());
+    let submitted = pool.submit(Submission::new(Profile::write(), "b")).unwrap();
+    assert!(!scheduler.rung());
+    // A lease that comes now does not pass it: the rank is marked, and it queues behind.
+    let mut behind = pool.lease(Profile::write()).unwrap();
+    assert!(Pin::new(&mut behind).poll(&mut cx).is_pending());
+    assert!(
+        scheduler.rung(),
+        "a lease behind a marked rank is the scheduler's"
+    );
+    assert!(pass(&mut scheduler, Instant::now()).is_empty());
+    assert!(scheduler.park());
+
+    drop(lease);
+    assert!(scheduler.rung(), "the give-back finds the mark");
+    let sent = pass(&mut scheduler, Instant::now());
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].leader, submitted.index(), "in the order they came");
+    assert!(Pin::new(&mut behind).poll(&mut cx).is_pending());
+    pool.complete(&sent[0]);
+    pass(&mut scheduler, Instant::now());
+    assert!(matches!(
+        Pin::new(&mut behind).poll(&mut cx),
+        Poll::Ready(Some(_))
+    ));
+}
+
+/// A submission goes by what the last pass said of the pool before it looks for itself. A
+/// pool that has filled since, under leases no pass saw, is one it rings in, as it always
+/// did; the pass it rings for says the pool is full, and the next submission rings nobody.
+#[test]
+fn a_submission_to_a_pool_that_filled_since_the_last_pass_rings_and_the_next_does_not() {
+    let (pool, mut scheduler) = driven(Policy::for_slots(1));
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut leasing = pool.lease(Profile::write()).unwrap();
+    let Poll::Ready(Some(lease)) = Pin::new(&mut leasing).poll(&mut cx) else {
+        panic!("room")
+    };
+    let first = pool.submit(Submission::new(Profile::write(), "a")).unwrap();
+    assert!(scheduler.rung(), "no pass has seen the pool full");
+    assert!(pass(&mut scheduler, Instant::now()).is_empty());
+    assert!(scheduler.park());
+    let _second = pool.submit(Submission::new(Profile::write(), "b")).unwrap();
+    assert!(!scheduler.rung(), "the pass it rang for has");
+
+    drop(lease);
+    assert!(scheduler.rung(), "the give-back finds the rank marked");
+    let sent = pass(&mut scheduler, Instant::now());
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].leader, first.index());
+}
+
+/// A caller whose own take of a slot was undone may owe the scheduler a ring for the slot it
+/// gave back. Its push settles that only if it rings, so it does, room or none.
+#[test]
+fn a_submission_that_owes_a_ring_rings_though_it_finds_no_room() {
+    let (pool, mut scheduler) = driven(Policy::for_slots(1));
+    let now = Instant::now();
+    let _first = pool.submit(Submission::new(Profile::write(), "a")).unwrap();
+    assert_eq!(pass(&mut scheduler, now).len(), 1);
+    assert!(scheduler.park());
+    let second = pool.submit(Submission::new(Profile::write(), "b")).unwrap();
+    assert!(!scheduler.rung());
+    // Pushed again as a caller that owes a ring pushes it. A second entry for a request is
+    // one the scheduler meets as stale, or as a promotion that moves nothing.
+    pool.shared()
+        .push_submitted(second.index(), Profile::write(), 0, true);
+    assert!(scheduler.rung());
+}
+
+/// A pass says whether it leaves the pool with no room for interactive work, which a
+/// submission goes by before it looks for itself; and says so again once there is room.
+#[test]
+fn a_pass_says_when_it_leaves_the_pool_full_and_when_it_leaves_room() {
+    let (pool, mut scheduler) = driven(Policy::for_slots(1));
+    let now = Instant::now();
+    let tight = || pool.shared().tight.load(Ordering::Relaxed);
+    assert!(!tight());
+    let _first = pool.submit(Submission::new(Profile::write(), "a")).unwrap();
+    let sent = pass(&mut scheduler, now);
+    assert_eq!(sent.len(), 1);
+    assert!(tight(), "the pass took the one slot");
+    pool.complete(&sent[0]);
+    pass(&mut scheduler, now);
+    assert!(!tight(), "and the pass after found it back");
+}
+
+/// What the scheduler has something to decide for rings as it always has: with room; with
+/// no driver; work that is timed, turned away or exclusive; work that rides, which may be
+/// answered by a trip in flight; and a batch when the policy holds batches to grow.
+#[test]
+fn a_submission_the_scheduler_has_something_to_decide_for_rings() {
+    fn quiet(policy: Policy, driver: bool, asked: Submission<P>) -> bool {
+        let (pool, mut scheduler) =
+            Pool::<P, A>::new(policy.limits[Urgency::Critical.index()], 32, policy);
+        if driver {
+            pool.hand_clock(Instant::now);
+        }
+        let _first = pool.submit(Submission::new(Profile::write(), "a")).unwrap();
+        assert_eq!(pass(&mut scheduler, Instant::now()).len(), 1);
+        assert!(scheduler.park());
+        let _second = pool.submit(asked).unwrap();
+        !scheduler.rung()
+    }
+    let one = || Policy::for_slots(1);
+    let write = Profile::write();
+    let batch = Profile::new(
+        Effect::ReadOnly,
+        Hold::Brief,
+        Sharing::Batchable,
+        Urgency::Interactive,
+    );
+    assert!(quiet(one(), true, Submission::new(write, "b")));
+    assert!(quiet(one(), true, Submission::new(write, "b").keyed(7)));
+    assert!(quiet(one(), true, Submission::new(batch, "b").keyed(7)));
+    let urgent = write.with_urgency(Urgency::Critical);
+    assert!(quiet(one(), true, Submission::new(urgent, "b")));
+
+    assert!(
+        !quiet(one(), false, Submission::new(write, "b")),
+        "no driver"
+    );
+    let deferred = write.with_urgency(Urgency::Deferred);
+    assert!(!quiet(one(), true, Submission::new(deferred, "b")), "timed");
+    let spare = write.with_urgency(Urgency::Opportunistic);
+    assert!(
+        !quiet(one(), true, Submission::new(spare, "b")),
+        "turned away"
+    );
+    assert!(
+        !quiet(one(), true, Submission::new(EXCLUSIVE, "b")),
+        "fences"
+    );
+    let read = Profile::read();
+    assert!(
+        !quiet(one(), true, Submission::new(read, "b").keyed(7)),
+        "rides"
+    );
+    let mut holds = one();
+    holds.batch_hold = Duration::from_millis(1);
+    assert!(
+        !quiet(holds, true, Submission::new(batch, "b").keyed(7)),
+        "a batch's hold counts from the pass that seats it"
+    );
+    let mut picky = one();
+    picky.may_take = |profile| profile.urgency() != Urgency::Critical;
+    assert!(!quiet(picky, true, Submission::new(urgent, "b")), "refused");
+}
+
+/// A mark with nothing behind it is cleared by the next pass: a submission's own, whose
+/// request a pass had popped before the mark landed.
+#[test]
+fn a_mark_with_nothing_waiting_behind_it_is_cleared_by_the_next_pass() {
+    let (pool, mut scheduler) = driven(Policy::for_slots(1));
+    pool.shared().ledger.queue(queued_bit(Urgency::Interactive));
+    assert!(pass(&mut scheduler, Instant::now()).is_empty());
+    assert_eq!(pool.ledger().queued(), 0);
+    assert!(scheduler.park());
 }

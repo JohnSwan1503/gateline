@@ -3,7 +3,9 @@
 //!
 //! A caller [`submit`]s a payload and gets a [`Ticket`]. That is one arena claim, a few
 //! relaxed stores, one handoff, one push and one ring, and no reference count and no clock:
-//! wait-free. The scheduler thread forms trips and takes slots, and hands each trip to a runner
+//! wait-free. A request that finds no room while the scheduler sleeps rings nobody: it marks
+//! its rank, and whoever gives back a slot that rank may take rings for it; see `submit`. The
+//! scheduler thread forms trips and takes slots, and hands each trip to a runner
 //! as a [`Departure`]. Under a driver that lets a caller call its dispatch, a submission that
 //! shares nothing and finds room, with nothing waiting at its urgency or above, skips the push
 //! and the pass: its caller takes the slot and hands the departure over itself; see `submit`.
@@ -133,12 +135,14 @@ use crate::{
     },
     ledger::{
         AtomicLedger,
+        Fence,
         Ledger,
     },
     line::Line,
     node::Submission,
     policy::Policy,
     profile::{
+        Effect,
         Profile,
         Sharing,
         Urgency,
@@ -190,6 +194,13 @@ pub struct Shared<P, A> {
     /// own: it moves at every handover when two callers share a slot, and whoever gives a
     /// slot back reads it, so it must not ride on a line that moves for other reasons.
     pub(crate) alone: Line<lease::Alone>,
+    /// Did the scheduler's last pass leave the pool with no room for interactive work? A
+    /// hint, for a submission to go by before it looks at anything that moves
+    /// ([`Shared::push_submitted`]): the scheduler stores it when it changes, as a pass
+    /// ends, and a submission that reads it wrong only rings where it need not have, or
+    /// looks where it need not have. A line of its own, so that a pool that fills and
+    /// empties takes no line from whoever reads the terms.
+    pub(crate) tight: Line<core::sync::atomic::AtomicBool>,
     wake: OnceLock<Box<dyn Fn(Ringer) + Send + Sync>>,
     /// A driver's dispatch, for a thread that submits to call itself; see
     /// [`Pool::on_direct`].
@@ -270,6 +281,77 @@ impl<P, A> Shared<P, A> {
         };
         self.queue.push(urgency, entry);
         self.ring();
+    }
+
+    /// Queue the submission at `index` for the scheduler: one push, and one ring unless the
+    /// scheduler has nothing to decide for it until a slot comes back. By whoever holds
+    /// the index.
+    ///
+    /// With room for its urgency the scheduler has a departure to make, and is rung for it:
+    /// one load says so, of the line a taker moves. With no room, a pass could only seat
+    /// the request on a trip and leave the trip waiting, if it is work the scheduler simply
+    /// holds until a slot comes ([`waits_unseen`](Shared::waits_unseen)). Then the request
+    /// marks its rank in the ledger, as the scheduler marks the rank of a trip it leaves
+    /// waiting, and does not ring ([`lease::push_quietly`]): whoever gives back a slot that
+    /// lets the rank through rings, as for any marked rank, and the pass that brings pops
+    /// the request, seats it and sends it off, all in one.
+    #[inline]
+    pub(crate) fn push_submitted(&self, index: u16, profile: Profile, key: u64, owed: bool) {
+        let urgency = profile.urgency();
+        // A take this caller undid owes the scheduler a ring, which only a push that rings
+        // settles. And a pool the last pass left with room has a departure to make, as far
+        // as anyone can say without looking: push and ring, and read no word that moves.
+        if owed || !self.tight.load(core::sync::atomic::Ordering::Relaxed) {
+            self.push(index, urgency);
+            return;
+        }
+        let entry = Entry {
+            index,
+            serial: self.requests.get(index).serial(),
+        };
+        let limit = self.terms.limit(urgency);
+        let quiet = lease::push_quietly(
+            lease::Door {
+                queue: &self.queue,
+                bell: &self.bell,
+                ledger: &self.ledger,
+            },
+            urgency,
+            entry,
+            limit,
+            |seen| self.waits_unseen(seen, profile, key),
+        );
+        if !quiet {
+            self.ring();
+        }
+    }
+
+    /// May a submission of `profile` and `key` that found no room, in the pool `seen`, wait
+    /// for a slot without the scheduler having seen it?
+    ///
+    /// Only work the scheduler would do nothing for but hold it until a slot comes, so that
+    /// a pass now and a pass then decide the same: interactive or critical, since deferred
+    /// work is timed and opportunistic work with no room is turned away; not exclusive,
+    /// which raises the fence as it is seated; work the policy takes, since a refusal is
+    /// owed at once; nothing that rides, which may join a trip in flight and be answered
+    /// by it; and nothing that batches while the policy holds batches to grow, since the
+    /// hold counts from the pass that seats the first of them. Only under a driver: a
+    /// scheduler passed by hand hears of everything. And only with no fence, which the
+    /// scheduler decides what passes.
+    ///
+    /// The order the scheduler seats in is the order of the rings, as before. And nothing
+    /// passes the request meanwhile that would not have: a lease finds the rank marked, and
+    /// goes to the scheduler behind it.
+    #[cold]
+    #[inline(never)]
+    fn waits_unseen(&self, seen: Ledger, profile: Profile, key: u64) -> bool {
+        let shares = key != 0 && profile.sharing() != Sharing::Singular;
+        profile.urgency() >= Urgency::Interactive
+            && !matches!(profile.effect(), Effect::Exclusive)
+            && !(shares && (profile.sharing() != Sharing::Batchable || self.terms.holds()))
+            && seen.fence() == Fence::Open
+            && self.clock.get().is_some()
+            && self.terms.may_take(profile)
     }
 
     /// Ring the bell, and wake the scheduler if this ring is the one that should: the one that
@@ -464,11 +546,15 @@ impl<P, A> Pool<P, A> {
                 .collect(),
             flights: Flights::for_requests(requests),
             alone: Line(lease::Alone::new()),
+            tight: Line(core::sync::atomic::AtomicBool::new(false)),
             wake: OnceLock::new(),
             direct: OnceLock::new(),
             clock: OnceLock::new(),
         });
         shared.terms.publish_rides(policy.ride_windows());
+        shared
+            .terms
+            .publish_holds(policy.batch_hold != Duration::ZERO);
         let scheduler = Scheduler::new(Arc::clone(&shared), policy, consumer, retired_head);
         (Pool { shared }, scheduler)
     }
@@ -563,7 +649,10 @@ impl<P, A> Pool<P, A> {
         let settled = if lease::shares(profile, key) {
             lease::fly(shared, index, profile, key, weight)
         } else {
-            lease::depart_direct(shared, index, profile, weight, false).map(drop)
+            // What an undone take owes is rung for by the push below, which always rings.
+            lease::depart_direct(shared, index, profile, weight, false)
+                .map(drop)
+                .map_err(drop)
         };
         if settled.is_err() {
             shared.push(index, urgency);
@@ -608,9 +697,17 @@ impl<P, A> Pool<P, A> {
         let _ = self.shared.direct.set(Box::new(dispatch));
     }
 
-    /// Submit a request. One arena claim, a few stores, one handoff, one push, one ring. No
-    /// clock: deferred work's patience and a batch's hold count from the pass that admits the
-    /// request, which reads the time only for those.
+    /// Submit a request. One arena claim, a few stores, one handoff, one push, at most one
+    /// ring. No clock: deferred work's patience and a batch's hold count from the pass that
+    /// admits the request, which reads the time only for those.
+    ///
+    /// With no room for it while the scheduler sleeps, a request the scheduler would only
+    /// hold until a slot comes back rings nobody: it marks its rank in the pool's ledger, as
+    /// the scheduler marks the rank of a trip it leaves waiting, and whoever gives back a slot
+    /// that rank may take rings, as for any trip the scheduler holds. That is interactive and
+    /// critical work that shares nothing, or batches with no hold, under a driver, with no
+    /// fence up; anything else rings, and so does any request when the scheduler's last pass
+    /// left room.
     ///
     /// Under a driver whose dispatch a caller may call, the tokio driver's `spawn_combining`,
     /// a submission that shares nothing departs here and now if there is room and nothing
@@ -641,25 +738,30 @@ impl<P, A> Pool<P, A> {
         // departs here and now, if the driver lets its dispatch run on this thread; see
         // `depart_direct`.
         let profile = submission.profile;
+        let mut owed = false;
         if (submission.key == 0 || profile.sharing() == Sharing::Singular)
             && let Some(dispatch) = shared.direct.get()
-            && let Ok(slot) = lease::depart_direct(shared, index, profile, submission.weight, true)
         {
-            dispatch(Departure {
-                trip: 0,
-                slot,
-                leader: index,
-                last: index,
-                exclusive: false,
-                passing: false,
-            });
-            return Ok(Ticket {
-                pool: self,
-                index,
-                seen: Seen::Live,
-            });
+            match lease::depart_direct(shared, index, profile, submission.weight, true) {
+                Ok(slot) => {
+                    dispatch(Departure {
+                        trip: 0,
+                        slot,
+                        leader: index,
+                        last: index,
+                        exclusive: false,
+                        passing: false,
+                    });
+                    return Ok(Ticket {
+                        pool: self,
+                        index,
+                        seen: Seen::Live,
+                    });
+                }
+                Err(owes) => owed = owes,
+            }
         }
-        shared.push(index, submission.profile.urgency());
+        shared.push_submitted(index, profile, submission.key, owed);
         Ok(Ticket {
             pool: self,
             index,
@@ -693,7 +795,8 @@ impl<P, A> Pool<P, A> {
     /// held back to grow, which the scheduler lets the queue behind pass too. An exclusive job
     /// never takes the fast path, and nothing does while the fence is up. A lease that waits
     /// alone passes less: it takes that place only once the scheduler has seen everything
-    /// that rang for it, and gives it up to the scheduler when anything more is pushed.
+    /// that rang for it, and gives it up to the scheduler when anything more is pushed: at
+    /// the push's ring, or at the next slot given back, which finds the rank the push marked.
     ///
     /// The fast path goes by the policy as of the scheduler's last pass: a change through
     /// [`Scheduler::policy_mut`] reaches it at the next pass, which a parked scheduler makes

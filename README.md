@@ -297,7 +297,9 @@ away part way, the next request aboard calls, for a read.
   benchmarks count allocations, and every row reads zero per operation.
 - **One scheduler.** One thread or task forms every trip and orders whatever waits. Callers
   hand it work through lock-free rings, whoever ends a trip puts it on a pile the scheduler
-  takes whole, and each is woken through its own waker. A caller that leaves it nothing to
+  takes whole, and each is woken through its own waker. A runner that ends a trip nothing can
+  still board finishes and wakes whoever it was sent with itself, and rings only if a slot is
+  wanted, so a submission costs one pass and not two. A caller that leaves it nothing to
   decide, with room, nothing waiting at its urgency or above and no trip open for its key,
   takes its own slot, as a lease always has, and writes its request into its key's word. A
   caller that finds its key in flight there, and may ride it by the policy, puts itself on

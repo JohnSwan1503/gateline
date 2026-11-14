@@ -13,7 +13,9 @@
 //! bits    lane      moves
 //!  0..8   open      who may still join, a Sharing; narrows only (fetch_and). Batching ends
 //!                   at departure, riding when the policy's window does
-//!  8..16  progress  0b01 departed, 0b10 over; each recorded once (fetch_or)
+//!  8..16  progress  0b01 departed, 0b10 over; each recorded once (fetch_or). And 0b100
+//!                   beside them, which no `Trip` carries: somebody boarded after the trip
+//!                   left, whom its runner was not sent with; see `AtomicTrip::board_late`
 //! 16..32  tickets   one per member, the leader's first; fetch_add by joiners
 //! 32..48  weight    what the leader and the batch weigh; fetch_add by joiners. A rider
 //!                   adds none
@@ -88,17 +90,19 @@ mod tests;
 use core::{
     fmt,
     hint::cold_path,
-    sync::atomic::{
-        AtomicU64,
-        Ordering,
-    },
 };
 
 pub use progress::Progress;
 
-use crate::profile::{
-    Grant,
-    Sharing,
+use crate::{
+    profile::{
+        Grant,
+        Sharing,
+    },
+    sync::{
+        AtomicU64,
+        Ordering,
+    },
 };
 
 /// Who may still join, how far along, how many aboard, how heavy, and which slot: eight
@@ -361,6 +365,13 @@ const fn weight_lane(weight: u16) -> u64 {
     u64::from_ne_bytes([0, 0, 0, 0, w0, w1, 0, 0])
 }
 
+/// Somebody boarded after the trip left: a bit beside the progress lane's two, which no
+/// [`Trip`] carries and every [`AtomicTrip`] read takes off. Whoever ends the trip reads it in
+/// the word its end returns ([`AtomicTrip::end`]), and whoever sets it reads there whether
+/// the trip had ended ([`AtomicTrip::board_late`]): each moves the word once, so of an end
+/// and a boarding at the same instant one sees the other.
+const LATE: u64 = u64::from_ne_bytes([0, 0b100, 0, 0, 0, 0, 0, 0]);
+
 /// The word with only `slot` in the slot lane, to OR into a packed trip.
 const fn slot_lane(slot: u16) -> u64 {
     let [s0, s1] = slot.to_ne_bytes();
@@ -384,7 +395,14 @@ const fn slot_lane(slot: u16) -> u64 {
 pub struct AtomicTrip(AtomicU64);
 
 impl AtomicTrip {
+    #[cfg(not(loom))]
     pub const fn new(trip: Trip) -> AtomicTrip {
+        AtomicTrip(AtomicU64::new(trip.to_bits()))
+    }
+
+    /// Under loom, whose atomics are made at run time.
+    #[cfg(loom)]
+    pub fn new(trip: Trip) -> AtomicTrip {
         AtomicTrip(AtomicU64::new(trip.to_bits()))
     }
 
@@ -499,10 +517,27 @@ impl AtomicTrip {
     /// departed and `Done` on one that did. Returns the trip as it was.
     #[inline]
     pub fn finish(&self) -> Trip {
-        Self::decode(
-            self.0
-                .fetch_or(progress_lane(Progress::Abandoned), Ordering::AcqRel),
-        )
+        self.end().0
+    }
+
+    /// Over, as [`finish`](AtomicTrip::finish) is, the same one `fetch_or`; and whether
+    /// somebody had boarded after it left ([`board_late`](AtomicTrip::board_late)), whom
+    /// whoever ends the trip was not sent with and owes the scheduler word of.
+    #[inline]
+    pub fn end(&self) -> (Trip, bool) {
+        let prior = self
+            .0
+            .fetch_or(progress_lane(Progress::Abandoned), Ordering::AcqRel);
+        (Self::decode(prior), prior & LATE != 0)
+    }
+
+    /// Somebody boards a trip that has left, by the scheduler's hand. One `fetch_or`, which
+    /// returns the trip as it was. If it was not over, whoever ends it reads of the boarder
+    /// in the word its [`end`](AtomicTrip::end) returns. If it was, nobody will: the boarder
+    /// is the scheduler's to see to.
+    #[inline]
+    pub fn board_late(&self) -> Trip {
+        Self::decode(self.0.fetch_or(LATE, Ordering::AcqRel))
     }
 }
 
@@ -512,14 +547,65 @@ impl AtomicTrip {
         // SAFETY: the word was written by `new` or `reset` from a `Trip`, then only ever had
         // open bits cleared, progress bits OR'd in, tickets or weight added within their
         // lanes, the slot OR'd in by `depart` after it cleared batching, or a whole `Trip`
-        // swapped in. Every two-bit value is a sharing and a progress, the number lanes admit
-        // anything, and departed and the slot are only ever set together.
-        unsafe { Trip::from_bits_unchecked(bits) }
+        // swapped in, or the bit for a late boarder OR'd in, which is taken off here. Every
+        // two-bit value is a sharing and a progress, the number lanes admit anything, and
+        // departed and the slot are only ever set together.
+        unsafe { Trip::from_bits_unchecked(bits & !LATE) }
     }
 }
 
 impl fmt::Debug for AtomicTrip {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&Self::decode(self.0.load(Ordering::Relaxed)), f)
+    }
+}
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use loom::{
+        sync::{
+            Arc,
+            atomic::AtomicU64 as Cell,
+        },
+        thread,
+    };
+
+    use super::*;
+
+    /// The scheduler seats a rider on a trip that has left, by name, as its runner ends the
+    /// trip having finished whom it was sent with. One of the two sees the other: the
+    /// runner reads of the rider in the word its end returns, and rings for the scheduler
+    /// to finish it; or the scheduler reads that the trip is over in the word its boarding
+    /// returns, and finishes the rider there and then, with the answer the runner put
+    /// before the end there to read. Never neither, which strands the rider, and never
+    /// both, which finishes it twice.
+    #[test]
+    fn loom_a_rider_that_boards_as_its_trip_ends_is_seen_by_one_side() {
+        loom::model(|| {
+            let trip = Arc::new(AtomicTrip::new(Trip::new(Sharing::Singular, 1)));
+            trip.depart(3);
+            let answer = Arc::new(Cell::new(0));
+            let runner = {
+                let (trip, answer) = (Arc::clone(&trip), Arc::clone(&answer));
+                thread::spawn(move || {
+                    answer.store(7, Ordering::Relaxed);
+                    trip.close();
+                    let (prior, late) = trip.end();
+                    assert!(!prior.progress().over(), "ended once");
+                    late
+                })
+            };
+            let over = trip.board_late().progress().over();
+            if over {
+                assert_eq!(
+                    answer.load(Ordering::Relaxed),
+                    7,
+                    "the answer is there to read"
+                );
+            }
+            let rang = runner.join().unwrap();
+            assert!(over != rang, "seen by one side: over {over}, rang {rang}");
+            assert_eq!(trip.load().progress(), Progress::Done);
+        });
     }
 }

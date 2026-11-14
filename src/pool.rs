@@ -10,8 +10,10 @@
 //! shares nothing and finds room, with nothing waiting at its urgency or above, skips the push
 //! and the pass: its caller takes the slot and hands the departure over itself; see `submit`.
 //! The runner walks its [`members`], takes each one's [`payload`], performs the
-//! trip, puts an [`answer`] for each, and calls [`complete`], which is one close, one record,
-//! one release and one push: wait-free too. The caller polls the ticket, which registers a
+//! trip, puts an [`answer`] for each, and calls [`complete`], which finishes and wakes the
+//! members it was sent with, gives the slot back and puts the trip where the scheduler
+//! retires it, and rings only if something waits for the slot: wait-free too. The caller
+//! polls the ticket, which registers a
 //! waker and reads the word, until it reads done or refused, and gets its answer as an
 //! [`Answer`]: a reference into the cell, which stays put. A rider reads its leader's cell the
 //! same way, so an answer is never copied and `A` need not be `Clone`; it must be `Sync`, since
@@ -22,9 +24,10 @@
 //! finished request leaves with one load rather than a `fetch_sub`, since nobody can add once it
 //! is alone, and a ticket that has seen its request finished has nothing left to cancel.
 //!
-//! A ticket's waker stays registered across its polls, and the scheduler wakes it in place, by
-//! reference, so a ticket polled again by the same task registers nothing, and the finish takes
-//! no reference to the task. Whoever frees the index takes the waker out and drops it.
+//! A ticket's waker stays registered across its polls, and whoever finishes the request wakes
+//! it in place, by reference, so a ticket polled again by the same task registers nothing, and
+//! the finish takes no reference to the task. Whoever frees the index takes the waker out and
+//! drops it.
 //!
 //! The payload and answer cells are [`Handoff`]s, one of each per request index, kept with the
 //! request's node on a cache line of its own. Nobody waits on them: the request word says
@@ -184,9 +187,11 @@ pub struct Shared<P, A> {
     pub(crate) epoch: Instant,
     /// The scheduler's limits and `may_take`, for leases taken without it.
     pub(crate) terms: Terms,
-    /// By trip index: the first member of the trip as it departed, whose cell its riders read.
-    /// Written by the scheduler as the trip departs, before the grant a leader reads it after.
-    pub(crate) heads: Box<[core::sync::atomic::AtomicU16]>,
+    /// By trip index: the first member of the trip as it departed, whose cell its riders
+    /// read; the last; and whether it went to a runner that finishes them itself
+    /// ([`sent_with`]). Written by the scheduler before the trip's word says it has
+    /// departed, so whoever moves that word and finds it departed reads this trip's.
+    pub(crate) heads: Box<[core::sync::atomic::AtomicU64]>,
     /// The keys in flight on trips no scheduler formed, and who joined each; see
     /// [`flights`](crate::flights).
     pub(crate) flights: Flights,
@@ -266,7 +271,8 @@ impl<P, A> Shared<P, A> {
         } else {
             0
         };
-        let places = usize::from(self.requests.capacity()) + 1;
+        // A trip index is at least as large as any request's: see `Pool::new`.
+        let places = usize::from(self.trips.capacity()) + 1;
         self.retired
             .put(row * places + usize::from(entry as u16), entry);
     }
@@ -526,12 +532,11 @@ impl<P, A> Pool<P, A> {
     /// `requests` of them in flight, the next is turned away with [`Full`].
     pub fn new(slots: u16, requests: u16, policy: Policy) -> (Pool<P, A>, Scheduler<P, A>) {
         let (queue, consumer) = Queue::new(2 * requests as usize);
-        let (retired, retired_head) = Pile::new(3 * (usize::from(requests) + 1));
+        let trips = trips_for(requests, slots);
+        let (retired, retired_head) = Pile::new(3 * (usize::from(trips) + 1));
         let shared = Arc::new(Shared {
             requests: Records::new(requests),
-            trips: Arena::new(requests, |_| {
-                AtomicTrip::new(Trip::new(Sharing::Singular, 0))
-            }),
+            trips: Arena::new(trips, |_| AtomicTrip::new(Trip::new(Sharing::Singular, 0))),
             // Spread over up to sixteen lines, so the threads that lease slots without the
             // scheduler each claim and release on a line of their own.
             slots: Arena::spread(slots, usize::from(slots).div_ceil(16), |_| ()),
@@ -541,8 +546,8 @@ impl<P, A> Pool<P, A> {
             bell: Line(AtomicBell::new()),
             epoch: Instant::now(),
             terms: Terms::new(policy.every_limit(), policy.may_take),
-            heads: (0..=requests)
-                .map(|_| core::sync::atomic::AtomicU16::new(0))
+            heads: (0..=trips)
+                .map(|_| core::sync::atomic::AtomicU64::new(0))
                 .collect(),
             flights: Flights::for_requests(requests),
             alone: Line(lease::Alone::new()),
@@ -1024,10 +1029,17 @@ impl<P, A> Pool<P, A> {
         self.shared.requests.answer(index).put(answer)
     }
 
-    /// The runner is done with a trip. One close, one record, one release, one put, one
-    /// ring; the scheduler finishes the members on its next pass. A departure that names no
-    /// trip, one its caller dispatched, is ended here whole unless something rode it: its
-    /// slot and its count back and its request finished, with no pass.
+    /// The runner is done with a trip. It finishes the members it was sent with and wakes
+    /// them, puts the trip where the scheduler retires it, and gives the slot back: one
+    /// close, one end, one finish and one wake a member, one put, one release. It rings only
+    /// if the scheduler has something to do now: a trip waiting that the slot lets through,
+    /// as for a lease given back, or a ride seated on the trip after it left, which the
+    /// scheduler finishes. Otherwise the trip waits for whatever pass comes next. A trip
+    /// still open to riders as it left, which may take one by its key at any moment, is the
+    /// scheduler's to finish, on the pass this rings for, and so is every trip of a pool
+    /// too large to keep a trip to spare for each slot. A departure that names no trip, one
+    /// its caller dispatched, is ended here whole unless something rode it: its slot and its
+    /// count back and its request finished, with no pass.
     ///
     /// Once per departure, and only one the scheduler handed to the dispatch closure. A
     /// second call for a trip not yet retired does nothing. Past that nothing here can tell,
@@ -1123,6 +1135,10 @@ pub(crate) fn complete<P, A>(shared: &Shared<P, A>, departure: &Departure, ringe
 
 /// What [`complete`] and a runner's [`Pool::complete`] both do, with the mark that says which
 /// side it is from: [`LED`], or none.
+///
+/// A runner finishes the members it was sent with itself, and wakes them, if nobody can
+/// still board the trip by its key: [`finish_sent`]. Then the scheduler has only the trip to
+/// retire, whenever it next passes, and is rung only for what cannot wait for that.
 fn conclude<P, A>(shared: &Shared<P, A>, departure: &Departure, side: u32, ringer: Ringer) {
     if departure.trip == 0 {
         // A departure its caller formed, with no trip: its lease word says who ends it.
@@ -1131,13 +1147,22 @@ fn conclude<P, A>(shared: &Shared<P, A>, departure: &Departure, side: u32, ringe
     }
     let trip = shared.trips.get(departure.trip);
     trip.close();
-    let prior = trip.finish();
+    let (prior, late) = trip.end();
     if side != LED && prior.progress().over() {
         // A runner's second `complete` of a trip, or one that comes after the trip's leader
         // ended it: over already. Whoever recorded that gave the slot back, and may still lie
         // where this would be put. A bug in whoever called, which a build that checks says.
         debug_assert!(false, "a trip is completed once");
         return;
+    }
+    if side != LED && prior.progress().departed() {
+        // Read after the moves above found the trip departed, so it is this trip's.
+        let sent =
+            shared.heads[usize::from(departure.trip)].load(core::sync::atomic::Ordering::Relaxed);
+        if sent & RUNS != 0 {
+            finish_sent(shared, departure, sent, prior.weight(), late, ringer);
+            return;
+        }
     }
     shared.slots.release(departure.slot);
     if departure.exclusive {
@@ -1149,6 +1174,112 @@ fn conclude<P, A>(shared: &Shared<P, A>, departure: &Departure, side: u32, ringe
     }
     shared.retire(u32::from(departure.trip) | side);
     shared.ring_as(ringer);
+}
+
+/// The mark, on an entry of what has ended, for a trip whose runner finished the members it
+/// was sent with: the scheduler finishes whoever boarded after, and nobody else.
+pub(crate) const DONE: u32 = 1 << 19;
+
+/// In a trip's word of [`Shared::heads`]: it went to a runner, which finishes the members it
+/// was sent with as it completes the trip.
+pub(crate) const RUNS: u64 = 1 << 32;
+
+/// What [`Shared::heads`] holds for a trip sent with `leader` first aboard and `last` last.
+#[inline]
+pub(crate) const fn sent_with(leader: u16, last: u16, runs: bool) -> u64 {
+    leader as u64 | (last as u64) << 16 | if runs { RUNS } else { 0 }
+}
+
+/// How many trips a pool of `requests` requests and `slots` slots keeps.
+///
+/// A trip whose runner has finished its members stands until a pass retires it, while the
+/// indices its members held may lead trips again: so a pool keeps more trips than
+/// requests. Of the trips the scheduler has yet to retire, those that held a slot when it
+/// last took what had ended are no more than slots, since a runner gives the slot back only
+/// once it has put its trip where the next take finds it. Any other departed since, in the
+/// pass that took, once that pass had seated all it seats: so nothing seated since leads
+/// from an index such a trip's members freed, and those trips and the ones that stand each
+/// have a leader of their own. A trip for every request, then, and one more for every slot.
+/// A pool so large that trip indices would run out keeps one for each request, and its
+/// scheduler finishes every member itself, as it always did.
+pub(crate) fn trips_for(requests: u16, slots: u16) -> u16 {
+    requests.checked_add(slots).unwrap_or(requests)
+}
+
+/// How many of a trip's members whoever completes it wakes after the slot is back; the rest
+/// it wakes as it finishes them.
+const WAKES: usize = 16;
+
+/// A runner is done with a trip nobody can still board by its key: finish the members it
+/// was sent with, `sent`, each by the one move that finishes a request; put the trip where
+/// the scheduler finds it to retire; give the slot back; wake the members; and ring only if
+/// the scheduler has something to do now.
+///
+/// The members are the pool's own record of the departure, not the caller's: a `Departure`
+/// is plain data that safe code can write. They are finished before the trip is put, so the
+/// scheduler never retires a trip a member still sits on. The slot goes back after the put,
+/// which is what bounds the trips that stand with their members gone ([`trips_for`]). And
+/// the members are woken after the slot is back, since a waker may take a while, and before
+/// the ring, so that under a driver whose wake runs the scheduler next it is the scheduler
+/// that runs next, with the slot to give away. A request is finished once its reader word
+/// says so; the wake may come after its index has been freed and claimed again, as it may
+/// for any finisher taken off its processor between the two, and then wakes the claimer for
+/// nothing.
+///
+/// The ring is owed for what a lease given back owes it for ([`lease::owed`]): a rank marked
+/// that the slot lets through, the fence, a lease that waits alone. And for a rider seated
+/// after the trip left, which only the scheduler finishes: `late`, read in the word this
+/// trip's end returned. Otherwise the trip waits where it lies for the next pass, whatever
+/// brings it, and until then holds its index and its key, and nothing else.
+#[inline]
+fn finish_sent<P, A>(
+    shared: &Shared<P, A>,
+    departure: &Departure,
+    sent: u64,
+    weight: u16,
+    late: bool,
+    ringer: Ringer,
+) {
+    let (leader, last) = (sent as u16, (sent >> 16) as u16);
+    let mut wakes = [0_u16; WAKES];
+    let mut waking = 0;
+    let mut member = leader;
+    loop {
+        let node = shared.requests.get(member);
+        // Read first: finishing it may free its index, and a claim clears the link.
+        let next = node.next();
+        if node.readers().finish().deserted() {
+            release(shared, member);
+        } else if waking < WAKES {
+            wakes[waking] = member;
+            waking += 1;
+        } else {
+            probe!(WakeFinish);
+            node.wake();
+        }
+        if member == last {
+            break;
+        }
+        member = next;
+    }
+    shared.retire(u32::from(departure.trip) | DONE);
+    shared.slots.release(departure.slot);
+    let owed = if departure.exclusive {
+        shared.ledger.lower();
+        true
+    } else if departure.passing {
+        shared.ledger.release_passing();
+        true
+    } else {
+        lease::owed(shared, shared.ledger.release(weight), weight)
+    };
+    for &member in &wakes[..waking] {
+        probe!(WakeFinish);
+        shared.requests.get(member).wake();
+    }
+    if owed || late {
+        shared.ring_as(ringer);
+    }
 }
 
 /// A [`Ticket`] with its borrow of the pool taken off: what it holds, as plain data, for a

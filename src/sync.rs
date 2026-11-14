@@ -2,8 +2,9 @@
 //! can be model-checked as the code they ship as. Only the primitives loom checks go through
 //! here: the bell, the ring, the pile, the waker, the handoff, the readers, the node's serial,
 //! leader and link, which loom checks against the reader word, the node's lease word, the
-//! ledger, which loom checks against the bell for leases, and the limits leases go by, which loom
-//! checks against the ledger. The other words use `core` directly.
+//! ledger, which loom checks against the bell for leases, the limits leases go by, which loom
+//! checks against the ledger, and the trip word, which loom checks for a rider that boards as
+//! its runner ends the trip. The other words use `core` directly.
 //!
 //! One instruction is not the one shipped: the read of the top that a put on the pile begins
 //! with is a load, and under loom a `fetch_or` of no bits, since loom cannot follow a load

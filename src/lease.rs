@@ -1575,7 +1575,7 @@ fn wanted(prior: Ledger, weight: u16, terms: &Terms) -> bool {
 /// nobody writes while nobody waits alone. Whoever gives a count back and does not come here,
 /// or does not push after, strands such a waiter beside a free slot.
 #[inline]
-fn owed<P, A>(shared: &Shared<P, A>, prior: Ledger, weight: u16) -> bool {
+pub(crate) fn owed<P, A>(shared: &Shared<P, A>, prior: Ledger, weight: u16) -> bool {
     owed_by(&shared.alone, &shared.terms, prior, weight)
 }
 

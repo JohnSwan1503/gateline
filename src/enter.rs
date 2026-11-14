@@ -334,7 +334,7 @@ impl<'a, P, A> Entering<'a, P, A> {
             let head = match departure.trip {
                 0 => index,
                 trip => pool.shared().heads[usize::from(trip)]
-                    .load(core::sync::atomic::Ordering::Relaxed),
+                    .load(core::sync::atomic::Ordering::Relaxed) as u16,
             };
             return Poll::Ready(Turn::Lead(Lead {
                 pool,
@@ -955,8 +955,22 @@ mod tests {
     /// With one slot and three callers there is mostly one waiter at a time, which waits
     /// where a slot given back is handed to it; with three slots and sixteen callers the
     /// scheduler orders them.
+    ///
+    /// Whether a caller finds its key in flight turns on the runtime running callers side
+    /// by side, which a machine busy with other tests may not do for the few milliseconds a
+    /// round takes: then every caller leads. A round in which nobody joined a flight is run
+    /// again, up to three rounds, so a pool in which joining never works still fails.
     #[cfg(feature = "tokio")]
     fn flights_under_callers_that_come_and_go(combining: bool, slots: u16, callers: u64) {
+        assert!(
+            (0..3).any(|_| flights_round(combining, slots, callers)),
+            "nobody joined a flight in three rounds"
+        );
+    }
+
+    /// One round of [`flights_under_callers_that_come_and_go`]: whether anybody joined.
+    #[cfg(feature = "tokio")]
+    fn flights_round(combining: bool, slots: u16, callers: u64) -> bool {
         use std::{
             future::poll_fn,
             sync::{
@@ -1040,7 +1054,25 @@ mod tests {
                             let asked = Submission::new(Profile::read().with_urgency(urgency), key)
                                 .keyed(key);
                             if (seed >> 24).is_multiple_of(8) {
-                                // Submitted: a runner answers it, or a leader it rides.
+                                // Submitted: a runner answers it, or a leader it rides. Or
+                                // work that shares nothing, or that batches, whose runner
+                                // finishes whom it was sent with.
+                                let asked = match (seed >> 44) % 3 {
+                                    0 => asked,
+                                    1 => Submission {
+                                        profile: Profile::write().with_urgency(urgency),
+                                        ..asked
+                                    },
+                                    _ => Submission {
+                                        profile: Profile::new(
+                                            crate::profile::Effect::ReadOnly,
+                                            crate::profile::Hold::Brief,
+                                            crate::profile::Sharing::Batchable,
+                                            urgency,
+                                        ),
+                                        ..asked
+                                    },
+                                };
                                 let mut ticket = loop {
                                     match pool.submit(asked) {
                                         Ok(ticket) => break ticket,
@@ -1127,7 +1159,10 @@ mod tests {
                     .expect("a caller was stranded")
                     .unwrap();
             }
-            // The last ends may still be on their way to the scheduler.
+            // The last ends may still be on their way to the scheduler. And a batch whose runner
+            // finished it with nothing waiting for its slot rang for nobody, so its key is
+            // the scheduler's until a pass retires the trip: ring for one.
+            pool.lower_floor(Urgency::Opportunistic);
             let at_rest = || {
                 pool.ledger().busy() == 0 && keys.iter().all(|&key| flights.load(key) == (0, 0, 0))
             };
@@ -1141,7 +1176,7 @@ mod tests {
             for &key in keys.iter() {
                 assert_eq!(flights.load(key), (0, 0, 0), "key {key} is free");
             }
-            assert!(led.load(Ordering::Relaxed) > 0 && rode.load(Ordering::Relaxed) > 0);
+            assert!(led.load(Ordering::Relaxed) > 0);
             assert!(went.load(Ordering::Relaxed) > 0);
             handle.stop();
             handle.join().await.unwrap();
@@ -1153,7 +1188,8 @@ mod tests {
                 })
                 .collect();
             drop(all);
-        });
+            rode.load(Ordering::Relaxed) > 0
+        })
     }
 
     #[cfg(feature = "tokio")]

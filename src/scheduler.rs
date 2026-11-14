@@ -110,6 +110,7 @@ use crate::{
     policy::Policy,
     pool::{
         DIRECT,
+        DONE,
         LED,
         LOST,
         Ringer,
@@ -117,6 +118,7 @@ use crate::{
         complete,
         finish,
         leave,
+        sent_with,
     },
     profile::{
         Effect,
@@ -294,6 +296,14 @@ struct Standing {
     /// slot of the pool. Nothing joins the trip, it names no key, and as it departs the slot
     /// is handed to the leader and the trip forgotten; see `hand_flight`.
     flight: bool,
+    /// It went to a runner that finishes the members it was sent with as it completes the
+    /// trip (`pool::finish_sent`), so their links are not this scheduler's to write from
+    /// then on, nor to read once the trip is over.
+    runs: bool,
+    /// The first to board after the trip left for such a runner, and zero if nobody has:
+    /// whoever boards after is linked from it, to `last`, and all of them are this
+    /// scheduler's to finish.
+    late: u16,
 }
 
 /// Who a departed trip is handed to.
@@ -370,6 +380,9 @@ pub struct Scheduler<P, A> {
     shares: [usize; 4],
     /// The ranks this scheduler has marked queued in the ledger, which it alone moves.
     queued: u8,
+    /// Does the pool keep a trip to spare for every slot (`pool::trips_for`)? Then a runner
+    /// finishes the members it was sent with.
+    spare: bool,
     /// What this scheduler last said in [`Shared::tight`](crate::pool::Shared), which it
     /// alone stores.
     tight: bool,
@@ -399,6 +412,7 @@ impl<P, A> Scheduler<P, A> {
         let queue = || VecDeque::with_capacity(capacity as usize);
         let requests = usize::from(shared.requests.capacity());
         let refused = vec![false; requests + 1];
+        let spare = usize::from(capacity) >= requests + usize::from(shared.slots.capacity());
         let mut shares = [0; 4];
         for urgency in Urgency::ALL {
             shares[urgency.index()] = shared.queue.ring(urgency).capacity();
@@ -417,6 +431,7 @@ impl<P, A> Scheduler<P, A> {
             shares,
             queued: 0,
             tight: false,
+            spare,
             published: (
                 policy.every_limit(),
                 policy.may_take,
@@ -641,9 +656,22 @@ impl<P, A> Scheduler<P, A> {
                 self.shared.ledger.release(weight);
             }
             debug_assert!(!done.flight, "a flight's trip is forgotten as it departs");
-            each_member(&self.shared, done.leader, done.last, |member| {
-                finish(&self.shared, member);
-            });
+            // Whoever the trip left with: its runner finished them, if it says so, and their
+            // links are not to be read. Then whoever boarded after it left such a runner.
+            if entry & DONE == 0 {
+                let last = match (done.late, done.sent) {
+                    (0, _) | (_, None) => done.last,
+                    (_, Some(sent)) => sent.last,
+                };
+                each_member(&self.shared, done.leader, last, |member| {
+                    finish(&self.shared, member);
+                });
+            }
+            if done.late != 0 {
+                each_member(&self.shared, done.late, done.last, |member| {
+                    finish(&self.shared, member);
+                });
+            }
             if done.exclusive {
                 self.exclusive = None;
             }
@@ -679,7 +707,8 @@ impl<P, A> Scheduler<P, A> {
             .get(trip)
             .reset(Trip::new(Sharing::Singular, node.weight()));
         shared.trips.get(trip).depart(slot);
-        shared.heads[usize::from(trip)].store(leader, core::sync::atomic::Ordering::Relaxed);
+        shared.heads[usize::from(trip)]
+            .store(u64::from(leader), core::sync::atomic::Ordering::Relaxed);
         let departure = Departure {
             trip,
             slot,
@@ -701,6 +730,8 @@ impl<P, A> Scheduler<P, A> {
             leased: !runner,
             sent: Some(departure),
             flight: false,
+            runs: false,
+            late: 0,
         });
         self.adopted[usize::from(leader)] = trip;
         trip
@@ -734,7 +765,8 @@ impl<P, A> Scheduler<P, A> {
             .get(trip)
             .reset(Trip::new(profile.sharing(), weight));
         shared.trips.get(trip).depart(slot);
-        shared.heads[usize::from(trip)].store(leader, core::sync::atomic::Ordering::Relaxed);
+        shared.heads[usize::from(trip)]
+            .store(u64::from(leader), core::sync::atomic::Ordering::Relaxed);
         let left = shared.flights.since(key);
         shared.flights.stamp(key, CLOSED);
         let mut last = leader;
@@ -782,6 +814,8 @@ impl<P, A> Scheduler<P, A> {
                 passing,
             }),
             flight: false,
+            runs: false,
+            late: 0,
         });
         // One hold for each key named in the table: the leader's, unless a trip the
         // scheduler leads for the key holds it already.
@@ -1334,6 +1368,8 @@ impl<P, A> Scheduler<P, A> {
             leased,
             sent: None,
             flight: false,
+            runs: false,
+            late: 0,
         });
         if open != Sharing::Singular {
             // Keyed, or it would be singular; and the table has room for every trip's key.
@@ -1411,6 +1447,8 @@ impl<P, A> Scheduler<P, A> {
             leased: true,
             sent: None,
             flight: true,
+            runs: false,
+            late: 0,
         });
         self.leading[usize::from(index)] = trip;
         self.waiting[urgency.index()].push_back(trip);
@@ -1664,8 +1702,7 @@ impl<P, A> Scheduler<P, A> {
             if kind == Grant::Batch {
                 standing.weight_cap = weight_cap;
             }
-            self.shared.requests.get(standing.last).set_next(index);
-            standing.last = index;
+            link(&self.shared, standing, index);
             if departed.is_none() && profile.urgency() > urgency {
                 standing.move_up(profile.urgency(), now, &self.shared);
                 self.waiting[profile.urgency().index()].push_back(trip);
@@ -1732,8 +1769,20 @@ impl<P, A> Scheduler<P, A> {
             let standing = self.trips[trip as usize]
                 .as_mut()
                 .expect("a seated request's trip stands");
-            shared.requests.get(standing.last).set_next(index);
-            standing.last = index;
+            // The first to board late says so in the trip's word, and reads there whether
+            // the runner has ended the trip; whoever boards after it joins a list the
+            // runner rings for already.
+            if standing.runs
+                && standing.late == 0
+                && shared.trips.get(trip).board_late().progress().over()
+            {
+                // Its runner ended the trip with no word of this ride, and rings for
+                // nobody: but what the ride reads was answered before that, or never will
+                // be, so it is finished here, as the ride of a finished request is.
+                finish(shared, index);
+                return true;
+            }
+            link(shared, standing, index);
             // A ride queues at the urgency of what it rides, so it is above its trip only if
             // it was promoted since, and that promotion's entry found it waiting and did
             // nothing.
@@ -2113,6 +2162,30 @@ impl<P, A> Scheduler<P, A> {
             self.shared.slots.release(slot);
             return None;
         };
+        let runs = match (standing.leased, standing.flight) {
+            (_, true) => Runs::Flight,
+            (true, false) => Runs::Caller,
+            (false, false) => Runs::Runner,
+        };
+        // A trip still open to riders as it leaves may take one by its key at any moment,
+        // and the scheduler finishes its members as it always has.
+        standing.runs = runs == Runs::Runner
+            && self.spare
+            && !self
+                .shared
+                .trips
+                .get(trip)
+                .load()
+                .open()
+                .without(Grant::Batch)
+                .needs()
+                .covers(Grant::Ride);
+        // Before the word says it departed: whoever completes a trip reads this once the
+        // word has told it so.
+        self.shared.heads[usize::from(trip)].store(
+            sent_with(standing.leader, standing.last, standing.runs),
+            core::sync::atomic::Ordering::Relaxed,
+        );
         self.shared.trips.get(trip).depart(slot);
         standing.departed = Some(departed);
         let departure = Departure {
@@ -2124,13 +2197,6 @@ impl<P, A> Scheduler<P, A> {
             passing,
         };
         standing.sent = Some(departure);
-        self.shared.heads[usize::from(trip)]
-            .store(standing.leader, core::sync::atomic::Ordering::Relaxed);
-        let runs = match (standing.leased, standing.flight) {
-            (_, true) => Runs::Flight,
-            (true, false) => Runs::Caller,
-            (false, false) => Runs::Runner,
-        };
         Some((departure, runs))
     }
 
@@ -2328,6 +2394,19 @@ fn listed<P, A>(shared: &Shared<P, A>, top: u16, request: u16) -> bool {
         at = shared.requests.get(at).next();
     }
     false
+}
+
+/// Link `index` on as the latest aboard `standing`'s trip. After the one before it, by that
+/// one's link: but the first to board a trip that has left for a runner that finishes whom it
+/// was sent with heads a list of its own, since the one before it is that runner's to finish,
+/// and its index may be another request's by now.
+fn link<P, A>(shared: &Shared<P, A>, standing: &mut Standing, index: u16) {
+    if standing.runs && standing.late == 0 {
+        standing.late = index;
+    } else {
+        shared.requests.get(standing.last).set_next(index);
+    }
+    standing.last = index;
 }
 
 /// Hand `act` each member of a trip, from `leader` to `last`, in the order they joined. Each

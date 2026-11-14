@@ -30,6 +30,13 @@
 //! and the grant in which a newcomer could take the slot. The lease that comes of it is as
 //! one the fast path took, and hands its slot on in turn.
 //!
+//! The leader of a key's flight that found no room waits the same way ([`fly`]), and is
+//! handed its slot the same way: the flight leaves there and then, on the hander's thread,
+//! and its leader is granted a departure with no trip, to end as one it formed itself
+//! ([`hand_flight`]). Whoever came for the key while it waited joined the flight in its
+//! key's slot, and is answered by the leader. So two callers that take turns on one slot
+//! under `enter` never meet the scheduler either.
+//!
 //! The scheduler would have decided the same. The slot is handed on only if the pool, with
 //! that slot counted back, admits the waiter's urgency under the limit the scheduler last
 //! published; and only work the scheduler would simply hold until a slot came waits here at
@@ -271,13 +278,14 @@ impl AtomicLease {
         self.0.store(BARE, Ordering::Relaxed);
     }
 
-    /// Does the caller wait for a slot that may come with no trip? For the scheduler, of a
-    /// request it has popped or adopted and not seated, which orders the claimer's stores
-    /// before this as the pop does. One load. `false` once anything is granted, or its
-    /// caller has gone.
+    /// Does the caller wait for a slot that may come with no trip of the scheduler's: a
+    /// lease, or the leader of its key's flight? For the scheduler, of a request it has
+    /// popped or adopted and not seated, which orders the claimer's stores before this as
+    /// the pop does. One load. `false` once anything is granted, or its caller has gone.
     #[inline]
-    pub(crate) fn bare(&self) -> bool {
-        self.0.load(Ordering::Relaxed) == BARE
+    pub(crate) fn sole(&self) -> bool {
+        let word = self.0.load(Ordering::Relaxed);
+        word == BARE || word == WANTED | FLIGHT
     }
 
     /// Hand `departure` to the caller. One swap. `true` if the caller is still there, and the
@@ -765,6 +773,9 @@ fn hand_on<P, A>(shared: &Shared<P, A>, slot: u16, weight: u16, waiter: u64) -> 
 #[inline]
 pub(crate) fn hand_slot<P, A>(shared: &Shared<P, A>, index: u16, slot: u16) -> bool {
     let node = shared.requests.get(index);
+    if node.lease().flies() {
+        return hand_flight(shared, index, slot);
+    }
     if node.lease().hand(slot) {
         probe!(WakeGrant);
         node.wake();
@@ -773,6 +784,45 @@ pub(crate) fn hand_slot<P, A>(shared: &Shared<P, A>, index: u16, slot: u16) -> b
         finish(shared, index);
         false
     }
+}
+
+/// [`hand_slot`], for a request that leads its key's flight and waited for a slot of the
+/// pool: the flight leaves now, on `slot`, and its leader is granted a departure with no
+/// trip, which it ends as one it formed itself. What the scheduler does as the trip that
+/// kept such a leader's place departs, and by the same moves: the leader seated as the
+/// leader of no trip, the moment the flight left in its key's slot and the wait out of its
+/// word, then the grant. The clock is the driver's, read once.
+///
+/// `false` if its caller gave up while it waited. Nobody will run the flight: it is ended
+/// here, whoever joined it reads unanswered, as the members of a trip whose leader went
+/// before its grant do, and the slot is still the hander's.
+#[cold]
+#[inline(never)]
+fn hand_flight<P, A>(shared: &Shared<P, A>, leader: u16, slot: u16) -> bool {
+    let node = shared.requests.get(leader);
+    let key = node.key();
+    let mut word = node.word().load();
+    // A caller that gave up cancelled first, and the grant finds that it went.
+    while !word.history().cancelled() {
+        match node.word().seat(word, Role::Leader, 0) {
+            Ok(_) => break,
+            Err(now) => word = now,
+        }
+    }
+    let clock = shared
+        .clock
+        .get()
+        .expect("nobody waits alone with no driver");
+    shared.flights.depart(key, stamp(shared.nanos(clock())));
+    if node.lease().grant_flight(slot, leader, false) {
+        probe!(WakeGrant);
+        node.wake();
+        return true;
+    }
+    let riders = shared.flights.end(key);
+    land(shared, leader, key, riders);
+    finish(shared, leader);
+    false
 }
 
 /// For the scheduler, of a lease it has popped or adopted and not seated, which is the only
@@ -1175,27 +1225,90 @@ fn lead<P, A>(
             node.lease().reset_flight(slot, index);
             Ok(())
         }
-        // An undo that owes a ring is rung for by the push that follows.
-        Err(_) => {
-            wait_or_land(shared, index, profile, key);
-            Err(())
-        }
+        Err(owes) => wait_or_land(shared, index, profile, key, weight, owes, clock),
     }
 }
 
 /// [`lead`], for a leader that found no room. Out of line: a leader with room goes nowhere
-/// near it.
+/// near it. `Ok` if nothing is left for its caller to do but poll: it waits alone, where
+/// whoever gives a slot back hands it that slot, or room came as it wrote itself in and it
+/// leads after all. `Err` if the request is the scheduler's, by a push, which also rings
+/// for an undo that `owes` a ring.
+///
+/// Its flight says that it waits before anybody can hand it a slot, so whoever does finds
+/// a flight to send off ([`hand_flight`]).
 #[cold]
 #[inline(never)]
-fn wait_or_land<P, A>(shared: &Shared<P, A>, index: u16, profile: Profile, key: u64) {
-    if profile.urgency() >= Urgency::Interactive {
-        shared.flights.wait(key, profile.urgency().index() as u8);
-        shared.requests.get(index).lease().wait_flight();
-    } else {
+fn wait_or_land<P, A>(
+    shared: &Shared<P, A>,
+    index: u16,
+    profile: Profile,
+    key: u64,
+    weight: u16,
+    owes: bool,
+    clock: fn() -> Instant,
+) -> Result<(), ()> {
+    if profile.urgency() < Urgency::Interactive {
         // Deferred work is timed and opportunistic work with no room is turned away, each
         // with its trip and everyone on it: the scheduler's to do, on a trip of its own.
         send_on(shared, shared.flights.end(key));
+        return Err(());
     }
+    shared.flights.wait(key, profile.urgency().index() as u8);
+    shared.requests.get(index).lease().wait_flight();
+    rest_or_land(shared, index, profile, key, weight, owes, clock)
+}
+
+/// [`wait_or_land`], for a leader whose flight says that it waits: alone if it may, where
+/// whoever gives a slot back hands it that slot, and otherwise with the scheduler.
+///
+/// The scheduler moves a flight up for a more urgent request it joins to it, in the
+/// flight's word, and the pass that does so takes the leader out of the place to seat it at
+/// that urgency. A leader that was not there yet for that pass to find looks at its word
+/// once it is, and rings if it was moved up: one of the two sees the other, so no flight
+/// rests alone at an urgency below the one it waits at.
+fn rest_or_land<P, A>(
+    shared: &Shared<P, A>,
+    index: u16,
+    profile: Profile,
+    key: u64,
+    weight: u16,
+    owes: bool,
+    clock: fn() -> Instant,
+) -> Result<(), ()> {
+    let node = shared.requests.get(index);
+    match wait_alone(shared, index, profile, weight, owes) {
+        Wait::Alone => {
+            if moved_up(&shared.flights, key, profile.urgency()) {
+                shared.ring();
+            }
+            Ok(())
+        }
+        Wait::Took(slot) => {
+            // Nobody ever saw the request wait: it leaves now, as one that found room.
+            node.word()
+                .reset(Request::new(profile).seated(Role::Leader, 0));
+            shared.flights.depart(key, stamp(shared.nanos(clock())));
+            node.lease().reset_flight(slot, index);
+            Ok(())
+        }
+        Wait::Queue => Err(()),
+    }
+}
+
+/// Does the flight in `key`'s slot, whose leader's own urgency is `urgency`, wait at a
+/// higher one: moved up by the scheduler, for a more urgent request it joined to it? For
+/// the flight's leader, and for the scheduler of a leader it has to itself; the flight is
+/// that leader's for as long as it waits.
+///
+/// One look at the slot's word, by a move and not a load, as a waiter of one looks at the
+/// pool ([`wait_alone`]): the leader wrote itself into the place for one before it, and
+/// the scheduler looks in that place after it has moved the word. A move that came first
+/// is in the word this returns; one that comes after has acquired the leader's writing in,
+/// and finds the leader.
+#[inline]
+pub(crate) fn moved_up(flights: &crate::flights::Flights, key: u64, urgency: Urgency) -> bool {
+    usize::from(flights.look_after(key).waits()) > urgency.index()
 }
 
 /// A moment a flight left at, as its slot keeps it: never the value that means no moment.
@@ -1489,6 +1602,9 @@ pub(crate) fn offer(node: &Node, departure: &Departure) -> bool {
 /// will run that trip, so it is the caller's to complete, or to report lost.
 pub(crate) fn give_up<P, A>(shared: &Shared<P, A>, index: u16) -> Option<Departure> {
     let node = shared.requests.get(index);
+    if node.lease().flies() && withdraw(shared, index) {
+        return None;
+    }
     node.word().cancel();
     let granted = node.lease().leave(index);
     if let Some(departure) = granted
@@ -1508,6 +1624,33 @@ pub(crate) fn give_up<P, A>(shared: &Shared<P, A>, index: u16) -> Option<Departu
     }
     leave(shared, index);
     granted
+}
+
+/// [`give_up`], for the leader of a flight that may wait alone: if it does, and nobody has
+/// come for it, it takes itself back out of the place, and `true`. The request is its
+/// caller's alone again, and the flight is over before it left: whoever joined it is sent
+/// to the scheduler, to be seated as if it had found no flight, as the scheduler does for a
+/// leader it finds given up before any trip; and the request is finished and left.
+/// `false` if it is not in the place: the scheduler has it, or whoever is handing it a slot.
+#[cold]
+#[inline(never)]
+fn withdraw<P, A>(shared: &Shared<P, A>, index: u16) -> bool {
+    let node = shared.requests.get(index);
+    // The request's own fields, read while the index is this claim's: they make the word it
+    // wrote, if it wrote itself in.
+    let weight = node.weight();
+    let urgency = node.word().load().profile().urgency();
+    if !shared
+        .alone
+        .claim(Alone::word(index, urgency, weight, node.serial()))
+    {
+        return false;
+    }
+    node.word().cancel();
+    send_on(shared, shared.flights.end(node.key()));
+    node.readers().finish();
+    leave(shared, index);
+    true
 }
 
 /// A slot the caller holds and runs its own work under. Dropping it gives the slot back: as a
@@ -2452,6 +2595,42 @@ mod loom_tests {
                     );
                 }
             }
+        });
+    }
+
+    /// The scheduler moves a flight up, for a more urgent request it has joined to it, as
+    /// the flight's leader comes to rest where it waits alone. The pass that moved it up
+    /// looks in the place afterwards, and the leader looks at its flight's word once it is
+    /// in the place: one of the two sees the other. So a leader left there under a flight
+    /// that waits at a higher urgency than its own has rung for a pass to seat it.
+    #[test]
+    fn loom_a_flight_moved_up_as_its_leader_comes_to_rest_is_found_or_rung_for() {
+        loom::model(|| {
+            let words = Words::new();
+            let flights = Arc::new(crate::flights::Flights::for_requests(1));
+            assert!(flights.claim(7, 5).is_ok());
+            flights.wait(7, I.index() as u8);
+            let scheduler = {
+                let (words, flights) = (Arc::clone(&words), Arc::clone(&flights));
+                thread::spawn(move || {
+                    let seen = flights.hold(7);
+                    let raised = flights.raise(7, seen, Urgency::Critical.index() as u8);
+                    flights.unhold(7);
+                    let waiter = words.alone.waiter();
+                    (raised, waiter != 0 && words.alone.claim(waiter))
+                })
+            };
+            // The leader, as `rest_or_land` has it.
+            let rested =
+                settle(&words.alone, &words.ledger, &words.terms, WAITER) == Settled::Alone;
+            let rang = rested && moved_up(&flights, 7, I);
+            let (raised, found) = scheduler.join().unwrap();
+            assert!(raised, "nothing else moves the word");
+            assert!(rested, "one slot, and it is held");
+            assert!(
+                found || rang,
+                "it rests alone under a flight moved up, and nobody will seat it"
+            );
         });
     }
 

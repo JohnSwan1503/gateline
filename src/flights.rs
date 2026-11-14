@@ -18,10 +18,12 @@
 //!                   itself to the one before through its node, and swaps itself in
 //! 32..48  held      how many keys that hash here the scheduler holds trips of its own
 //!                   open for; fetch_add, fetch_sub
-//! 48..50  waits     the leader's urgency, as its place in `Urgency::ALL`, while the leader
-//!                   waits for a slot of the pool, or zero; fetch_or by a leader that found
-//!                   no room, or set with a leader the scheduler gives the slot to; cleared
-//!                   by the scheduler as it hands the leader its slot, one fetch_and
+//! 48..50  waits     the urgency the flight waits at, as its place in `Urgency::ALL`,
+//!                   while its leader waits for a slot of the pool, or zero; fetch_or by a
+//!                   leader that found no room, or set with a leader the scheduler gives
+//!                   the slot to; moved up by the scheduler, from a word it knows, for a
+//!                   more urgent request it joins; cleared by whoever hands the leader its
+//!                   slot, one fetch_and
 //! 50..64  tag       fourteen more bits of the leader's key's hash, set with the leader
 //! ```
 //!
@@ -149,6 +151,16 @@ impl Seen {
     pub(crate) fn open(self) -> bool {
         self.flies() && self.word & HELD_LANE == 0
     }
+
+    /// This word once `joiner` has joined the flight it shows: what [`Flights::join`]
+    /// leaves there.
+    #[inline]
+    pub(crate) fn joined(self, joiner: u16) -> Seen {
+        Seen {
+            word: (self.word & !TOP) | u64::from(joiner) << TOP_SHIFT,
+            tag: self.tag,
+        }
+    }
 }
 
 /// What a request may do about a flight it found for its key, by the policy.
@@ -250,17 +262,60 @@ impl Flights {
         Seen { word, tag }
     }
 
+    /// The word in `key`'s slot, by a move that changes nothing: one `fetch_or` of no bits.
+    /// Unlike a [`look`](Flights::look), which is a load when the slot is not empty, it has
+    /// a place among the word's moves: every move before it is in the word it returns, and
+    /// whoever moves the word after it has acquired, with that move, whatever the looker
+    /// wrote before it looked. For a leader that has written itself where the scheduler
+    /// looks only after it has [moved the flight up](Flights::raise): one of the two sees
+    /// the other.
+    #[inline]
+    pub(crate) fn look_after(&self, key: u64) -> Seen {
+        let (slot, tag) = self.slot(key);
+        Seen {
+            word: slot.word.fetch_or(0, Ordering::AcqRel),
+            tag,
+        }
+    }
+
     /// Join the flight `seen` shows in `key`'s slot, as `joiner`, whose link already names
     /// [`seen.top()`](Seen::top). One compare-and-swap from that word. `Err` is the word
     /// that stood there instead, and the request is on no list.
     #[inline]
     pub(crate) fn join(&self, key: u64, seen: Seen, joiner: u16) -> Result<(), Seen> {
         let (slot, tag) = self.slot(key);
-        let joined = (seen.word & !TOP) | u64::from(joiner) << TOP_SHIFT;
         slot.word
-            .compare_exchange(seen.word, joined, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(
+                seen.word,
+                seen.joined(joiner).word,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .map(drop)
             .map_err(|word| Seen { word, tag })
+    }
+
+    /// The flight `seen` shows in `key`'s slot, which waits, waits from here at the urgency
+    /// whose place is `rank`, a higher one: says the scheduler, which holds the key and has
+    /// joined a request that urgent to the flight. One compare-and-swap from that word, so
+    /// it takes only on a flight that waited all the while. `false` if the word moved on:
+    /// the flight left or ended at that instant, and has nothing to move up.
+    ///
+    /// The word is where the flight's urgency is kept because every party reads it there. A
+    /// caller joins by it; the scheduler queues the leader's trip by it, when the leader
+    /// comes for one; and a leader that waits where no pass finds it looks at it once it is
+    /// there ([`look_after`](Flights::look_after)), and rings if it was moved up meanwhile.
+    #[inline]
+    pub(crate) fn raise(&self, key: u64, seen: Seen, rank: u8) -> bool {
+        debug_assert!(
+            seen.waits() != 0 && seen.waits() < rank && rank <= 3,
+            "up, for a flight that waits"
+        );
+        let (slot, _) = self.slot(key);
+        let raised = (seen.word & !WAITS) | u64::from(rank) << WAITS_SHIFT;
+        slot.word
+            .compare_exchange(seen.word, raised, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     /// May a request whose urgency has the place `rank` in `Urgency::ALL` join the flight
@@ -429,6 +484,43 @@ impl Flights {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_flight_that_waits_is_moved_up_in_its_word_and_one_that_left_is_not() {
+        let flights = Flights::for_requests(8);
+        assert!(flights.claim(7, 3).is_ok());
+        flights.wait(7, 2);
+        let held = flights.hold(7);
+        assert!(flights.join(7, held, 4).is_ok());
+        let joined = held.joined(4);
+        assert_eq!(joined, flights.look(7), "the word a join leaves");
+        assert!(flights.raise(7, joined, 3));
+        flights.unhold(7);
+        let seen = flights.look(7);
+        assert_eq!((seen.leader(), seen.top(), seen.waits()), (3, 4, 3));
+        assert_eq!(
+            flights.admits(7, seen, 3, |_| unreachable!("it waits")),
+            Admits::Join,
+            "whoever is no more urgent than it waits at now joins by the word"
+        );
+        // It leaves, and the word a hold read while it waited moves it nowhere.
+        let held = flights.hold(7);
+        flights.depart(7, 9);
+        assert!(flights.join(7, held, 5).is_err(), "the word moved on");
+        flights.unhold(7);
+        assert_eq!(flights.look(7).waits(), 0);
+        assert_eq!(flights.end(7), 4);
+
+        // And one that left before it was moved up stays as it left.
+        assert!(flights.claim(7, 3).is_ok());
+        flights.wait(7, 2);
+        let held = flights.hold(7);
+        flights.depart(7, 11);
+        assert!(!flights.raise(7, held, 3), "it left first");
+        flights.unhold(7);
+        assert_eq!(flights.look(7).waits(), 0, "and does not wait again");
+        assert_eq!(flights.end(7), 0);
+    }
 
     #[test]
     fn a_slot_is_led_from_nothing_joined_by_its_key_and_held_by_count() {
@@ -872,6 +964,58 @@ mod loom_tests {
                         (seen.waits() == 0).then_some(9),
                         "by its urgency while the flight waited, by the moment after"
                     );
+                    assert_eq!(served, [5]);
+                }
+                Came::Sent => assert!(served.is_empty()),
+            }
+        });
+    }
+
+    /// The scheduler moves a flight up while whoever gives a slot back sends it off. The
+    /// flight ends up not waiting, whichever came first, and a caller that comes meanwhile
+    /// joins it by the word it swapped from: by an urgency while that word waited, the one
+    /// it waited at, and by the moment it left once it had.
+    #[test]
+    fn loom_a_flight_moved_up_as_it_leaves_does_not_wait_again() {
+        loom::model(|| {
+            let flights = Arc::new(Flights::for_requests(1));
+            let links: Arc<Vec<AtomicU64>> = Arc::new((0..6).map(|_| AtomicU64::new(0)).collect());
+            assert!(flights.claim(7, 3).is_ok());
+            flights.wait(7, 2);
+            let scheduler = {
+                let flights = Arc::clone(&flights);
+                thread::spawn(move || {
+                    let seen = flights.hold(7);
+                    let raised = seen.waits() != 0 && flights.raise(7, seen, 3);
+                    flights.unhold(7);
+                    raised
+                })
+            };
+            let caller = {
+                let (flights, links) = (Arc::clone(&flights), Arc::clone(&links));
+                thread::spawn(move || come(&flights, 5, 3, &links[5], false, 2))
+            };
+            flights.depart(7, 9);
+            let raised = scheduler.join().unwrap();
+            let came = caller.join().unwrap();
+            let seen = flights.look(7);
+            assert_eq!(
+                (seen.leader(), seen.waits()),
+                (3, 0),
+                "it left, moved up or not"
+            );
+            let served = listed(flights.end(7), &links);
+            match came {
+                Came::Led => unreachable!("it may not lead"),
+                Came::Joined(seen, by) => {
+                    assert_eq!(seen.leader(), 3);
+                    match seen.waits() {
+                        0 => assert_eq!(by, Some(9), "by the moment it left"),
+                        waits => {
+                            assert!(raised && waits == 3, "by the urgency it was moved up to");
+                            assert_eq!(by, None);
+                        }
+                    }
                     assert_eq!(served, [5]);
                 }
                 Came::Sent => assert!(served.is_empty()),

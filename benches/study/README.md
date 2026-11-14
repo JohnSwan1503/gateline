@@ -234,9 +234,12 @@ stacks 103 to 350.
    entry lead at once, which a ride never goes near. Inlining `finish`, which that commit
    moved and gave another caller, does not take it back: 19.6. Not broken down further.
 8. **Comments on the direct paths are working comments**, true but not yet read as a whole.
-9. **A waiter of one is a lease's alone.** An entry or a submission that is the only thing
-   waiting is still seated, granted and retired: with two tasks for one slot `enter` reads
-   486 to 488 against 382 to 385 for a semaphore and a map of keys. See [not built](#not-built).
+9. **A waiter of one is a lease's alone.** Built on 2026-11-13 for an entry that leads its
+   key's flight: with two tasks for one slot `enter` reads 403 where it read 532, against
+   392 for a semaphore and a map of keys. See
+   [a leader that waits alone](#a-leader-that-waits-alone). An entry with no key and a
+   submission that is the only thing waiting are still seated, granted and retired: see
+   [not built](#not-built).
 10. **Under the thread driver a lease seldom writes itself in.** It may only while the
     scheduler sleeps with nothing rung, and `driver::spawn`'s thread spins between passes,
     for 2 to 50 microseconds, so under callers in a closed loop it never sleeps. Each waiter
@@ -392,7 +395,8 @@ fourteen bits of the key's hash. A second word says when the flight left.
   wakes each request on it.
 - A leader that finds no room keeps its flight, and waits with the scheduler on a trip
   that is only its place in the queue. A more urgent request for the key goes to the
-  scheduler, which joins it and moves the flight up.
+  scheduler, which joins it and moves the flight up. (Since then a leader that is all
+  that waits is handed its slot with no pass: [below](#a-leader-that-waits-alone).)
 - The scheduler holds a key only while a trip of its own is open for it. A flight its hold
   shows is joined on the request's behalf. A slot its hold shows empty is given to the
   request being seated, which leads the key's next flight.
@@ -488,6 +492,59 @@ departure standing let a caller join the next flight in the slot by the last one
 which is why a waiting flight says so in the word. And a rider finished before its claim
 on the leader's cell was counted, which no caller could reach and the model now asserts.
 
+### A leader that waits alone
+
+Built on 2026-11-13, for item 9. The leader of a key's flight that finds no room waits
+where a lease does, in the pool's place for a waiter of one, and whoever gives a slot back
+sends the flight off: the leader seated, the moment it left in its key's slot, the wait out
+of its word, the grant. No push, no ring and no pass. The scheduler leaves a leader it
+finds to be all that waits in that place too, as it leaves a lease.
+
+One thing moved for it. The urgency a flight waits at, once a more urgent request has
+joined it, was a note of the scheduler's; a leader that waits where no pass comes cannot
+read that, so it is in the flight's word now, moved by the scheduler from a word it knows.
+The pass that moves a flight up takes its leader out of the place and seats it at that
+urgency, behind what waits there already, as a trip that is moved up goes. A leader that
+came to rest after that pass looked finds its word moved, and rings. Loom caught the first
+form of that look, a load: each side wrote and then read, with nothing to order the two,
+and both could miss. It is a `fetch_or` of no bits now, as the ledger's look is.
+
+Seven alternating runs against `93e9422`, four workers, the median with the least and the
+most:
+
+| tasks / slots | 1 / 1 | 2 / 1 | 16 / 16 | 16 / 4 |
+|---|---:|---:|---:|---:|
+| `stack: flight` | 374 | 392 (386 to 442) | 450 | 703 |
+| `stack: flight, sharded` | 359 | 392 (384 to 435) | 209 | 666 |
+| `enter`, before | 376 (349 to 383) | 532 (478 to 536) | 109 | 390 (389 to 394) |
+| `enter`, now | 351 (340 to 373) | 403 (371 to 424) | 109 | 393 (390 to 401) |
+| `enter`, combining, before | 352 (309 to 385) | 516 (495 to 545) | 108 | 403 (400 to 406) |
+| `enter`, combining, now | 366 (332 to 395) | 420 (373 to 424) | 110 | 421 (416 to 426) |
+| `stack: flight, sharded, pairs` | 360 | 222 (215 to 232) | 103 | 265 (257 to 282) |
+| `enter, pairs`, before | 358 | 248 (218 to 254) | 77 | 301 (298 to 304) |
+| `enter, pairs`, now | 357 | 244 (212 to 251) | 78 | 315 (307 to 316) |
+| `enter, pairs`, combining, before | 372 | 247 (230 to 257) | 77 | 309 (304 to 314) |
+| `enter, pairs`, combining, now | 371 | 227 (212 to 249) | 77 | 326 (323 to 329) |
+
+With two tasks for one slot and a key each, `enter` is within the runs' spread of the
+stacks, where it was a third behind. A second sitting of the rows that moved read the
+same: 497 to 385, and 510 to 372 under the combining driver.
+
+It costs three cells, each in both sittings and in three builds, so it is not layout.
+With four slots for sixteen tasks `enter` under the combining driver reads 403 to 421, and
+with two tasks to a key 301 to 315, and 309 to 326 under the combining driver: 4 to 5%.
+Not placed. One guess was measured and was wrong: that leaders take the place in turn and
+are each taken out of it by the next one's pass. A count that kept the next eight leaders
+out of the place, once a pass had taken one from it, changed none of the three cells. What
+is left to try: the hand-over itself, which reads the clock for the moment the flight left
+and is done by whoever gives the slot back, where a pass reads the clock once for all it
+sends and may run on another worker.
+
+Fifty mutants are caught now. Three more survived at first, and each was a test that was
+missing: the moment a flight granted by a pass leaves, once the test that had covered it
+came to hand its leader the slot with no pass; the order a flight that is moved up takes
+at its new urgency; and the leader's look, as a load, which only the model catches.
+
 ### Two states of the runtime
 
 With one task or two, a row is one of two numbers, by a state of tokio's runtime that a run
@@ -542,11 +599,11 @@ Estimates, each with what it rests on.
   leaves it in that word, so a pool with one waiter at a time comes to rest there whatever
   went before. With three tasks for two slots, 6,800 to 8,100 of 8,100 waits are handed on;
   before the scheduler kept that rule too, 33 to 146 were, since a slot held on a trip is
-  the scheduler's to take back. An entry would need more: whoever hands it the slot makes it
-  the leader of a departure, which for a keyed entry means claiming the key's flight slot
-  and stamping when it left, and a member that joins meanwhile is the scheduler's to seat.
-  A submission would need a dispatch any thread may call, which the combining driver has
-  and the others do not.
+  the scheduler's to take back. Built for an entry that leads its key's flight on
+  2026-11-13: [a leader that waits alone](#a-leader-that-waits-alone). An entry with no
+  key would need whoever hands it the slot to make it the leader of a departure, as that
+  one is made the leader of a flight that leaves. A submission would need a dispatch any
+  thread may call, which the combining driver has and the others do not.
 
 ## Ruled out
 
@@ -570,8 +627,9 @@ Estimates, each with what it rests on.
 
 ## Where parity is not reached
 
-- **Two tasks for one slot, `enter` and `submit`.** `enter` 486 to 488 against 382 to 385;
-  `submit` 493 to 617 against 396 through a oneshot, though the combining driver is ahead
+- **Two tasks for one slot, `enter` and `submit`.** `enter` 486 to 488 against 382 to 385
+  when this was written, and 403 to 420 against 392 since a keyed entry that is all that
+  waits is handed its slot; `submit` 493 to 617 against 396 through a oneshot, though the combining driver is ahead
   of the stack that answers through a task's handle, 533. One scheduler ordering the
   waiters costs 70 to 90 ns a handover on one worker and 100 to 170 on four. A lease is
   handed its slot instead, and reads 323 to 330 against the semaphore's 318.

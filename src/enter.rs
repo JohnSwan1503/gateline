@@ -962,15 +962,22 @@ mod tests {
     /// again, up to three rounds, so a pool in which joining never works still fails.
     #[cfg(feature = "tokio")]
     fn flights_under_callers_that_come_and_go(combining: bool, slots: u16, callers: u64) {
+        flights_held(combining, slots, callers, std::time::Duration::ZERO);
+    }
+
+    /// The same, under a policy that holds a batch back for `hold` to grow, so that the
+    /// requests that batch take seats in batches that board.
+    #[cfg(feature = "tokio")]
+    fn flights_held(combining: bool, slots: u16, callers: u64, hold: std::time::Duration) {
         assert!(
-            (0..3).any(|_| flights_round(combining, slots, callers)),
+            (0..3).any(|_| flights_round(combining, slots, callers, hold)),
             "nobody joined a flight in three rounds"
         );
     }
 
     /// One round of [`flights_under_callers_that_come_and_go`]: whether anybody joined.
     #[cfg(feature = "tokio")]
-    fn flights_round(combining: bool, slots: u16, callers: u64) -> bool {
+    fn flights_round(combining: bool, slots: u16, callers: u64, hold: std::time::Duration) -> bool {
         use std::{
             future::poll_fn,
             sync::{
@@ -994,8 +1001,14 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let (pool, scheduler) =
-                Pool::<u64, u64>::new(slots, REQUESTS, Policy::for_slots(slots));
+            let (pool, scheduler) = Pool::<u64, u64>::new(
+                slots,
+                REQUESTS,
+                Policy {
+                    batch_hold: hold,
+                    ..Policy::for_slots(slots)
+                },
+            );
             // A runner for what is submitted and leads a trip of its own: the key's answer.
             let run = pool.clone();
             let dispatch = move |departure: crate::Departure| {
@@ -1214,6 +1227,18 @@ mod tests {
     #[test]
     fn stress_flights_with_one_waiter_at_a_time_combining() {
         flights_under_callers_that_come_and_go(true, 1, 3);
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn stress_flights_beside_batches_that_board() {
+        flights_held(false, 3, 16, std::time::Duration::from_micros(200));
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn stress_flights_beside_batches_that_board_combining() {
+        flights_held(true, 3, 16, std::time::Duration::from_micros(200));
     }
 }
 

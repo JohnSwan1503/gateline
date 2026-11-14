@@ -214,6 +214,16 @@ pub struct Shared<P, A> {
     pub(crate) clock: OnceLock<fn() -> Instant>,
 }
 
+/// What a submission asked for, less its payload, which is in its cell by the time the
+/// request is pushed.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Asked {
+    profile: Profile,
+    key: u64,
+    batch_max: u16,
+    weight_max: u16,
+}
+
 /// What the thread that rings does next, for a driver that would have it do the scheduler's
 /// work: worth it for a ringer that only waits for what it rang for, not for one with work of
 /// its own to get on with.
@@ -301,13 +311,25 @@ impl<P, A> Shared<P, A> {
     /// waiting, and does not ring ([`lease::push_quietly`]): whoever gives back a slot that
     /// lets the rank through rings, as for any marked rank, and the pass that brings pops
     /// the request, seats it and sends it off, all in one.
+    ///
+    /// And a request that batches, while the policy holds batches back to grow, has
+    /// nothing to ring for if a batch boards for its key with a seat to spare
+    /// ([`boards`](Shared::boards)): the pass that sends the batch off seats it first.
     #[inline]
-    pub(crate) fn push_submitted(&self, index: u16, profile: Profile, key: u64, owed: bool) {
+    pub(crate) fn push_submitted(&self, index: u16, asked: &Asked, owed: bool) {
+        let (profile, key) = (asked.profile, asked.key);
         let urgency = profile.urgency();
+        // Whether a batch may board for it: the policy holds batches, and the scheduler's
+        // last pass left one that boards, for some key.
+        let batches = key != 0
+            && profile.sharing() == Sharing::Batchable
+            && self.terms.holds()
+            && self.terms.boards();
         // A take this caller undid owes the scheduler a ring, which only a push that rings
         // settles. And a pool the last pass left with room has a departure to make, as far
         // as anyone can say without looking: push and ring, and read no word that moves.
-        if owed || !self.tight.load(core::sync::atomic::Ordering::Relaxed) {
+        // Unless a batch boards: a batch is held back to grow while there is room.
+        if owed || (!batches && !self.tight.load(core::sync::atomic::Ordering::Relaxed)) {
             self.push(index, urgency);
             return;
         }
@@ -326,10 +348,35 @@ impl<P, A> Shared<P, A> {
             entry,
             limit,
             |seen| self.waits_unseen(seen, profile, key),
+            || batches && self.boards(asked),
         );
         if !quiet {
             self.ring();
         }
+    }
+
+    /// Does the request `asked` describes, pushed a moment ago, have a seat in a batch that
+    /// boards for its key, with more seats left? Then the scheduler would only seat it on
+    /// that batch, which it holds back to grow, and nobody need ring.
+    ///
+    /// Only work the scheduler would simply seat: work the policy takes, that is not
+    /// exclusive, and that caps the batch's weight no further than the batch is capped,
+    /// which the word does not say. The word says the rest
+    /// ([`Flights::take_seat`](crate::flights::Flights::take_seat)). And only under a
+    /// driver, whose pass comes when the batch's hold is up.
+    #[cold]
+    #[inline(never)]
+    fn boards(&self, asked: &Asked) -> bool {
+        let profile = asked.profile;
+        self.terms.holds()
+            && asked.weight_max == u16::MAX
+            && !matches!(profile.effect(), Effect::Exclusive)
+            && self.clock.get().is_some()
+            && self.terms.may_take(profile)
+            && self
+                .flights
+                .take_seat(asked.key, profile.urgency().index() as u8, asked.batch_max)
+                == crate::flights::Boarded::Seated
     }
 
     /// May a submission of `profile` and `key` that found no room, in the pool `seen`, wait
@@ -714,6 +761,12 @@ impl<P, A> Pool<P, A> {
     /// fence up; anything else rings, and so does any request when the scheduler's last pass
     /// left room.
     ///
+    /// And while the scheduler holds a batch back to grow, a request it would only seat on
+    /// that batch takes a seat in the batch's key's word, by one compare-and-swap, and rings
+    /// nobody: the pass that sends the batch off, when its hold is up, seats it first. The
+    /// last seat rings, since a full batch goes at once. That is a batch whose weight is not
+    /// capped, under a driver, for work the policy takes and that is not exclusive.
+    ///
     /// Under a driver whose dispatch a caller may call, the tokio driver's `spawn_combining`,
     /// a submission that shares nothing departs here and now if there is room and nothing
     /// waits at its urgency or above: the caller takes the slot, as a [lease](Pool::lease)
@@ -766,7 +819,16 @@ impl<P, A> Pool<P, A> {
                 Err(owes) => owed = owes,
             }
         }
-        shared.push_submitted(index, profile, submission.key, owed);
+        shared.push_submitted(
+            index,
+            &Asked {
+                profile,
+                key: submission.key,
+                batch_max: submission.batch_max,
+                weight_max: submission.weight_max,
+            },
+            owed,
+        );
         Ok(Ticket {
             pool: self,
             index,

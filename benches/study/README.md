@@ -668,6 +668,48 @@ it with nothing waiting for its slot rings for nobody, so the scheduler holds it
 whatever pass comes next retires the trip, and the next entry for that key goes through
 that pass.
 
+### A batch that boards
+
+Built on 2026-11-13. While the policy holds a batch back to grow, every request for it was
+pushed and rang, and a pass seated it on the batch and left the batch waiting: a pass and a
+wake of the scheduler for each member, where the hand-built batcher's task drains a channel
+it is already awake for. Now a batch the scheduler holds back says so in its key's word as
+the pass leaves it: the seats it has left, its cap, and the urgency it waits at. A request
+that would only be seated on it takes a seat there, by one compare-and-swap after it
+pushes, and rings nobody; whoever takes the last seat rings, since a full batch goes at
+once. Every pass takes those words back before it looks at its rings, so whoever took a
+seat is in a ring by then and is seated by that pass, and says them again as it leaves a
+batch held. A batch says nothing with one seat left, since its taker would ring anyway, nor
+one whose weight is capped, which the word has no room for. Loom has the seat and the pass
+that takes the word back, on the real rings:
+`loom_a_request_that_takes_a_seat_and_does_not_ring_is_found_by_the_pass`.
+
+The first form had every batched request look at its key's word, a line the scheduler moves
+for every trip of the key, and with one task or two, where no batch has two seats to spare,
+that cost 9 to 10% for nothing: `batch, full` 454 to 498 with two tasks for one slot. Now
+the scheduler says whether any batch boards in a word of its own, stored as a pass ends
+when it has changed, and a request looks at its key's word only when that says one may.
+
+Seven alternating runs against `27d6450`, four workers, the median with the least and the
+most:
+
+| tasks / slots | 1 / 1 | 2 / 1 | 16 / 16 | 16 / 4 |
+|---|---:|---:|---:|---:|
+| `stack: batcher, full` | 547 | 400 | 214 | 221 |
+| `batch, full`, before | 605 (568 to 620) | 456 (451 to 485) | 286 (280 to 309) | 285 (283 to 308) |
+| `batch, full`, now | 600 (579 to 636) | 460 (458 to 466) | 232 (228 to 236) | 234 (230 to 241) |
+| `batch, full`, combining, before | 543 | 484 (481 to 517) | 344 (340 to 367) | 347 (342 to 374) |
+| `batch, full`, combining, now | 550 | 492 (490 to 495) | 239 (233 to 247) | 242 (239 to 250) |
+| `stack: batcher` | 490 | 462 | 604 | 399 |
+| `batch`, before | 614 | 492 (484 to 510) | 523 | 387 |
+| `batch`, now | 619 | 502 (496 to 514) | 523 | 389 |
+
+With sixteen tasks and batches held until full, the pool is within a tenth of the
+hand-built batcher, where it was a third behind it under the task driver and three fifths
+under the combining one. A batch that is not held does not board, and its rows did not move
+outside the runs' spread; nor did any row for leases, entries or submissions that do not
+batch.
+
 ### Two states of the runtime
 
 With one task or two, a row is one of two numbers, by a state of tokio's runtime that a run
@@ -766,10 +808,10 @@ Estimates, each with what it rests on.
 - **Batched reads with one task, or two for one slot.** `batch` 610 and 496 against the
   hand-built batcher's 493 and 458. A batch of one is a trip of one, sent by a pass, where
   the batcher's task drains a channel.
-- **Batched reads held until full.** `batch, full` 289 and 290 with sixteen tasks against
-  213 and 218, and 594 and 456 with one and two: the pool holds a batch by a pass that
-  stamps it and a timer, and every member is still pushed to the scheduler and seated by
-  a pass.
+- **Batched reads held until full.** `batch, full` 232 and 234 with sixteen tasks against
+  214 and 221, and 600 and 460 with one and two against 547 and 400: the pool holds a
+  batch by a pass that stamps it and a timer, and every member is still pushed, and seated
+  by the pass that sends the batch off.
 - **A key costs `enter` a clock read.** 108 against 99 with no key, with a slot for each.
 - **Two tasks to a key, four slots for sixteen.** `enter` 310 against 278 for a semaphore
   and a map in sixty-four parts; ahead of the map behind one mutex, 360.

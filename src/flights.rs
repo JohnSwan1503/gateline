@@ -63,6 +63,26 @@
 //! request it is seating, which then leads the flight kept there and waits for its slot, so
 //! a key that came to the scheduler goes back to its callers with the next flight.
 //!
+//! ## A batch that boards
+//!
+//! A slot with no flight in it has its leader's lane at zero, and the scheduler, which holds
+//! the key of every trip it has open, may say more there of one such trip: a batch it is
+//! holding back to grow. The lane of the latest joiner then counts the seats the batch has
+//! left, in its low byte, with the batch's cap in its high byte; the lane of the urgency a
+//! flight waits at says the batch's; and the tag is its key's.
+//!
+//! A pass could do nothing for a request that joins such a batch but seat it. So the
+//! request, pushed for the scheduler as ever, takes a seat by one compare-and-swap and does
+//! not ring; whoever takes the last seat rings, since a full batch leaves. The scheduler
+//! takes the word back at the start of every pass, by the one `fetch_and` that ends a
+//! flight, before it looks at its rings, and says it again as it leaves the batch held. A
+//! request that took its seat before that pushed before it did, so it is in the ring by
+//! then; one that comes after finds no seat, and rings.
+//!
+//! No flight begins in such a slot: the word is not zero, and not the one hold a slot is
+//! given away from. And no flight is there when the scheduler says a batch boards: it says
+//! so from a word that holds nothing but holds.
+//!
 //! ## The moves
 //!
 //! Every move on the word is one instruction: a compare-and-swap from a word already known,
@@ -152,6 +172,28 @@ impl Seen {
         self.flies() && self.word & HELD_LANE == 0
     }
 
+    /// Does a batch for this key board there, with a seat left?
+    #[inline]
+    pub(crate) fn boards(self) -> bool {
+        self.word & LEADER == 0 && self.seats() != 0 && self.word >> TAG_SHIFT == self.tag
+    }
+
+    /// The seats a boarding batch has left, or [`PLENTY`] for one that takes whoever comes.
+    #[inline]
+    fn seats(self) -> u8 {
+        (self.word >> TOP_SHIFT) as u8
+    }
+
+    /// The most a boarding batch carries: no request that asks for fewer may board it by
+    /// the word, since the scheduler would have to say the seats again.
+    #[inline]
+    fn cap(self) -> u16 {
+        match (self.word >> CAP_SHIFT) as u8 {
+            PLENTY => u16::MAX,
+            cap => u16::from(cap),
+        }
+    }
+
     /// This word once `joiner` has joined the flight it shows: what [`Flights::join`]
     /// leaves there.
     #[inline]
@@ -161,6 +203,24 @@ impl Seen {
             tag: self.tag,
         }
     }
+}
+
+/// Where a boarding batch's cap begins: the high byte of the latest joiner's lane.
+const CAP_SHIFT: u32 = TOP_SHIFT + 8;
+/// A batch with no cap, as its cap and as its seats, which then never run out.
+const PLENTY: u8 = u8::MAX;
+/// How often a request tries for a seat while others take theirs.
+const TRIES: usize = 4;
+
+/// How a request fared at the batch that boards for its key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Boarded {
+    /// It has a seat, and others are left: nobody need ring for it.
+    Seated,
+    /// It has the last seat: the batch is full, and leaves when the scheduler hears.
+    Last,
+    /// No batch boards for its key, or not one it may board by the word.
+    No,
 }
 
 /// What a request may do about a flight it found for its key, by the policy.
@@ -469,6 +529,83 @@ impl Flights {
             .is_ok()
     }
 
+    /// A batch for `key` boards, says the scheduler, which holds the key for the trip it is
+    /// holding back to grow: one that waits at the urgency whose place is `rank`, carries at
+    /// most `cap`, and has `seats` of those left. One compare-and-swap, from a word with
+    /// nothing in it but holds. `false`, with nothing changed, if a flight for another key
+    /// is in the slot, or the batch is one the word cannot say: capped past a byte.
+    #[inline]
+    pub(crate) fn board(&self, key: u64, rank: u8, cap: u16, seats: u16) -> bool {
+        let said = match cap {
+            u16::MAX => Some((PLENTY, PLENTY)),
+            cap if cap < u16::from(PLENTY) && (1..=cap).contains(&seats) => {
+                Some((cap as u8, seats as u8))
+            }
+            _ => None,
+        };
+        let Some((cap, seats)) = said else {
+            return false;
+        };
+        let (slot, tag) = self.slot(key);
+        let seen = self.look(key);
+        if seen.word & !HELD_LANE != 0 || seen.held() == 0 {
+            return false;
+        }
+        let boarding = seen.word
+            | u64::from(seats) << TOP_SHIFT
+            | u64::from(cap) << CAP_SHIFT
+            | u64::from(rank) << WAITS_SHIFT
+            | tag << TAG_SHIFT;
+        slot.word
+            .compare_exchange(seen.word, boarding, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// The batch for `key` boards no longer, says the scheduler, which said it did. One
+    /// `fetch_and`, which leaves the holds. Whoever took a seat before it pushed its
+    /// request before that, and whoever comes after it finds no seat.
+    #[inline]
+    pub(crate) fn unboard(&self, key: u64) {
+        let prior = self.slot(key).0.word.fetch_and(HELD_LANE, Ordering::AcqRel);
+        debug_assert!(
+            prior & LEADER == 0 && prior & HELD_LANE != 0,
+            "a batch boards in a slot the scheduler holds, with no flight"
+        );
+    }
+
+    /// Take a seat in the batch that boards for `key`, for a request already pushed for
+    /// the scheduler: one whose urgency has the place `rank`, and which will share with
+    /// `batch_max` at most. One compare-and-swap from the word it read, again while others
+    /// take theirs.
+    ///
+    /// Only a request the scheduler would simply seat on that batch: no more urgent than
+    /// the batch waits at, which would move it up, and asking for no fewer aboard than the
+    /// batch carries, which would change its seats.
+    #[inline]
+    pub(crate) fn take_seat(&self, key: u64, rank: u8, batch_max: u16) -> Boarded {
+        let (slot, tag) = self.slot(key);
+        let mut seen = self.look(key);
+        for _ in 0..TRIES {
+            if !seen.boards() || rank > seen.waits() || batch_max < seen.cap() {
+                return Boarded::No;
+            }
+            let left = match seen.seats() {
+                PLENTY => PLENTY,
+                seats => seats - 1,
+            };
+            let taken = (seen.word & !(0xFF << TOP_SHIFT)) | u64::from(left) << TOP_SHIFT;
+            match slot
+                .word
+                .compare_exchange(seen.word, taken, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) if left == 0 => return Boarded::Last,
+                Ok(_) => return Boarded::Seated,
+                Err(word) => seen = Seen { word, tag },
+            }
+        }
+        Boarded::No
+    }
+
     /// The word for `key`, for tests: its leader, the latest to join, and the holds.
     #[cfg(test)]
     pub(crate) fn load(&self, key: u64) -> (u16, u16, u16) {
@@ -484,6 +621,54 @@ impl Flights {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_batch_boards_in_a_held_slot_until_its_seats_are_taken_or_it_is_taken_back() {
+        let flights = Flights::for_requests(8);
+        assert!(!flights.board(7, 2, 3, 2), "not in a slot nobody holds");
+        flights.hold(7);
+        assert_eq!(
+            flights.take_seat(7, 2, u16::MAX),
+            Boarded::No,
+            "nothing boards"
+        );
+        assert!(flights.board(7, 2, 3, 2));
+        assert!(flights.claim(7, 5).is_err(), "no flight begins there");
+        assert!(!flights.cede(7, 5, 2), "nor is the slot given away");
+        let seen = flights.look(7);
+        assert!(seen.boards() && !seen.flies() && !seen.open() && !seen.free());
+        assert_eq!(
+            flights.take_seat(7, 3, u16::MAX),
+            Boarded::No,
+            "more urgent"
+        );
+        assert_eq!(
+            flights.take_seat(7, 2, 2),
+            Boarded::No,
+            "asks for fewer aboard"
+        );
+        assert_eq!(flights.take_seat(7, 1, 3), Boarded::Seated);
+        assert_eq!(flights.take_seat(7, 2, u16::MAX), Boarded::Last);
+        assert_eq!(flights.take_seat(7, 2, u16::MAX), Boarded::No, "full");
+        flights.unboard(7);
+        assert_eq!(flights.load(7), (0, 0, 1), "the hold, and nothing else");
+        // A batch with no cap takes whoever comes, if they ask for no cap either.
+        assert!(flights.board(7, 2, u16::MAX, 0));
+        for _ in 0..600 {
+            assert_eq!(flights.take_seat(7, 2, u16::MAX), Boarded::Seated);
+        }
+        assert_eq!(flights.take_seat(7, 2, 600), Boarded::No, "asks for a cap");
+        flights.unboard(7);
+        flights.unhold(7);
+        assert!(flights.look(7).free());
+        // Nor beside a flight: another key's, in the slot when this key was held.
+        assert!(flights.claim(7, 5).is_ok());
+        flights.hold(7);
+        assert!(!flights.board(7, 2, 3, 2));
+        assert!(!flights.board(7, 2, 300, 2), "nor a cap past a byte");
+        flights.unhold(7);
+        assert_eq!(flights.end(7), 0);
+    }
 
     #[test]
     fn a_flight_that_waits_is_moved_up_in_its_word_and_one_that_left_is_not() {

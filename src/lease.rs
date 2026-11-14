@@ -619,6 +619,10 @@ pub(crate) struct Terms {
     /// that seats its first request, and a request that batches rings for that pass.
     /// `true` until the scheduler has said.
     holds: AtomicBool,
+    /// Does some batch say in its key's word that it boards? A hint, for a request that
+    /// batches to go by before it looks at that word, which the scheduler moves for every
+    /// trip of the key: the scheduler stores it as a pass ends, when it has changed.
+    boards: AtomicBool,
 }
 
 impl Terms {
@@ -629,6 +633,7 @@ impl Terms {
             rides: AtomicBool::new(false),
             windows: [const { core::sync::atomic::AtomicU64::new(0) }; 4],
             holds: AtomicBool::new(true),
+            boards: AtomicBool::new(false),
         }
     }
 
@@ -641,6 +646,19 @@ impl Terms {
     #[inline]
     pub(crate) fn holds(&self) -> bool {
         self.holds.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether some batch may say in its key's word that it boards. Stored by the scheduler
+    /// as a pass ends, when it has changed; a request that reads it wrong only rings where
+    /// it need not have, or looks where it need not have.
+    pub(crate) fn publish_boards(&self, boards: bool) {
+        self.boards
+            .store(boards, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn boards(&self) -> bool {
+        self.boards.load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// What a flight goes by besides: each urgency's ride window, in nanoseconds, and with
@@ -1609,11 +1627,16 @@ pub(crate) struct Door<'a> {
 /// Queue `entry` for the scheduler at `urgency`, whose limit is `limit`: `true` if nobody
 /// need ring for it. With room, somebody must. With none, and if `may` says the request is
 /// one that may wait unseen, in the pool as this found it, the request marks its rank and
-/// waits ([`waits_marked`]).
+/// waits ([`waits_marked`]). And with room or without, a request that `boards` a batch the
+/// scheduler holds back to grow, by a seat in its key's word that is not the last
+/// ([`Flights::take_seat`](crate::flights::Flights::take_seat)), waits for the pass that
+/// sends the batch off.
 ///
 /// The push comes first. The scheduler clears a rank's mark when it holds nothing at that
 /// rank, and then looks at the rank's ring ([`unmark`]): a request that marked before the
-/// clearing pushed before that, and is in the ring by that look.
+/// clearing pushed before that, and is in the ring by that look. And it takes back a
+/// batch's word before it looks at its rings: a request that took a seat before that is in
+/// its ring by then.
 ///
 /// A request looks at the ledger only if the scheduler sleeps, by `bell`. Awake, it is
 /// rung for nothing but a note to pass once more, which costs no wake; and the look would
@@ -1627,12 +1650,14 @@ pub(crate) fn push_quietly(
     entry: crate::queue::Entry,
     limit: Limit,
     may: impl FnOnce(Ledger) -> bool,
+    boards: impl FnOnce() -> bool,
 ) -> bool {
     door.queue.push(urgency, entry);
-    door.bell.is_asleep() && {
-        let seen = door.ledger.load();
-        !seen.admits(urgency, limit) && may(seen) && waits_marked(door.ledger, urgency, limit)
-    }
+    boards()
+        || (door.bell.is_asleep() && {
+            let seen = door.ledger.load();
+            !seen.admits(urgency, limit) && may(seen) && waits_marked(door.ledger, urgency, limit)
+        })
 }
 
 /// A request that was pushed for the scheduler, and found no room for `urgency` under
@@ -2738,7 +2763,7 @@ mod loom_tests {
                 bell: &words.bell,
                 ledger: &words.ledger,
             };
-            let quiet = push_quietly(door, I, entry, limit, |_| true);
+            let quiet = push_quietly(door, I, entry, limit, |_| true, || false);
             let mut woke = !quiet && words.bell.ring();
             woke |= holder.join().unwrap();
             let (sent, parked) = scheduler.join().unwrap();
@@ -2748,6 +2773,60 @@ mod loom_tests {
                     !parked || woke,
                     "asleep beside a free slot and a request nobody rang for: quiet {quiet}"
                 );
+            }
+        });
+    }
+
+    /// A request takes a seat in a batch that boards, and does not ring, as the scheduler
+    /// takes the batch's word back and looks at its rings. A request with a seat is found
+    /// by that look; one with none rang, and the scheduler is awake or woken for it.
+    #[test]
+    fn loom_a_request_that_takes_a_seat_and_does_not_ring_is_found_by_the_pass() {
+        use crate::flights::{
+            Boarded,
+            Flights,
+        };
+        loom::model(|| {
+            let words = Words::new();
+            let flights = Arc::new(Flights::for_requests(1));
+            let (queue, mut consumer) = crate::queue::Queue::new(2);
+            let limit = Limit::slots(1);
+            assert!(words.bell.park());
+            flights.hold(7);
+            assert!(flights.board(7, I.index() as u8, 3, 2));
+            let scheduler = {
+                let (words, flights) = (Arc::clone(&words), Arc::clone(&flights));
+                thread::spawn(move || {
+                    // A pass, in the order `Scheduler::pass` has.
+                    words.bell.looking();
+                    flights.unboard(7);
+                    let popped = consumer.pop_from(I).is_some();
+                    (popped, words.bell.park())
+                })
+            };
+            let entry = crate::queue::Entry {
+                index: 5,
+                serial: 9,
+            };
+            let door = Door {
+                queue: &queue,
+                bell: &words.bell,
+                ledger: &words.ledger,
+            };
+            let quiet = push_quietly(
+                door,
+                I,
+                entry,
+                limit,
+                |_| false,
+                || flights.take_seat(7, I.index() as u8, 3) == Boarded::Seated,
+            );
+            let woke = !quiet && words.bell.ring();
+            let (popped, parked) = scheduler.join().unwrap();
+            if quiet {
+                assert!(popped, "it took a seat, and the pass did not find it");
+            } else {
+                assert!(popped || !parked || woke, "it rang, and nobody heard");
             }
         });
     }

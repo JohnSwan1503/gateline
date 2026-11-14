@@ -3368,8 +3368,13 @@ fn a_submission_that_owes_a_ring_rings_though_it_finds_no_room() {
     assert!(!scheduler.rung());
     // Pushed again as a caller that owes a ring pushes it. A second entry for a request is
     // one the scheduler meets as stale, or as a promotion that moves nothing.
-    pool.shared()
-        .push_submitted(second.index(), Profile::write(), 0, true);
+    let asked = Asked {
+        profile: Profile::write(),
+        key: 0,
+        batch_max: u16::MAX,
+        weight_max: u16::MAX,
+    };
+    pool.shared().push_submitted(second.index(), &asked, true);
     assert!(scheduler.rung());
 }
 
@@ -3641,4 +3646,173 @@ fn a_mark_with_nothing_waiting_behind_it_is_cleared_by_the_next_pass() {
     assert!(pass(&mut scheduler, Instant::now()).is_empty());
     assert_eq!(pool.ledger().queued(), 0);
     assert!(scheduler.park());
+}
+
+/// A pool of two slots whose policy holds batches back a second to grow, under a driver.
+fn holding() -> (Pool<P, A>, Scheduler<P, A>) {
+    let mut policy = Policy::for_slots(2);
+    policy.batch_hold = Duration::from_secs(1);
+    driven(policy)
+}
+
+/// A batched write for key nine, in a batch of three at most.
+fn row() -> Submission<P> {
+    Submission::new(Profile::write_batched(), "row")
+        .keyed(9)
+        .sharing_at_most(3)
+}
+
+/// A pass says whether it leaves a batch that boards, for a request that batches to go by
+/// before it looks at its key's word; and says so again once none does.
+#[test]
+fn a_pass_says_when_it_leaves_a_batch_that_boards_and_when_it_leaves_none() {
+    let (pool, mut scheduler) = holding();
+    let now = Instant::now();
+    assert!(!pool.shared().terms.boards());
+    let _first = pool.submit(row()).unwrap();
+    assert!(pass(&mut scheduler, now).is_empty(), "held back to grow");
+    assert!(pool.shared().terms.boards());
+    let _second = pool.submit(row()).unwrap();
+    let _third = pool.submit(row()).unwrap();
+    assert_eq!(pass(&mut scheduler, now).len(), 1, "full, and sent off");
+    assert!(!pool.shared().terms.boards(), "and nothing boards");
+}
+
+/// A batch with one seat left says nothing in its key's word: whoever takes the last seat
+/// rings, as it would with nothing said, so the word would only cost it a move.
+#[test]
+fn a_batch_with_one_seat_left_does_not_board() {
+    let (pool, mut scheduler) = holding();
+    let now = Instant::now();
+    let pair = || {
+        Submission::new(Profile::write_batched(), "row")
+            .keyed(9)
+            .sharing_at_most(2)
+    };
+    let _first = pool.submit(pair()).unwrap();
+    assert!(pass(&mut scheduler, now).is_empty(), "held back to grow");
+    assert!(scheduler.park());
+    assert!(!pool.shared().flights.look(9).boards());
+    let _second = pool.submit(pair()).unwrap();
+    assert!(scheduler.rung());
+    assert_eq!(pass(&mut scheduler, now).len(), 1, "full, and sent off");
+}
+
+/// A batch the scheduler holds back to grow says so in its key's word. A request that
+/// would only be seated on it takes a seat there, and rings nobody; the last seat rings,
+/// and the pass that brings seats everyone and sends the batch off.
+#[test]
+fn a_request_for_a_batch_that_boards_takes_a_seat_and_rings_nobody() {
+    let (pool, mut scheduler) = holding();
+    let now = Instant::now();
+    let first = pool.submit(row()).unwrap();
+    assert!(scheduler.rung(), "the first of a batch is seated at once");
+    assert!(pass(&mut scheduler, now).is_empty(), "held back to grow");
+    assert!(scheduler.park());
+    assert!(pool.shared().flights.look(9).boards());
+
+    let second = pool.submit(row()).unwrap();
+    assert!(!scheduler.rung(), "a seat, and nothing to ring for");
+    assert_eq!(second.state(), State::Waiting, "in its ring, unseen");
+    let third = pool.submit(row()).unwrap();
+    assert!(scheduler.rung(), "the last seat: a full batch leaves");
+
+    let departures = pass(&mut scheduler, now);
+    assert_eq!(departures.len(), 1);
+    let aboard: Vec<u16> = pool.members(&departures[0]).collect();
+    assert_eq!(aboard, [first.index(), second.index(), third.index()]);
+    assert!(!pool.shared().flights.look(9).boards(), "it has left");
+    for member in aboard {
+        assert!(pool.answer(member, 1).is_ok());
+    }
+    pool.complete(&departures[0]);
+    pass(&mut scheduler, now);
+    assert!(
+        pool.shared().flights.look(9).free(),
+        "and the key is nobody's"
+    );
+    assert_eq!(pool.ledger().busy(), 0);
+}
+
+/// With seats to spare the batch leaves when its hold is up, with whoever took one: the
+/// hold's end brings the pass, and the pass finds them in their rings.
+#[test]
+fn a_batch_that_boards_leaves_with_whoever_took_a_seat_when_its_hold_is_up() {
+    let (pool, mut scheduler) = holding();
+    let now = Instant::now();
+    let hold = Duration::from_secs(1);
+    // No cap: it takes whoever comes.
+    let asked = || Submission::new(Profile::write_batched(), "row").keyed(9);
+    let first = pool.submit(asked()).unwrap();
+    let (passed, departures) = timed(&mut scheduler, now);
+    assert!(departures.is_empty());
+    assert_eq!(passed.next, Some(now + hold));
+    assert!(scheduler.park());
+    let rest: Vec<_> = (0..5).map(|_| pool.submit(asked()).unwrap()).collect();
+    assert!(!scheduler.rung(), "none of them rings");
+    // A pass for something else seats them, and says again that the batch boards.
+    let (passed, departures) = timed(&mut scheduler, now + hold / 2);
+    assert!(departures.is_empty(), "still held");
+    assert_eq!(passed.next, Some(now + hold));
+    assert!(rest.iter().all(|ticket| ticket.state() == State::Seated));
+    assert!(scheduler.park());
+    let late = pool.submit(asked()).unwrap();
+    assert!(!scheduler.rung());
+
+    let departures = pass(&mut scheduler, now + hold);
+    assert_eq!(departures.len(), 1, "the hold is up");
+    let aboard: Vec<u16> = pool.members(&departures[0]).collect();
+    assert_eq!(aboard.len(), 7);
+    assert_eq!((aboard[0], aboard[6]), (first.index(), late.index()));
+    pool.complete(&departures[0]);
+    pass(&mut scheduler, now + hold);
+    assert!(pool.shared().flights.look(9).free());
+}
+
+/// A request the scheduler must do more for than seat it on the batch rings, as it always
+/// has: one for another key; one more urgent than the batch, which moves it up; one that
+/// asks for fewer aboard, or for less weight, which caps it.
+#[test]
+fn a_request_a_boarding_batch_must_change_for_rings() {
+    fn rings(asked: Submission<P>) -> bool {
+        let (pool, mut scheduler) = holding();
+        let _first = pool.submit(row()).unwrap();
+        assert!(pass(&mut scheduler, Instant::now()).is_empty());
+        assert!(scheduler.park());
+        let _second = pool.submit(asked).unwrap();
+        scheduler.rung()
+    }
+    assert!(!rings(row()));
+    assert!(rings(
+        Submission::new(Profile::write_batched(), "row")
+            .keyed(8)
+            .sharing_at_most(3)
+    ));
+    let urgent = Profile::write_batched().with_urgency(Urgency::Critical);
+    assert!(rings(
+        Submission::new(urgent, "row").keyed(9).sharing_at_most(3)
+    ));
+    assert!(rings(row().sharing_at_most(2)));
+    assert!(rings(row().carrying_at_most(8)));
+    // And less urgent work boards it as it stands.
+    let later = Profile::write_batched().with_urgency(Urgency::Deferred);
+    assert!(!rings(
+        Submission::new(later, "row").keyed(9).sharing_at_most(3)
+    ));
+}
+
+/// A batch capped by weight does not board by its word, which has no room to say how much
+/// it still carries: whoever comes for it rings, and the scheduler seats it at once.
+#[test]
+fn a_batch_capped_by_weight_boards_through_the_scheduler() {
+    let (pool, mut scheduler) = holding();
+    let _first = pool.submit(row().carrying_at_most(2)).unwrap();
+    assert!(pass(&mut scheduler, Instant::now()).is_empty(), "held");
+    assert!(scheduler.park());
+    assert!(!pool.shared().flights.look(9).boards());
+    let _second = pool.submit(row()).unwrap();
+    assert!(scheduler.rung());
+    let departures = pass(&mut scheduler, Instant::now());
+    assert_eq!(departures.len(), 1, "full, by weight");
+    assert_eq!(pool.members(&departures[0]).count(), 2);
 }

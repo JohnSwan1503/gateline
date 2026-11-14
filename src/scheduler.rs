@@ -388,6 +388,11 @@ pub struct Scheduler<P, A> {
     tight: bool,
     /// What was last published to callers, to see the policy change.
     published: Published,
+    /// The keys of the batches this scheduler has said board, in their keys' words, since
+    /// its last pass began; see `board`.
+    boarding: Vec<u64>,
+    /// What this scheduler last said in `Terms::boards`, which it alone stores.
+    boarded: bool,
     /// By request index: the trip the scheduler gave the direct departure that request leads,
     /// when it adopted it, or zero; see `adopt`. Whoever ends the departure names the request.
     adopted: Vec<u16>,
@@ -438,6 +443,8 @@ impl<P, A> Scheduler<P, A> {
                 policy.ride_windows(),
                 policy.batch_hold != Duration::ZERO,
             ),
+            boarding: Vec::with_capacity(requests),
+            boarded: false,
             adopted: vec![0; requests + 1],
             leading: vec![0; requests + 1],
             riding: vec![0; requests + 1],
@@ -491,11 +498,17 @@ impl<P, A> Scheduler<P, A> {
         #[cfg(probe)]
         let before = did();
         self.shared.bell.looking();
+        self.unboard();
         self.publish_terms();
         self.retire();
         self.admit(&mut now);
         let (departed, next) = self.depart(&mut now, dispatch);
         self.publish_tight();
+        let boards = !self.boarding.is_empty();
+        if boards != self.boarded {
+            self.boarded = boards;
+            self.shared.terms.publish_boards(boards);
+        }
         #[cfg(probe)]
         if did() == before {
             probe!(PassIdle);
@@ -1881,6 +1894,7 @@ impl<P, A> Scheduler<P, A> {
                     // Held back to let the batch grow; the queue behind it is not.
                     sooner(&mut next, self.shared.at(expiry));
                     self.scratch.push_back(trip);
+                    self.board(trip);
                     continue;
                 }
                 let mut attempt = self.attempt(trip, urgency, fenced, now);
@@ -1955,6 +1969,47 @@ impl<P, A> Scheduler<P, A> {
         self.trips[trip as usize]
             .as_ref()
             .filter(|standing| standing.departed.is_none() && standing.urgency == urgency)
+    }
+
+    /// `trip` is a batch left held back to grow: say so in its key's word, with the seats
+    /// it has left, so that a request that would only be seated on it takes a seat there
+    /// and rings nobody (`Shared::boards`). The last seat rings, and the pass it brings
+    /// finds the batch full; the hold's end brings a pass of its own.
+    ///
+    /// Only a batch whose weight is not capped, which the word has no room to say. A batch
+    /// the word cannot say, or a slot with another key's flight in it, is left as it was,
+    /// and whoever comes for it rings.
+    fn board(&mut self, trip: u16) {
+        let Some(standing) = self.trips[usize::from(trip)].as_ref() else {
+            return;
+        };
+        if standing.key == 0 || standing.weight_cap != u16::MAX {
+            return;
+        }
+        let aboard = self.shared.trips.get(trip).load().cohort(standing.cap);
+        let seats = standing.cap.saturating_sub(aboard);
+        if seats < 2 {
+            // Whoever takes the last seat rings, as it would with nothing said.
+            return;
+        }
+        let rank = standing.urgency.index() as u8;
+        if self
+            .shared
+            .flights
+            .board(standing.key, rank, standing.cap, seats)
+        {
+            self.boarding.push(standing.key);
+        }
+    }
+
+    /// Take back every word that says a batch boards, at the start of a pass, before the
+    /// rings are looked at and before any trip is retired: whoever took a seat is in a ring
+    /// by now, and is seated by this pass; whoever comes from here rings, until the pass
+    /// says again which batches board.
+    fn unboard(&mut self) {
+        for key in self.boarding.drain(..) {
+            self.shared.flights.unboard(key);
+        }
     }
 
     /// When the hold on `trip` is up, if it is a batch still held back to grow: one with room,

@@ -311,7 +311,10 @@ away part way, the next request aboard calls, for a read.
   scheduler would have, and a second waiter puts both in the scheduler's hands, in the order
   they came. A submission that finds no room while the scheduler sleeps rings nobody: it
   marks its rank in the ledger, as the scheduler marks the rank of a trip it leaves
-  waiting, and whoever gives back a slot that rank may take rings for it.
+  waiting, and whoever gives back a slot that rank may take rings for it. And a batch the
+  scheduler holds back to grow says so in its key's word, with the seats it has left: a
+  request for it takes a seat there and rings nobody, and the pass that ends the hold
+  seats everyone who did.
 - **Answers read in place.** A runner puts an answer once, and every reader holds a reference
   into that one cell. The answer type need not be `Clone`.
 - **No dependencies** unless a feature asks: `tokio` for tokio, and `tower` for

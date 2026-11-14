@@ -792,33 +792,37 @@ Estimates, each with what it rests on.
 
 ## Where parity is not reached
 
-- **Two tasks for one slot, `enter` and `submit`.** `enter` 486 to 488 against 382 to 385
-  when this was written, and 403 to 420 against 392 since a keyed entry that is all that
-  waits is handed its slot; `submit` 472 against 398 through a oneshot, and 464 under the
-  combining driver, which is ahead of the stack that answers through a task's handle, 533. One scheduler ordering the
-  waiters costs 70 to 90 ns a handover on one worker and 100 to 170 on four. A lease is
-  handed its slot instead, and reads 323 to 330 against the semaphore's 318.
+From the sitting the README's table is from, on `545eed4`, unless a bullet says otherwise.
+
+- **Two tasks for one slot, `submit`.** 475 against 374 through a oneshot; 468 under the
+  combining driver, which is ahead of the stack that answers through a task's handle, 536.
+  `enter` reads 418 to 422 against 405 to 424, level, where it read 486 to 488 against 382
+  to 385 when this was written. A lease is handed its slot, and reads 347 to 349 against
+  the semaphores' 318 to 328.
 - **One worker, whatever waits.** With four slots for sixteen tasks, `lease` 152 against 79,
-  `enter` 177 against 118, `submit` 197 against 166 to 172.
-- **`submit` with a slot for every task, under the task driver.** 783 against 266 to 286.
-- **`submit` with four slots for sixteen, against the stack that answers through a
-  handle.** 589 against 518, and 627 under the combining driver, which was level, 510,
-  before a runner finished its own members: [a runner that finishes whom it was sent
-  with](#a-runner-that-finishes-whom-it-was-sent-with).
-- **Batched reads with one task, or two for one slot.** `batch` 610 and 496 against the
-  hand-built batcher's 493 and 458. A batch of one is a trip of one, sent by a pass, where
+  `enter` 177 against 118, `submit` 197 against 166 to 172, when this was written.
+- **`submit` with a slot for every task, under the task driver.** 784 against 266 to 283.
+- **`submit` with four slots for sixteen, under the combining driver.** 630 against 587
+  for the stack that answers through a task's handle; it was level, 510, before a runner
+  finished its own members: [a runner that finishes whom it was sent
+  with](#a-runner-that-finishes-whom-it-was-sent-with). Under the task driver it is ahead,
+  580.
+- **Batched reads with one task, or two for one slot.** `batch` 569 and 492 against the
+  hand-built batcher's 522 and 461. A batch of one is a trip of one, sent by a pass, where
   the batcher's task drains a channel.
-- **Batched reads held until full.** `batch, full` 232 and 234 with sixteen tasks against
-  214 and 221, and 600 and 460 with one and two against 547 and 400: the pool holds a
+- **Batched reads held until full.** `batch, full` 230 and 234 with sixteen tasks against
+  212 and 221, and 582 and 459 with one and two against 514 and 398: the pool holds a
   batch by a pass that stamps it and a timer, and every member is still pushed, and seated
   by the pass that sends the batch off.
-- **A key costs `enter` a clock read.** 108 against 99 with no key, with a slot for each.
-- **Two tasks to a key, four slots for sixteen.** `enter` 310 against 278 for a semaphore
-  and a map in sixty-four parts; ahead of the map behind one mutex, 360.
-- **Every task on one key.** `enter` 135 against 130 to 131, with a slot for each task
-  and with four for sixteen, and 134 against 129 to 130 in the sitting before it. Not
-  broken down: fifteen of sixteen callers join one word, and the leader answers and wakes
-  each.
+- **A key costs `enter` a clock read.** 109 against 99 with no key, with a slot for each.
+- **Two tasks to a key, four slots for sixteen.** `enter` 312 against 272 for a semaphore
+  and a map in sixty-four parts; ahead of the map behind one mutex, 339, and of
+  `asyncband`, 389. The leaders that find no room still wait with the scheduler, and are
+  seated, granted and retired by it, when more than one waits.
+- **Every task on one key, read as level.** `enter` 134 against 144 for the stack in this
+  sitting, and 135 against 130 to 131 in a sitting of another build; the stack's row moves
+  that much between builds. Not broken down: fifteen of sixteen callers join one word, and
+  the leader answers and wakes each.
 
 ## Measuring
 

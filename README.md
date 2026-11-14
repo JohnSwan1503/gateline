@@ -337,85 +337,112 @@ tokio's semaphore:
 
 | tasks / slots | 1 / 1 | 2 / 1 | 16 / 16 | 16 / 4 |
 |---|---:|---:|---:|---:|
-| the loop with nothing in it | 282 | 141 | 52 | 52 |
+| the loop with nothing in it | 263 | 140 | 52 | 52 |
 | **A slot to work under** | | | | |
-| `tokio::sync::Semaphore` | 290 | 321 | 184 | 519 |
-| `async_lock::Semaphore` | 284 | 315 | 218 | 215 |
-| `asyncband::semaphore::Semaphore` | 289 | 330 | 191 | 620 |
-| `saa::Semaphore` | 297 | 40,366 | 106 | 8,540 |
-| `Pool::lease` | 307 | 348 | 67 | 328 |
-| `Pool::lease`, combining driver | 289 | 346 | 66 | 343 |
+| `tokio::sync::Semaphore` | 302 | 325 | 185 | 528 |
+| `async_lock::Semaphore` | 283 | 318 | 219 | 214 |
+| `asyncband::semaphore::Semaphore` | 292 | 328 | 190 | 626 |
+| `saa::Semaphore` | 314 | 40,233 | 97 | 8,526 |
+| `Pool::lease` | 298 | 349 | 67 | 348 |
+| `Pool::lease`, combining driver | 308 | 347 | 67 | 359 |
 | **The same, as a tower layer round a service** | | | | |
-| `tower::limit::ConcurrencyLimit` | 288 | 338 | 212 | 587 |
-| `gateline::tower::Admit` | 308 | 365 | 85 | 359 |
-| `gateline::tower::Admit`, combining driver | 317 | 349 | 85 | 371 |
+| `tower::limit::ConcurrencyLimit` | 292 | 355 | 212 | 585 |
+| `gateline::tower::Admit` | 327 | 368 | 85 | 375 |
+| `gateline::tower::Admit`, combining driver | 319 | 374 | 85 | 383 |
 | **Keyed work, run once for everyone who asks** | | | | |
-| a tokio semaphore, and a map of keys in flight behind a mutex | 359 | 421 | 446 | 665 |
-| the same, the map in sixty-four parts | 375 | 385 | 213 | 624 |
-| `asyncband`'s semaphore and its single-flight `Group` | 356 | 393 | 434 | 866 |
-| `Pool::enter` | 373 | 521 | 108 | 431 |
-| `Pool::enter`, combining driver | 367 | 516 | 108 | 439 |
-| `gateline::tower::Share` | 391 | 541 | 122 | 460 |
-| `gateline::tower::Share`, combining driver | 392 | 566 | 122 | 473 |
+| a tokio semaphore, and a map of keys in flight behind a mutex | 379 | 417 | 454 | 724 |
+| the same, the map in sixty-four parts | 376 | 405 | 207 | 667 |
+| `asyncband`'s semaphore and its single-flight `Group` | 373 | 424 | 439 | 866 |
+| `Pool::enter` | 371 | 422 | 109 | 402 |
+| `Pool::enter`, combining driver | 372 | 418 | 109 | 427 |
+| `gateline::tower::Share` | 396 | 444 | 123 | 437 |
+| `gateline::tower::Share`, combining driver | 400 | 428 | 123 | 462 |
+| **The same, two tasks to each key** | | | | |
+| a tokio semaphore, and a map of keys in flight behind a mutex | 373 | 239 | 350 | 339 |
+| the same, the map in sixty-four parts | 369 | 233 | 102 | 272 |
+| `asyncband`'s semaphore and its single-flight `Group` | 368 | 246 | 294 | 389 |
+| `Pool::enter` | 366 | 236 | 76 | 312 |
+| `Pool::enter`, combining driver | 374 | 248 | 77 | 324 |
 | **Work a runner performs** | | | | |
-| a tokio permit, a spawned task, and its answer through a oneshot | 435 | 393 | 283 | 728 |
-| the same, its answer through the task's handle | 470 | 534 | 267 | 515 |
-| `Pool::submit` | 663 | 621 | 840 | 664 |
-| `Pool::submit`, combining driver | 413 | 498 | 263 | 612 |
+| a tokio permit, a spawned task, and its answer through a oneshot | 450 | 374 | 283 | 800 |
+| the same, its answer through the task's handle | 475 | 536 | 266 | 587 |
+| `Pool::submit` | 569 | 475 | 784 | 580 |
+| `Pool::submit`, combining driver | 412 | 468 | 263 | 630 |
+| **Batched reads: a group key, and an id for each task** | | | | |
+| a tokio permit, a channel into one task that takes what waits as one batch, a oneshot back | 522 | 461 | 609 | 403 |
+| `dataloader`'s `Loader` | 3,379 | 1,918 | 1,017 | 1,011 |
+| `Pool::submit` | 569 | 492 | 525 | 388 |
+| `Pool::submit`, combining driver | 530 | 535 | 526 | 385 |
+| **The same, each batch held until every task is aboard, or a millisecond** | | | | |
+| the channel and its task, waiting for every task | 514 | 398 | 212 | 221 |
+| `dataloader`'s `Loader`, its batch as large as the tasks | 576 | 1,061 | 1,041 | 1,038 |
+| `Pool::submit`, `Policy::batch_hold` a millisecond | 582 | 459 | 230 | 234 |
+| `Pool::submit`, the same, combining driver | 538 | 493 | 239 | 240 |
 
 - With one task, every row is mostly the task's own yield: the loop with nothing in it
-  reads 282 ns.
-- With a slot for every task, a lease and an entry never meet the scheduler. A lease is 66 to
-  67 ns; `saa`'s semaphore, which is one word too, is 106, and the others 184 to 218. An entry
-  is 108 against 213 to 446.
+  reads 263 ns.
+- With a slot for every task, a lease and an entry never meet the scheduler. A lease is 67
+  ns; `saa`'s semaphore, which is one word too, is 97, and the others 185 to 219. An entry
+  is 109 against 207 to 454.
 - With a slot for every task, a submission under the combining driver never meets it
   either: its caller takes the slot and calls the dispatch closure itself, and its runner is
-  spawned on the caller's own worker. 263 ns, where a permit and a spawned task cost 267 to
-  283. Under the task driver, whose dispatch runs in the task alone, it is 840.
-- With four slots for sixteen tasks, most requests queue. A lease is 328 to 343 ns against 519
-  for tokio's semaphore and 620 for `asyncband`'s, which hand a permit to whoever has waited
-  longest as the pool does; an entry 431 to 439 against 624 to 866; and a submission 612 to
-  664 against 515 to 728.
+  spawned on the caller's own worker. 263 ns, where a permit and a spawned task cost 266 to
+  283. Under the task driver, whose dispatch runs in the task alone, it is 784.
+- With four slots for sixteen tasks, most requests queue. A lease is 348 to 359 ns against 528
+  for tokio's semaphore and 626 for `asyncband`'s, which hand a permit to whoever has waited
+  longest as the pool does; an entry 402 to 427 against 667 to 866; and a submission 580 to
+  630 against 587 to 800. A submission that finds no room while the scheduler sleeps
+  rings nobody, and its runner finishes and wakes it, so it costs one pass, not three.
 - With two tasks for one slot, the lease that waits is all that waits, and whoever gives the
-  slot back hands it on with no pass of the scheduler: 346 to 348 ns, where the semaphores
-  read 315 to 330. So does the scheduler, of a lease it finds alone, so a pool with one
+  slot back hands it on with no pass of the scheduler: 347 to 349 ns, where the semaphores
+  read 318 to 328. So does the scheduler, of a lease it finds alone, so a pool with one
   waiter at a time comes to rest there. An entry for a key is handed its slot the same
-  way, as the leader of its key's flight: in a sitting of its own it reads 403 to 420 ns,
-  where the table's sitting, from before that, has 516 to 521, and what is built on a
-  semaphore for a key reads 392. Every row of this column is one of two numbers, 35 to 70 ns apart, by a state of the runtime's that a
-  run is in or is not, and its median is the one more of the seven runs were in:
-  `benches/study/` has it.
-- In the rows for keyed work every task has a key of its own, so nothing is shared: they
-  read what a key costs. With two tasks to each key, in a sitting of its own, a caller
-  that finds its key in flight joins it in the key's own word and waits for the answer,
-  with no pass of the scheduler. With a slot for every task the pool reads 79 to 81 ns
-  where a semaphore and a map of keys read 103 to 350. With two tasks for one slot it reads
-  226 to 246 against 216 to 226. With four slots for sixteen it reads 310 to 319: ahead of
-  the map behind one mutex, 360, and behind the map in sixty-four parts, 278.
-  `benches/study/` has those rows, the same with four tasks to a key and with all sixteen
-  on one, and what is not built.
+  way, as the leader of its key's flight: 418 to 422 ns, where what is built on a
+  semaphore for a key reads 405 to 424. Every row of this column is one of two numbers,
+  35 to 70 ns apart, by a state of the runtime's that a run is in or is not, and its median
+  is the one more of the seven runs were in: `benches/study/` has it.
+- With two tasks to each key, a caller that finds its key in flight joins it in the key's
+  own word and waits for the answer, with no pass of the scheduler. With a slot for every
+  task the pool reads 76 to 77 ns where the others read 102 to 350; with one task or two for
+  one slot it is level with them; with four slots for sixteen it reads 312 to 324: ahead of
+  the map behind one mutex, 339, and of `asyncband`, 389, and behind the map in sixty-four
+  parts, 272. With four tasks to a key it reads 157 in both of those columns against 181
+  and more, and with all sixteen on one key 134 against 144. `benches/study/` has those
+  rows and what is not built.
+- Batched reads, with a batch formed while its trip waits for a slot: with sixteen tasks
+  the pool reads 525 to 526 and 385 to 388 against 609 and 403 for the channel and its
+  task, and it is ahead of `dataloader`'s loader in every column; that loader runs one
+  batch at a time behind a lock, and yields ten times before each. With one task or two, a
+  batch of one or two is a trip sent by a pass: 530 to 569 and 492 to 535 against 522 and
+  461. Held until full, with sixteen tasks the pool reads 230 to 240 against 212 to 221 for
+  the channel, and with one task or two 538 to 582 and 459 to 493 against 514 and 398: a
+  member takes a seat in a held batch with one compare-and-swap and rings nobody, and is
+  still pushed, and seated by the pass that sends the batch off. Against the loader told to
+  run a batch as large as the tasks it is ahead in every column but one task, where the two
+  are level, 582 against 576.
 - As a tower layer the pool costs a lease and one count on its handle: 85 ns with a slot for
-  every task against 212 for tower's own limit, 349 to 365 against 338 with two tasks for one
-  slot, and 359 to 371 against 587 with four slots for sixteen. A call shared by key costs an
-  entry and a clone of the response: 122, and 460 to 473.
-- `async_lock::Semaphore` reads 215 ns with four slots for sixteen tasks because it hands
+  every task against 212 for tower's own limit, 368 to 374 against 355 with two tasks for one
+  slot, and 375 to 383 against 585 with four slots for sixteen. A call shared by key costs an
+  entry and a clone of the response: 123, and 437 to 462.
+- `async_lock::Semaphore` reads 214 ns with four slots for sixteen tasks because it hands
   nothing over: a permit given back goes to whoever asks next, and 95 acquires in 100 find one
   free at once, with twelve tasks waiting. With two tasks for one slot, one task takes the
   permit for all its 20,000 operations while the other waits; in every other row here the two
   end together.
-- `saa::Semaphore` reads 40,366 ns with two tasks for one slot, and 8,540 with four slots
+- `saa::Semaphore` reads 40,233 ns with two tasks for one slot, and 8,526 with four slots
   for sixteen tasks. A waiter of its spins for a fixed time before it sleeps, which suits a
   permit held for nanoseconds and not one held across a yield: on one worker every acquire
   that waits costs about 45,000 ns.
 
 The crates are there for scale: none of them orders anything by urgency, and only
-`asyncband`'s group shares anything. They are tokio 1.54.1, async-lock 3.5.0, asyncband 0.7.4,
-saa 5.6.4 and tower 0.5.3, and all but tokio are compiled only into a build made with
-`--cfg rivals`, which `benches/study/variants.py --runs 7 --features tokio,tower rivals=rivals`
-makes and runs; the table is from that build. Read small differences with care. The first
-two columns move from run to run: over those seven runs the loop with nothing in it read
-between 243 and 302 ns with one task. And the semaphore's row, which has none of this crate's
-code in it, has read 184 ns at sixteen tasks in one build and 225 in another.
+`asyncband`'s group and `dataloader` share anything. They are tokio 1.54.1, async-lock 3.5.0,
+asyncband 0.7.4, saa 5.6.4, tower 0.5.3 and dataloader 0.18.0, and all but tokio are compiled
+only into a build made with `--cfg rivals`, which
+`benches/study/variants.py --runs 7 --features tokio,tower rivals=rivals` makes and runs; the
+table is from that build, in one sitting. Read small differences with care. The first two
+columns move from run to run: over those seven runs the loop with nothing in it read between
+240 and 284 ns with one task. And the semaphore's row, which has none of this crate's code
+in it, read 185 ns at sixteen tasks and, as the same row later in the same runs, 217.
 `benches/study/` has where the time goes, cell by cell, and the scripts that compare two
 trees.
 

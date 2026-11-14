@@ -333,7 +333,12 @@ impl Standing {
 /// What the scheduler publishes for callers that take a slot or join a flight without it:
 /// each urgency's limit and `may_take`, for leases, and each urgency's ride window in
 /// nanoseconds, for flights.
-type Published = ([Limit; 4], fn(crate::profile::Profile) -> bool, [u64; 4]);
+type Published = (
+    [Limit; 4],
+    fn(crate::profile::Profile) -> bool,
+    [u64; 4],
+    bool,
+);
 
 /// Owned by the one scheduler thread. Drive it with [`Scheduler::pass`], and between passes
 /// [`Scheduler::park`] says whether it may sleep. [`driver`](crate::driver) has that loop
@@ -365,6 +370,9 @@ pub struct Scheduler<P, A> {
     shares: [usize; 4],
     /// The ranks this scheduler has marked queued in the ledger, which it alone moves.
     queued: u8,
+    /// What this scheduler last said in [`Shared::tight`](crate::pool::Shared), which it
+    /// alone stores.
+    tight: bool,
     /// What was last published to callers, to see the policy change.
     published: Published,
     /// By request index: the trip the scheduler gave the direct departure that request leads,
@@ -408,7 +416,13 @@ impl<P, A> Scheduler<P, A> {
             first: Vec::with_capacity(requests),
             shares,
             queued: 0,
-            published: (policy.every_limit(), policy.may_take, policy.ride_windows()),
+            tight: false,
+            published: (
+                policy.every_limit(),
+                policy.may_take,
+                policy.ride_windows(),
+                policy.batch_hold != Duration::ZERO,
+            ),
             adopted: vec![0; requests + 1],
             leading: vec![0; requests + 1],
             riding: vec![0; requests + 1],
@@ -466,11 +480,31 @@ impl<P, A> Scheduler<P, A> {
         self.retire();
         self.admit(&mut now);
         let (departed, next) = self.depart(&mut now, dispatch);
+        self.publish_tight();
         #[cfg(probe)]
         if did() == before {
             probe!(PassIdle);
         }
         Passed { departed, next }
+    }
+
+    /// Say whether this pass leaves the pool with no room for interactive work, if that
+    /// has changed: what a submission goes by before it looks for itself. One load of the
+    /// ledger, and a store when the pool has filled or emptied since the last pass.
+    #[inline]
+    fn publish_tight(&mut self) {
+        let limit = self.published.0[Urgency::Interactive.index()];
+        let tight = !self
+            .shared
+            .ledger
+            .load()
+            .admits(Urgency::Interactive, limit);
+        if tight != self.tight {
+            self.tight = tight;
+            self.shared
+                .tight
+                .store(tight, core::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// After a pass that found nothing more to do: may the thread sleep? `true` if nothing has
@@ -531,13 +565,16 @@ impl<P, A> Scheduler<P, A> {
     fn publish_terms(&mut self) {
         let (limits, may_take) = (self.policy.every_limit(), self.policy.may_take);
         let windows = self.policy.ride_windows();
+        let holds = self.policy.batch_hold != Duration::ZERO;
         if limits != self.published.0
             || !core::ptr::fn_addr_eq(may_take, self.published.1)
             || windows != self.published.2
+            || holds != self.published.3
         {
             self.shared.terms.publish(limits, may_take);
             self.shared.terms.publish_rides(windows);
-            self.published = (limits, may_take, windows);
+            self.shared.terms.publish_holds(holds);
+            self.published = (limits, may_take, windows, holds);
             if self.queued != 0 {
                 self.shared.ledger.queue(self.queued);
             }
@@ -1731,6 +1768,10 @@ impl<P, A> Scheduler<P, A> {
         now: &mut Now<'_>,
         dispatch: &mut dyn FnMut(Departure),
     ) -> (usize, Option<Instant>) {
+        // A rank a submission marked for itself, having found no room
+        // (`Shared::waits_quietly`), is this scheduler's to clear from here, as one it
+        // marked: when nothing waits at it.
+        self.queued |= self.shared.ledger.load().queued();
         if self.quiet() {
             // Nothing to send, nothing timed, and no mark to clear.
             return (0, None);
@@ -1840,8 +1881,14 @@ impl<P, A> Scheduler<P, A> {
         // those ranks may go again, and releases stop ringing for them.
         let stale = self.queued & !blocked;
         if stale != 0 {
-            self.shared.ledger.dequeue(stale);
             self.queued &= !stale;
+            // A submission that marked one of those ranks for itself, and did not ring,
+            // may be in the rank's ring unseen: then pass again for it.
+            if lease::unmark(&self.shared.ledger, stale, |urgency| {
+                self.consumer.peek_from(urgency).is_some()
+            }) {
+                self.shared.bell.ring();
+            }
         }
         // Deferred work still waiting after all that: when its patience runs out is timed.
         if let Some(since) = self.oldest_deferred() {

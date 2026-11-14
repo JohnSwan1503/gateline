@@ -615,6 +615,10 @@ pub(crate) struct Terms {
     /// `Policy::ride_window` for each urgency, by its index, in nanoseconds: how long after a
     /// flight left a caller at that urgency may still join it.
     windows: [core::sync::atomic::AtomicU64; 4],
+    /// Does the policy hold a batch back to grow? Then a batch's hold counts from the pass
+    /// that seats its first request, and a request that batches rings for that pass.
+    /// `true` until the scheduler has said.
+    holds: AtomicBool,
 }
 
 impl Terms {
@@ -624,7 +628,19 @@ impl Terms {
             may_take: AtomicPtr::new(may_take as *mut ()),
             rides: AtomicBool::new(false),
             windows: [const { core::sync::atomic::AtomicU64::new(0) }; 4],
+            holds: AtomicBool::new(true),
         }
+    }
+
+    /// Whether the policy holds batches back to grow. Stored as the limits are.
+    pub(crate) fn publish_holds(&self, holds: bool) {
+        self.holds
+            .store(holds, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn holds(&self) -> bool {
+        self.holds.load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// What a flight goes by besides: each urgency's ride window, in nanoseconds, and with
@@ -669,7 +685,7 @@ impl Terms {
     }
 
     #[inline]
-    fn may_take(&self, profile: Profile) -> bool {
+    pub(crate) fn may_take(&self, profile: Profile) -> bool {
         let may_take = self.may_take.load(core::sync::atomic::Ordering::Acquire);
         // SAFETY: only `new` and `publish` store here, each a `fn(Profile) -> bool` cast to a
         // pointer, so this is that function pointer back.
@@ -1001,7 +1017,8 @@ pub(crate) fn shares(profile: Profile, key: u64) -> bool {
 /// has claimed and reset and not yet published, takes its slot as a lease's fast path does,
 /// [`take`], and departs at once with no trip, no pass and no wake. Its caller leads it, or
 /// its `runner` performs it. `Ok` is the slot. `Err` sends the request to the scheduler, with
-/// nothing changed.
+/// nothing changed, and says whether a ring is owed for a take that was undone ([`take`]):
+/// a push that rings settles it, and one that would not must ring for it.
 ///
 /// So it passes what a lease may pass: a request pushed and not yet popped, for at most the
 /// scheduler's next pass.
@@ -1019,10 +1036,10 @@ pub(crate) fn depart_direct<P, A>(
     profile: Profile,
     weight: u16,
     runner: bool,
-) -> Result<u16, ()> {
+) -> Result<u16, bool> {
     match shared.clock.get() {
         Some(_) => depart_by(shared, index, profile, weight, runner),
-        None => Err(()),
+        None => Err(false),
     }
 }
 
@@ -1035,7 +1052,7 @@ fn depart_by<P, A>(
     profile: Profile,
     weight: u16,
     runner: bool,
-) -> Result<u16, ()> {
+) -> Result<u16, bool> {
     // A runner's work looks before it takes: one load of the ledger, and no take that would be
     // undone. With every slot busy a submission's add and undo cost it far more than the two
     // instructions, measured at 40 to 50 ns in 650 with four slots for sixteen tasks, and the
@@ -1046,11 +1063,11 @@ fn depart_by<P, A>(
         let urgency = profile.urgency();
         let limit = shared.terms.limit(urgency);
         if !shared.ledger.load().admits_lease(urgency, limit) {
-            return Err(());
+            return Err(false);
         }
     }
     // An undo that owes a ring is rung for by the push that follows.
-    let slot = take(shared, profile, weight).map_err(drop)?;
+    let slot = take(shared, profile, weight)?;
     let node = shared.requests.get(index);
     node.word()
         .reset(Request::new(profile).seated(Role::Leader, 0));
@@ -1579,6 +1596,72 @@ pub(crate) fn wanted_under(prior: Ledger, weight: u16, terms: &Terms) -> bool {
     Urgency::ALL.into_iter().any(|urgency| {
         queued & queued_bit(urgency) != 0 && after.admits(urgency, terms.limit(urgency))
     })
+}
+
+/// The words a request goes to the scheduler by: its rings, its bell, and the ledger.
+#[derive(Clone, Copy)]
+pub(crate) struct Door<'a> {
+    pub(crate) queue: &'a crate::queue::Queue,
+    pub(crate) bell: &'a crate::queue::AtomicBell,
+    pub(crate) ledger: &'a AtomicLedger,
+}
+
+/// Queue `entry` for the scheduler at `urgency`, whose limit is `limit`: `true` if nobody
+/// need ring for it. With room, somebody must. With none, and if `may` says the request is
+/// one that may wait unseen, in the pool as this found it, the request marks its rank and
+/// waits ([`waits_marked`]).
+///
+/// The push comes first. The scheduler clears a rank's mark when it holds nothing at that
+/// rank, and then looks at the rank's ring ([`unmark`]): a request that marked before the
+/// clearing pushed before that, and is in the ring by that look.
+///
+/// A request looks at the ledger only if the scheduler sleeps, by `bell`. Awake, it is
+/// rung for nothing but a note to pass once more, which costs no wake; and the look would
+/// be one more visit to the line every taker moves, for every request that finds room.
+/// Nothing rests on what the bell said: a scheduler that wakes the next instant is the
+/// one the marks are for.
+#[inline]
+pub(crate) fn push_quietly(
+    door: Door<'_>,
+    urgency: Urgency,
+    entry: crate::queue::Entry,
+    limit: Limit,
+    may: impl FnOnce(Ledger) -> bool,
+) -> bool {
+    door.queue.push(urgency, entry);
+    door.bell.is_asleep() && {
+        let seen = door.ledger.load();
+        !seen.admits(urgency, limit) && may(seen) && waits_marked(door.ledger, urgency, limit)
+    }
+}
+
+/// A request that was pushed for the scheduler, and found no room for `urgency` under
+/// `limit`, marks its rank: `true` if it may wait without ringing. One `fetch_or`. It
+/// returns the pool as it was, so a slot given back before the mark is in that word, and
+/// the request rings for it; one given back after it finds the mark, and whoever gave it
+/// back rings ([`wanted`]). A fence raised meanwhile is in the word too, and is the
+/// scheduler's to decide by.
+#[inline]
+fn waits_marked(ledger: &AtomicLedger, urgency: Urgency, limit: Limit) -> bool {
+    let prior = ledger.queue(queued_bit(urgency));
+    !prior.fence().raised() && !prior.admits(urgency, limit)
+}
+
+/// The scheduler clears `stale`, the marks of ranks it holds nothing at: `true` if it must
+/// pass again. One `fetch_and`, and then a look at the ring of each rank cleared, which
+/// `pushed` answers. A request that marked its rank before the clearing, and did not ring
+/// ([`waits_marked`]), pushed before it marked, so it is in its ring by that look; one that
+/// marks after the clearing keeps its mark.
+#[inline]
+pub(crate) fn unmark(
+    ledger: &AtomicLedger,
+    stale: u8,
+    mut pushed: impl FnMut(Urgency) -> bool,
+) -> bool {
+    ledger.dequeue(stale);
+    Urgency::ALL
+        .into_iter()
+        .any(|urgency| stale & queued_bit(urgency) != 0 && pushed(urgency))
 }
 
 /// Offer `departure`, a trip whose leader went away, to the member at `node`: if its caller
@@ -2594,6 +2677,77 @@ mod loom_tests {
                          {adopted}, {gave:?}"
                     );
                 }
+            }
+        });
+    }
+
+    /// A submission finds no room, marks its rank and does not ring, as the slot is given
+    /// back and the scheduler passes. The request is sent off by that pass; or somebody
+    /// rang, and the scheduler is awake or woken to pass again. Never the scheduler asleep
+    /// beside a request nobody rang for and a slot it could have.
+    #[test]
+    fn loom_a_request_that_marks_its_rank_and_does_not_ring_is_not_slept_beside() {
+        loom::model(|| {
+            let words = Words::new();
+            let (queue, mut consumer) = crate::queue::Queue::new(2);
+            let limit = Limit::slots(1);
+            // The scheduler sleeps, as it does when a request comes that may wait unseen.
+            assert!(words.bell.park());
+            let holder = {
+                let words = Arc::clone(&words);
+                thread::spawn(move || {
+                    let prior = words.ledger.release(1);
+                    wanted(prior, 1, &words.terms) && words.bell.ring()
+                })
+            };
+            let scheduler = {
+                let words = Arc::clone(&words);
+                thread::spawn(move || {
+                    // A pass, in the order `Scheduler::pass` has: the rings, then the marks.
+                    words.bell.looking();
+                    let popped = consumer.pop_from(I).is_some();
+                    let mut queued = words.ledger.load().queued();
+                    let mut sent = false;
+                    if popped {
+                        sent = words.ledger.take(I, 1, limit).is_ok();
+                        if !sent {
+                            // A trip left waiting: its rank marked, and one more look.
+                            words.ledger.queue(queued_bit(I));
+                            queued |= queued_bit(I);
+                            sent = words.ledger.take(I, 1, limit).is_ok();
+                        }
+                    }
+                    let blocked = if popped && !sent { queued_bit(I) } else { 0 };
+                    let stale = queued & !blocked;
+                    if stale != 0
+                        && unmark(&words.ledger, stale, |urgency| {
+                            consumer.peek_from(urgency).is_some()
+                        })
+                    {
+                        words.bell.ring();
+                    }
+                    (sent, words.bell.park())
+                })
+            };
+            let entry = crate::queue::Entry {
+                index: 5,
+                serial: 9,
+            };
+            let door = Door {
+                queue: &queue,
+                bell: &words.bell,
+                ledger: &words.ledger,
+            };
+            let quiet = push_quietly(door, I, entry, limit, |_| true);
+            let mut woke = !quiet && words.bell.ring();
+            woke |= holder.join().unwrap();
+            let (sent, parked) = scheduler.join().unwrap();
+            if !sent {
+                assert_eq!(words.ledger.load().busy(), 0, "the slot went back");
+                assert!(
+                    !parked || woke,
+                    "asleep beside a free slot and a request nobody rang for: quiet {quiet}"
+                );
             }
         });
     }

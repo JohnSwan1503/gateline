@@ -545,6 +545,62 @@ missing: the moment a flight granted by a pass leaves, once the test that had co
 came to hand its leader the slot with no pass; the order a flight that is moved up takes
 at its new urgency; and the leader's look, as a load, which only the model catches.
 
+### A submission that waits unseen
+
+Built on 2026-11-13. A submission that found no room woke the scheduler for a pass that
+could only seat it on a trip and leave the trip waiting, and the slot it waited for woke
+the scheduler again. Now a request the scheduler would only hold marks its own rank in the
+ledger after it pushes, as the scheduler marks the rank of a trip it leaves waiting, and
+rings nobody. Whoever gives back a slot the rank may take rings, as for any rank the
+scheduler marked, and that one pass pops the request, seats it and sends it off. Each pass
+takes up the marks callers set before it looks at anything else, and clears one only once
+nothing waits at its rank; as it clears one it looks at that rank's ring once more, and
+rings itself if a request is there, so a request that marked and pushed while the pass ran
+is not slept beside. Loom has that, on the real rings:
+`loom_a_request_that_marks_its_rank_and_does_not_ring_is_not_slept_beside`.
+
+Only what the scheduler would do nothing for but hold until a slot comes, so that a pass
+now and a pass then decide the same: interactive or critical work, which is neither timed
+nor turned away; not exclusive; nothing that rides, which a trip in flight may answer; no
+batch while the policy holds batches, whose hold counts from the pass that seats the
+first; work the policy takes; under a driver, with no fence up and the scheduler asleep. A
+caller whose own take of a slot was undone may owe the scheduler a ring, and rings.
+
+A pool the scheduler's last pass left with room is one a submission rings in without
+looking: the scheduler says which in a word of its own as a pass ends, when it has
+changed. The first form looked at the bell and the ledger in every submission, and the
+rows with a slot for every task read 2 to 7% more for it: `dispatch, inline` 264 to 279.
+
+Seven alternating runs against `ba92ab8`, four workers, the median with the least and the
+most:
+
+| tasks / slots | 2 / 1 | 16 / 16 | 16 / 4 |
+|---|---:|---:|---:|
+| `stack: oneshot` | 392 | 285 | 738 |
+| `stack: join` | 534 | 268 | 519 |
+| `dispatch`, before | 633 (620 to 650) | 842 (840 to 850) | 664 (653 to 678) |
+| `dispatch`, now | 564 (554 to 590) | 852 (847 to 869) | 545 (534 to 548) |
+| `dispatch, combining`, before | 506 (496 to 529) | 260 (259 to 263) | 619 (597 to 628) |
+| `dispatch, combining`, now | 470 (464 to 496) | 265 (261 to 265) | 511 (505 to 521) |
+| `dispatch, runners`, before | 581 (569 to 611) | 678 (675 to 679) | 593 (572 to 605) |
+| `dispatch, runners`, now | 506 (474 to 535) | 684 (679 to 694) | 488 (479 to 504) |
+| `stack: batcher` | 452 | 606 | 400 |
+| `batch`, before | 666 (663 to 706) | 620 (618 to 630) | 463 (458 to 468) |
+| `batch`, now | 607 (603 to 638) | 628 (626 to 638) | 456 (454 to 465) |
+
+With four slots for sixteen tasks, under the combining driver, a submission is level with
+the stack that answers through a task's handle, where it was a fifth behind. Nothing moved
+outside the runs' spread with one task, nor in the rows for leases.
+
+What it costs is a look at the ledger for every pass, for the marks, and a word stored when
+the pool fills or empties. `enter` with four slots for sixteen tasks, which passes for
+every leader that waits, reads 394 (389 to 399) to 404 (401 to 415), 2.5%. Alone on a
+thread, `words`, seven alternating runs: an entry led
+and finished by its caller's own passes reads 86.1 to 89.2 ns, a lease handed over by a
+pass 84.4 to 86.6, and a submission 50.0 to 50.6, which is what these rows move with a
+build's layout, though every row that passes inline moved the same way. From callers'
+threads to a scheduler thread nothing got worse: woken callers, one at a time, 431 to 417.
+
 ### Two states of the runtime
 
 With one task or two, a row is one of two numbers, by a state of tokio's runtime that a run
@@ -629,16 +685,16 @@ Estimates, each with what it rests on.
 
 - **Two tasks for one slot, `enter` and `submit`.** `enter` 486 to 488 against 382 to 385
   when this was written, and 403 to 420 against 392 since a keyed entry that is all that
-  waits is handed its slot; `submit` 493 to 617 against 396 through a oneshot, though the combining driver is ahead
-  of the stack that answers through a task's handle, 533. One scheduler ordering the
+  waits is handed its slot; `submit` 564 against 392 through a oneshot, and 470 under the
+  combining driver, which is ahead of the stack that answers through a task's handle, 534. One scheduler ordering the
   waiters costs 70 to 90 ns a handover on one worker and 100 to 170 on four. A lease is
   handed its slot instead, and reads 323 to 330 against the semaphore's 318.
 - **One worker, whatever waits.** With four slots for sixteen tasks, `lease` 152 against 79,
   `enter` 177 against 118, `submit` 197 against 166 to 172.
 - **`submit` with a slot for every task, under the drivers that are public.** 685 to 838
   against 275 to 292.
-- **`submit` with four slots for sixteen, against the stack that answers through a handle.**
-  614 to 663 against 518.
+- **`submit` with four slots for sixteen, under the task driver, against the stack that
+  answers through a handle.** 545 against 519. Under the combining driver it is level, 511.
 - **A key costs `enter` a clock read.** 108 against 99 with no key, with a slot for each.
 - **Two tasks to a key, four slots for sixteen.** `enter` 310 against 278 for a semaphore
   and a map in sixty-four parts; ahead of the map behind one mutex, 360.

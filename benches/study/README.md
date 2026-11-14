@@ -601,6 +601,73 @@ pass 84.4 to 86.6, and a submission 50.0 to 50.6, which is what these rows move 
 build's layout, though every row that passes inline moved the same way. From callers'
 threads to a scheduler thread nothing got worse: woken callers, one at a time, 431 to 417.
 
+### A runner that finishes whom it was sent with
+
+Built on 2026-11-13. A runner's `complete` put its trip on the pile and rang, and the
+scheduler's next pass finished every member and woke it: a second pass for every
+submission, after the one that sent it, and every caller woken from the scheduler's
+worker. Now a runner finishes the members it was sent with and wakes them itself, as a
+semaphore's releaser or a batcher's oneshot does, and leaves the trip on the pile for
+whatever pass comes next. It rings only if the scheduler has something to do now: a rank
+marked that the slot lets through, the fence, or a lease or a leader that waits alone,
+which is what a lease given back rings for; or a ride, taken by name, seated on the trip
+after it left, which the runner was not sent with. Such a ride boards on a list of its
+own, and the first to board says so in the trip's word, by a bit beside the progress
+lane: the runner's end and that boarding each move the word once, so one sees the other.
+Loom has it: `loom_a_rider_that_boards_as_its_trip_ends_is_seen_by_one_side`.
+
+Whom the runner finishes is the pool's own record of the trip as it left, never the
+members a `Departure` names, which safe code can make up. A trip still open to riders as
+it leaves, which may take one by its key at any moment, is the scheduler's to finish, as
+before; so the `pairs` rows under `submit` do not move. A trip whose members are gone
+stands until a pass retires it while their indices lead trips again, so a pool keeps a
+trip for every request and one for every slot (`trips_for` has why that is enough); a
+pool too large for that keeps what it kept, and its scheduler finishes every member.
+
+Seven alternating runs against `b07a116`, four workers, the median with the least and
+the most:
+
+| tasks / slots | 1 / 1 | 2 / 1 | 16 / 16 | 16 / 4 |
+|---|---:|---:|---:|---:|
+| `stack: oneshot` | 444 | 398 | 286 | 734 |
+| `stack: join` | 469 | 533 | 266 | 518 |
+| `dispatch`, before | 675 (669 to 707) | 575 (567 to 582) | 849 (846 to 864) | 544 (534 to 555) |
+| `dispatch`, now | 564 (478 to 582) | 472 (470 to 476) | 783 (777 to 791) | 589 (587 to 600) |
+| `dispatch, combining`, before | 415 | 469 | 263 | 510 (503 to 515) |
+| `dispatch, combining`, now | 413 | 464 | 264 | 627 (621 to 639) |
+| `dispatch, runners`, before | 678 (670 to 701) | 514 (503 to 535) | 683 (679 to 689) | 487 |
+| `dispatch, runners`, now | 494 (492 to 560) | 461 (451 to 478) | 555 (549 to 558) | 490 |
+| `stack: batcher` | 493 | 458 | 606 | 400 |
+| `batch`, before | 717 (705 to 739) | 606 (601 to 637) | 629 (627 to 638) | 458 (455 to 462) |
+| `batch`, now | 610 (575 to 644) | 496 (488 to 507) | 524 (521 to 530) | 386 (385 to 390) |
+| `batch`, combining, before | 556 | 522 | 625 (623 to 627) | 431 (429 to 438) |
+| `batch`, combining, now | 543 | 527 | 523 (521 to 525) | 383 (381 to 385) |
+| `stack: batcher, full` | 514 | 396 | 213 | 218 |
+| `batch, full`, before | 725 (711 to 744) | 490 (483 to 516) | 285 | 288 |
+| `batch, full`, now | 594 (555 to 622) | 456 (452 to 461) | 289 | 290 |
+
+With a batch forming while its trip waits for a slot, the pool is ahead of the hand-built
+batcher with sixteen tasks, under either driver, where it trailed it. From callers'
+threads to a scheduler thread, `words`: one caller 364 to 296 ns, woken callers 428 to
+366, four callers 169 to 153.
+
+It costs one cell a fifth, and three orderings of the runner's steps in three sittings
+did not change that: under the combining driver, with four slots for sixteen tasks, a
+submission reads 510 to 627, where the commit before the quiet push read 619, and under
+the task driver 544 to 589. Not placed. The counting build, on a first form of this change
+with its steps in the same order, has the same passes and wakes an operation, about 0.2
+more rings that find a pass under way, and a third more processor time in workers that
+search and steal. Waking the members after the ring, so that the pass
+gives the slot away first, read 626; ringing whatever the slot is wanted for read 626 too.
+Alone on a thread, `words`, what passes inline reads 1 to 4.6 ns more: a submission 50.4
+to 52.6, a ride of a request in flight 21.8 to 25.2, of a waiting request 72.3 to 76.9;
+an entry 89.4 to 90.4.
+
+One thing the pool does differently, and only in how: a keyed batch whose runner finished
+it with nothing waiting for its slot rings for nobody, so the scheduler holds its key until
+whatever pass comes next retires the trip, and the next entry for that key goes through
+that pass.
+
 ### Two states of the runtime
 
 With one task or two, a row is one of two numbers, by a state of tokio's runtime that a run
@@ -685,16 +752,24 @@ Estimates, each with what it rests on.
 
 - **Two tasks for one slot, `enter` and `submit`.** `enter` 486 to 488 against 382 to 385
   when this was written, and 403 to 420 against 392 since a keyed entry that is all that
-  waits is handed its slot; `submit` 564 against 392 through a oneshot, and 470 under the
-  combining driver, which is ahead of the stack that answers through a task's handle, 534. One scheduler ordering the
+  waits is handed its slot; `submit` 472 against 398 through a oneshot, and 464 under the
+  combining driver, which is ahead of the stack that answers through a task's handle, 533. One scheduler ordering the
   waiters costs 70 to 90 ns a handover on one worker and 100 to 170 on four. A lease is
   handed its slot instead, and reads 323 to 330 against the semaphore's 318.
 - **One worker, whatever waits.** With four slots for sixteen tasks, `lease` 152 against 79,
   `enter` 177 against 118, `submit` 197 against 166 to 172.
-- **`submit` with a slot for every task, under the drivers that are public.** 685 to 838
-  against 275 to 292.
-- **`submit` with four slots for sixteen, under the task driver, against the stack that
-  answers through a handle.** 545 against 519. Under the combining driver it is level, 511.
+- **`submit` with a slot for every task, under the task driver.** 783 against 266 to 286.
+- **`submit` with four slots for sixteen, against the stack that answers through a
+  handle.** 589 against 518, and 627 under the combining driver, which was level, 510,
+  before a runner finished its own members: [a runner that finishes whom it was sent
+  with](#a-runner-that-finishes-whom-it-was-sent-with).
+- **Batched reads with one task, or two for one slot.** `batch` 610 and 496 against the
+  hand-built batcher's 493 and 458. A batch of one is a trip of one, sent by a pass, where
+  the batcher's task drains a channel.
+- **Batched reads held until full.** `batch, full` 289 and 290 with sixteen tasks against
+  213 and 218, and 594 and 456 with one and two: the pool holds a batch by a pass that
+  stamps it and a timer, and every member is still pushed to the scheduler and seated by
+  a pass.
 - **A key costs `enter` a clock read.** 108 against 99 with no key, with a slot for each.
 - **Two tasks to a key, four slots for sixteen.** `enter` 310 against 278 for a semaphore
   and a map in sixty-four parts; ahead of the map behind one mutex, 360.

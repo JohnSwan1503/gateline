@@ -377,10 +377,6 @@ pub struct Scheduler<P, A> {
     /// `ride_flight`. Read only for a promotion of such a request, which only a request the
     /// scheduler seated can have.
     riding: Vec<u16>,
-    /// By request index: one more than the index of the highest urgency of a request the
-    /// scheduler joined to the flight that request leads before it had seated the leader
-    /// itself, or zero. The leader's trip is queued there when it is seated.
-    raised: Vec<u8>,
 }
 
 impl<P, A> Scheduler<P, A> {
@@ -416,7 +412,6 @@ impl<P, A> Scheduler<P, A> {
             adopted: vec![0; requests + 1],
             leading: vec![0; requests + 1],
             riding: vec![0; requests + 1],
-            raised: vec![0; requests + 1],
             policy,
         }
     }
@@ -762,18 +757,54 @@ impl<P, A> Scheduler<P, A> {
         trip
     }
 
-    /// A request of `urgency` has been joined to the flight `leader` leads, which waits for
-    /// its slot of the pool: the flight moves up to that urgency if it is higher. The trip
-    /// its leader waits on moves; or, of a leader that has yet to come for its place in the
-    /// queue, the urgency is noted for the trip it will be given.
-    fn raise_flight(&mut self, leader: u16, urgency: Urgency, now: &mut Now<'_>) {
-        match self.leading[usize::from(leader)] {
-            0 => {
-                let raised = &mut self.raised[usize::from(leader)];
-                *raised = (*raised).max(urgency.index() as u8 + 1);
-            }
+    /// A request of `urgency` is aboard the flight `seen` shows in `key`'s slot, which waits
+    /// for its slot of the pool; `seen` is the word as it stands, under this scheduler's
+    /// hold. The flight moves up to that urgency if it is higher: in its word, and on the
+    /// trip its leader waits on, if it has come for one.
+    ///
+    /// The word is what every party goes by. A leader that has yet to come for its place in
+    /// the queue is given a trip at the urgency its word says ([`lead_flight`]). A leader
+    /// that waits alone, where whoever gives a slot back hands it that slot, is taken from
+    /// there by the pass that moved it up and seated at that urgency (`settle_sole`), or
+    /// finds its word moved up as it comes to rest there, and rings. And a caller no more
+    /// urgent than the flight now waits at joins it by the word, with no pass.
+    ///
+    /// A swap that fails found the flight gone: it left at that instant, on a slot somebody
+    /// gave back, or ended, and has nothing to move up.
+    ///
+    /// [`lead_flight`]: Scheduler::lead_flight
+    fn raise_flight(&mut self, key: u64, seen: Seen, urgency: Urgency, now: &mut Now<'_>) {
+        let rank = urgency.index() as u8;
+        if rank <= seen.waits() || !self.shared.flights.raise(key, seen, rank) {
+            return;
+        }
+        match self.leading[usize::from(seen.leader())] {
+            0 => {}
             trip => self.raise(trip, urgency, now),
         }
+    }
+
+    /// The request at `index`, which the scheduler joined to a flight
+    /// ([`ride_flight`](Scheduler::ride_flight)) and which is on no trip, was promoted to
+    /// `urgency`: the flight moves up, if it still waits. Which flight, the scheduler noted
+    /// as it joined the request, by its leader; the note may be of a flight that is over,
+    /// so the list of the flight the hold shows is walked for the request first, and the
+    /// move is a swap from the word the hold returned, as for a ride put beside it
+    /// ([`ride_beside`](Scheduler::ride_beside)).
+    #[cold]
+    #[inline(never)]
+    fn raise_aboard(&mut self, index: u16, urgency: Urgency, now: &mut Now<'_>) {
+        let leader = self.riding[usize::from(index)];
+        let key = self.shared.requests.get(leader).key();
+        let seen = self.shared.flights.hold(key);
+        if seen.flies()
+            && seen.leader() == leader
+            && seen.waits() != 0
+            && listed(&self.shared, seen.top(), index)
+        {
+            self.raise_flight(key, seen, urgency, now);
+        }
+        self.shared.flights.unhold(key);
     }
 
     /// `index` is an explicit ride of `target`, a request the scheduler joined to the flight
@@ -822,7 +853,7 @@ impl<P, A> Scheduler<P, A> {
                 self.refused[usize::from(index)] = false;
                 self.riding[usize::from(index)] = leader;
                 if seen.waits() != 0 {
-                    self.raise_flight(leader, word.profile().urgency(), now);
+                    self.raise_flight(key, seen.joined(index), word.profile().urgency(), now);
                 }
                 return;
             }
@@ -927,6 +958,9 @@ impl<P, A> Scheduler<P, A> {
             }
             self.admit_one(urgency, entry, now);
             if alone {
+                // Ahead of what was pushed since it came to wait. A leader whose flight was
+                // moved up meanwhile is not at the back of its own rank's queue, and stays
+                // where a trip that is moved up goes: behind what waits at the new rank.
                 self.put_first(urgency, entry.index);
             }
         }
@@ -965,15 +999,16 @@ impl<P, A> Scheduler<P, A> {
         self.exclusive.is_none() && self.queued == 0 && self.waiting.iter().all(VecDeque::is_empty)
     }
 
-    /// Is the request `entry` names, popped or adopted at `urgency`, a lease that would be the
-    /// only thing waiting, and one the scheduler would simply hold until a slot came:
+    /// Is the request `entry` names, popped or adopted at `urgency`, a lease or the leader of
+    /// a flight that would be the only thing waiting, and one the scheduler would simply
+    /// hold until a slot came:
     /// interactive or critical, under a driver? Then it is not seated out of hand; see
     /// `settle_sole`. One load says no for anything that is not a lease, which is nearly
     /// everything a pass pops. The entry may be stale, and the rest is asked of the request
     /// itself there.
     #[inline]
     fn sole(&self, urgency: Urgency, entry: Entry) -> bool {
-        self.shared.requests.get(entry.index).lease().bare()
+        self.shared.requests.get(entry.index).lease().sole()
             && urgency >= Urgency::Interactive
             && self.quiet()
             && self.shared.clock.get().is_some()
@@ -994,7 +1029,9 @@ impl<P, A> Scheduler<P, A> {
     ///
     /// `true` if the lease has its slot or waits alone. `false` if it is the scheduler's to
     /// seat after all: one of two; stale, cancelled, exclusive, or work the policy will not
-    /// take; or not something a slot given back would serve, with the floor over it or more
+    /// take; the leader of a flight that was moved up past its own urgency, which waits on
+    /// a trip at the urgency its word says, as the scheduler orders it;
+    /// or not something a slot given back would serve, with the floor over it or more
     /// weight in flight than one holder leaving would clear, which the scheduler waits out as
     /// it always has; or a request that found the place taken, or a rank marked as it was
     /// left there.
@@ -1031,7 +1068,8 @@ impl<P, A> Scheduler<P, A> {
             || profile.urgency() != urgency
             || matches!(profile.effect(), Effect::Exclusive)
             || !self.policy.may_take(profile)
-            || !node.lease().bare()
+            || !node.lease().sole()
+            || self.moved_up(entry.index, urgency)
         {
             return false;
         }
@@ -1072,6 +1110,16 @@ impl<P, A> Scheduler<P, A> {
         false
     }
 
+    /// Does the request at `index`, whose own urgency is `urgency`, lead a flight that waits
+    /// at a higher one: moved up, for a more urgent request joined to it? One look at its
+    /// key's word, for the leader of a flight, and nothing for a lease.
+    #[cold]
+    #[inline(never)]
+    fn moved_up(&self, index: u16, urgency: Urgency) -> bool {
+        let node = self.shared.requests.get(index);
+        node.lease().flies() && lease::moved_up(&self.shared.flights, node.key(), urgency)
+    }
+
     /// Seat one popped entry, act on its promotion, or skip it as stale.
     #[inline]
     fn admit_one(&mut self, urgency: Urgency, entry: Entry, now: &mut Now<'_>) {
@@ -1091,17 +1139,14 @@ impl<P, A> Scheduler<P, A> {
                 self.seat(index, word, now);
             }
             // A promotion of a request already on a trip: the trip moves up. One the
-            // scheduler joined to a flight is on no trip, and moves the trip its leader
-            // waits on, if it still waits.
-            State::Seated => {
-                let trip = match word.trip() {
-                    0 if word.role() == Role::Rider => {
-                        self.leading[usize::from(self.riding[usize::from(index)])]
-                    }
-                    trip => trip,
-                };
-                self.raise(trip, word.profile().urgency(), now);
-            }
+            // scheduler joined to a flight is on no trip, and moves the flight up, if it
+            // still waits.
+            State::Seated => match word.trip() {
+                0 if word.role() == Role::Rider => {
+                    self.raise_aboard(index, word.profile().urgency(), now);
+                }
+                trip => self.raise(trip, word.profile().urgency(), now),
+            },
             State::Refused | State::Done => {}
         }
     }
@@ -1285,8 +1330,9 @@ impl<P, A> Scheduler<P, A> {
     /// When the trip departs the slot it took is handed to the leader, whose departure is
     /// then as one it formed itself, and the trip is forgotten ([`hand_flight`]).
     ///
-    /// Queued at the leader's urgency, or at that of the most urgent request the scheduler
-    /// joined to the flight before the leader came round.
+    /// Queued at the urgency the flight's word says it waits at: the leader's, or that of
+    /// the most urgent request the scheduler joined to the flight before the leader came
+    /// round ([`raise_flight`](Scheduler::raise_flight)).
     ///
     /// [`ride_flight`]: Scheduler::ride_flight
     /// [`hand_flight`]: Scheduler::hand_flight
@@ -1307,9 +1353,13 @@ impl<P, A> Scheduler<P, A> {
             return;
         }
         let mut urgency = word.profile().urgency();
-        match core::mem::take(&mut self.raised[usize::from(index)]) {
-            0 => {}
-            raised => urgency = urgency.max(Urgency::ALL[usize::from(raised) - 1]),
+        let seen = shared.flights.look(node.key());
+        debug_assert!(
+            seen.leader() == index && seen.waits() != 0,
+            "it leads, and waits"
+        );
+        if seen.leader() == index && usize::from(seen.waits()) > urgency.index() {
+            urgency = Urgency::ALL[usize::from(seen.waits())];
         }
         self.trips[usize::from(trip)] = Some(Standing {
             key: 0,
@@ -1336,7 +1386,6 @@ impl<P, A> Scheduler<P, A> {
     #[cold]
     #[inline(never)]
     fn abandon(&mut self, index: u16) {
-        self.raised[usize::from(index)] = 0;
         let key = self.shared.requests.get(index).key();
         lease::send_on(&self.shared, self.shared.flights.end(key));
     }
@@ -1351,12 +1400,14 @@ impl<P, A> Scheduler<P, A> {
     /// What `join` asks of a trip in flight: the same key, whole; work that rides; nothing
     /// capped; and the ride window of the request's own urgency, from the moment the flight
     /// left. A flight whose leader still waits for a slot is joined whatever the window, as
-    /// a trip that waits is, and moves up to the request's urgency if that is higher: the
-    /// trip its leader waits on, or the one it will be given.
+    /// a trip that waits is, and moves up to the request's urgency if that is higher
+    /// ([`raise_flight`](Scheduler::raise_flight)).
     ///
-    /// The swap is from a word read under the hold, so it takes exactly if the flight had
-    /// not ended since: no caller joins a held slot, and its leader, which may come to wait
-    /// or be handed its slot of the pool by this scheduler alone, is looked at again here.
+    /// The swap is from a word read under the hold, and no caller joins a held slot, so it
+    /// fails only if the flight moved on: its leader came to wait, which is looked for
+    /// first; it ended; or it left on a slot somebody gave back, with no pass. A flight
+    /// that left is still the flight the hold showed, since nothing leads in a held slot,
+    /// and the request is judged again by the moment it left.
     #[inline(never)]
     fn ride_flight(
         &mut self,
@@ -1381,47 +1432,75 @@ impl<P, A> Scheduler<P, A> {
         // moment in the slot is what the window counts from; or its leader has claimed the
         // slot this instant and has yet to learn which, a few instructions.
         let mut looks = 0;
-        let waits = loop {
-            if seen.waits() != 0 {
-                break true;
-            }
-            let left = shared.flights.since(key);
-            if left != CLOSED {
+        loop {
+            let waits = seen.waits() != 0;
+            if !waits {
+                let left = shared.flights.since(key);
+                if left == CLOSED {
+                    looks += 1;
+                    if looks > LOOKS {
+                        return false;
+                    }
+                    core::hint::spin_loop();
+                    seen = shared.flights.look(key);
+                    if !seen.flies() {
+                        // Over, in that instant.
+                        return false;
+                    }
+                    continue;
+                }
                 let window = nanos(self.policy.ride_window(profile.urgency()));
                 if now.nanos(shared).saturating_sub(left) > window {
                     return false;
                 }
-                break false;
             }
-            looks += 1;
-            if looks > LOOKS {
-                return false;
+            if !seat_word(shared, index, word, Role::Rider, 0) {
+                refuse(shared, index);
+                return true;
             }
-            core::hint::spin_loop();
-            seen = shared.flights.look(key);
-            if !seen.flies() {
-                // Over, in that instant.
-                return false;
+            node.set_next(seen.top());
+            match shared.flights.join(key, seen, index) {
+                Ok(()) => {
+                    // Published: the request is the flight's from here, and may be finished
+                    // and its index claimed again at any moment. Nothing more is read of it.
+                    self.riding[usize::from(index)] = leader;
+                    if waits {
+                        self.raise_flight(key, seen.joined(index), profile.urgency(), now);
+                    }
+                    return true;
+                }
+                Err(moved) => {
+                    // On no list, and waiting again.
+                    node.word().unseat();
+                    node.set_next(0);
+                    if !moved.flies() {
+                        // The flight ended first.
+                        return false;
+                    }
+                    // It left at that instant, on a slot somebody gave back: the same
+                    // flight, since nothing leads here under a hold, to be judged by its
+                    // moment.
+                    seen = moved;
+                }
             }
-        };
-        if !seat_word(shared, index, word, Role::Rider, 0) {
-            refuse(shared, index);
-            return true;
         }
-        node.set_next(seen.top());
-        if shared.flights.join(key, seen, index).is_err() {
-            // The flight ended first: on no list, and waiting again.
-            node.word().unseat();
-            node.set_next(0);
-            return false;
-        }
-        // Published: the request is the flight's from here, and may be finished and its
-        // index claimed again at any moment. Nothing more is read of it.
-        self.riding[usize::from(index)] = leader;
-        if waits {
-            self.raise_flight(leader, profile.urgency(), now);
-        }
-        true
+    }
+
+    /// For tests: [`ride_flight`](Scheduler::ride_flight) for the request at `index`, by
+    /// `seen`, the word a hold the test took returned. A hold's word goes stale when
+    /// whoever gives a slot back sends the flight off between the hold and the join, which
+    /// no pass by hand can stage.
+    #[cfg(test)]
+    pub(crate) fn ride_under(
+        &mut self,
+        seen: Seen,
+        key: u64,
+        index: u16,
+        mut clock: impl Clock,
+    ) -> bool {
+        let word = self.shared.requests.get(index).word().load();
+        let mut now = Now::new(&mut clock);
+        self.ride_flight(seen, key, index, word, &mut now)
     }
 
     /// The trip a flight's leader waited on has departed: the slot it took is handed to the

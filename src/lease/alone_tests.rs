@@ -447,6 +447,50 @@ fn room_that_came_as_it_wrote_itself_in_is_taken_by_the_waiter() {
     assert!(scheduler.park());
 }
 
+/// The same for the leader of a key's flight that found no room: with room back as it
+/// writes itself in, it takes the slot, and its flight leaves there and then, as one whose
+/// leader found room at once.
+#[test]
+fn room_that_came_as_a_flights_leader_wrote_itself_in_sends_the_flight_off() {
+    let (pool, scheduler) = pool(1);
+    let shared = pool.shared();
+    let profile = Profile::read();
+    // A request as `enter` makes one, at the point `fly` has claimed its key's slot and
+    // the take has turned it away, and the slot it was turned away for given back since.
+    let index = shared.requests.claim().unwrap();
+    shared
+        .requests
+        .get(index)
+        .reset_as(&Submission::new(profile, ()).keyed(7), 0, true);
+    assert!(shared.flights.claim(7, index).is_ok());
+    assert_eq!(
+        wait_or_land(shared, index, profile, 7, 1, false, Instant::now),
+        Ok(())
+    );
+    assert_eq!(alone(&pool), 0, "taken back out");
+    assert_eq!(pool.ledger().busy(), 1);
+    assert!(!pool.bell().is_rung());
+    let seen = shared.flights.look(7);
+    assert_eq!((seen.leader(), seen.waits()), (index, 0), "it has left");
+    assert_ne!(
+        shared.flights.since(7),
+        crate::flights::CLOSED,
+        "at a moment"
+    );
+    // Its caller finds the departure granted, and ends it as one it formed.
+    let departure = shared
+        .requests
+        .get(index)
+        .lease()
+        .granted(index)
+        .expect("it leads");
+    end_direct(shared, &departure, false, false, Ringer::RunsOn);
+    assert!(shared.flights.look(7).free());
+    assert!(nothing_claimed(&pool));
+    assert_eq!(pool.ledger(), crate::ledger::Ledger::new(1));
+    assert!(scheduler.park());
+}
+
 /// A rank marked between a waiter's writing itself in and its look is in the word the look
 /// returns: it takes itself back out, and is the scheduler's.
 #[test]
@@ -1029,4 +1073,57 @@ fn five_callers_and_two_slots_wait_alone_and_give_up() {
 #[test]
 fn two_callers_and_one_slot_wait_alone_and_give_up_beside_a_thread_that_spins() {
     callers_that_wait_alone_and_give_up(1, 2, None);
+}
+
+/// A flight is moved up, for a more urgent request the scheduler joined to it, before its
+/// leader has come to rest where it waits alone, so the pass that moved it up found nobody
+/// there to seat. The leader finds its word moved up once it is there, and rings; and the
+/// pass that brings seats it on a trip at that urgency.
+#[test]
+fn a_leader_that_comes_to_rest_under_a_flight_moved_up_rings_to_be_seated() {
+    let (pool, mut scheduler) = pool(1);
+    let shared = pool.shared();
+    let held = fast(&pool, Profile::write());
+    let profile = Profile::read();
+    // A request as `enter` makes one, at the point its flight says that it waits.
+    let index = shared.requests.claim().unwrap();
+    shared
+        .requests
+        .get(index)
+        .reset_as(&Submission::new(profile, ()).keyed(7), 0, true);
+    assert!(shared.flights.claim(7, index).is_ok());
+    shared.flights.wait(7, profile.urgency().index() as u8);
+    shared.requests.get(index).lease().wait_flight();
+    // The scheduler, meanwhile.
+    let seen = shared.flights.hold(7);
+    assert!(
+        shared
+            .flights
+            .raise(7, seen, Urgency::Critical.index() as u8)
+    );
+    shared.flights.unhold(7);
+
+    assert_eq!(
+        rest_or_land(shared, index, profile, 7, 1, false, Instant::now),
+        Ok(())
+    );
+    assert_eq!(alone(&pool), index, "it waits alone");
+    assert!(pool.bell().is_rung(), "and rang");
+    pass(&mut scheduler);
+    assert_eq!(alone(&pool), 0, "seated, at the urgency its word says");
+    assert_eq!(pool.ledger().queued(), queued_bit(Urgency::Critical));
+
+    drop(held);
+    pass(&mut scheduler);
+    let departure = shared
+        .requests
+        .get(index)
+        .lease()
+        .granted(index)
+        .expect("it leads");
+    end_direct(shared, &departure, false, false, Ringer::RunsOn);
+    assert!(shared.flights.look(7).free());
+    pass(&mut scheduler);
+    assert!(nothing_claimed(&pool));
+    assert_eq!(pool.ledger(), crate::ledger::Ledger::new(1));
 }

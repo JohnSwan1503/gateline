@@ -303,8 +303,8 @@ away part way, the next request aboard calls, for a read.
   caller that finds its key in flight there, and may ride it by the policy, puts itself on
   the flight's list by one compare-and-swap, and the leader answers it and wakes it as the
   work ends: no ring and no pass for either. A leader that finds no room keeps its flight
-  and waits for a slot with the scheduler, and whoever comes meanwhile joins it by the word
-  just the same. And one lease that waits with nothing else
+  and waits for a slot, and whoever comes meanwhile joins it by the word just the same.
+  And one lease, or one such leader, that waits with nothing else
   waiting leaves it nothing to order: whoever gives a slot back hands it that slot, if the
   scheduler would have, and a second waiter puts both in the scheduler's hands, in the order
   they came.
@@ -315,7 +315,7 @@ away part way, the next request aboard calls, for a read.
 
 It uses `unsafe`, for the cells that hold payloads and answers and for the waker slots. Each
 block says what it relies on. The words are checked under [loom](https://github.com/tokio-rs/loom),
-59 models of their interleavings; the pool and scheduler are tested pass by pass; and the
+61 models of their interleavings; the pool and scheduler are tested pass by pass; and the
 drivers are tested on real threads and on a multi-thread tokio runtime.
 
 ## What it costs
@@ -372,9 +372,10 @@ tokio's semaphore:
 - With two tasks for one slot, the lease that waits is all that waits, and whoever gives the
   slot back hands it on with no pass of the scheduler: 346 to 348 ns, where the semaphores
   read 315 to 330. So does the scheduler, of a lease it finds alone, so a pool with one
-  waiter at a time comes to rest there. An entry still goes through the scheduler, and what
-  is built on a semaphore for a key is faster, 385 to 421 against 516 to 521. Every row of
-  this column is one of two numbers, 35 to 70 ns apart, by a state of the runtime's that a
+  waiter at a time comes to rest there. An entry for a key is handed its slot the same
+  way, as the leader of its key's flight: in a sitting of its own it reads 403 to 420 ns,
+  where the table's sitting, from before that, has 516 to 521, and what is built on a
+  semaphore for a key reads 392. Every row of this column is one of two numbers, 35 to 70 ns apart, by a state of the runtime's that a
   run is in or is not, and its median is the one more of the seven runs were in:
   `benches/study/` has it.
 - In the rows for keyed work every task has a key of its own, so nothing is shared: they

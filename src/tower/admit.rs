@@ -22,7 +22,6 @@ use crate::{
     Submission,
     lease::{
         Lease,
-        LeaseError,
         Leasing,
         RawLease,
         RawLeasing,
@@ -173,7 +172,7 @@ enum Held {
 
 impl<P, A> Hold<P, A> {
     /// Poll the lease asked for: `Ok` with a slot now held, or why the pool gave none.
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), LeaseError>> {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), crate::Error>> {
         let Held::Asking(asking) = mem::replace(&mut self.held, Held::Nothing) else {
             panic!("polled with no lease asked for");
         };

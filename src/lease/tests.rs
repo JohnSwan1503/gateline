@@ -295,7 +295,7 @@ fn a_lease_the_pool_has_no_room_for_says_so_at_its_first_poll_and_holds_nothing(
     assert_eq!(full.index(), 0, "it has no request");
     assert!(matches!(
         full.poll(&mut cx()),
-        Poll::Ready(Err(LeaseError::Full))
+        Poll::Ready(Err(Error::Full))
     ));
     assert!(!full.is_full(), "said once");
     drop(full);
@@ -308,10 +308,10 @@ fn a_lease_the_pool_has_no_room_for_says_so_at_its_first_poll_and_holds_nothing(
     pass(&mut scheduler);
     assert_eq!(pool.ledger(), crate::ledger::Ledger::new(1));
     assert_eq!(
-        LeaseError::Full.to_string(),
+        Error::Full.to_string(),
         "no slot free, and no room to wait for one"
     );
-    assert_eq!(LeaseError::Refused.to_string(), "turned away by the pool");
+    assert_eq!(Error::Refused.to_string(), "turned away by the pool");
 }
 
 #[test]
@@ -459,7 +459,7 @@ fn a_refused_lease_resolves_to_none() {
     pass(&mut scheduler);
     assert!(matches!(
         opportunistic.poll(&mut cx()),
-        Poll::Ready(Err(crate::LeaseError::Refused))
+        Poll::Ready(Err(crate::Error::Refused))
     ));
     drop(opportunistic);
     drop(held);
@@ -474,7 +474,7 @@ fn a_refused_lease_resolves_to_none() {
     pass(&mut scheduler);
     assert!(matches!(
         leasing.poll(&mut cx()),
-        Poll::Ready(Err(crate::LeaseError::Refused))
+        Poll::Ready(Err(crate::Error::Refused))
     ));
     drop(leasing);
     assert_eq!(pool.ledger(), crate::ledger::Ledger::new(1));

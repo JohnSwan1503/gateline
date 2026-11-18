@@ -429,6 +429,31 @@ pub struct Pool<P = (), A = ()> {
     shared: Arc<Shared<P, A>>,
 }
 
+/// Why the pool gave a caller nothing: what a lease resolves to in place of a slot
+/// ([`Pool::lease`]), and shared work in place of its answer ([`Pool::share`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    /// No slot was free, and the pool had no room for another request to wait for one: the
+    /// moment to shed load, or to ask again later. [`Builder::room_for`](crate::Builder::room_for)
+    /// sets the room.
+    Full,
+    /// The pool will not give this work a slot: opportunistic work that found none free,
+    /// which never waits, or work the policy does not take
+    /// ([`Policy::may_take`](crate::Policy::may_take)).
+    Refused,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Error::Full => "no slot free, and no room to wait for one",
+            Error::Refused => "turned away by the pool",
+        })
+    }
+}
+
+impl std::error::Error for Error {}
+
 /// What a ticket resolves to.
 pub enum Outcome<'a, P, A> {
     /// The trip ran, and this is the answer, read in place.
@@ -581,7 +606,7 @@ impl<P, A> Pool<P, A> {
     /// `requests` of them in flight, the next is told the pool is full the first time it is
     /// polled: [`Outcome::Full`] for a submission or a ride,
     /// [`Turn::Full`](crate::Turn::Full) for an entry, and
-    /// [`LeaseError::Full`](crate::LeaseError::Full) for a lease.
+    /// [`Error::Full`](crate::Error::Full) for a lease.
     pub fn new(slots: u16, requests: u16, policy: Policy) -> (Pool<P, A>, Scheduler<P, A>) {
         let (queue, consumer) = Queue::new(2 * requests as usize);
         let trips = trips_for(requests, slots);
@@ -843,7 +868,7 @@ impl<P, A> Pool<P, A> {
 
     /// A slot to run work under in the caller itself, with no runner between. Await what
     /// this returns for the [`Lease`](crate::Lease), or for why there is none: a
-    /// [`LeaseError`](crate::LeaseError). The request takes its place in line here, not when
+    /// [`Error`](crate::Error). The request takes its place in line here, not when
     /// it is first polled, so callers are served in the order they asked.
     ///
     /// If the ledger admits `profile`'s urgency under the policy's limit, and the scheduler
@@ -852,7 +877,7 @@ impl<P, A> Pool<P, A> {
     /// [`Leasing`] is ready at once. Otherwise the request goes to the scheduler, at its
     /// urgency, like any other, and its departure is granted to this caller rather than handed
     /// to the dispatch closure. If that route needs a request index and there is none, the
-    /// [`Leasing`] holds nothing, and says [`LeaseError::Full`](crate::LeaseError::Full) the
+    /// [`Leasing`] holds nothing, and says [`Error::Full`](crate::Error::Full) the
     /// first time it is polled.
     ///
     /// One request that waits is not the scheduler's to seat. Under a driver whose scheduler

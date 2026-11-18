@@ -23,9 +23,9 @@ use std::{
 };
 
 use gateline::{
+    Error,
     Pool,
     Submission,
-    Turn,
     profile::Profile,
 };
 
@@ -63,43 +63,29 @@ impl Pages {
         self.cache.read().unwrap().get(url).cloned()
     }
 
-    /// The page at `url`: from the cache, or fetched once however many ask at once. `None`
-    /// if the pool has no room for another caller to wait.
-    async fn get(&self, url: &str) -> Option<String> {
-        loop {
-            if let Some(page) = self.cached(url) {
-                return Some(page);
-            }
-            // The same key is the same work.
-            let asked = Submission::new(Profile::read(), ()).keyed_by(url);
-            match self.pool.enter(asked).await {
-                // First to ask: this caller holds a slot, and does the work for everyone.
-                Turn::Lead(lead) => {
-                    // Someone may have finished the same fetch between the look at the
-                    // cache above and this caller's turn.
-                    let page = match self.cached(url) {
-                        Some(page) => page,
-                        None => {
-                            let page = self.upstream.fetch(url).await;
-                            self.cache
-                                .write()
-                                .unwrap()
-                                .insert(url.to_string(), page.clone());
-                            page
-                        }
-                    };
-                    let _ = lead.answer(page.clone());
-                    lead.finish();
-                    return Some(page);
-                }
-                // Someone else fetched it. Their answer is read where they left it.
-                Turn::Done(page) => return Some(String::clone(&page)),
-                // Whoever was fetching went away before answering: ask again.
-                Turn::Unanswered => continue,
-                // The pool turned this caller away, or had no room for it to wait.
-                Turn::Refused | Turn::Full => return None,
-            }
+    /// The page at `url`: from the cache, or fetched once however many ask at once. An
+    /// error if the pool has no room for another caller to wait.
+    async fn get(&self, url: &str) -> Result<String, Error> {
+        if let Some(page) = self.cached(url) {
+            return Ok(page);
         }
+        // The same key is the same work. The first caller to ask runs this, holding a slot,
+        // and everyone who asks meanwhile is handed what it returns.
+        let asked = Submission::new(Profile::read(), ()).keyed_by(url);
+        let fetch = |_slot| async {
+            // Someone may have finished the same fetch between the look at the cache above
+            // and this caller's turn.
+            if let Some(page) = self.cached(url) {
+                return page;
+            }
+            let page = self.upstream.fetch(url).await;
+            self.cache
+                .write()
+                .unwrap()
+                .insert(url.to_string(), page.clone());
+            page
+        };
+        self.pool.share(asked, fetch).await
     }
 }
 

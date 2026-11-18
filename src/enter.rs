@@ -58,12 +58,14 @@ use core::{
 };
 
 use crate::{
+    Submission,
     lease::{
         end_direct,
         give_up,
     },
     pool::{
         Answer,
+        Error,
         Pool,
         Ringer,
         Ticket,
@@ -295,6 +297,124 @@ impl<P, A> fmt::Debug for Member<'_, P, A> {
     }
 }
 
+impl<P, A> Pool<P, A> {
+    /// Work that is the same whoever asks, done once however many ask at once: the first
+    /// caller for a key runs `work`, holding a slot, and everyone who asks for that key while
+    /// it runs is handed a clone of what it returned. Single-flight, in the pool's order and
+    /// within its slots. `work` is told the slot it holds, `1..=slots`: which connection, say,
+    /// to go through.
+    ///
+    /// This is [`enter`](Pool::enter) with the turns taken for the caller, for work that
+    /// [rides](crate::profile::Sharing::Rideable): `asked` says how urgent it is and gives the
+    /// key, by [`Submission::keyed`] or [`keyed_by`](Submission::keyed_by). The caller takes
+    /// its place in line here, not when the future is first polled.
+    ///
+    /// - A caller that asks up to the policy's [`ride_window`](crate::Policy::ride_window)
+    ///   after the work began is still handed its answer, which may then be that much older
+    ///   than the question. A caller that asks later runs the work again.
+    /// - If the caller running the work goes away before it is done, its future dropped or
+    ///   `work` panicking, one of those waiting runs its own `work` in its place, or they all
+    ///   ask again, as the policy's [`on_lost`](crate::Policy::on_lost) says. Nobody is left
+    ///   waiting.
+    /// - Nothing is kept once the work is done and its answer read: this shares work under
+    ///   way, and is not a cache.
+    /// - With no key, or a profile that does not ride, nothing is shared: each caller runs
+    ///   its own `work`, under a slot.
+    ///
+    /// The future resolves to the answer, or to why the pool gave none: [`Error::Full`] if it
+    /// had no room for another request in flight, [`Error::Refused`] if it turned the caller
+    /// away.
+    ///
+    /// ```
+    /// use std::sync::atomic::{
+    ///     AtomicUsize,
+    ///     Ordering,
+    /// };
+    ///
+    /// use gateline::{
+    ///     Pool,
+    ///     Submission,
+    ///     profile::Profile,
+    /// };
+    /// # fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    /// #     use std::{pin::pin, sync::Arc, task::{Context, Poll, Wake, Waker}, thread};
+    /// #     struct Unpark(thread::Thread);
+    /// #     impl Wake for Unpark {
+    /// #         fn wake(self: Arc<Self>) {
+    /// #             self.0.unpark();
+    /// #         }
+    /// #     }
+    /// #     let waker = Waker::from(Arc::new(Unpark(thread::current())));
+    /// #     let mut cx = Context::from_waker(&waker);
+    /// #     let mut future = pin!(future);
+    /// #     loop {
+    /// #         if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+    /// #             return output;
+    /// #         }
+    /// #         thread::park();
+    /// #     }
+    /// # }
+    ///
+    /// let (pool, scheduler) = Pool::<(), String>::builder(4)
+    ///     // A caller may be handed the answer of work that began up to a second before.
+    ///     .ride_window(std::time::Duration::from_secs(1))
+    ///     .spawn();
+    /// let fetches = &AtomicUsize::new(0);
+    /// let page = |url: &'static str| {
+    ///     pool.share(
+    ///         Submission::new(Profile::read(), ()).keyed_by(url),
+    ///         move |_slot| async move {
+    ///             fetches.fetch_add(1, Ordering::Relaxed);
+    ///             format!("<the page at {url}>")
+    ///         },
+    ///     )
+    /// };
+    ///
+    /// // Two callers ask for the same page at once. Both are in line before either is polled.
+    /// let (first, second) = (page("/home"), page("/home"));
+    /// assert_eq!(block_on(first).unwrap(), "<the page at /home>");
+    /// assert_eq!(block_on(second).unwrap(), "<the page at /home>");
+    /// assert_eq!(fetches.load(Ordering::Relaxed), 1, "fetched once");
+    ///
+    /// scheduler.stop();
+    /// scheduler.join().unwrap();
+    /// ```
+    pub fn share<F, Fut>(
+        &self,
+        asked: Submission<P>,
+        work: F,
+    ) -> impl Future<Output = Result<A, Error>>
+    where
+        P: Clone,
+        A: Clone + Sync,
+        F: FnOnce(u16) -> Fut,
+        Fut: Future<Output = A>,
+    {
+        // Entered here, so callers wait in the order they asked.
+        let mut entering = self.enter(asked.clone());
+        async move {
+            loop {
+                match entering.await {
+                    Turn::Lead(lead) => {
+                        let answer = work(lead.slot()).await;
+                        // Refused only if a caller that ran this before answered and then
+                        // went away: what it put is what the others read.
+                        let _ = lead.answer(answer.clone());
+                        lead.finish();
+                        return Ok(answer);
+                    }
+                    Turn::Done(answer) => return Ok(A::clone(&answer)),
+                    // Whoever ran it went away before answering, and the policy ended the
+                    // work there: ask again, and perhaps run it.
+                    Turn::Unanswered => entering = self.enter(asked.clone()),
+                    Turn::Refused => return Err(Error::Refused),
+                    Turn::Full => return Err(Error::Full),
+                }
+            }
+        }
+    }
+}
+
 /// An entered request, until it resolves: poll it, or await it, for its [`Turn`]. Dropping it
 /// gives up: a request still waiting is cancelled, and a trip granted to it meanwhile is lost,
 /// to be led by the next member or ended, by the policy.
@@ -489,6 +609,8 @@ const _: () = {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use std::{
+        cell::Cell,
+        pin::pin,
         task::{
             Context,
             Poll,
@@ -503,7 +625,13 @@ mod tests {
         Scheduler,
         Submission,
         policy::Lost,
-        profile::Profile,
+        profile::{
+            Effect,
+            Hold,
+            Profile,
+            Sharing,
+            Urgency,
+        },
     };
 
     fn pass(scheduler: &mut Scheduler<u64, u64>) {
@@ -525,6 +653,125 @@ mod tests {
 
     fn read() -> Submission<u64> {
         Submission::new(Profile::read(), 7).keyed(7)
+    }
+
+    /// A noop context, for futures polled by hand between passes.
+    fn cx() -> Context<'static> {
+        Context::from_waker(Waker::noop())
+    }
+
+    #[test]
+    fn shared_work_runs_once_for_callers_that_ask_together() {
+        let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
+        let runs = &Cell::new(0);
+        let asked = Submission::new(Profile::read(), 0).keyed(7);
+        let work = |slot| async move {
+            assert_eq!(slot, 1, "told the slot it holds");
+            runs.set(runs.get() + 1);
+            42
+        };
+        // Both are in line before either is polled.
+        let mut first = pin!(pool.share(asked, work));
+        let mut second = pin!(pool.share(asked, work));
+        pass(&mut scheduler);
+        assert_eq!(first.as_mut().poll(&mut cx()), Poll::Ready(Ok(42)));
+        pass(&mut scheduler);
+        assert_eq!(second.as_mut().poll(&mut cx()), Poll::Ready(Ok(42)));
+        assert_eq!(runs.get(), 1, "run by the first, read by the second");
+        pass(&mut scheduler);
+        assert_eq!(pool.ledger(), crate::ledger::Ledger::new(1));
+    }
+
+    #[test]
+    fn shared_work_with_no_key_runs_for_each_caller() {
+        let (pool, mut scheduler) = Pool::<u64, u64>::new(2, 8, Policy::for_slots(2));
+        let runs = Cell::new(0);
+        let work = |_| async {
+            runs.set(runs.get() + 1);
+            runs.get()
+        };
+        let asked = Submission::new(Profile::read(), 0);
+        let mut first = pin!(pool.share(asked, work));
+        let mut second = pin!(pool.share(asked, work));
+        pass(&mut scheduler);
+        assert_eq!(first.as_mut().poll(&mut cx()), Poll::Ready(Ok(1)));
+        assert_eq!(second.as_mut().poll(&mut cx()), Poll::Ready(Ok(2)));
+    }
+
+    #[test]
+    fn a_read_shared_whose_runner_goes_away_is_run_by_the_next_caller() {
+        let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
+        let asked = Submission::new(Profile::read(), 0).keyed(7);
+        // The first caller's work never ends.
+        let mut first = Box::pin(pool.share(asked, |_| std::future::pending::<u64>()));
+        let mut second = pin!(pool.share(asked, |_| async { 9 }));
+        pass(&mut scheduler);
+        assert!(first.as_mut().poll(&mut cx()).is_pending(), "running");
+        assert!(
+            second.as_mut().poll(&mut cx()).is_pending(),
+            "waiting on it"
+        );
+        drop(first);
+        pass(&mut scheduler);
+        // Led again, on the slot the work holds: the second caller runs its own.
+        assert_eq!(second.as_mut().poll(&mut cx()), Poll::Ready(Ok(9)));
+        pass(&mut scheduler);
+        assert_eq!(pool.ledger(), crate::ledger::Ledger::new(1));
+    }
+
+    #[test]
+    fn a_write_shared_whose_runner_goes_away_is_asked_for_again() {
+        let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
+        // A write that vouches it may be shared: by default one that is lost is not led
+        // again, since it may have applied.
+        let write = Profile::new(
+            Effect::Write,
+            Hold::Brief,
+            Sharing::Rideable,
+            Urgency::Interactive,
+        );
+        let asked = Submission::new(write, 0).keyed(7);
+        let mut first = Box::pin(pool.share(asked, |_| std::future::pending::<u64>()));
+        let mut second = pin!(pool.share(asked, |_| async { 9 }));
+        pass(&mut scheduler);
+        assert!(first.as_mut().poll(&mut cx()).is_pending());
+        assert!(second.as_mut().poll(&mut cx()).is_pending());
+        drop(first);
+        pass(&mut scheduler);
+        // Unanswered, so it asks again, and waits its turn as anyone does.
+        assert!(second.as_mut().poll(&mut cx()).is_pending());
+        pass(&mut scheduler);
+        assert_eq!(second.as_mut().poll(&mut cx()), Poll::Ready(Ok(9)));
+        pass(&mut scheduler);
+        assert_eq!(pool.ledger(), crate::ledger::Ledger::new(1));
+    }
+
+    #[test]
+    fn shared_work_says_why_the_pool_gave_no_answer() {
+        // One slot, and room for one request.
+        let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 1, Policy::for_slots(1));
+        let work = |_| async { 1 };
+        let asked = Submission::new(Profile::read(), 0).keyed(7);
+        let mut first = pin!(pool.share(asked, work));
+        let mut full = pin!(pool.share(asked, work));
+        assert_eq!(full.as_mut().poll(&mut cx()), Poll::Ready(Err(Error::Full)));
+        pass(&mut scheduler);
+        assert_eq!(first.as_mut().poll(&mut cx()), Poll::Ready(Ok(1)));
+        pass(&mut scheduler);
+
+        // Opportunistic work does not wait for a busy pool.
+        let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
+        let Poll::Ready(Ok(held)) = pool.lease(Profile::write()).poll(&mut cx()) else {
+            panic!("the pool is empty")
+        };
+        let prefetch = Profile::read().with_urgency(Urgency::Opportunistic);
+        let mut refused = pin!(pool.share(Submission::new(prefetch, 0).keyed(7), work));
+        pass(&mut scheduler);
+        assert_eq!(
+            refused.as_mut().poll(&mut cx()),
+            Poll::Ready(Err(Error::Refused))
+        );
+        drop(held);
     }
 
     #[test]
@@ -1303,6 +1550,98 @@ mod tests {
     #[test]
     fn stress_flights_beside_batches_that_board_combining() {
         flights_held(true, 3, 16, std::time::Duration::from_micros(200));
+    }
+
+    /// Sixteen tasks share work by four keys under the tokio driver, where callers join one
+    /// another's flights with no pass, and now and then one gives up part way: as the caller
+    /// running the work, or as one waiting on it. Everyone who stays is answered for its own
+    /// key, the work runs less often than it is asked for, and nothing is left held.
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn stress_shared_work_under_callers_that_give_up() {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{
+                    AtomicU64,
+                    Ordering,
+                },
+            },
+            time::Duration,
+        };
+
+        const TASKS: u64 = 16;
+        const ROUNDS: u64 = if cfg!(miri) { 20 } else { 400 };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (pool, scheduler) = Pool::<(), u64>::builder(3)
+                .room_for(256)
+                .ride_window(Duration::from_secs(1))
+                .spawn_tokio();
+            let (ran, answered) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+            let tasks: Vec<_> = (0..TASKS)
+                .map(|task| {
+                    let (pool, ran, answered) = (pool.clone(), ran.clone(), answered.clone());
+                    tokio::spawn(async move {
+                        for round in 0..ROUNDS {
+                            let key = (task + round) % 4 + 1;
+                            let asked = Submission::new(Profile::read(), ()).keyed(key);
+                            let shared = pool.share(asked, |_| async {
+                                ran.fetch_add(1, Ordering::Relaxed);
+                                tokio::task::yield_now().await;
+                                tokio::task::yield_now().await;
+                                key * 10
+                            });
+                            if (task + round) % 7 == 3 {
+                                // Polled once at least, then dropped where it stands.
+                                let _ = tokio::time::timeout(Duration::ZERO, shared).await;
+                                continue;
+                            }
+                            match shared.await {
+                                Ok(answer) => {
+                                    assert_eq!(answer, key * 10, "another key's answer");
+                                    answered.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(Error::Full) => tokio::task::yield_now().await,
+                                Err(Error::Refused) => panic!("a read is not refused"),
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let all = async {
+                for task in tasks {
+                    task.await.expect("a caller panicked");
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(60), all)
+                .await
+                .expect("a caller was left waiting");
+            let (ran, answered) = (
+                ran.load(Ordering::Relaxed),
+                answered.load(Ordering::Relaxed),
+            );
+            println!(
+                "shared: {ran} runs, {answered} answered, of {} asked",
+                TASKS * ROUNDS
+            );
+            assert!(answered > 0);
+            assert!(ran < TASKS * ROUNDS, "work was shared: {ran} runs");
+            // Everything given back: the slots at once, the table as the scheduler retires.
+            for _ in 0..2_000 {
+                if pool.ledger().busy() == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert_eq!(pool.ledger().busy(), 0, "a slot is still held");
+            scheduler.stop();
+            scheduler.join().await.unwrap();
+        });
     }
 }
 

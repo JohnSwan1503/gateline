@@ -49,6 +49,9 @@
 //! runners` hands departures to tasks that live as long as the pool. `dispatch, shared` is the
 //! combining driver with a dispatch closure any number of callers may call at once.
 //!
+//! `share` and `share, pairs` are `enter` and `enter, pairs` through `Pool::share`, which takes
+//! the turns for the caller and hands each a clone of the answer.
+//!
 //! With the `tower` feature too, `lease, tower layer` and `enter, tower layer`: the same loops
 //! through `gateline::tower::Admit` and `gateline::tower::Share` around a service that yields
 //! once.
@@ -107,7 +110,7 @@ use std::{
 
 use gateline::{
     Departure,
-    LeaseError,
+    Error,
     Outcome,
     Policy,
     Pool,
@@ -778,6 +781,59 @@ impl Ran {
     }
 }
 
+fn share(tasks: u64, slots: u16, combining: bool) -> Round {
+    share_sharing(tasks, slots, combining, 1)
+}
+
+fn share_pairs(tasks: u64, slots: u16, combining: bool) -> Round {
+    share_sharing(tasks, slots, combining, 2)
+}
+
+/// `Pool::share` in the loop of `enter`, with `per` tasks for each key: the same turns, taken
+/// by the pool, and a clone of the answer for each caller.
+fn share_sharing(tasks: u64, slots: u16, combining: bool, per: u64) -> Round {
+    runtime().block_on(async {
+        let (pool, scheduler) = Pool::<u64, u64>::new(slots, 256, Policy::for_slots(slots));
+        let handle = drive(combining, pool.clone(), scheduler, |_| {
+            unreachable!("callers run their own work")
+        });
+        let ran = Ran::default();
+        let round = timed(tasks, |task| {
+            let pool = pool.clone();
+            let ran = ran.clone();
+            async move {
+                let key = shared_key(task, per);
+                let mut led = 0;
+                for _ in 0..ops() {
+                    loop {
+                        let asked = Submission::new(Profile::read(), key).keyed(key);
+                        let work = |_| {
+                            led += 1;
+                            async move {
+                                yield_now().await;
+                                key
+                            }
+                        };
+                        match pool.share(asked, work).await {
+                            Ok(answer) => {
+                                assert_eq!(answer, key);
+                                break;
+                            }
+                            Err(Error::Full) => yield_now().await,
+                            Err(Error::Refused) => panic!("a read is not refused"),
+                        }
+                    }
+                }
+                ran.add(led);
+            }
+        })
+        .await;
+        handle.stop();
+        handle.join().await.expect("stopped");
+        ran.into(round)
+    })
+}
+
 fn stack_flight_pairs(tasks: u64, slots: u16, _: bool) -> Round {
     stack_flight_sharing(tasks, slots, 1, 2, false)
 }
@@ -991,8 +1047,8 @@ fn lease(tasks: u64, slots: u16, combining: bool) -> Round {
                     let lease = loop {
                         match pool.lease(Profile::write()).await {
                             Ok(lease) => break lease,
-                            Err(LeaseError::Full) => yield_now().await,
-                            Err(LeaseError::Refused) => panic!("not refused"),
+                            Err(Error::Full) => yield_now().await,
+                            Err(Error::Refused) => panic!("not refused"),
                         }
                     };
                     yield_now().await;
@@ -1526,6 +1582,13 @@ const RIVALS_SHARED: [(&str, bool, Model); 4] = [
 #[cfg(not(rivals))]
 const RIVALS_SHARED: [(&str, bool, Model); 0] = [];
 
+/// `Pool::share`, the pool's own single-flight, in the loops of `enter` and `enter, pairs`.
+/// After every other row, so that each of those runs where it ran in a build without these.
+const HELPERS: [(&str, bool, Model); 2] = [
+    ("share", false, share),
+    ("share, pairs", false, share_pairs),
+];
+
 /// The median over rounds of the time `model` takes, per operation, with the spread.
 fn measure(name: &str, tasks: u64, slots: u16, combining: bool, model: Model, rounds: usize) {
     let mut rounds: Vec<Round> = (0..rounds)
@@ -1602,7 +1665,8 @@ fn main() {
             .chain(RIVALS)
             .chain(PAIRS)
             .chain(SHARED)
-            .chain(RIVALS_SHARED);
+            .chain(RIVALS_SHARED)
+            .chain(HELPERS);
         for (name, combining, model) in rows {
             if picked(name) {
                 measure(name, tasks, slots, combining, model, rounds);

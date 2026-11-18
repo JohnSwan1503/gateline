@@ -26,7 +26,8 @@
 //! - [`Pool::enter`] is keyed work the callers run themselves: the first caller for a key leads
 //!   and runs it once for everyone waiting on that key, and the rest read its answer. With
 //!   room, nothing waiting and no trip open for its key, the caller leads at once, as a lease
-//!   would, and never reaches the scheduler either.
+//!   would, and never reaches the scheduler either. [`Pool::share`] takes those turns for
+//!   the caller: it is handed a key and the work, and returns the answer.
 //!
 //! ## Example
 //!
@@ -181,7 +182,6 @@ pub use enter::{
 };
 pub use lease::{
     Lease,
-    LeaseError,
     Leasing,
 };
 pub use ledger::{
@@ -196,6 +196,7 @@ pub use policy::{
 };
 pub use pool::{
     Answer,
+    Error,
     Outcome,
     Pool,
     Ticket,

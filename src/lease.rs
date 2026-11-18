@@ -145,6 +145,7 @@ use crate::{
     node::Node,
     pool::{
         DIRECT as RETIRED_DIRECT,
+        Error,
         LED,
         LOST,
         Pool,
@@ -1930,34 +1931,10 @@ impl<'a, P, A> Leasing<'a, P, A> {
     }
 }
 
-/// Why a caller was given no slot: what a [`Leasing`] resolves to in place of a [`Lease`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LeaseError {
-    /// No slot was free, and the pool had no room for another request to wait for one: the
-    /// moment to shed load, or to ask again later. [`Builder::room_for`](crate::Builder::room_for)
-    /// sets the room.
-    Full,
-    /// The pool will not give this work a slot: opportunistic work that found none free,
-    /// which never waits, or work the policy does not take
-    /// ([`Policy::may_take`](crate::Policy::may_take)).
-    Refused,
-}
-
-impl fmt::Display for LeaseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            LeaseError::Full => "no slot free, and no room to wait for one",
-            LeaseError::Refused => "turned away by the pool",
-        })
-    }
-}
-
-impl std::error::Error for LeaseError {}
-
 /// A lease on its way: ready at once if the fast path took a slot, otherwise a request the
 /// scheduler will grant a departure or refuse. Poll it, or await it, for the [`Lease`], or
 /// for why there is none: the pool had no room for the request to wait, which the first poll
-/// says, or the scheduler refused it; see [`LeaseError`].
+/// says, or the scheduler refused it; see [`Error`].
 ///
 /// Dropping it gives up: a slot the fast path took goes back, a request still waiting is
 /// cancelled, and a departure granted meanwhile is completed, by whichever of the caller and
@@ -2031,7 +2008,7 @@ impl<'a, P, A> Leasing<'a, P, A> {
     /// ## Panics
     ///
     /// Panics if polled again after it resolved.
-    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Lease<'a, P, A>, LeaseError>> {
+    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Lease<'a, P, A>, Error>> {
         if let Some(lease) = self.ready.take() {
             return Poll::Ready(Ok(lease));
         }
@@ -2069,7 +2046,7 @@ impl<'a, P, A> Leasing<'a, P, A> {
                 debug_assert_eq!(state, State::Refused, "done without a grant");
                 self.index = 0;
                 leave(shared, index);
-                Poll::Ready(Err(LeaseError::Refused))
+                Poll::Ready(Err(Error::Refused))
             }
         }
     }
@@ -2081,19 +2058,16 @@ impl<'a, P, A> Leasing<'a, P, A> {
     ///
     /// Panics if it has said so already, or the lease resolved any other way.
     #[cold]
-    fn unqueued(&mut self) -> Poll<Result<Lease<'a, P, A>, LeaseError>> {
+    fn unqueued(&mut self) -> Poll<Result<Lease<'a, P, A>, Error>> {
         assert!(core::mem::take(&mut self.full), "polled after it resolved");
-        Poll::Ready(Err(LeaseError::Full))
+        Poll::Ready(Err(Error::Full))
     }
 }
 
 impl<'a, P, A> Future for Leasing<'a, P, A> {
-    type Output = Result<Lease<'a, P, A>, LeaseError>;
+    type Output = Result<Lease<'a, P, A>, Error>;
 
-    fn poll(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<Lease<'a, P, A>, LeaseError>> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<Lease<'a, P, A>, Error>> {
         Leasing::poll(self.get_mut(), cx)
     }
 }

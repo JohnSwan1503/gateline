@@ -570,7 +570,6 @@ fn a_lead_that_finishes_hands_its_slot_to_a_lease_that_waits_alone() {
     assert!(scheduler.park());
     let Poll::Ready(Turn::Lead(lead)) = pool
         .enter(Submission::new(Profile::write(), ()))
-        .unwrap()
         .poll(&mut cx())
     else {
         panic!("room: it leads at once")

@@ -126,9 +126,7 @@ fn awaited_tickets_resolve_to_their_answers() {
     block_on(async {
         let (pool, handle) = serve(2);
         for i in 0..20u64 {
-            let ticket = pool
-                .submit(Submission::new(Profile::read(), i).keyed(i % 4))
-                .unwrap();
+            let ticket = pool.submit(Submission::new(Profile::read(), i).keyed(i % 4));
             assert_eq!(answer(ticket.await), 2 * i);
         }
         handle.stop();
@@ -150,7 +148,6 @@ fn tasks_submit_at_once_and_each_gets_its_answer() {
                         .map(|i| {
                             let key = task % 3 + i;
                             pool.submit(Submission::new(Profile::read(), key).keyed(key))
-                                .unwrap()
                         })
                         .collect();
                     for (i, ticket) in tickets.into_iter().enumerate() {
@@ -178,9 +175,7 @@ fn callers_on_plain_threads_wake_the_task() {
                 tokio::task::spawn_blocking(move || {
                     for i in 0..25u64 {
                         let payload = caller * 100 + i;
-                        let mut ticket = pool
-                            .submit(Submission::new(Profile::write(), payload))
-                            .unwrap();
+                        let mut ticket = pool.submit(Submission::new(Profile::write(), payload));
                         assert_eq!(answer(settled(&mut ticket)), 2 * payload);
                     }
                 })
@@ -391,14 +386,14 @@ fn a_task_that_always_finds_work_still_leaves_the_runtime_to_its_other_tasks() {
                     // Every trip brings another, so every pass sends one and every park
                     // finds the bell rung: the task never runs out of work.
                     if feeding.load(Ordering::Relaxed) {
-                        fed.push_back(pool.submit(Submission::new(Profile::write(), 1)).unwrap());
+                        fed.push_back(pool.submit(Submission::new(Profile::write(), 1)));
                         while fed.len() > 4 {
                             fed.pop_front();
                         }
                     }
                 }
             });
-            let first = pool.submit(Submission::new(Profile::write(), 1)).unwrap();
+            let first = pool.submit(Submission::new(Profile::write(), 1));
             let other = tokio::spawn(async {
                 for _ in 0..TURNS {
                     tokio::task::yield_now().await;
@@ -426,9 +421,7 @@ fn a_runtime_without_a_timer_drives_a_policy_that_times_nothing() {
             } else {
                 Urgency::Interactive
             };
-            let ticket = pool
-                .submit(Submission::new(Profile::write().with_urgency(urgency), i))
-                .unwrap();
+            let ticket = pool.submit(Submission::new(Profile::write().with_urgency(urgency), i));
             assert_eq!(answer(ticket.await), 2 * i);
         }
         handle.stop();
@@ -454,13 +447,11 @@ fn a_held_batch_departs_when_the_timer_says_its_hold_is_up() {
         // Twice, so the one timer is set, fires, and is set again.
         for round in 0..2u64 {
             let started = Instant::now();
-            let ticket = pool
-                .submit(
-                    Submission::new(Profile::write_batched(), 21 + round)
-                        .keyed(9)
-                        .sharing_at_most(3),
-                )
-                .unwrap();
+            let ticket = pool.submit(
+                Submission::new(Profile::write_batched(), 21 + round)
+                    .keyed(9)
+                    .sharing_at_most(3),
+            );
             assert_eq!(answer(ticket.await), 2 * (21 + round));
             let waited = started.elapsed();
             assert!(waited >= hold, "held for its hold: {waited:?}");
@@ -486,7 +477,7 @@ fn a_submission_with_nothing_to_decide_is_dispatched_by_its_caller() {
         COMBINING.set(false);
         let mut cx = Context::from_waker(Waker::noop());
         for i in 0..4u64 {
-            let mut ticket = pool.submit(Submission::new(Profile::write(), i)).unwrap();
+            let mut ticket = pool.submit(Submission::new(Profile::write(), i));
             assert_eq!(
                 pool.ledger().busy(),
                 0,
@@ -533,7 +524,7 @@ fn two_callers_are_inside_the_dispatch_at_once() {
             .map(|i| {
                 let pool = pool.clone();
                 thread::spawn(move || {
-                    let mut ticket = pool.submit(Submission::new(Profile::write(), i)).unwrap();
+                    let mut ticket = pool.submit(Submission::new(Profile::write(), i));
                     let mut cx = Context::from_waker(Waker::noop());
                     let Poll::Ready(outcome) = ticket.poll(&mut cx) else {
                         panic!("dispatched and answered before `submit` returned")
@@ -568,9 +559,9 @@ fn a_ride_of_a_submission_its_caller_dispatched_reads_its_answer() {
             kept.lock().unwrap().push_back(departure);
         });
         // Ridden while it flies.
-        let ticket = pool.submit(Submission::new(Profile::write(), 5)).unwrap();
+        let ticket = pool.submit(Submission::new(Profile::write(), 5));
         assert_eq!(pool.ledger().busy(), 1, "departed as it was submitted");
-        let ride = pool.ride(&ticket).unwrap();
+        let ride = pool.ride(&ticket);
         tokio::task::yield_now().await;
         let departure = flown.lock().unwrap().pop_front().expect("dispatched");
         let _ = runner.answer(departure.leader, 50);
@@ -578,12 +569,12 @@ fn a_ride_of_a_submission_its_caller_dispatched_reads_its_answer() {
         assert_eq!(answer(ride.await), 50);
         assert_eq!(answer(ticket.await), 50);
         // Ridden after it ended, with no pass between.
-        let ticket = pool.submit(Submission::new(Profile::write(), 6)).unwrap();
+        let ticket = pool.submit(Submission::new(Profile::write(), 6));
         let departure = flown.lock().unwrap().pop_front().expect("dispatched");
         let _ = runner.answer(departure.leader, 60);
         runner.complete(&departure);
         assert_eq!(pool.ledger().busy(), 0, "ended alone");
-        let ride = pool.ride(&ticket).unwrap();
+        let ride = pool.ride(&ticket);
         assert_eq!(answer(ride.await), 60);
         assert_eq!(answer(ticket.await), 60);
         handle.stop();
@@ -622,11 +613,12 @@ fn callers_dispatch_at_once_and_each_gets_its_answer() {
                 tokio::spawn(async move {
                     for i in 0..if cfg!(miri) { 8u64 } else { 2_000 } {
                         let ticket = loop {
-                            match pool.submit(Submission::new(Profile::write(), task * 10_000 + i))
-                            {
-                                Ok(ticket) => break ticket,
-                                Err(_) => tokio::task::yield_now().await,
+                            let ticket =
+                                pool.submit(Submission::new(Profile::write(), task * 10_000 + i));
+                            if ticket.index() != 0 {
+                                break ticket;
                             }
+                            tokio::task::yield_now().await;
                         };
                         assert_eq!(answer(ticket.await), 2 * (task * 10_000 + i));
                     }
@@ -798,7 +790,7 @@ fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
         let mut read = Vec::new();
 
         // Promoted while it flies, and again once it is over.
-        let ticket = pool.submit(Submission::new(Profile::write(), 1)).unwrap();
+        let ticket = pool.submit(Submission::new(Profile::write(), 1));
         pass().await;
         ticket.promote(Urgency::Critical);
         pass().await;
@@ -810,7 +802,7 @@ fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
         read.push(format!("promoted: {:?}", ticket.await));
 
         // Dropped while it flies: the runner performs it all the same.
-        let ticket = pool.submit(Submission::new(Profile::write(), 2)).unwrap();
+        let ticket = pool.submit(Submission::new(Profile::write(), 2));
         pass().await;
         drop(ticket);
         pass().await;
@@ -820,9 +812,9 @@ fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
 
         // Ridden, and the ticket dropped before the ride is seated, and after.
         for seated_first in [false, true] {
-            let ticket = pool.submit(Submission::new(Profile::write(), 3)).unwrap();
+            let ticket = pool.submit(Submission::new(Profile::write(), 3));
             pass().await;
-            let ride = pool.ride(&ticket).unwrap();
+            let ride = pool.ride(&ticket);
             if seated_first {
                 pass().await;
             }
@@ -834,9 +826,9 @@ fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
         }
 
         // Ridden, and the ride dropped while it flies.
-        let ticket = pool.submit(Submission::new(Profile::write(), 4)).unwrap();
+        let ticket = pool.submit(Submission::new(Profile::write(), 4));
         pass().await;
-        let ride = pool.ride(&ticket).unwrap();
+        let ride = pool.ride(&ticket);
         pass().await;
         drop(ride);
         pass().await;
@@ -844,13 +836,13 @@ fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
         read.push(format!("ride dropped: {:?}", ticket.await));
 
         // A ride of a ride, the first made before the departure ends and the second after.
-        let ticket = pool.submit(Submission::new(Profile::write(), 5)).unwrap();
+        let ticket = pool.submit(Submission::new(Profile::write(), 5));
         pass().await;
-        let ride = pool.ride(&ticket).unwrap();
+        let ride = pool.ride(&ticket);
         pass().await;
         perform(10);
         pass().await;
-        let again = pool.ride(&ride).unwrap();
+        let again = pool.ride(&ride);
         read.push(format!("a ride's ride: {:?}", again.await));
         read.push(format!("the ride: {:?}", ride.await));
         read.push(format!("the ticket: {:?}", ticket.await));
@@ -920,15 +912,19 @@ fn callers_that_dispatch_ride_promote_and_drop_at_once() {
                         for i in 0..if cfg!(miri) { 8u64 } else { 4_000 } {
                             let payload = task * 10_000 + i;
                             let ticket = loop {
-                                match pool.submit(Submission::new(Profile::write(), payload)) {
-                                    Ok(ticket) => break ticket,
-                                    Err(_) => tokio::task::yield_now().await,
+                                let ticket =
+                                    pool.submit(Submission::new(Profile::write(), payload));
+                                if ticket.index() != 0 {
+                                    break ticket;
                                 }
+                                tokio::task::yield_now().await;
                             };
                             match (i + task) % 6 {
                                 0 => assert_eq!(answer(ticket.await), 2 * payload),
                                 1 => {
-                                    if let Ok(ride) = pool.ride(&ticket) {
+                                    let ride = pool.ride(&ticket);
+                                    // A ride of index zero is one the pool had no room for.
+                                    if ride.index() != 0 {
                                         assert_eq!(answer(ride.await), 2 * payload);
                                     }
                                     assert_eq!(answer(ticket.await), 2 * payload);
@@ -936,9 +932,7 @@ fn callers_that_dispatch_ride_promote_and_drop_at_once() {
                                 2 => {
                                     let ride = pool.ride(&ticket);
                                     drop(ticket);
-                                    if let Ok(ride) = ride {
-                                        let _ = ride.await;
-                                    }
+                                    let _ = ride.await;
                                 }
                                 3 => {
                                     ticket.promote(Urgency::Critical);

@@ -105,9 +105,7 @@ type A = u32;
 /// whose dispatch is the runner, completing it on the spot; a pass, which finishes it; and
 /// the drop of the ticket, which frees the index.
 fn solo(pool: &Pool<P, A>, scheduler: &mut Scheduler<P, A>, now: Instant) {
-    let ticket = pool
-        .submit(Submission::new(Profile::write(), "solo"))
-        .unwrap();
+    let ticket = pool.submit(Submission::new(Profile::write(), "solo"));
     scheduler.pass(now, &mut |departure| pool.complete(&departure));
     scheduler.pass(now, &mut |_| unreachable!("nothing else waits"));
     assert_eq!(ticket.state(), State::Done);
@@ -118,7 +116,7 @@ fn solo(pool: &Pool<P, A>, scheduler: &mut Scheduler<P, A>, now: Instant) {
 /// the other two ride it, which the dispatch checks before completing it as `solo` does.
 fn ride(pool: &Pool<P, A>, scheduler: &mut Scheduler<P, A>, now: Instant) {
     let read = Submission::new(Profile::read(), "ride").keyed(7);
-    let tickets = [(); 3].map(|()| pool.submit(read).unwrap());
+    let tickets = [(); 3].map(|()| pool.submit(read));
     scheduler.pass(now, &mut |departure| {
         assert_eq!(pool.members(&departure).count(), 3);
         pool.complete(&departure);

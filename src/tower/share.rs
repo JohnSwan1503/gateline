@@ -19,7 +19,6 @@ use tower_service::Service;
 
 use super::Error;
 use crate::{
-    Full,
     Pool,
     Submission,
     Turn,
@@ -152,11 +151,12 @@ where
             held: Held::Nothing,
         };
         // Entered here, not at the first poll, so requests wait in the order they were made.
-        let state = match hold.enter(asked) {
-            Ok(()) => State::Entered { service, request },
-            Err(Full) => State::Full,
-        };
-        ShareFuture { state, hold, asked }
+        hold.enter(asked);
+        ShareFuture {
+            state: State::Entered { service, request },
+            hold,
+            asked,
+        }
     }
 }
 
@@ -186,15 +186,15 @@ enum Turned<R> {
     /// Whoever led answered nothing: its service failed it, or it went away.
     Unanswered,
     Refused,
+    /// The pool had no room for the request.
+    Full,
 }
 
 impl<R> Hold<R> {
     /// Enter the pool as `asked`.
-    fn enter(&mut self, asked: Submission<()>) -> Result<(), Full> {
+    fn enter(&mut self, asked: Submission<()>) {
         debug_assert!(matches!(self.held, Held::Nothing));
-        let entered = self.pool.enter(asked).map(Entering::into_raw)?;
-        self.held = Held::Entered(entered);
-        Ok(())
+        self.held = Held::Entered(self.pool.enter(asked).into_raw());
     }
 
     /// Poll the entry.
@@ -221,6 +221,7 @@ impl<R> Hold<R> {
             Poll::Ready(Turn::Done(answer)) => Poll::Ready(Turned::Done(R::clone(&answer))),
             Poll::Ready(Turn::Unanswered) => Poll::Ready(Turned::Unanswered),
             Poll::Ready(Turn::Refused) => Poll::Ready(Turned::Refused),
+            Poll::Ready(Turn::Full) => Poll::Ready(Turned::Full),
         }
     }
 
@@ -295,8 +296,6 @@ pin_project! {
             #[pin]
             response: S::Future,
         },
-        /// The pool had no room for the request.
-        Full,
         Done,
     }
 }
@@ -334,15 +333,14 @@ where
                     // Nothing to read: the leader's service failed it, or the leader went
                     // away and the policy ended its trip. This request asks again, and may
                     // lead: it still has its own service and request.
-                    Turned::Unanswered => {
-                        if this.hold.enter(*this.asked).is_err() {
-                            this.state.set(State::Done);
-                            return Poll::Ready(Err(Error::Full));
-                        }
-                    }
+                    Turned::Unanswered => this.hold.enter(*this.asked),
                     Turned::Refused => {
                         this.state.set(State::Done);
                         return Poll::Ready(Err(Error::Refused));
+                    }
+                    Turned::Full => {
+                        this.state.set(State::Done);
+                        return Poll::Ready(Err(Error::Full));
                     }
                 },
                 StateProj::Leading { response } => {
@@ -351,10 +349,6 @@ where
                     this.state.set(State::Done);
                     this.hold.finish(output.as_ref().ok());
                     return Poll::Ready(output.map_err(Error::Service));
-                }
-                StateProj::Full => {
-                    this.state.set(State::Done);
-                    return Poll::Ready(Err(Error::Full));
                 }
                 StateProj::Done => panic!("polled after it resolved"),
             }
@@ -370,7 +364,6 @@ where
         let state = match self.state {
             State::Entered { .. } => "entered",
             State::Leading { .. } => "leading",
-            State::Full => "full",
             State::Done => "done",
         };
         f.debug_struct("ShareFuture")

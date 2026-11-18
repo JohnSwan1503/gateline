@@ -85,6 +85,9 @@ pub enum Turn<'a, P, A> {
     Unanswered,
     /// Turned away before any trip.
     Refused,
+    /// The pool had no room for another request in flight, and never took this one: its
+    /// payload was dropped as it was entered. Said by the first poll.
+    Full,
 }
 
 // Written out rather than derived: a derive would ask the same of `P`, which no turn shows.
@@ -95,6 +98,7 @@ impl<P, A: fmt::Debug> fmt::Debug for Turn<'_, P, A> {
             Turn::Done(answer) => f.debug_tuple("Done").field(answer).finish(),
             Turn::Unanswered => f.write_str("Unanswered"),
             Turn::Refused => f.write_str("Refused"),
+            Turn::Full => f.write_str("Full"),
         }
     }
 }
@@ -306,6 +310,14 @@ impl<'a, P, A> Entering<'a, P, A> {
         }
     }
 
+    /// Did the pool have no room for the request, which the first poll is yet to say?
+    #[cfg(test)]
+    pub(crate) fn is_full(&self) -> bool {
+        self.ticket
+            .as_ref()
+            .is_some_and(|ticket| ticket.index() == 0)
+    }
+
     /// Register the waker, then read the grant, then the state, in that order, so a grant or
     /// a finish between them is not missed: the scheduler writes either before it wakes.
     ///
@@ -318,6 +330,12 @@ impl<'a, P, A> Entering<'a, P, A> {
     {
         let ticket = self.ticket.as_mut().expect("polled after it resolved");
         let (pool, index) = (ticket.pool(), ticket.index());
+        if index == 0 {
+            // The pool had no room for the request: the ticket holds none, and goes with
+            // nothing to give up.
+            self.ticket = None;
+            return Poll::Ready(Turn::Full);
+        }
         let node = pool.shared().requests.get(index);
         // A grant that is there already needs no waker: a caller that led at once, or one
         // granted before its first poll.
@@ -386,6 +404,10 @@ impl<'a, P, A> Entering<'a, P, A> {
             return;
         };
         let (pool, index) = (ticket.pool(), ticket.index());
+        if index == 0 {
+            // No request to give up.
+            return;
+        }
         mem::forget(ticket);
         let shared = pool.shared();
         let node = shared.requests.get(index);
@@ -506,10 +528,46 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_the_pool_has_no_room_for_says_so_at_its_first_poll_and_holds_nothing() {
+        // One slot, and room for one request.
+        let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 1, Policy::for_slots(1));
+        let mut first = pool.enter(Submission::new(Profile::write(), 1));
+        assert!(!first.is_full());
+        let mut full = pool.enter(Submission::new(Profile::write(), 2));
+        assert!(full.is_full());
+        assert!(matches!(poll(&mut full), Poll::Ready(Turn::Full)));
+        assert!(!full.is_full(), "said once");
+        drop(full);
+        // One dropped before it is polled gives nothing up, and is in nobody's way.
+        let unpolled = pool.enter(Submission::new(Profile::write(), 3));
+        assert!(unpolled.is_full());
+        drop(unpolled);
+        pass(&mut scheduler);
+        let Poll::Ready(Turn::Lead(lead)) = poll(&mut first) else {
+            panic!("the one request the pool has room for leads")
+        };
+        lead.finish();
+        pass(&mut scheduler);
+        assert_eq!(pool.ledger(), crate::ledger::Ledger::new(1));
+        // And there is room again.
+        assert!(!pool.enter(Submission::new(Profile::write(), 4)).is_full());
+    }
+
+    #[test]
+    #[should_panic(expected = "polled after it resolved")]
+    fn an_entry_that_said_the_pool_was_full_is_not_polled_again() {
+        let (pool, _scheduler) = Pool::<u64, u64>::new(1, 1, Policy::for_slots(1));
+        let _first = pool.enter(Submission::new(Profile::write(), 1));
+        let mut full = pool.enter(Submission::new(Profile::write(), 2));
+        assert!(poll(&mut full).is_ready());
+        let _ = poll(&mut full);
+    }
+
+    #[test]
     fn the_first_caller_leads_and_the_rest_read_its_answer() {
         let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
-        let mut a = pool.enter(read()).unwrap();
-        let mut b = pool.enter(read()).unwrap();
+        let mut a = pool.enter(read());
+        let mut b = pool.enter(read());
         pass(&mut scheduler);
         assert!(poll(&mut b).is_pending(), "a rider waits for its leader");
         let leader = lead(&mut a);
@@ -529,9 +587,9 @@ mod tests {
     #[test]
     fn a_read_whose_leader_goes_away_is_led_by_the_next_caller() {
         let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
-        let mut a = pool.enter(read()).unwrap();
-        let mut b = pool.enter(read()).unwrap();
-        let mut c = pool.enter(read()).unwrap();
+        let mut a = pool.enter(read());
+        let mut b = pool.enter(read());
+        let mut c = pool.enter(read());
         pass(&mut scheduler);
         let first = lead(&mut a);
         let slot = first.slot();
@@ -558,9 +616,9 @@ mod tests {
     #[test]
     fn a_member_that_gives_up_as_it_is_made_leader_passes_the_trip_on() {
         let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
-        let mut a = pool.enter(read()).unwrap();
-        let b = pool.enter(read()).unwrap();
-        let mut c = pool.enter(read()).unwrap();
+        let mut a = pool.enter(read());
+        let b = pool.enter(read());
+        let mut c = pool.enter(read());
         pass(&mut scheduler);
         drop(lead(&mut a));
         pass(&mut scheduler);
@@ -577,14 +635,14 @@ mod tests {
     #[test]
     fn a_lost_trip_with_nobody_left_gives_its_slot_back() {
         let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
-        let mut a = pool.enter(read()).unwrap();
-        let b = pool.enter(read()).unwrap();
+        let mut a = pool.enter(read());
+        let b = pool.enter(read());
         pass(&mut scheduler);
         drop(b);
         drop(lead(&mut a));
         pass(&mut scheduler);
         assert_eq!(pool.ledger().busy(), 0, "abandoned, and the slot is back");
-        let mut next = pool.enter(read()).unwrap();
+        let mut next = pool.enter(read());
         pass(&mut scheduler);
         lead(&mut next).finish();
     }
@@ -599,8 +657,8 @@ mod tests {
             let mut policy = Policy::for_slots(1);
             policy.on_lost = on_lost;
             let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, policy);
-            let mut a = pool.enter(write()).unwrap();
-            let mut b = pool.enter(write()).unwrap();
+            let mut a = pool.enter(write());
+            let mut b = pool.enter(write());
             pass(&mut scheduler);
             drop(lead(&mut a));
             pass(&mut scheduler);
@@ -621,9 +679,9 @@ mod tests {
     fn a_leader_is_lent_each_members_payload_and_answers_each() {
         let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
         let write = |payload| Submission::new(Profile::write_batched(), payload).keyed(5);
-        let mut a = pool.enter(write(10)).unwrap();
-        let mut b = pool.enter(write(20)).unwrap();
-        let mut c = pool.enter(write(30)).unwrap();
+        let mut a = pool.enter(write(10));
+        let mut b = pool.enter(write(20));
+        let mut c = pool.enter(write(30));
         pass(&mut scheduler);
         let leader = lead(&mut a);
         assert_eq!(leader.payload(), Some(&10), "its own");
@@ -656,8 +714,8 @@ mod tests {
     #[test]
     fn a_payload_lent_to_a_leader_is_not_taken_from_under_it() {
         let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
-        let mut a = pool.enter(read()).unwrap();
-        let mut b = pool.enter(read()).unwrap();
+        let mut a = pool.enter(read());
+        let mut b = pool.enter(read());
         pass(&mut scheduler);
         let first = lead(&mut a);
         let rider = first.members().nth(1).expect("the rider is aboard");
@@ -698,8 +756,8 @@ mod tests {
         let (pool, mut scheduler) = Pool::<Arc<u64>, u64>::new(2, 8, Policy::for_slots(2));
         let payload = Arc::new(7);
         let read = || Submission::new(Profile::read(), Arc::clone(&payload)).keyed(7);
-        let mut a = pool.enter(read()).unwrap();
-        let b = pool.enter(read()).unwrap();
+        let mut a = pool.enter(read());
+        let b = pool.enter(read());
         scheduler.pass(Instant::now, &mut |_| unreachable!());
         let Poll::Ready(Turn::Lead(leader)) = a.poll(&mut Context::from_waker(Waker::noop()))
         else {
@@ -755,8 +813,8 @@ mod tests {
     fn a_submitted_request_shares_a_trip_a_caller_leads_and_is_never_asked_to_lead() {
         let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
         let cx = &mut Context::from_waker(Waker::noop());
-        let mut a = pool.enter(read()).unwrap();
-        let mut submitted = pool.submit(read()).unwrap();
+        let mut a = pool.enter(read());
+        let mut submitted = pool.submit(read());
         pass(&mut scheduler);
         let leader = lead(&mut a);
         assert_eq!(leader.members().count(), 2);
@@ -771,8 +829,8 @@ mod tests {
 
         // A lost trip is offered to members whose callers run their own work, and to no
         // other: with only a submitted member left, it ends, and the member reads unanswered.
-        let mut a = pool.enter(read()).unwrap();
-        let mut submitted = pool.submit(read()).unwrap();
+        let mut a = pool.enter(read());
+        let mut submitted = pool.submit(read());
         pass(&mut scheduler);
         drop(lead(&mut a));
         drop(a);
@@ -789,8 +847,8 @@ mod tests {
     fn an_entered_request_shares_a_trip_a_runner_runs() {
         let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
         let cx = &mut Context::from_waker(Waker::noop());
-        let mut submitted = pool.submit(read()).unwrap();
-        let mut entered = pool.enter(read()).unwrap();
+        let mut submitted = pool.submit(read());
+        let mut entered = pool.enter(read());
         let mut departures = Vec::new();
         scheduler.pass(Instant::now, &mut |departure| departures.push(departure));
         assert_eq!(departures.len(), 1, "led by a submission: a runner's");
@@ -819,9 +877,9 @@ mod tests {
         policy.on_lost = |_| Lost::Relead;
         let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, policy);
         let write = |payload| Submission::new(Profile::write_batched(), payload).keyed(5);
-        let mut a = pool.enter(write(10)).unwrap();
-        let mut b = pool.enter(write(20)).unwrap();
-        let mut c = pool.enter(write(30)).unwrap();
+        let mut a = pool.enter(write(10));
+        let mut b = pool.enter(write(20));
+        let mut c = pool.enter(write(30));
         pass(&mut scheduler);
         // The first leader does one member's work, and goes.
         let first = lead(&mut a);
@@ -893,10 +951,11 @@ mod tests {
                             let key = 1 + seed % 3;
                             let entering = loop {
                                 let asked = Submission::new(Profile::read(), key).keyed(key);
-                                match pool.enter(asked) {
-                                    Ok(entering) => break entering,
-                                    Err(_) => tokio::task::yield_now().await,
+                                let entering = pool.enter(asked);
+                                if !entering.is_full() {
+                                    break entering;
                                 }
+                                tokio::task::yield_now().await;
                             };
                             match entering.await {
                                 Turn::Lead(lead) => {
@@ -918,6 +977,7 @@ mod tests {
                                 // Every leader of its trip went away.
                                 Turn::Unanswered => {}
                                 Turn::Refused => panic!("nothing refuses a read with room"),
+                                Turn::Full => panic!("the pool had room"),
                             }
                         }
                     })
@@ -1086,15 +1146,19 @@ mod tests {
                                     },
                                 };
                                 let mut ticket = loop {
-                                    match pool.submit(asked) {
-                                        Ok(ticket) => break ticket,
-                                        Err(_) => tokio::task::yield_now().await,
+                                    let ticket = pool.submit(asked);
+                                    if ticket.index() != 0 {
+                                        break ticket;
                                     }
+                                    tokio::task::yield_now().await;
                                 };
                                 // Now and then with a ride of it, taken by name, which
                                 // reads what it reads, or is given up on the way.
                                 let mut ride = match (seed >> 28) % 4 {
-                                    0 | 1 => pool.ride(&ticket).ok(),
+                                    // A ride of index zero is one the pool had no room for.
+                                    0 | 1 => {
+                                        Some(pool.ride(&ticket)).filter(|ride| ride.index() != 0)
+                                    }
                                     _ => None,
                                 };
                                 if (seed >> 28) % 4 == 1 {
@@ -1107,6 +1171,7 @@ mod tests {
                                     }
                                     Outcome::Unanswered => {}
                                     Outcome::Refused => panic!("nothing refuses a read"),
+                                    Outcome::Full => panic!("the pool had room"),
                                 }
                                 if let Some(mut ride) = ride {
                                     match poll_fn(|cx| ride.poll(cx)).await {
@@ -1115,15 +1180,17 @@ mod tests {
                                         }
                                         Outcome::Unanswered => {}
                                         Outcome::Refused => panic!("nothing refuses a read"),
+                                        Outcome::Full => panic!("the pool had room"),
                                     }
                                 }
                                 continue;
                             }
                             let mut entering = loop {
-                                match pool.enter(asked) {
-                                    Ok(entering) => break entering,
-                                    Err(_) => tokio::task::yield_now().await,
+                                let entering = pool.enter(asked);
+                                if !entering.is_full() {
+                                    break entering;
                                 }
+                                tokio::task::yield_now().await;
                             };
                             if (seed >> 32).is_multiple_of(8) {
                                 // Gives up: at once, or after a poll or two of waiting.
@@ -1159,6 +1226,7 @@ mod tests {
                                 // Every leader of its flight went away.
                                 Turn::Unanswered => {}
                                 Turn::Refused => panic!("nothing refuses a read"),
+                                Turn::Full => panic!("the pool had room"),
                             }
                         }
                     })
@@ -1194,10 +1262,7 @@ mod tests {
             handle.join().await.unwrap();
             // Every index is free: as many requests as the pool has room for are taken.
             let all: Vec<_> = (0..REQUESTS)
-                .map(|_| {
-                    pool.enter(Submission::new(Profile::read(), 1).keyed(1))
-                        .expect("an index for each")
-                })
+                .map(|_| pool.enter(Submission::new(Profile::read(), 1).keyed(1)))
                 .collect();
             drop(all);
             rode.load(Ordering::Relaxed) > 0
@@ -1333,7 +1398,7 @@ mod direct_tests {
             } else {
                 Submission::new(Profile::read(), 7)
             };
-            let mut a = pool.enter(asked).unwrap();
+            let mut a = pool.enter(asked);
             let leader = lead(&mut a);
             assert_eq!(pool.ledger().busy(), 1, "under a slot");
             assert_eq!(
@@ -1355,9 +1420,9 @@ mod direct_tests {
     #[test]
     fn an_entry_for_a_key_in_flight_joins_it_with_no_pass() {
         let (pool, mut scheduler) = pool(2, Policy::for_slots(2));
-        let mut a = pool.enter(read()).unwrap();
+        let mut a = pool.enter(read());
         let leader = lead(&mut a);
-        let mut b = pool.enter(read()).unwrap();
+        let mut b = pool.enter(read());
         assert!(poll(&mut b).is_pending(), "a rider waits for its leader");
         assert_eq!(pool.ledger().busy(), 1, "and it took no slot of its own");
         assert_eq!(slot(&pool, 7), (true, true, 0), "on the flight's list");
@@ -1373,7 +1438,7 @@ mod direct_tests {
         drop(b);
         at_rest(&pool);
         // And the key leads at once again.
-        let mut c = pool.enter(read()).unwrap();
+        let mut c = pool.enter(read());
         lead(&mut c).finish();
         at_rest(&pool);
         pass(&mut scheduler);
@@ -1383,17 +1448,15 @@ mod direct_tests {
     #[test]
     fn three_callers_share_one_flight_and_another_key_flies_beside_it() {
         let (pool, mut scheduler) = pool(2, Policy::for_slots(2));
-        let mut a = pool.enter(read()).unwrap();
+        let mut a = pool.enter(read());
         let leader = lead(&mut a);
         // A second key that hashes elsewhere is none of its business.
-        let mut other = pool
-            .enter(Submission::new(Profile::read(), 1).keyed(8))
-            .unwrap();
+        let mut other = pool.enter(Submission::new(Profile::read(), 1).keyed(8));
         let beside = lead(&mut other);
         assert_eq!(pool.ledger().busy(), 2);
         beside.finish();
-        let mut b = pool.enter(read()).unwrap();
-        let mut c = pool.enter(read()).unwrap();
+        let mut b = pool.enter(read());
+        let mut c = pool.enter(read());
         assert_eq!(pool.ledger().busy(), 1, "three callers, one flight");
         assert_eq!(leader.answer(3), Ok(()));
         leader.finish();
@@ -1409,10 +1472,10 @@ mod direct_tests {
     #[test]
     fn a_rider_that_gives_up_is_passed_over_as_the_flight_ends() {
         let (pool, mut scheduler) = pool(2, Policy::for_slots(2));
-        let mut a = pool.enter(read()).unwrap();
+        let mut a = pool.enter(read());
         let leader = lead(&mut a);
-        let b = pool.enter(read()).unwrap();
-        let mut c = pool.enter(read()).unwrap();
+        let b = pool.enter(read());
+        let mut c = pool.enter(read());
         drop(b);
         assert_eq!(leader.answer(4), Ok(()));
         leader.finish();
@@ -1421,22 +1484,22 @@ mod direct_tests {
         at_rest(&pool);
         // Every index is free again: the one given up was finished with the rest. And a
         // flight everyone gives up, leader first, is the scheduler's to end.
-        let all: Vec<_> = (0..8).map(|_| pool.enter(read()).unwrap()).collect();
+        let all: Vec<_> = (0..8).map(|_| pool.enter(read())).collect();
         drop(all);
         pass(&mut scheduler);
         pass(&mut scheduler);
         at_rest(&pool);
-        let all: Vec<_> = (0..8).map(|_| pool.enter(read()).unwrap()).collect();
+        let all: Vec<_> = (0..8).map(|_| pool.enter(read())).collect();
         drop(all);
     }
 
     #[test]
     fn a_flight_lost_with_a_rider_aboard_is_led_by_the_rider() {
         let (pool, mut scheduler) = pool(2, Policy::for_slots(2));
-        let mut a = pool.enter(read()).unwrap();
+        let mut a = pool.enter(read());
         let first = lead(&mut a);
         let held = first.slot();
-        let mut b = pool.enter(read()).unwrap();
+        let mut b = pool.enter(read());
         assert!(poll(&mut b).is_pending());
         drop(first);
         drop(a);
@@ -1455,8 +1518,8 @@ mod direct_tests {
         pass(&mut scheduler);
         at_rest(&pool);
         // And a leader that entered and was never polled.
-        let a = pool.enter(read()).unwrap();
-        let mut b = pool.enter(read()).unwrap();
+        let a = pool.enter(read());
+        let mut b = pool.enter(read());
         drop(a);
         pass(&mut scheduler);
         lead(&mut b).finish();
@@ -1467,12 +1530,12 @@ mod direct_tests {
     #[test]
     fn a_departure_nobody_joined_is_over_when_its_leader_goes() {
         let (pool, mut scheduler) = pool(1, Policy::for_slots(1));
-        let mut a = pool.enter(read()).unwrap();
+        let mut a = pool.enter(read());
         drop(lead(&mut a));
         at_rest(&pool);
         drop(a);
         // And one that is never polled.
-        let b = pool.enter(read()).unwrap();
+        let b = pool.enter(read());
         assert_eq!(pool.ledger().busy(), 1, "it left as it entered");
         drop(b);
         at_rest(&pool);
@@ -1483,12 +1546,12 @@ mod direct_tests {
     #[test]
     fn a_flight_that_ended_is_not_joined() {
         let (pool, _scheduler) = pool(2, Policy::for_slots(2));
-        let mut a = pool.enter(read()).unwrap();
+        let mut a = pool.enter(read());
         let leader = lead(&mut a);
         assert_eq!(leader.answer(8), Ok(()));
         leader.finish();
         // Over: the next caller leads a flight of its own, and reads nothing of the last.
-        let mut b = pool.enter(read()).unwrap();
+        let mut b = pool.enter(read());
         let second = lead(&mut b);
         assert_eq!(second.answer(9), Ok(()));
         second.finish();
@@ -1506,11 +1569,11 @@ mod direct_tests {
     fn a_request_too_late_for_a_flight_leads_the_next_and_the_key_stays_with_its_callers() {
         let (pool, mut scheduler) = Pool::<u64, u64>::new(2, 8, Policy::for_slots(2));
         pool.hand_clock(moved);
-        let mut a = pool.enter(read()).unwrap();
+        let mut a = pool.enter(read());
         let first = lead(&mut a);
         // Two milliseconds after the flight left, past the window.
         LATER.store(2_000_000, Ordering::Relaxed);
-        let mut b = pool.enter(read()).unwrap();
+        let mut b = pool.enter(read());
         assert!(
             poll(&mut b).is_pending(),
             "not its to join: the scheduler's"
@@ -1526,7 +1589,7 @@ mod direct_tests {
         assert_eq!(pool.ledger().busy(), 2);
         assert_eq!(slot(&pool, 7), (true, false, 1), "beside the flight");
         // A caller that comes now finds the key held, and is seated on the trip.
-        let mut c = pool.enter(read()).unwrap();
+        let mut c = pool.enter(read());
         pass_at(&mut scheduler, moved());
         assert!(poll(&mut c).is_pending());
         first.finish();
@@ -1537,9 +1600,9 @@ mod direct_tests {
         drop(c);
         at_rest(&pool);
         // The trip retired, the key is its callers' again: the next leads at once.
-        let mut d = pool.enter(read()).unwrap();
+        let mut d = pool.enter(read());
         let third = lead(&mut d);
-        let mut e = pool.enter(read()).unwrap();
+        let mut e = pool.enter(read());
         assert_eq!(slot(&pool, 7), (true, true, 0));
         assert_eq!(third.answer(6), Ok(()));
         third.finish();
@@ -1552,9 +1615,7 @@ mod direct_tests {
     fn work_the_scheduler_must_seat_waits_for_its_pass() {
         // A batch forms before it departs.
         let (pool, mut scheduler) = pool(2, Policy::for_slots(2));
-        let mut a = pool
-            .enter(Submission::new(Profile::write_batched(), 1).keyed(7))
-            .unwrap();
+        let mut a = pool.enter(Submission::new(Profile::write_batched(), 1).keyed(7));
         assert!(
             poll(&mut a).is_pending(),
             "a batch is the scheduler's to form"
@@ -1569,8 +1630,8 @@ mod direct_tests {
         let mut policy = Policy::for_slots(2);
         policy.ride_window = [Duration::ZERO; 4];
         let (pool, mut scheduler) = self::pool(2, policy);
-        let mut a = pool.enter(read()).unwrap();
-        let mut b = pool.enter(read()).unwrap();
+        let mut a = pool.enter(read());
+        let mut b = pool.enter(read());
         assert!(poll(&mut a).is_pending());
         pass(&mut scheduler);
         let leader = lead(&mut a);
@@ -1581,7 +1642,7 @@ mod direct_tests {
         at_rest(&pool);
         // A request capped in how many it shares with is the scheduler's to count.
         let (pool, mut scheduler) = self::pool(2, Policy::for_slots(2));
-        let mut a = pool.enter(read().sharing_at_most(2)).unwrap();
+        let mut a = pool.enter(read().sharing_at_most(2));
         assert!(poll(&mut a).is_pending());
         assert_eq!(slot(&pool, 7), (false, false, 0));
         pass(&mut scheduler);
@@ -1593,11 +1654,9 @@ mod direct_tests {
     #[test]
     fn a_leader_with_no_room_waits_its_turn_and_its_flight_gathers_meanwhile() {
         let (pool, mut scheduler) = pool(1, Policy::for_slots(1));
-        let mut a = pool
-            .enter(Submission::new(Profile::read(), 1).keyed(1))
-            .unwrap();
+        let mut a = pool.enter(Submission::new(Profile::read(), 1).keyed(1));
         let first = lead(&mut a);
-        let mut b = pool.enter(read()).unwrap();
+        let mut b = pool.enter(read());
         assert!(poll(&mut b).is_pending());
         assert_eq!(
             slot(&pool, 7),
@@ -1605,18 +1664,18 @@ mod direct_tests {
             "it leads its key's flight"
         );
         // Whoever comes for the key joins it there, before the scheduler has even looked.
-        let mut c = pool.enter(read()).unwrap();
+        let mut c = pool.enter(read());
         assert_eq!(slot(&pool, 7), (true, true, 0));
         pass(&mut scheduler);
         assert!(poll(&mut b).is_pending(), "one slot, and it is taken");
-        let mut d = pool.enter(read()).unwrap();
+        let mut d = pool.enter(read());
         first.finish();
         pass(&mut scheduler);
         let second = lead(&mut b);
         assert_eq!(pool.ledger().busy(), 1);
         assert_eq!(slot(&pool, 7), (true, true, 0), "no trip, and nothing held");
         // And one that comes once it flies, in its window.
-        let mut e = pool.enter(read()).unwrap();
+        let mut e = pool.enter(read());
         assert_eq!(second.answer(2), Ok(()));
         second.finish();
         for rider in [&mut c, &mut d, &mut e] {
@@ -1639,15 +1698,13 @@ mod direct_tests {
     fn a_flight_that_waited_counts_its_window_from_the_grant() {
         let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
         pool.hand_clock(moved_since_grant);
-        let mut a = pool
-            .enter(Submission::new(Profile::read(), 1).keyed(1))
-            .unwrap();
+        let mut a = pool.enter(Submission::new(Profile::read(), 1).keyed(1));
         let first = lead(&mut a);
-        let mut b = pool.enter(read()).unwrap();
+        let mut b = pool.enter(read());
         scheduler.pass(moved_since_grant, &mut |_| unreachable!());
         // However long it waits, whoever comes joins it.
         GRANTED_LATER.store(5_000_000, Ordering::Relaxed);
-        let mut c = pool.enter(read()).unwrap();
+        let mut c = pool.enter(read());
         assert_eq!(
             slot(&pool, 7),
             (true, true, 0),
@@ -1658,10 +1715,10 @@ mod direct_tests {
         let second = lead(&mut b);
         // Half a millisecond after it left: in the window.
         GRANTED_LATER.store(5_500_000, Ordering::Relaxed);
-        let mut d = pool.enter(read()).unwrap();
+        let mut d = pool.enter(read());
         // Two milliseconds after: too late, and the scheduler's to seat.
         GRANTED_LATER.store(7_000_000, Ordering::Relaxed);
-        let mut e = pool.enter(read()).unwrap();
+        let mut e = pool.enter(read());
         assert_eq!(second.answer(4), Ok(()));
         second.finish();
         for rider in [&mut c, &mut d] {
@@ -1688,14 +1745,10 @@ mod direct_tests {
     fn a_flight_granted_by_a_pass_counts_its_window_from_that_pass() {
         let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
         pool.hand_clock(moved_since_pass);
-        let mut a = pool
-            .enter(Submission::new(Profile::read(), 1).keyed(1))
-            .unwrap();
+        let mut a = pool.enter(Submission::new(Profile::read(), 1).keyed(1));
         let first = lead(&mut a);
-        let mut ahead = pool
-            .enter(Submission::new(Profile::read(), 2).keyed(2))
-            .unwrap();
-        let mut b = pool.enter(read()).unwrap();
+        let mut ahead = pool.enter(Submission::new(Profile::read(), 2).keyed(2));
+        let mut b = pool.enter(read());
         scheduler.pass(moved_since_pass, &mut |_| unreachable!());
         first.finish();
         scheduler.pass(moved_since_pass, &mut |_| unreachable!());
@@ -1706,11 +1759,11 @@ mod direct_tests {
         let third = lead(&mut b);
         // Half a millisecond after that pass: in the window.
         PASSED_LATER.store(5_500_000, Ordering::Relaxed);
-        let mut c = pool.enter(read()).unwrap();
+        let mut c = pool.enter(read());
         assert_eq!(slot(&pool, 7), (true, true, 0), "joined");
         // Two milliseconds after it: too late.
         PASSED_LATER.store(7_000_000, Ordering::Relaxed);
-        let mut d = pool.enter(read()).unwrap();
+        let mut d = pool.enter(read());
         assert_eq!(third.answer(4), Ok(()));
         third.finish();
         assert_eq!(answered(&mut c), 4);
@@ -1738,11 +1791,9 @@ mod direct_tests {
     #[test]
     fn a_leader_with_no_room_waits_alone_and_is_handed_its_slot_with_no_pass() {
         let (pool, scheduler) = asleep(1);
-        let mut a = pool
-            .enter(Submission::new(Profile::read(), 1).keyed(1))
-            .unwrap();
+        let mut a = pool.enter(Submission::new(Profile::read(), 1).keyed(1));
         let first = lead(&mut a);
-        let mut b = pool.enter(read()).unwrap();
+        let mut b = pool.enter(read());
         assert!(
             waits_alone(&pool),
             "no push: it waits where a give-back finds it"
@@ -1755,7 +1806,7 @@ mod direct_tests {
             "its flight stands meanwhile"
         );
         // Whoever comes for the key joins the flight that waits.
-        let mut c = pool.enter(read()).unwrap();
+        let mut c = pool.enter(read());
         assert_eq!(slot(&pool, 7), (true, true, 0));
         assert!(poll(&mut c).is_pending());
         // The slot goes from hand to hand: the flight leaves on it, with no pass.
@@ -1776,12 +1827,10 @@ mod direct_tests {
     #[test]
     fn a_leader_that_waits_alone_and_gives_up_sends_whoever_joined_to_be_seated() {
         let (pool, mut scheduler) = asleep(1);
-        let mut a = pool
-            .enter(Submission::new(Profile::read(), 1).keyed(1))
-            .unwrap();
+        let mut a = pool.enter(Submission::new(Profile::read(), 1).keyed(1));
         let first = lead(&mut a);
-        let b = pool.enter(read()).unwrap();
-        let mut c = pool.enter(read()).unwrap();
+        let b = pool.enter(read());
+        let mut c = pool.enter(read());
         assert!(waits_alone(&pool));
         drop(b);
         assert!(!waits_alone(&pool), "taken back out");
@@ -1807,12 +1856,10 @@ mod direct_tests {
     fn a_leader_that_goes_as_it_is_handed_its_slot_leaves_whoever_joined_unanswered() {
         let (pool, scheduler) = asleep(1);
         let shared = pool.shared();
-        let mut a = pool
-            .enter(Submission::new(Profile::read(), 1).keyed(1))
-            .unwrap();
+        let mut a = pool.enter(Submission::new(Profile::read(), 1).keyed(1));
         let first = lead(&mut a);
-        let b = pool.enter(read()).unwrap();
-        let mut c = pool.enter(read()).unwrap();
+        let b = pool.enter(read());
+        let mut c = pool.enter(read());
         // The claim a give-back makes, and then the caller goes.
         let waiter = shared.alone.waiter();
         assert!(waiter != 0 && shared.alone.claim(waiter));
@@ -1836,13 +1883,11 @@ mod direct_tests {
     #[test]
     fn the_scheduler_leaves_a_leader_that_is_all_that_waits_where_a_slot_finds_it() {
         let (pool, mut scheduler) = pool(1, Policy::for_slots(1));
-        let mut a = pool
-            .enter(Submission::new(Profile::read(), 1).keyed(1))
-            .unwrap();
+        let mut a = pool.enter(Submission::new(Profile::read(), 1).keyed(1));
         let first = lead(&mut a);
         // The scheduler is awake, so the leader is pushed: and the pass that pops it seats
         // it on no trip, with nothing to order it against.
-        let mut b = pool.enter(read()).unwrap();
+        let mut b = pool.enter(read());
         assert!(!waits_alone(&pool));
         pass(&mut scheduler);
         assert!(scheduler.park());
@@ -1854,11 +1899,9 @@ mod direct_tests {
         second.finish();
         at_rest(&pool);
         // With a slot free by the time it is popped, the pass hands it that slot there.
-        let mut a = pool
-            .enter(Submission::new(Profile::read(), 1).keyed(1))
-            .unwrap();
+        let mut a = pool.enter(Submission::new(Profile::read(), 1).keyed(1));
         let first = lead(&mut a);
-        let mut b = pool.enter(read()).unwrap();
+        let mut b = pool.enter(read());
         first.finish();
         pass(&mut scheduler);
         let second = lead(&mut b);
@@ -1877,14 +1920,12 @@ mod direct_tests {
         policy.limits[Urgency::Interactive.index()] = 1;
         let (pool, mut scheduler) = pool(2, policy);
         assert!(scheduler.park());
-        let mut a = pool
-            .enter(Submission::new(Profile::read(), 1).keyed(1))
-            .unwrap();
+        let mut a = pool.enter(Submission::new(Profile::read(), 1).keyed(1));
         let first = lead(&mut a);
-        let mut b = pool.enter(read()).unwrap();
+        let mut b = pool.enter(read());
         assert!(waits_alone(&pool), "interactive work has its one slot");
         let urgent = Profile::read().with_urgency(Urgency::Critical);
-        let mut c = pool.enter(Submission::new(urgent, 7).keyed(7)).unwrap();
+        let mut c = pool.enter(Submission::new(urgent, 7).keyed(7));
         assert!(
             scheduler.rung(),
             "more urgent than the flight that waits: the scheduler's"
@@ -1912,20 +1953,18 @@ mod direct_tests {
     #[test]
     fn a_flight_moved_up_as_its_leader_waits_alone_is_joined_at_its_new_urgency() {
         let (pool, mut scheduler) = asleep(1);
-        let mut a = pool
-            .enter(Submission::new(Profile::read(), 1).keyed(1))
-            .unwrap();
+        let mut a = pool.enter(Submission::new(Profile::read(), 1).keyed(1));
         let first = lead(&mut a);
-        let mut b = pool.enter(read()).unwrap();
+        let mut b = pool.enter(read());
         assert!(waits_alone(&pool));
         let urgent = Profile::read().with_urgency(Urgency::Critical);
-        let mut c = pool.enter(Submission::new(urgent, 7).keyed(7)).unwrap();
+        let mut c = pool.enter(Submission::new(urgent, 7).keyed(7));
         pass(&mut scheduler);
         assert!(!waits_alone(&pool), "its leader is the scheduler's");
         let critical = Urgency::Critical.index() as u8;
         assert_eq!(pool.shared().flights.look(7).waits(), critical);
         assert!(scheduler.park());
-        let mut d = pool.enter(Submission::new(urgent, 7).keyed(7)).unwrap();
+        let mut d = pool.enter(Submission::new(urgent, 7).keyed(7));
         assert!(!scheduler.rung(), "by the word, with no pass");
         first.finish();
         pass(&mut scheduler);
@@ -1944,16 +1983,14 @@ mod direct_tests {
     #[test]
     fn a_flight_moved_up_as_its_leader_waits_alone_goes_behind_what_waits_at_its_new_urgency() {
         let (pool, mut scheduler) = asleep(1);
-        let mut a = pool
-            .enter(Submission::new(Profile::read(), 1).keyed(1))
-            .unwrap();
+        let mut a = pool.enter(Submission::new(Profile::read(), 1).keyed(1));
         let first = lead(&mut a);
-        let mut b = pool.enter(read()).unwrap();
+        let mut b = pool.enter(read());
         assert!(waits_alone(&pool));
         let urgent = Profile::read().with_urgency(Urgency::Critical);
         // Critical work for another key, with no room and the place for one taken.
-        let mut other = pool.enter(Submission::new(urgent, 9).keyed(9)).unwrap();
-        let mut c = pool.enter(Submission::new(urgent, 7).keyed(7)).unwrap();
+        let mut other = pool.enter(Submission::new(urgent, 9).keyed(9));
+        let mut c = pool.enter(Submission::new(urgent, 7).keyed(7));
         pass(&mut scheduler);
         assert!(!waits_alone(&pool));
         first.finish();
@@ -1980,13 +2017,11 @@ mod direct_tests {
         let (pool, mut scheduler) = pool(2, policy);
         assert!(scheduler.park());
         let mut cx = Context::from_waker(Waker::noop());
-        let mut a = pool
-            .enter(Submission::new(Profile::read(), 1).keyed(1))
-            .unwrap();
+        let mut a = pool.enter(Submission::new(Profile::read(), 1).keyed(1));
         let first = lead(&mut a);
-        let mut b = pool.enter(read()).unwrap();
+        let mut b = pool.enter(read());
         assert!(waits_alone(&pool));
-        let mut submitted = pool.submit(read()).unwrap();
+        let mut submitted = pool.submit(read());
         pass(&mut scheduler);
         assert_eq!(slot(&pool, 7), (true, true, 0), "joined, by the scheduler");
         assert!(
@@ -2021,13 +2056,11 @@ mod direct_tests {
     fn a_request_the_scheduler_joins_as_its_flight_is_sent_off_rides_it_all_the_same() {
         let (pool, mut scheduler) = asleep(1);
         let mut cx = Context::from_waker(Waker::noop());
-        let mut a = pool
-            .enter(Submission::new(Profile::read(), 1).keyed(1))
-            .unwrap();
+        let mut a = pool.enter(Submission::new(Profile::read(), 1).keyed(1));
         let first = lead(&mut a);
-        let mut b = pool.enter(read()).unwrap();
+        let mut b = pool.enter(read());
         assert!(waits_alone(&pool));
-        let mut submitted = pool.submit(read()).unwrap();
+        let mut submitted = pool.submit(read());
         // The scheduler's hold, and the word it shows: a flight that waits.
         let seen = pool.shared().flights.hold(7);
         assert_ne!(seen.waits(), 0);
@@ -2051,13 +2084,11 @@ mod direct_tests {
     #[test]
     fn a_waiting_leader_that_gives_up_before_it_is_seated_leaves_its_riders_to_lead() {
         let (pool, mut scheduler) = pool(1, Policy::for_slots(1));
-        let mut a = pool
-            .enter(Submission::new(Profile::read(), 1).keyed(1))
-            .unwrap();
+        let mut a = pool.enter(Submission::new(Profile::read(), 1).keyed(1));
         let first = lead(&mut a);
-        let b = pool.enter(read()).unwrap();
-        let mut c = pool.enter(read()).unwrap();
-        let mut d = pool.enter(read()).unwrap();
+        let b = pool.enter(read());
+        let mut c = pool.enter(read());
+        let mut d = pool.enter(read());
         drop(b);
         // The scheduler refuses the leader, ends its flight, and seats the rest afresh: the
         // first of them leads the key's flight, and the other joins it.
@@ -2077,16 +2108,12 @@ mod direct_tests {
     #[test]
     fn a_waiting_leader_that_gives_up_once_seated_leaves_its_riders_unanswered() {
         let (pool, mut scheduler) = pool(1, Policy::for_slots(1));
-        let mut a = pool
-            .enter(Submission::new(Profile::read(), 1).keyed(1))
-            .unwrap();
+        let mut a = pool.enter(Submission::new(Profile::read(), 1).keyed(1));
         let first = lead(&mut a);
         // Two leaders wait, so each is seated on a trip, for its place in the queue.
-        let mut ahead = pool
-            .enter(Submission::new(Profile::read(), 2).keyed(2))
-            .unwrap();
-        let b = pool.enter(read()).unwrap();
-        let mut c = pool.enter(read()).unwrap();
+        let mut ahead = pool.enter(Submission::new(Profile::read(), 2).keyed(2));
+        let b = pool.enter(read());
+        let mut c = pool.enter(read());
         pass(&mut scheduler);
         drop(b);
         first.finish();
@@ -2101,7 +2128,7 @@ mod direct_tests {
         drop(c);
         at_rest(&pool);
         // Every index is free again.
-        let all: Vec<_> = (0..8).map(|_| pool.enter(read()).unwrap()).collect();
+        let all: Vec<_> = (0..8).map(|_| pool.enter(read())).collect();
         drop(all);
         pass(&mut scheduler);
         at_rest(&pool);
@@ -2119,15 +2146,15 @@ mod direct_tests {
             other => panic!("reads the leader's answer: {other:?}"),
         };
         for together in [false, true] {
-            let mut a = pool.enter(read()).unwrap();
+            let mut a = pool.enter(read());
             let first = lead(&mut a);
-            let mut submitted = pool.submit(read()).unwrap();
+            let mut submitted = pool.submit(read());
             if !together {
                 pass(&mut scheduler);
                 assert_eq!(slot(&pool, 7), (true, true, 0), "joined, by the scheduler");
             }
-            let mut ride = pool.ride(&submitted).unwrap();
-            let mut ride_of_ride = pool.ride(&ride).unwrap();
+            let mut ride = pool.ride(&submitted);
+            let mut ride_of_ride = pool.ride(&ride);
             pass(&mut scheduler);
             assert!(submitted.poll(&mut cx).is_pending());
             assert!(ride.poll(&mut cx).is_pending());
@@ -2141,7 +2168,7 @@ mod direct_tests {
             at_rest(&pool);
         }
         // Every index is free again.
-        let all: Vec<_> = (0..8).map(|_| pool.enter(read()).unwrap()).collect();
+        let all: Vec<_> = (0..8).map(|_| pool.enter(read())).collect();
         drop(all);
         pass(&mut scheduler);
         at_rest(&pool);
@@ -2157,18 +2184,18 @@ mod direct_tests {
         let (pool, mut scheduler) = pool(2, policy);
         let unwanted = Profile::read().with_urgency(Urgency::Critical);
         // It claims its key's slot, as any leader does, and the take turns it away.
-        let mut a = pool.enter(Submission::new(unwanted, 7).keyed(7)).unwrap();
+        let mut a = pool.enter(Submission::new(unwanted, 7).keyed(7));
         assert!(poll(&mut a).is_pending());
         assert_eq!(slot(&pool, 7), (true, false, 0));
         // A request the policy takes joins the flight that waits, for that moment.
-        let mut b = pool.enter(read()).unwrap();
+        let mut b = pool.enter(read());
         assert_eq!(slot(&pool, 7), (true, true, 0));
         pass(&mut scheduler);
         assert!(matches!(poll(&mut a), Poll::Ready(Turn::Refused)));
         pass(&mut scheduler);
         let lead = lead(&mut b);
         // And one the policy will not take does not join a flight in the air.
-        let mut c = pool.enter(Submission::new(unwanted, 7).keyed(7)).unwrap();
+        let mut c = pool.enter(Submission::new(unwanted, 7).keyed(7));
         assert_eq!(slot(&pool, 7), (true, false, 0), "not on the list");
         pass(&mut scheduler);
         assert!(matches!(poll(&mut c), Poll::Ready(Turn::Refused)));
@@ -2180,20 +2207,16 @@ mod direct_tests {
     #[test]
     fn a_more_urgent_request_moves_a_waiting_flight_up() {
         let (pool, mut scheduler) = pool(1, Policy::for_slots(1));
-        let mut a = pool
-            .enter(Submission::new(Profile::read(), 1).keyed(1))
-            .unwrap();
+        let mut a = pool.enter(Submission::new(Profile::read(), 1).keyed(1));
         let first = lead(&mut a);
         // Two flights wait for the one slot, in the order they came.
-        let mut ahead = pool
-            .enter(Submission::new(Profile::read(), 1).keyed(9))
-            .unwrap();
-        let mut b = pool.enter(read()).unwrap();
+        let mut ahead = pool.enter(Submission::new(Profile::read(), 1).keyed(9));
+        let mut b = pool.enter(read());
         pass(&mut scheduler);
         // A critical request for the second key is the scheduler's to join: it moves the
         // flight up, past the one that came first.
         let urgent = Profile::read().with_urgency(Urgency::Critical);
-        let mut c = pool.enter(Submission::new(urgent, 7).keyed(7)).unwrap();
+        let mut c = pool.enter(Submission::new(urgent, 7).keyed(7));
         assert_eq!(slot(&pool, 7), (true, false, 0), "not joined by its caller");
         pass(&mut scheduler);
         assert_eq!(slot(&pool, 7), (true, true, 0), "but by the scheduler");
@@ -2213,17 +2236,13 @@ mod direct_tests {
     #[test]
     fn a_more_urgent_request_that_comes_before_the_leader_is_seated_moves_it_up_too() {
         let (pool, mut scheduler) = pool(1, Policy::for_slots(1));
-        let mut a = pool
-            .enter(Submission::new(Profile::read(), 1).keyed(1))
-            .unwrap();
+        let mut a = pool.enter(Submission::new(Profile::read(), 1).keyed(1));
         let first = lead(&mut a);
-        let mut ahead = pool
-            .enter(Submission::new(Profile::read(), 1).keyed(9))
-            .unwrap();
-        let mut b = pool.enter(read()).unwrap();
+        let mut ahead = pool.enter(Submission::new(Profile::read(), 1).keyed(9));
+        let mut b = pool.enter(read());
         // The critical ring is popped first: the leader has no trip yet when this joins.
         let urgent = Profile::read().with_urgency(Urgency::Critical);
-        let mut c = pool.enter(Submission::new(urgent, 7).keyed(7)).unwrap();
+        let mut c = pool.enter(Submission::new(urgent, 7).keyed(7));
         pass(&mut scheduler);
         assert_eq!(slot(&pool, 7), (true, true, 0));
         first.finish();
@@ -2241,9 +2260,9 @@ mod direct_tests {
     #[test]
     fn a_submitted_request_is_joined_to_the_flight_by_the_scheduler() {
         let (pool, mut scheduler) = pool(2, Policy::for_slots(2));
-        let mut a = pool.enter(read()).unwrap();
+        let mut a = pool.enter(read());
         let leader = lead(&mut a);
-        let mut ticket = pool.submit(read()).unwrap();
+        let mut ticket = pool.submit(read());
         pass(&mut scheduler);
         assert_eq!(pool.ledger().busy(), 1, "one flight, one slot");
         assert_eq!(slot(&pool, 7), (true, true, 0), "joined, and nothing held");
@@ -2270,11 +2289,9 @@ mod direct_tests {
             .find(|&key| flights.look(key).open())
             .expect("one in two million");
         flights.end(7);
-        let mut a = pool.enter(read()).unwrap();
+        let mut a = pool.enter(read());
         let leader = lead(&mut a);
-        let mut b = pool
-            .enter(Submission::new(Profile::read(), 1).keyed(twin))
-            .unwrap();
+        let mut b = pool.enter(Submission::new(Profile::read(), 1).keyed(twin));
         assert_eq!(slot(&pool, 7), (true, true, 0), "let in by the tag");
         assert_eq!(leader.answer(8), Ok(()));
         leader.finish();

@@ -86,9 +86,7 @@
 //! };
 //!
 //! // A caller submits, and awaits its ticket on whatever executor it has.
-//! let ticket = pool
-//!     .submit(Submission::new(Profile::write(), "hello".to_string()))
-//!     .unwrap();
+//! let ticket = pool.submit(Submission::new(Profile::write(), "hello".to_string()));
 //! let Outcome::Done(answer) = block_on(ticket) else {
 //!     panic!("answered")
 //! };
@@ -198,7 +196,6 @@ pub use policy::{
 };
 pub use pool::{
     Answer,
-    Full,
     Outcome,
     Pool,
     Ticket,

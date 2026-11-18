@@ -46,6 +46,28 @@ required-features = ["internals"]
 name = "tower"
 required-features = ["tokio", "tower"]
 
+# The examples run on tokio, and are checked as they run: `cargo run --example <name>
+# --features tokio`, with `tower` too for `overload`.
+[[example]]
+name = "priority_semaphore"
+required-features = ["tokio"]
+
+[[example]]
+name = "single_flight"
+required-features = ["tokio"]
+
+[[example]]
+name = "dataloader"
+required-features = ["tokio"]
+
+[[example]]
+name = "overload"
+required-features = ["tokio", "tower"]
+
+[[example]]
+name = "database"
+required-features = ["tokio"]
+
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7"
 

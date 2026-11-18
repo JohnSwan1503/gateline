@@ -71,11 +71,16 @@ fn main() {
 
 | | Who runs the work | What the caller awaits | Closest familiar tool |
 |---|---|---|---|
-| `Pool::submit` | a runner you supply, handed each trip by a dispatch closure | an `Outcome`: the answer, read in place | a worker or connection pool with a queue in front |
 | `Pool::lease` | the caller, under the slot it is given | a `Lease`, which gives the slot back when dropped | a semaphore permit |
-| `Pool::enter` | the first caller for a key, once, for everyone waiting on that key | a `Turn`: lead the work, or read the leader's answer | single-flight |
+| `Pool::share` | the first caller for a key, once, for everyone waiting on that key | the answer: its own, or a clone of the first caller's | single-flight |
+| `Pool::submit` | a runner you supply, handed each trip as a `Job` | an `Outcome`: the answer, read in place | a worker or connection pool with a queue in front |
 
-All three wait in one order. A lease takes its turn by urgency with everything submitted and
+Each is one call and one await. The call takes the place in line, and the await says what
+came of it: a slot or an answer, or that the pool turned the work away, or had no room for it
+to wait. `Pool::enter` is `share` with the turns taken by hand: it returns a `Turn`, to lead
+the work or to read the leader's answer where it was put, uncopied.
+
+All of them wait in one order. A lease takes its turn by urgency with everything submitted and
 entered, and stops at a fence like the rest. With room and nothing waiting, it is two atomic
 instructions and never reaches the scheduler. An entry that finds room, nothing waiting and
 no trip open for its key leads at once the same way, and an entry that finds its key in
@@ -87,27 +92,24 @@ With the `tokio` feature, the scheduler is one task on the runtime:
 
 ```rust
 use gateline::{
-    Outcome, Policy, Pool, Submission, Turn, driver,
+    Error, Outcome, Pool, Submission,
     profile::{Profile, Urgency},
 };
 
+/// The pool carries a user's id to whoever does the work, and the length of a name back.
+type Users = Pool<u64, usize>;
+
+/// What the query would say.
+fn name_len(user: u64) -> usize {
+    format!("user {user}").len()
+}
+
 /// Callers asking for the same user at the same moment share one lookup.
-async fn lookup(pool: &Pool<String, usize>, user: u64) -> Option<usize> {
+async fn lookup(users: &Users, user: u64) -> Result<usize, Error> {
     // The same key is the same work. A key of zero is no key.
-    let read = Submission::new(Profile::read(), format!("users/{user}")).keyed(user);
-    match pool.enter(read).await {
-        // First in for this key: run it once, under a slot, for everyone waiting on it.
-        Turn::Lead(lead) => {
-            let found = lead.payload().map_or(0, String::len); // the query goes here
-            let _ = lead.answer(found);
-            lead.finish();
-            Some(found)
-        }
-        // Someone else ran it. Their answer is read where they put it.
-        Turn::Done(answer) => Some(*answer),
-        // Nobody answered, or the pool turned this caller away or had no room for it.
-        Turn::Unanswered | Turn::Refused | Turn::Full => None,
-    }
+    let read = Submission::new(Profile::read(), user).keyed(user);
+    // The first caller in for a key runs this once, under a slot. The rest read its answer.
+    users.share(read, |_slot| async move { name_len(user) }).await
 }
 
 fn main() {
@@ -116,46 +118,42 @@ fn main() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        // Eight slots, and room for 256 requests in flight. A `String` goes to whoever
-        // runs the work, and a `usize` comes back.
-        let (pool, scheduler) = Pool::<String, usize>::new(8, 256, Policy::for_slots(8));
-
-        // The scheduler is one task. It hands each trip it sends to a runner.
-        let runner = pool.clone();
-        let scheduler = driver::tokio::spawn(pool.clone(), scheduler, move |departure| {
-            let pool = runner.clone();
+        // Eight slots. The scheduler is one task, and calls this with each piece of
+        // submitted work once it has a slot for it. A runner does the work as a job.
+        let (users, scheduler) = Pool::builder(8).spawn_tokio_with(|users: &Users, departure| {
+            let users = users.clone();
             tokio::spawn(async move {
-                for member in pool.members(&departure) {
-                    if let Some(text) = pool.payload(member) {
-                        let _ = pool.answer(member, text.len());
+                let job = users.job(departure);
+                for member in job.members() {
+                    if let Some(user) = member.payload() {
+                        let _ = member.answer(name_len(user));
                     }
                 }
-                pool.complete(&departure);
+                // As the job drops, whoever is aboard is told and the slot goes back.
             });
         });
 
         // submit: a runner does the work.
-        let ticket = pool
-            .submit(Submission::new(Profile::write(), "hello".to_string()));
+        let ticket = users.submit(Submission::new(Profile::write(), 7));
         let Outcome::Done(answer) = ticket.await else {
             panic!("answered")
         };
-        assert_eq!(*answer, 5);
+        assert_eq!(*answer, 6);
         drop(answer);
 
         // lease: the caller does the work, under a slot. Critical work goes first.
         let urgent = Profile::write().with_urgency(Urgency::Critical);
-        let lease = pool.lease(urgent).await.expect("a slot");
+        let lease = users.lease(urgent).await.expect("a slot");
         assert!((1..=8).contains(&lease.slot()));
         drop(lease);
 
-        // enter: keyed work the callers run, once per key however many ask at once.
+        // share: keyed work the callers run, once per key however many ask at once.
         let other = {
-            let pool = pool.clone();
-            tokio::spawn(async move { lookup(&pool, 7).await })
+            let users = users.clone();
+            tokio::spawn(async move { lookup(&users, 7).await })
         };
-        assert_eq!(lookup(&pool, 7).await, Some(7));
-        assert_eq!(other.await.unwrap(), Some(7));
+        assert_eq!(lookup(&users, 7).await, Ok(6));
+        assert_eq!(other.await.unwrap(), Ok(6));
 
         scheduler.stop();
         scheduler.join().await.unwrap();
@@ -163,8 +161,8 @@ fn main() {
 }
 ```
 
-Without tokio, `driver::spawn` runs the same scheduler on a thread, and tickets, leases and
-entries are plain futures for whatever executor the caller has. The crate's front page has
+Without tokio, `Builder::spawn_with` runs the same scheduler on a thread, and tickets, leases
+and entries are plain futures for whatever executor the caller has. The crate's front page has
 that version.
 
 ## Describing work
@@ -178,8 +176,9 @@ use gateline::{
     profile::{Effect, Hold, Profile, Sharing, Urgency},
 };
 
-// Three ready-made profiles.
+// Four ready-made profiles.
 let read = Profile::read(); // read-only, brief, rideable, interactive
+let lookups = Profile::read_batched(); // a read that may share a trip with other reads
 let write = Profile::write(); // a write, brief, singular, interactive
 let batched = Profile::write_batched(); // a write that may share a trip with others
 
@@ -199,6 +198,7 @@ let submission = Submission::new(batched, "row")
     .carrying_at_most(64); // that weighs at most sixty-four
 
 assert_eq!(read.urgency(), write.urgency());
+assert_eq!(lookups.effect(), read.effect());
 assert_eq!(REPORT.urgency(), Urgency::Deferred);
 assert_eq!(submission.weight, 3);
 
@@ -214,8 +214,8 @@ anything that hashes, a path or a tenant and a row, and keys by its hash under a
 process draws at random: nobody outside can choose keys that collide, and two different keys
 in flight together share an answer once in 2^64.
 
-The scheduler decides by a `Policy`: plain data, built with `Policy::for_slots` and changed
-field by field. It holds each urgency's share of the slots and its weight mark, the patience
+The scheduler decides by a `Policy`: plain data, with a default for every field. `Pool::builder`
+sets the common ones by name, and `Builder::policy` reaches the rest. It holds each urgency's share of the slots and its weight mark, the patience
 deferred work is owed, how long after a trip departs an identical request may still ride it,
 how long a batch is held to grow, and what may pass a fence.
 
@@ -230,7 +230,7 @@ with a semaphore; here a closure reads from each request what it asks of the poo
 use std::convert::Infallible;
 
 use gateline::{
-    Policy, Pool, driver,
+    Pool,
     profile::{Profile, Urgency},
     tower::AdmitLayer,
 };
@@ -242,11 +242,8 @@ fn main() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        // Eight requests at once, and room for 256 to wait their turn.
-        let (pool, scheduler) = Pool::<(), ()>::new(8, 256, Policy::for_slots(8));
-        let scheduler = driver::tokio::spawn(pool.clone(), scheduler, |_| {
-            unreachable!("a layer leases: nothing is dispatched")
-        });
+        // Eight requests at once. A layer leases, so the pool needs no runner.
+        let (pool, scheduler) = Pool::<(), ()>::builder(8).spawn_tokio();
 
         // A health check goes ahead of whatever is waiting, and an upload counts for four.
         let admit = AdmitLayer::new(pool.clone(), |path: &&'static str| match *path {
@@ -283,7 +280,7 @@ service, and the rest are handed clones of its response.
 ```rust
 use std::convert::Infallible;
 
-use gateline::{Policy, Pool, Submission, driver, profile::Profile, tower::ShareLayer};
+use gateline::{Pool, Submission, profile::Profile, tower::ShareLayer};
 use tower::{ServiceBuilder, ServiceExt};
 
 fn main() {
@@ -293,10 +290,7 @@ fn main() {
         .unwrap();
     runtime.block_on(async {
         // The pool's answers are the service's responses.
-        let (pool, scheduler) = Pool::<(), usize>::new(8, 256, Policy::for_slots(8));
-        let scheduler = driver::tokio::spawn(pool.clone(), scheduler, |_| {
-            unreachable!("a layer enters: nothing is dispatched")
-        });
+        let (pool, scheduler) = Pool::<(), usize>::builder(8).spawn_tokio();
 
         // The same path, asked for at the same moment, is looked up once.
         let share = ShareLayer::new(pool, |path: &&'static str| {
@@ -362,7 +356,7 @@ away part way, the next request aboard calls, for a read.
 
 It uses `unsafe`, for the cells that hold payloads and answers and for the waker slots. Each
 block says what it relies on. The words are checked under [loom](https://github.com/tokio-rs/loom),
-61 models of their interleavings; the pool and scheduler are tested pass by pass; and the
+64 models of their interleavings; the pool and scheduler are tested pass by pass; and the
 drivers are tested on real threads and on a multi-thread tokio runtime.
 
 ## What it costs
@@ -464,6 +458,10 @@ tokio's semaphore:
   every task against 212 for tower's own limit, 368 to 374 against 355 with two tasks for one
   slot, and 375 to 383 against 585 with four slots for sixteen. A call shared by key costs an
   entry and a clone of the response: 123, and 437 to 462.
+- `Pool::share` is an entry with its turns taken for the caller and the answer cloned out,
+  and is not in the table. In a later sitting of seven runs, with sixteen tasks, it read 119
+  ns where `Pool::enter` read 111 with a slot for every task, and 429 where it read 403
+  with four slots; with two tasks to each key, 84 against 82 and 351 against 324.
 - `async_lock::Semaphore` reads 214 ns with four slots for sixteen tasks because it hands
   nothing over: a permit given back goes to whoever asks next, and 95 acquires in 100 find one
   free at once, with twelve tasks waiting. With two tasks for one slot, one task takes the
@@ -531,7 +529,7 @@ the loom models, the unit tests under Miri, and the tests on x86-64 and aarch64.
 ```sh
 cargo test --features tokio,tower,internals
 cargo test --release --features tokio,tower,internals   # three tests pin exact words in release
-RUSTFLAGS="--cfg loom" cargo test --lib loom_           # the models; about twelve minutes
+RUSTFLAGS="--cfg loom" cargo test --lib loom_           # the models; about thirteen minutes
 cargo +nightly miri test --lib                          # the unit tests under Miri; two minutes
 cargo clippy --all-targets --features tokio,tower,internals -- -D warnings
 cargo +nightly fmt                                      # rustfmt.toml uses unstable options

@@ -222,8 +222,8 @@ where
     /// batch, that now holds a slot. It is handed the pool as well, so it need own nothing.
     /// It must not do the work itself, which would hold up everyone else's turn: it passes
     /// the departure to whatever does, a channel or a thread pool, and returns. That runner
-    /// takes each member's [payload](Pool::payload), [answers](Pool::answer) it, and calls
-    /// [`Pool::complete`].
+    /// makes a [`Job`](crate::Job) of it with [`Pool::job`], which has what each request
+    /// aboard asked for and takes its answer, and gives the slot back as it is dropped.
     pub fn spawn_with(
         self,
         mut dispatch: impl FnMut(&Pool<P, A>, Departure) + Send + 'static,
@@ -266,12 +266,12 @@ where
     /// let (pool, scheduler) = Pool::<String, usize>::builder(8).spawn_tokio_with(|pool, departure| {
     ///     let pool = pool.clone();
     ///     tokio::spawn(async move {
-    ///         for member in pool.members(&departure) {
-    ///             if let Some(text) = pool.payload(member) {
-    ///                 let _ = pool.answer(member, text.len());
+    ///         let job = pool.job(departure);
+    ///         for member in job.members() {
+    ///             if let Some(text) = member.payload() {
+    ///                 let _ = member.answer(text.len());
     ///             }
     ///         }
-    ///         pool.complete(&departure);
     ///     });
     /// });
     ///

@@ -25,22 +25,8 @@ use gateline::{
     Outcome,
     Pool,
     Submission,
-    profile::{
-        Effect,
-        Hold,
-        Profile,
-        Sharing,
-        Urgency,
-    },
+    profile::Profile,
 };
-
-/// A read that may share a round trip with other reads, each with an answer of its own.
-const LOAD: Profile = Profile::new(
-    Effect::ReadOnly,
-    Hold::Brief,
-    Sharing::Batchable,
-    Urgency::Interactive,
-);
 
 /// The database. It counts its round trips.
 #[derive(Default)]
@@ -65,7 +51,8 @@ type Users = Pool<u64, String>;
 
 /// The name of user `id`, or `None` if there is no such user.
 async fn load(users: &Users, id: u64) -> Option<String> {
-    let asked = Submission::new(LOAD, id)
+    // A read that may share a round trip with other reads, each with an answer of its own.
+    let asked = Submission::new(Profile::read_batched(), id)
         // Everything with this key may go in one batch.
         .keyed_by("users")
         // A hundred ids to a query at most.

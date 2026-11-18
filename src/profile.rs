@@ -174,6 +174,19 @@ impl Profile {
         )
     }
 
+    /// A read someone is waiting on that may share a trip with other reads to the same key,
+    /// each with an answer of its own: lookups by id that one query can serve together.
+    /// [`read`](Profile::read) is for callers who all want the same answer.
+    #[inline]
+    pub const fn read_batched() -> Profile {
+        Profile::new(
+            Effect::ReadOnly,
+            Hold::Brief,
+            Sharing::Batchable,
+            Urgency::Interactive,
+        )
+    }
+
     /// A write someone is waiting on that may share a trip with others to the same key.
     #[inline]
     pub const fn write_batched() -> Profile {

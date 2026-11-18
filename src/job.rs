@@ -174,13 +174,7 @@ mod tests {
         Policy,
         Scheduler,
         Submission,
-        profile::{
-            Effect,
-            Hold,
-            Profile,
-            Sharing,
-            Urgency,
-        },
+        profile::Profile,
     };
 
     type P = &'static str;
@@ -226,12 +220,7 @@ mod tests {
 
     #[test]
     fn a_job_has_every_member_of_a_batch_and_an_answer_for_each() {
-        const BATCHED: Profile = Profile::new(
-            Effect::ReadOnly,
-            Hold::Brief,
-            Sharing::Batchable,
-            Urgency::Interactive,
-        );
+        const BATCHED: Profile = Profile::read_batched();
         let (pool, mut scheduler) = Pool::<P, A>::new(1, 8, Policy::for_slots(1));
         // The slot is held, so the three gather into one batch while they wait.
         let mut held = pool.submit(Submission::new(Profile::write(), "held"));

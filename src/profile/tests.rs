@@ -207,6 +207,21 @@ fn only_exclusive_and_pinned_work_share_nothing() {
 }
 
 #[test]
+fn the_ready_made_profiles_are_what_they_say() {
+    let made = |effect, sharing| Profile::new(effect, Hold::Brief, sharing, Urgency::Interactive);
+    assert_eq!(Profile::read(), made(Effect::ReadOnly, Sharing::Rideable));
+    assert_eq!(
+        Profile::read_batched(),
+        made(Effect::ReadOnly, Sharing::Batchable)
+    );
+    assert_eq!(Profile::write(), made(Effect::Write, Sharing::Singular));
+    assert_eq!(
+        Profile::write_batched(),
+        made(Effect::Write, Sharing::Batchable)
+    );
+}
+
+#[test]
 fn new_panics_exactly_where_try_new_is_none() {
     for (effect, hold, sharing) in triples() {
         let strict = Profile::try_new(effect, hold, sharing, Urgency::Critical);

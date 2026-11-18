@@ -15,6 +15,7 @@ use std::sync::{
 };
 
 use gateline::{
+    LeaseError,
     Pool,
     profile::{
         Profile,
@@ -26,9 +27,7 @@ use tokio::sync::Barrier;
 /// One piece of work: take a place in line at `urgency`, wait for the slot, note that it ran.
 async fn work(pool: Pool, urgency: Urgency, in_line: Arc<Barrier>, ran: Arc<Mutex<Vec<Urgency>>>) {
     // Asking takes the place in line. Awaiting waits for the turn.
-    let asking = pool
-        .lease(Profile::write().with_urgency(urgency))
-        .expect("room to wait");
+    let asking = pool.lease(Profile::write().with_urgency(urgency));
     in_line.wait().await;
     let lease = asking.await.expect("not turned away");
     ran.lock().unwrap().push(urgency);
@@ -48,14 +47,13 @@ fn main() {
         // Take the slot, so that everyone after has to wait.
         let held = pool
             .lease(Profile::write())
-            .unwrap()
             .await
             .expect("the pool is empty");
 
         // Nice-to-have work does not wait for a busy pool: it is turned away at once. This
         // is `try_acquire`.
         let prefetch = Profile::read().with_urgency(Urgency::Opportunistic);
-        assert!(pool.lease(prefetch).unwrap().await.is_none());
+        assert_eq!(pool.lease(prefetch).await.err(), Some(LeaseError::Refused));
 
         // Five callers get in line, the least urgent first.
         let arrivals = [

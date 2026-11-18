@@ -711,9 +711,8 @@ mod tests {
         drop(b);
         // A slot held and never given back, for the made-up complete to give back, so that the
         // counts come out even and only the completion itself is wrong.
-        let Poll::Ready(Some(lease)) = pool
+        let Poll::Ready(Ok(lease)) = pool
             .lease(Profile::write())
-            .unwrap()
             .poll(&mut Context::from_waker(Waker::noop()))
         else {
             panic!("a second slot")

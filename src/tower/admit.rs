@@ -22,6 +22,7 @@ use crate::{
     Submission,
     lease::{
         Lease,
+        LeaseError,
         Leasing,
         RawLease,
         RawLeasing,
@@ -143,23 +144,12 @@ where
         let service = mem::replace(&mut self.inner, clone);
         let pool = self.pool.clone();
         // Asked for here, not at the first poll, so requests wait in the order they were made.
-        let asking = pool
-            .lease_weighing(asked.profile, asked.weight)
-            .map(Leasing::into_raw);
-        match asking {
-            Ok(asking) => AdmitFuture {
-                state: State::Waiting { service, request },
-                hold: Hold {
-                    pool,
-                    held: Held::Asking(asking),
-                },
-            },
-            Err(crate::Full) => AdmitFuture {
-                state: State::Full,
-                hold: Hold {
-                    pool,
-                    held: Held::Nothing,
-                },
+        let asking = pool.lease_weighing(asked.profile, asked.weight).into_raw();
+        AdmitFuture {
+            state: State::Waiting { service, request },
+            hold: Hold {
+                pool,
+                held: Held::Asking(asking),
             },
         }
     }
@@ -182,8 +172,8 @@ enum Held {
 }
 
 impl<P, A> Hold<P, A> {
-    /// Poll the lease asked for: `true` with a slot now held, `false` if the pool refused.
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
+    /// Poll the lease asked for: `Ok` with a slot now held, or why the pool gave none.
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), LeaseError>> {
         let Held::Asking(asking) = mem::replace(&mut self.held, Held::Nothing) else {
             panic!("polled with no lease asked for");
         };
@@ -195,10 +185,10 @@ impl<P, A> Hold<P, A> {
                 self.held = Held::Asking(leasing.into_raw());
                 Poll::Pending
             }
-            Poll::Ready(None) => Poll::Ready(false),
-            Poll::Ready(Some(lease)) => {
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Ready(Ok(lease)) => {
                 self.held = Held::Slot(lease.into_raw());
-                Poll::Ready(true)
+                Poll::Ready(Ok(()))
             }
         }
     }
@@ -250,8 +240,6 @@ pin_project! {
             #[pin]
             response: S::Future,
         },
-        /// The pool had no room for the request.
-        Full,
         Done,
     }
 }
@@ -278,8 +266,8 @@ where
                     else {
                         unreachable!("matched as waiting")
                     };
-                    if !admitted {
-                        return Poll::Ready(Err(Error::Refused));
+                    if let Err(error) = admitted {
+                        return Poll::Ready(Err(error.into()));
                     }
                     let response = service.call(request);
                     this.state.set(State::Running { response });
@@ -290,10 +278,6 @@ where
                     this.state.set(State::Done);
                     this.hold.release();
                     return Poll::Ready(output.map_err(Error::Service));
-                }
-                StateProj::Full => {
-                    this.state.set(State::Done);
-                    return Poll::Ready(Err(Error::Full));
                 }
                 StateProj::Done => panic!("polled after it resolved"),
             }
@@ -309,7 +293,6 @@ where
         let state = match self.state {
             State::Waiting { .. } => "waiting",
             State::Running { .. } => "running",
-            State::Full => "full",
             State::Done => "done",
         };
         f.debug_struct("AdmitFuture")

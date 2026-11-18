@@ -107,6 +107,7 @@ use std::{
 
 use gateline::{
     Departure,
+    LeaseError,
     Outcome,
     Policy,
     Pool,
@@ -984,13 +985,13 @@ fn lease(tasks: u64, slots: u16, combining: bool) -> Round {
             let pool = pool.clone();
             async move {
                 for _ in 0..ops() {
-                    let leasing = loop {
-                        match pool.lease(Profile::write()) {
-                            Ok(leasing) => break leasing,
-                            Err(_) => yield_now().await,
+                    let lease = loop {
+                        match pool.lease(Profile::write()).await {
+                            Ok(lease) => break lease,
+                            Err(LeaseError::Full) => yield_now().await,
+                            Err(LeaseError::Refused) => panic!("not refused"),
                         }
                     };
-                    let lease = leasing.await.expect("not refused");
                     yield_now().await;
                     drop(lease);
                 }

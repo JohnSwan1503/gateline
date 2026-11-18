@@ -93,21 +93,24 @@ fn main() {
             .batch_hold(Duration::from_millis(1))
             // The pool calls this with each batch, once it has a slot. It starts a task
             // that runs the one query and gives every lookup its own row.
-            .spawn_tokio_with(move |users: &Users, batch| {
+            .spawn_tokio_with(move |users: &Users, departure| {
                 let (users, database) = (users.clone(), queried.clone());
                 tokio::spawn(async move {
-                    let asked: Vec<(u16, u64)> = users
-                        .members(&batch)
-                        .filter_map(|member| Some((member, users.payload(member)?)))
+                    let batch = users.job(departure);
+                    // Each lookup aboard, with the id it asked for.
+                    let lookups: Vec<_> = batch
+                        .members()
+                        .filter_map(|lookup| Some((lookup.payload()?, lookup)))
                         .collect();
-                    let ids: Vec<u64> = asked.iter().map(|&(_, id)| id).collect();
+                    let ids: Vec<u64> = lookups.iter().map(|&(id, _)| id).collect();
                     let mut names = database.users_by_id(&ids).await;
-                    for (member, id) in asked {
-                        if let Some(name) = names.remove(&id) {
-                            let _ = users.answer(member, name);
+                    for (id, lookup) in &lookups {
+                        if let Some(name) = names.remove(id) {
+                            let _ = lookup.answer(name);
                         }
                     }
-                    users.complete(&batch);
+                    // As `batch` is dropped every lookup is told, and the slot goes back:
+                    // here, or if the query panics.
                 });
             });
 

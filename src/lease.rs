@@ -1770,7 +1770,7 @@ fn withdraw<P, A>(shared: &Shared<P, A>, index: u16) -> bool {
 /// one keeps the fence held for ever, so nothing ordinary is admitted again, as forgetting a
 /// `MutexGuard` keeps its mutex locked: nothing can tell a forgotten guard from a long job.
 #[must_use = "dropping a lease gives its slot back at once"]
-pub struct Lease<'a, P, A> {
+pub struct Lease<'a, P = (), A = ()> {
     shared: &'a Shared<P, A>,
     slot: u16,
     /// What the fast path took the slot with, to give back with it. A granted trip's weight is
@@ -1945,7 +1945,7 @@ impl<'a, P, A> Leasing<'a, P, A> {
 /// scheduler's among them; give such a loop an await that yields, or wrap the lease in
 /// something that spends the budget, as `tokio::sync::Semaphore::acquire` does.
 #[must_use = "a lease does nothing unless polled; dropping it gives up"]
-pub struct Leasing<'a, P, A> {
+pub struct Leasing<'a, P = (), A = ()> {
     pool: &'a Pool<P, A>,
     /// What the fast path took, until it is polled out.
     ready: Option<Lease<'a, P, A>>,

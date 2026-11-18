@@ -429,7 +429,7 @@ impl<P, A> Shared<P, A> {
 
 /// The callers' and runners' handle. Clone it freely; it is an `Arc`. `P` is what a caller
 /// hands the runner and `A` what the runner hands back; riders read their leader's in place.
-pub struct Pool<P, A> {
+pub struct Pool<P = (), A = ()> {
     shared: Arc<Shared<P, A>>,
 }
 

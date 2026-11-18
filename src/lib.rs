@@ -103,7 +103,9 @@
 //! ## The parts
 //!
 //! - [`Pool`] is what callers and runners hold, and [`Scheduler`] is the one thread that forms
-//!   trips and finds a slot for whatever has to wait. [`Pool::new`] makes both.
+//!   trips and finds a slot for whatever has to wait. [`Pool::builder`] makes both, with a
+//!   default for every setting, and can start the scheduler too; [`Pool::new`] takes each
+//!   setting as given.
 //! - [`driver`] runs the scheduler: on a thread, or, with the `tokio` feature, on a task. The
 //!   core itself never sleeps, spawns or reads a clock it was not handed; see
 //!   [`Scheduler::pass`].
@@ -145,6 +147,7 @@ macro_rules! probe {
 }
 
 mod arena;
+mod builder;
 pub mod driver;
 mod enter;
 mod flights;
@@ -171,6 +174,7 @@ pub mod tower;
 mod trip;
 mod waker;
 
+pub use builder::Builder;
 pub use enter::{
     Entering,
     Lead,

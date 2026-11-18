@@ -17,9 +17,7 @@
 //! use std::convert::Infallible;
 //!
 //! use gateline::{
-//!     Policy,
 //!     Pool,
-//!     driver,
 //!     profile::{
 //!         Profile,
 //!         Urgency,
@@ -32,12 +30,9 @@
 //! };
 //!
 //! # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
-//! // Eight requests at once, and room for 256 to wait their turn. The scheduler runs on a
-//! // thread here; with the `tokio` feature, `driver::tokio::spawn` makes it a task.
-//! let (pool, scheduler) = Pool::<(), ()>::new(8, 256, Policy::for_slots(8));
-//! let scheduler = driver::spawn(pool.clone(), scheduler, |_| {
-//!     unreachable!("a layer leases: nothing is dispatched")
-//! });
+//! // Eight requests at once. The scheduler runs on a thread here; with the `tokio` feature,
+//! // `spawn_tokio` makes it a task. A layer leases, so the pool needs no runner.
+//! let (pool, scheduler) = Pool::<(), ()>::builder(8).spawn();
 //!
 //! // A health check goes ahead of whatever else is waiting.
 //! let admit = AdmitLayer::new(pool, |path: &&'static str| match *path {
@@ -75,10 +70,8 @@
 //! use std::convert::Infallible;
 //!
 //! use gateline::{
-//!     Policy,
 //!     Pool,
 //!     Submission,
-//!     driver,
 //!     profile::Profile,
 //!     tower::ShareLayer,
 //! };
@@ -88,10 +81,7 @@
 //! };
 //!
 //! # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
-//! let (pool, scheduler) = Pool::<(), usize>::new(8, 256, Policy::for_slots(8));
-//! let scheduler = driver::spawn(pool.clone(), scheduler, |_| {
-//!     unreachable!("a layer enters: nothing is dispatched")
-//! });
+//! let (pool, scheduler) = Pool::<(), usize>::builder(8).spawn();
 //!
 //! // The same path, asked for at the same moment, is looked up once.
 //! let share = ShareLayer::new(pool, |path: &&'static str| {

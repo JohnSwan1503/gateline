@@ -39,10 +39,8 @@
 //!
 //! use gateline::{
 //!     Outcome,
-//!     Policy,
 //!     Pool,
 //!     Submission,
-//!     driver,
 //!     profile::Profile,
 //! };
 //! # fn block_on<F: std::future::Future>(future: F) -> F::Output {
@@ -64,24 +62,24 @@
 //! #     }
 //! # }
 //!
-//! // Four slots, and room for 64 requests in flight at once.
-//! let (pool, scheduler) = Pool::<String, usize>::new(4, 64, Policy::for_slots(4));
-//!
-//! // The scheduler runs on a thread of its own, and hands each trip it sends to a runner.
-//! let (send, trips) = mpsc::channel();
-//! let scheduler = driver::spawn(pool.clone(), scheduler, move |departure| {
-//!     let _ = send.send(departure);
-//! });
+//! // Four slots. The scheduler runs on a thread of its own, and hands each piece of work it
+//! // has a slot for to a runner.
+//! let (send, work) = mpsc::channel();
+//! let (pool, scheduler) =
+//!     Pool::<String, usize>::builder(4).spawn_with(move |_pool, departure| {
+//!         let _ = send.send(departure);
+//!     });
 //! let runner = {
 //!     let pool = pool.clone();
 //!     thread::spawn(move || {
-//!         for departure in trips {
-//!             for member in pool.members(&departure) {
-//!                 if let Some(text) = pool.payload(member) {
-//!                     let _ = pool.answer(member, text.len());
+//!         for departure in work {
+//!             // The job holds the slot, and gives it back as it drops.
+//!             let job = pool.job(departure);
+//!             for member in job.members() {
+//!                 if let Some(text) = member.payload() {
+//!                     let _ = member.answer(text.len());
 //!                 }
 //!             }
-//!             pool.complete(&departure);
 //!         }
 //!     })
 //! };

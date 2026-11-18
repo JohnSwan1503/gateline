@@ -182,9 +182,7 @@ fn a_lease_does_not_jump_a_trip_waiting_at_its_rank_or_above() {
     let (pool, mut scheduler) = pool(8);
     let mut held: Vec<_> = (0..8).map(|_| fast(&pool, Profile::write())).collect();
     // A dispatched request at interactive finds no room, and waits.
-    let ticket = pool
-        .submit(Submission::new(Profile::write(), "first"))
-        .unwrap();
+    let ticket = pool.submit(Submission::new(Profile::write(), "first"));
     assert!(pass(&mut scheduler).is_empty());
     assert_eq!(pool.ledger().queued(), queued_bit(INTERACTIVE));
     held.truncate(5);
@@ -487,9 +485,7 @@ fn a_refused_lease_resolves_to_none() {
 fn dispatched_requests_still_go_to_the_dispatch_closure() {
     let (pool, mut scheduler) = pool(2);
     let held = [(); 2].map(|()| fast(&pool, Profile::write()));
-    let ticket = pool
-        .submit(Submission::new(Profile::write(), "dispatched"))
-        .unwrap();
+    let ticket = pool.submit(Submission::new(Profile::write(), "dispatched"));
     let mut leasing = queued(&pool, Profile::write());
     drop(held);
     let departures = pass(&mut scheduler);

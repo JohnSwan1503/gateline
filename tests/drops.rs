@@ -117,25 +117,13 @@ fn scenario<A: MakeAns>() {
     {
         let (pool, mut scheduler) = Pool::<Pay, A>::new(2, 16, Policy::for_slots(2));
         let now = Instant::now();
-        let mut a = pool
-            .submit(Submission::new(Profile::write(), Pay::new(&c, 1)))
-            .unwrap();
-        let mut b = pool
-            .submit(Submission::new(Profile::write(), Pay::new(&c, 2)))
-            .unwrap();
-        let mut lead = pool
-            .submit(Submission::new(Profile::read(), Pay::new(&c, 3)).keyed(7))
-            .unwrap();
-        let mut rider = pool
-            .submit(Submission::new(Profile::read(), Pay::new(&c, 4)).keyed(7))
-            .unwrap();
-        let cancelled = pool
-            .submit(Submission::new(Profile::write(), Pay::new(&c, 5)))
-            .unwrap();
-        let forgotten = pool
-            .submit(Submission::new(Profile::write(), Pay::new(&c, 6)))
-            .unwrap();
-        let mut explicit = pool.ride(&a).unwrap();
+        let mut a = pool.submit(Submission::new(Profile::write(), Pay::new(&c, 1)));
+        let mut b = pool.submit(Submission::new(Profile::write(), Pay::new(&c, 2)));
+        let mut lead = pool.submit(Submission::new(Profile::read(), Pay::new(&c, 3)).keyed(7));
+        let mut rider = pool.submit(Submission::new(Profile::read(), Pay::new(&c, 4)).keyed(7));
+        let cancelled = pool.submit(Submission::new(Profile::write(), Pay::new(&c, 5)));
+        let forgotten = pool.submit(Submission::new(Profile::write(), Pay::new(&c, 6)));
+        let mut explicit = pool.ride(&a);
         drop(cancelled);
         let (b_index, forgotten_index) = (b.index(), forgotten.index());
         let mut ran = 0;
@@ -239,12 +227,8 @@ fn drops_zst() {
     {
         let (pool, mut scheduler) = Pool::<ZPay, ()>::new(1, 4, Policy::for_slots(1));
         let now = Instant::now();
-        let mut t = pool
-            .submit(Submission::new(Profile::write(), ZPay))
-            .unwrap();
-        let left = pool
-            .submit(Submission::new(Profile::write(), ZPay))
-            .unwrap();
+        let mut t = pool.submit(Submission::new(Profile::write(), ZPay));
+        let left = pool.submit(Submission::new(Profile::write(), ZPay));
         mem::forget(left);
         let mut deps = Vec::new();
         scheduler.pass(now, &mut |d| deps.push(d));

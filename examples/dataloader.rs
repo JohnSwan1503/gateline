@@ -70,10 +70,12 @@ async fn load(users: &Users, id: u64) -> Option<String> {
         .keyed_by("users")
         // A hundred ids to a query at most.
         .sharing_at_most(100);
-    match users.submit(asked).ok()?.await {
+    match users.submit(asked).await {
         Outcome::Done(name) => Some(String::clone(&name)),
         // The query ran and had no row for this id.
-        Outcome::Unanswered | Outcome::Refused => None,
+        Outcome::Unanswered => None,
+        // The pool turned the lookup away, or had no room for it.
+        Outcome::Refused | Outcome::Full => None,
     }
 }
 

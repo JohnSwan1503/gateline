@@ -72,7 +72,7 @@ impl Pages {
             }
             // The same key is the same work.
             let asked = Submission::new(Profile::read(), ()).keyed_by(url);
-            match self.pool.enter(asked).ok()?.await {
+            match self.pool.enter(asked).await {
                 // First to ask: this caller holds a slot, and does the work for everyone.
                 Turn::Lead(lead) => {
                     // Someone may have finished the same fetch between the look at the
@@ -96,7 +96,8 @@ impl Pages {
                 Turn::Done(page) => return Some(String::clone(&page)),
                 // Whoever was fetching went away before answering: ask again.
                 Turn::Unanswered => continue,
-                Turn::Refused => return None,
+                // The pool turned this caller away, or had no room for it to wait.
+                Turn::Refused | Turn::Full => return None,
             }
         }
     }

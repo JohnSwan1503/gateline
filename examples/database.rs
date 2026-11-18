@@ -122,7 +122,7 @@ impl Database {
     async fn read(&self, sql: &str) -> Result<String, Unavailable> {
         loop {
             let asked = Submission::new(Profile::read(), ()).keyed_by(sql);
-            match self.pool.enter(asked).map_err(|_| Unavailable)?.await {
+            match self.pool.enter(asked).await {
                 Turn::Lead(lead) => {
                     let rows = self.run(lead.slot(), sql).await;
                     let _ = lead.answer(rows.clone());
@@ -131,7 +131,7 @@ impl Database {
                 }
                 Turn::Done(rows) => return Ok(String::clone(&rows)),
                 Turn::Unanswered => continue,
-                Turn::Refused => return Err(Unavailable),
+                Turn::Refused | Turn::Full => return Err(Unavailable),
             }
         }
     }

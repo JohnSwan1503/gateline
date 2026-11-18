@@ -947,10 +947,13 @@ fn dispatch_with(tasks: u64, slots: u16, combining: bool, runner: Runner) -> Rou
             async move {
                 for _ in 0..ops() {
                     let ticket = loop {
-                        match pool.submit(Submission::new(Profile::write(), task)) {
-                            Ok(ticket) => break ticket,
-                            Err(_) => yield_now().await,
+                        let ticket = pool.submit(Submission::new(Profile::write(), task));
+                        if ticket.index() != 0 {
+                            break ticket;
                         }
+                        // No request: not kept across the yield.
+                        drop(ticket);
+                        yield_now().await;
                     };
                     assert!(matches!(ticket.await, Outcome::Done(_)));
                 }
@@ -1015,21 +1018,19 @@ fn enter_with(tasks: u64, slots: u16, combining: bool, keyed: bool) -> Round {
             async move {
                 let key = task + 1;
                 for _ in 0..ops() {
-                    let entering = loop {
+                    loop {
                         let asked = Submission::new(Profile::read(), key);
                         let asked = if keyed { asked.keyed(key) } else { asked };
-                        match pool.enter(asked) {
-                            Ok(entering) => break entering,
-                            Err(_) => yield_now().await,
+                        match pool.enter(asked).await {
+                            Turn::Lead(lead) => {
+                                yield_now().await;
+                                let _ = lead.answer(key);
+                                lead.finish();
+                                break;
+                            }
+                            Turn::Full => yield_now().await,
+                            _ => panic!("a key of its own: it leads"),
                         }
-                    };
-                    match entering.await {
-                        Turn::Lead(lead) => {
-                            yield_now().await;
-                            let _ = lead.answer(key);
-                            lead.finish();
-                        }
-                        _ => panic!("a key of its own: it leads"),
                     }
                 }
             }
@@ -1074,21 +1075,25 @@ fn enter_sharing(tasks: u64, slots: u16, combining: bool, per: u64) -> Round {
                 let key = shared_key(task, per);
                 let mut led = 0;
                 for _ in 0..ops() {
-                    let entering = loop {
-                        match pool.enter(Submission::new(Profile::read(), key).keyed(key)) {
-                            Ok(entering) => break entering,
-                            Err(_) => yield_now().await,
+                    loop {
+                        match pool
+                            .enter(Submission::new(Profile::read(), key).keyed(key))
+                            .await
+                        {
+                            Turn::Lead(lead) => {
+                                led += 1;
+                                yield_now().await;
+                                let _ = lead.answer(key);
+                                lead.finish();
+                                break;
+                            }
+                            Turn::Done(answer) => {
+                                assert_eq!(*answer, key);
+                                break;
+                            }
+                            Turn::Full => yield_now().await,
+                            other => panic!("led or answered: {other:?}"),
                         }
-                    };
-                    match entering.await {
-                        Turn::Lead(lead) => {
-                            led += 1;
-                            yield_now().await;
-                            let _ = lead.answer(key);
-                            lead.finish();
-                        }
-                        Turn::Done(answer) => assert_eq!(*answer, key),
-                        other => panic!("led or answered: {other:?}"),
                     }
                 }
                 ran.add(led);
@@ -1127,10 +1132,13 @@ fn dispatch_pairs(tasks: u64, slots: u16, combining: bool) -> Round {
                 let key = shared_key(task, 2);
                 for _ in 0..ops() {
                     let ticket = loop {
-                        match pool.submit(Submission::new(Profile::read(), key).keyed(key)) {
-                            Ok(ticket) => break ticket,
-                            Err(_) => yield_now().await,
+                        let ticket = pool.submit(Submission::new(Profile::read(), key).keyed(key));
+                        if ticket.index() != 0 {
+                            break ticket;
                         }
+                        // No request: not kept across the yield.
+                        drop(ticket);
+                        yield_now().await;
                     };
                     match ticket.await {
                         Outcome::Done(answer) => assert_eq!(*answer, key),
@@ -1208,10 +1216,13 @@ fn batch_with(tasks: u64, slots: u16, combining: bool, full: bool) -> Round {
                 };
                 for _ in 0..ops() {
                     let ticket = loop {
-                        match pool.submit(asked) {
-                            Ok(ticket) => break ticket,
-                            Err(_) => yield_now().await,
+                        let ticket = pool.submit(asked);
+                        if ticket.index() != 0 {
+                            break ticket;
                         }
+                        // No request: not kept across the yield.
+                        drop(ticket);
+                        yield_now().await;
                     };
                     match ticket.await {
                         Outcome::Done(answer) => assert_eq!(*answer, task),

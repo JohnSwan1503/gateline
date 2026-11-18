@@ -95,7 +95,7 @@ use gateline::{
 async fn lookup(pool: &Pool<String, usize>, user: u64) -> Option<usize> {
     // The same key is the same work. A key of zero is no key.
     let read = Submission::new(Profile::read(), format!("users/{user}")).keyed(user);
-    match pool.enter(read).ok()?.await {
+    match pool.enter(read).await {
         // First in for this key: run it once, under a slot, for everyone waiting on it.
         Turn::Lead(lead) => {
             let found = lead.payload().map_or(0, String::len); // the query goes here
@@ -105,7 +105,8 @@ async fn lookup(pool: &Pool<String, usize>, user: u64) -> Option<usize> {
         }
         // Someone else ran it. Their answer is read where they put it.
         Turn::Done(answer) => Some(*answer),
-        Turn::Unanswered | Turn::Refused => None,
+        // Nobody answered, or the pool turned this caller away or had no room for it.
+        Turn::Unanswered | Turn::Refused | Turn::Full => None,
     }
 }
 
@@ -135,8 +136,7 @@ fn main() {
 
         // submit: a runner does the work.
         let ticket = pool
-            .submit(Submission::new(Profile::write(), "hello".to_string()))
-            .unwrap();
+            .submit(Submission::new(Profile::write(), "hello".to_string()));
         let Outcome::Done(answer) = ticket.await else {
             panic!("answered")
         };

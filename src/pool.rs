@@ -62,12 +62,8 @@
 //! let (pool, mut scheduler) = Pool::<&str, u32>::new(4, 64, Policy::for_slots(4));
 //!
 //! // Two callers submit identical reads; the second rides the first.
-//! let mut a = pool
-//!     .submit(Submission::new(Profile::read(), "row 7").keyed(7))
-//!     .unwrap();
-//! let mut b = pool
-//!     .submit(Submission::new(Profile::read(), "row 7").keyed(7))
-//!     .unwrap();
+//! let mut a = pool.submit(Submission::new(Profile::read(), "row 7").keyed(7));
+//! let mut b = pool.submit(Submission::new(Profile::read(), "row 7").keyed(7));
 //!
 //! // The scheduler's pass seats both on one trip and sends it.
 //! let mut departures = Vec::new();
@@ -433,10 +429,6 @@ pub struct Pool<P = (), A = ()> {
     shared: Arc<Shared<P, A>>,
 }
 
-/// No room for another request in flight.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Full;
-
 /// What a ticket resolves to.
 pub enum Outcome<'a, P, A> {
     /// The trip ran, and this is the answer, read in place.
@@ -445,6 +437,9 @@ pub enum Outcome<'a, P, A> {
     Unanswered,
     /// Turned away before any trip.
     Refused,
+    /// The pool had no room for another request in flight, and never took this one: its
+    /// payload was dropped as it was submitted. Said by the ticket's first poll.
+    Full,
 }
 
 impl<'a, P, A> Clone for Outcome<'a, P, A> {
@@ -459,6 +454,7 @@ impl<'a, P, A> Clone for Outcome<'a, P, A> {
             Outcome::Done(answer) => Outcome::Done(answer.clone()),
             Outcome::Unanswered => Outcome::Unanswered,
             Outcome::Refused => Outcome::Refused,
+            Outcome::Full => Outcome::Full,
         }
     }
 }
@@ -470,6 +466,7 @@ impl<P, A: fmt::Debug> fmt::Debug for Outcome<'_, P, A> {
             Outcome::Done(answer) => f.debug_tuple("Done").field(answer).finish(),
             Outcome::Unanswered => f.write_str("Unanswered"),
             Outcome::Refused => f.write_str("Refused"),
+            Outcome::Full => f.write_str("Full"),
         }
     }
 }
@@ -480,6 +477,7 @@ impl<P, A: PartialEq> PartialEq for Outcome<'_, P, A> {
             (Outcome::Done(a), Outcome::Done(b)) => a == b,
             (Outcome::Unanswered, Outcome::Unanswered) => true,
             (Outcome::Refused, Outcome::Refused) => true,
+            (Outcome::Full, Outcome::Full) => true,
             _ => false,
         }
     }
@@ -532,6 +530,7 @@ where
 /// ticket; a task that owns a clone of the pool can hold a ticket across its awaits.
 pub struct Ticket<'a, P, A> {
     pool: &'a Pool<P, A>,
+    /// The request, or zero if the pool had no room for one.
     index: u16,
     /// What the ticket has seen of its request, which says what dropping it owes.
     seen: Seen,
@@ -545,6 +544,9 @@ enum Seen {
     /// Finished: a poll returned ready. Dropping it leaves, with no cancel, since a finished
     /// request has nothing left to cancel.
     Finished,
+    /// There is no request: the pool had no room for one, when this profile was submitted.
+    /// Dropping it owes nothing.
+    Full(Profile),
 }
 
 /// What crosses threads, pinned, since otherwise only the field types say. A payload is handed
@@ -576,7 +578,10 @@ impl<P, A> Pool<P, A> {
     /// Everything the pool will ever use is allocated here. A request is in flight from its
     /// submission until it is finished and its ticket and every answer read from it are
     /// dropped; a ride is one, and so is a lease or an entry that waits for the scheduler. With
-    /// `requests` of them in flight, the next is turned away with [`Full`].
+    /// `requests` of them in flight, the next is told the pool is full the first time it is
+    /// polled: [`Outcome::Full`] for a submission or a ride,
+    /// [`Turn::Full`](crate::Turn::Full) for an entry, and
+    /// [`LeaseError::Full`](crate::LeaseError::Full) for a lease.
     pub fn new(slots: u16, requests: u16, policy: Policy) -> (Pool<P, A>, Scheduler<P, A>) {
         let (queue, consumer) = Queue::new(2 * requests as usize);
         let trips = trips_for(requests, slots);
@@ -611,7 +616,10 @@ impl<P, A> Pool<P, A> {
         (Pool { shared }, scheduler)
     }
 
-    /// Submit work the callers run themselves, with no runner between. The request is seated
+    /// Submit work the callers run themselves, with no runner between. Await what this
+    /// returns for the caller's [`Turn`](crate::Turn); if the pool has no room for another
+    /// request in flight that is [`Turn::Full`](crate::Turn::Full), the first time it is
+    /// polled, and the payload is dropped here. The request is seated
     /// as any other is, by its key: the first caller for a key leads the trip, and its
     /// [`Entering`] resolves to a [`Turn::Lead`](crate::Turn::Lead), holding the slot. It runs
     /// the work for everyone aboard, puts their answers, and finishes. The rest resolve to
@@ -659,8 +667,8 @@ impl<P, A> Pool<P, A> {
     ///
     /// // Two callers want the same row. The first leads; the second rides.
     /// let read = || Submission::new(Profile::read(), "row 7").keyed(7);
-    /// let mut first = pool.enter(read()).unwrap();
-    /// let mut second = pool.enter(read()).unwrap();
+    /// let mut first = pool.enter(read());
+    /// let mut second = pool.enter(read());
     /// scheduler.pass(Instant::now(), &mut |_| {
     ///     unreachable!("nothing is dispatched")
     /// });
@@ -683,9 +691,11 @@ impl<P, A> Pool<P, A> {
     /// };
     /// assert_eq!(*answer, 5);
     /// ```
-    pub fn enter(&self, submission: Submission<P>) -> Result<Entering<'_, P, A>, Full> {
+    pub fn enter(&self, submission: Submission<P>) -> Entering<'_, P, A> {
         let shared = &*self.shared;
-        let index = shared.requests.claim().ok_or(Full)?;
+        let Some(index) = shared.requests.claim() else {
+            return Entering::new(Ticket::full(self, submission.profile));
+        };
         let record = shared.requests.record(index);
         let node = &record.node;
         let urgency = submission.profile.urgency();
@@ -709,11 +719,7 @@ impl<P, A> Pool<P, A> {
         if settled.is_err() {
             shared.push(index, urgency);
         }
-        Ok(Entering::new(Ticket {
-            pool: self,
-            index,
-            seen: Seen::Live,
-        }))
+        Entering::new(Ticket::live(self, index))
     }
 
     /// How to wake the scheduler when it is parked. Set once, before anything is submitted;
@@ -753,6 +759,11 @@ impl<P, A> Pool<P, A> {
     /// ring. No clock: deferred work's patience and a batch's hold count from the pass that
     /// admits the request, which reads the time only for those.
     ///
+    /// Await the [`Ticket`] for the request's [`Outcome`]. If the pool has no room for
+    /// another request in flight, the payload is dropped here, the ticket holds no request,
+    /// and it resolves to [`Outcome::Full`] the first time it is polled. A caller that means
+    /// to submit again keeps a clone of what it submits.
+    ///
     /// With no room for it while the scheduler sleeps, a request the scheduler would only
     /// hold until a slot comes back rings nobody: it marks its rank in the pool's ledger, as
     /// the scheduler marks the rank of a trip it leaves waiting, and whoever gives back a slot
@@ -777,9 +788,11 @@ impl<P, A> Pool<P, A> {
     ///
     /// The index's cells are empty: whoever released it dropped a payload no runner took or
     /// an answer no caller took. So the payload goes in with a load and two stores.
-    pub fn submit(&self, submission: Submission<P>) -> Result<Ticket<'_, P, A>, Full> {
+    pub fn submit(&self, submission: Submission<P>) -> Ticket<'_, P, A> {
         let shared = &self.shared;
-        let index = shared.requests.claim().ok_or(Full)?;
+        let Some(index) = shared.requests.claim() else {
+            return Ticket::full(self, submission.profile);
+        };
         let record = shared.requests.record(index);
         let node = &record.node;
         node.reset(&submission, 0);
@@ -810,11 +823,7 @@ impl<P, A> Pool<P, A> {
                         exclusive: false,
                         passing: false,
                     });
-                    return Ok(Ticket {
-                        pool: self,
-                        index,
-                        seen: Seen::Live,
-                    });
+                    return Ticket::live(self, index);
                 }
                 Err(owes) => owed = owes,
             }
@@ -829,11 +838,7 @@ impl<P, A> Pool<P, A> {
             },
             owed,
         );
-        Ok(Ticket {
-            pool: self,
-            index,
-            seen: Seen::Live,
-        })
+        Ticket::live(self, index)
     }
 
     /// A slot to run work under in the caller itself, with no runner between. Await what
@@ -1012,16 +1017,23 @@ impl<P, A> Pool<P, A> {
     /// ride the scheduler comes to before `of`, because it was promoted past it, say, has `of`
     /// seated first.
     ///
+    /// If the pool has no room for another request in flight, or had none for `of`, which
+    /// then has no answer to come, the ride resolves to [`Outcome::Full`].
+    ///
     /// ## Panics
     ///
     /// Panics if `of` came from another pool, or if the answer it reads has 2^30 readers
     /// already.
-    pub fn ride(&self, of: &Ticket<'_, P, A>) -> Result<Ticket<'_, P, A>, Full> {
+    pub fn ride(&self, of: &Ticket<'_, P, A>) -> Ticket<'_, P, A> {
         let shared = &self.shared;
         assert!(
             Arc::ptr_eq(shared, &of.pool.shared),
             "a ticket from another pool"
         );
+        if of.index == 0 {
+            // The pool had no room for `of`, which has no answer to come: nor has this.
+            return Ticket::full(self, of.profile());
+        }
         let requests = &shared.requests;
         let of_node = requests.get(of.index);
         let word = of_node.word().load();
@@ -1042,7 +1054,7 @@ impl<P, A> Pool<P, A> {
         let Some(index) = requests.claim() else {
             // Not the last out: `of` still reads it.
             requests.get(target).readers().leave();
-            return Err(Full);
+            return Ticket::full(self, word.profile());
         };
         let profile = word.profile();
         let node = requests.get(index);
@@ -1052,11 +1064,7 @@ impl<P, A> Pool<P, A> {
             "a released index leaves its cells empty"
         );
         shared.push(index, profile.urgency());
-        Ok(Ticket {
-            pool: self,
-            index,
-            seen: Seen::Live,
-        })
+        Ticket::live(self, index)
     }
 
     /// The members of `departure`, the leader first, in the order they joined: a walk along
@@ -1377,6 +1385,26 @@ impl<'a, P, A> Ticket<'a, P, A> {
 }
 
 impl<'a, P, A> Ticket<'a, P, A> {
+    /// The ticket of the request at `index`, which the caller has claimed.
+    #[inline]
+    fn live(pool: &'a Pool<P, A>, index: u16) -> Ticket<'a, P, A> {
+        Ticket {
+            pool,
+            index,
+            seen: Seen::Live,
+        }
+    }
+
+    /// A ticket for no request: the pool had no room for one, when `profile` was asked for.
+    #[cold]
+    fn full(pool: &'a Pool<P, A>, profile: Profile) -> Ticket<'a, P, A> {
+        Ticket {
+            pool,
+            index: 0,
+            seen: Seen::Full(profile),
+        }
+    }
+
     pub(crate) fn pool(&self) -> &'a Pool<P, A> {
         self.pool
     }
@@ -1387,7 +1415,8 @@ impl<'a, P, A> Ticket<'a, P, A> {
 
     /// The request's index, `1..=requests`: how a runner names it, in
     /// [`Pool::members`], [`Pool::payload`] and [`Pool::answer`]. The pool hands the index out
-    /// again once the request is finished and nothing reads it.
+    /// again once the request is finished and nothing reads it. Zero, which names no request,
+    /// if the pool had no room for this one.
     pub fn index(&self) -> u16 {
         self.index
     }
@@ -1400,6 +1429,9 @@ impl<'a, P, A> Ticket<'a, P, A> {
     /// The request's profile as it stands: as submitted, at the urgency it has been promoted
     /// to since. One load.
     pub fn profile(&self) -> Profile {
+        if let Seen::Full(profile) = self.seen {
+            return profile;
+        }
         self.shared()
             .requests
             .get(self.index)
@@ -1410,8 +1442,12 @@ impl<'a, P, A> Ticket<'a, P, A> {
 
     /// Where the request is in its life. Two loads. Done and refused are final: the scheduler
     /// sets them in the one move that finishes the request, so a caller that reads either may
-    /// act on it at once. Waiting and seated may be a moment old.
+    /// act on it at once. Waiting and seated may be a moment old. A request the pool had no
+    /// room for reads refused: it was turned away before any trip.
     pub fn state(&self) -> State {
+        if self.index == 0 {
+            return State::Refused;
+        }
         self.shared().requests.get(self.index).state()
     }
 
@@ -1419,7 +1455,7 @@ impl<'a, P, A> Ticket<'a, P, A> {
     /// pushed again at the new urgency and the scheduler rung. Nothing, if the ticket has seen
     /// the request finished: a finished request goes nowhere.
     pub fn promote(&self, urgency: Urgency) {
-        if self.seen != Seen::Live {
+        if !matches!(self.seen, Seen::Live) {
             return;
         }
         let shared = self.shared();
@@ -1457,9 +1493,12 @@ impl<'a, P, A> Ticket<'a, P, A> {
     /// };
     ///
     /// let (pool, _scheduler) = Pool::<(), Cell<u64>>::new(1, 4, Policy::for_slots(1));
-    /// let mut ticket = pool.submit(Submission::new(Profile::read(), ())).unwrap();
+    /// let mut ticket = pool.submit(Submission::new(Profile::read(), ()));
     /// let _ = ticket.poll(&mut Context::from_waker(Waker::noop()));
     /// ```
+    ///
+    /// A ticket for a request the pool had no room for resolves at once, to
+    /// [`Outcome::Full`], however often it is polled.
     ///
     /// ## Panics
     ///
@@ -1469,6 +1508,9 @@ impl<'a, P, A> Ticket<'a, P, A> {
     where
         A: Sync,
     {
+        if self.index == 0 {
+            return Poll::Ready(Outcome::Full);
+        }
         let shared = self.shared();
         let node = shared.requests.get(self.index);
         // SAFETY: the ticket is the request's one poller: it holds the index until it is
@@ -1525,8 +1567,13 @@ impl<P, A> Drop for Ticket<'_, P, A> {
     /// finished, the scheduler's finish will, or the last reader out after it. See `release`.
     fn drop(&mut self) {
         let shared = self.shared();
-        if self.seen == Seen::Live {
-            shared.requests.get(self.index).word().cancel();
+        match self.seen {
+            Seen::Live => {
+                shared.requests.get(self.index).word().cancel();
+            }
+            Seen::Finished => {}
+            // No request, and so nothing to cancel or to leave.
+            Seen::Full(_) => return,
         }
         leave(shared, self.index);
     }

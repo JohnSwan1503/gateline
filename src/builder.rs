@@ -123,8 +123,10 @@ impl<P, A> Pool<P, A> {
 impl<P, A> Builder<P, A> {
     /// How many requests the pool has room for at once, counting those that hold a slot and
     /// those that wait for one. Past it, a caller is told the pool is full at once rather
-    /// than queued ([`Full`](crate::Full), or [`LeaseError::Full`](crate::LeaseError::Full)
-    /// for a lease): this is what bounds the queue.
+    /// than queued: [`Outcome::Full`](crate::Outcome::Full),
+    /// [`Turn::Full`](crate::Turn::Full) or
+    /// [`LeaseError::Full`](crate::LeaseError::Full), by which way it came. This is what
+    /// bounds the queue.
     ///
     /// By default thirty-two for each slot, and at least sixty-four. A request keeps its
     /// place until its caller has dropped its answer, so leave room to spare.
@@ -274,8 +276,7 @@ where
     /// });
     ///
     /// let ticket = pool
-    ///     .submit(Submission::new(Profile::write(), "hello".to_string()))
-    ///     .unwrap();
+    ///     .submit(Submission::new(Profile::write(), "hello".to_string()));
     /// let Outcome::Done(answer) = ticket.await else {
     ///     panic!("answered")
     /// };
@@ -380,7 +381,12 @@ mod tests {
     /// How many requests `pool` takes before it says it is full.
     fn room(pool: &Pool<(), ()>) -> u16 {
         let mut held = Vec::new();
-        while let Ok(ticket) = pool.submit(Submission::new(Profile::write(), ())) {
+        loop {
+            let ticket = pool.submit(Submission::new(Profile::write(), ()));
+            // A ticket for no request: the pool had no room for one.
+            if ticket.index() == 0 {
+                break;
+            }
             held.push(ticket);
         }
         u16::try_from(held.len()).expect("a pool's requests are counted in sixteen bits")
@@ -416,7 +422,7 @@ mod tests {
         let lease = block_on(pool.lease(Profile::write())).expect("not refused");
         assert_eq!(lease.slot(), 1);
         // Behind the lease, so through the scheduler: nothing performs it, and it is ended.
-        let ticket = pool.submit(Submission::new(Profile::write(), 7)).unwrap();
+        let ticket = pool.submit(Submission::new(Profile::write(), 7));
         drop(lease);
         assert_eq!(block_on(ticket), Outcome::Unanswered);
         // The slot came back.
@@ -441,7 +447,7 @@ mod tests {
                 pool.complete(&departure);
             }
         });
-        let ticket = pool.submit(Submission::new(Profile::write(), 7)).unwrap();
+        let ticket = pool.submit(Submission::new(Profile::write(), 7));
         let Outcome::Done(answer) = block_on(ticket) else {
             panic!("answered")
         };
@@ -463,7 +469,7 @@ mod tests {
         runtime.block_on(async {
             let (pool, scheduler) = Pool::<(), ()>::builder(1).spawn_tokio();
             let lease = pool.lease(Profile::write()).await.expect("not refused");
-            let ticket = pool.submit(Submission::new(Profile::write(), ())).unwrap();
+            let ticket = pool.submit(Submission::new(Profile::write(), ()));
             drop(lease);
             assert_eq!(ticket.await, Outcome::Unanswered);
             scheduler.stop();
@@ -481,7 +487,7 @@ mod tests {
                         pool.complete(&departure);
                     });
                 });
-            let ticket = pool.submit(Submission::new(Profile::write(), 7)).unwrap();
+            let ticket = pool.submit(Submission::new(Profile::write(), 7));
             let Outcome::Done(answer) = ticket.await else {
                 panic!("answered")
             };

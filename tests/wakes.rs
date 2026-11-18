@@ -34,7 +34,6 @@ use std::{
 
 use gateline::{
     Departure,
-    Full,
     Outcome,
     Policy,
     Pool,
@@ -109,13 +108,12 @@ fn park_caller(
             Submission::new(Profile::write(), payload)
         };
         let mut ticket = loop {
-            match pool.submit(submission) {
-                Ok(ticket) => break ticket,
-                Err(Full) => {
-                    tally.full_retries.fetch_add(1, Ordering::Relaxed);
-                    thread::yield_now();
-                }
+            let ticket = pool.submit(submission);
+            if ticket.index() != 0 {
+                break ticket;
             }
+            tally.full_retries.fetch_add(1, Ordering::Relaxed);
+            thread::yield_now();
         };
         let waker = if fresh { unparker() } else { kept.clone() };
         let mut cx = Context::from_waker(&waker);
@@ -130,6 +128,7 @@ fn park_caller(
                 }
                 Poll::Ready(Outcome::Unanswered) => panic!("unanswered"),
                 Poll::Ready(Outcome::Refused) => panic!("refused"),
+                Poll::Ready(Outcome::Full) => panic!("the pool had room"),
                 Poll::Pending => {
                     let start = Instant::now();
                     thread::park_timeout(Duration::from_secs(2));
@@ -256,10 +255,11 @@ fn tokio_driver_tasks_lose_no_wake() {
                     for i in 0..iters {
                         let payload = (id << 32) | i;
                         let ticket = loop {
-                            match pool.submit(Submission::new(Profile::write(), payload)) {
-                                Ok(ticket) => break ticket,
-                                Err(Full) => tokio::task::yield_now().await,
+                            let ticket = pool.submit(Submission::new(Profile::write(), payload));
+                            if ticket.index() != 0 {
+                                break ticket;
                             }
+                            tokio::task::yield_now().await;
                         };
                         match tokio::time::timeout(Duration::from_secs(2), ticket).await {
                             Ok(Outcome::Done(answer)) => assert_eq!(*answer, payload + 1),
@@ -317,9 +317,7 @@ fn tokio_driver_rung_by_plain_threads_at_once_loses_no_ring() {
                     let mut cx = Context::from_waker(Waker::noop());
                     for i in 0..iters {
                         let payload = (id << 32) | i;
-                        let mut ticket = pool
-                            .submit(Submission::new(Profile::write(), payload))
-                            .expect("room: four callers, 64 indices");
+                        let mut ticket = pool.submit(Submission::new(Profile::write(), payload));
                         let deadline = Instant::now() + Duration::from_secs(10);
                         loop {
                             match ticket.poll(&mut cx) {
@@ -398,10 +396,11 @@ fn cross_claim_race_check() {
                     for i in 0..iters {
                         let payload = (id << 32) | i;
                         let mut ticket = loop {
-                            match pool.submit(Submission::new(Profile::write(), payload)) {
-                                Ok(ticket) => break ticket,
-                                Err(Full) => thread::yield_now(),
+                            let ticket = pool.submit(Submission::new(Profile::write(), payload));
+                            if ticket.index() != 0 {
+                                break ticket;
                             }
+                            thread::yield_now();
                         };
                         let waker = if i % 3 == 0 {
                             Waker::from(Arc::new(Count(AtomicUsize::new(0))))
@@ -441,12 +440,10 @@ fn cross_claim_race_check() {
 fn promote_after_a_finish_is_a_no_op() {
     let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 2, Policy::for_slots(1));
     let now = Instant::now();
-    let mut ticket = pool
-        .submit(Submission::new(
-            Profile::write().with_urgency(Urgency::Deferred),
-            1,
-        ))
-        .unwrap();
+    let mut ticket = pool.submit(Submission::new(
+        Profile::write().with_urgency(Urgency::Deferred),
+        1,
+    ));
     scheduler.pass(now, &mut |departure| run(&pool, &departure));
     scheduler.pass(now, &mut |departure| run(&pool, &departure));
     assert!(matches!(

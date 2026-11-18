@@ -89,10 +89,11 @@ fn threaded_keyed_riders_read_in_place() {
                     for i in 0..ROUNDS {
                         let key = (i + t) % 2 + 1;
                         let mut ticket = loop {
-                            match pool.submit(Submission::new(Profile::read(), key).keyed(key)) {
-                                Ok(t) => break t,
-                                Err(_) => thread::yield_now(),
+                            let t = pool.submit(Submission::new(Profile::read(), key).keyed(key));
+                            if t.index() != 0 {
+                                break t;
                             }
+                            thread::yield_now();
                         };
                         let out = loop {
                             match ticket.poll(&mut cx) {
@@ -111,6 +112,7 @@ fn threaded_keyed_riders_read_in_place() {
                             }
                             Outcome::Unanswered => panic!("unanswered"),
                             Outcome::Refused => panic!("refused"),
+                            Outcome::Full => panic!("the pool had room"),
                         }
                     }
                 })
@@ -139,7 +141,7 @@ fn threaded_rides_of_requests_being_promoted_are_never_refused() {
         let deferred = Profile::read().with_urgency(Urgency::Deferred);
         for base in (0..ROUNDS).step_by(BATCH as usize) {
             let mut targets: Vec<_> = (base..ROUNDS.min(base + BATCH))
-                .map(|i| pool.submit(Submission::new(deferred, i)).unwrap())
+                .map(|i| pool.submit(Submission::new(deferred, i)))
                 .collect();
             let mut rides = thread::scope(|batch| {
                 let targets = &targets;
@@ -150,7 +152,7 @@ fn threaded_rides_of_requests_being_promoted_are_never_refused() {
                 });
                 let rider = batch.spawn(move || {
                     let ride = |target| {
-                        let ride = pool.ride(target).unwrap();
+                        let ride = pool.ride(target);
                         ride.promote(Urgency::Critical);
                         ride
                     };
@@ -170,6 +172,7 @@ fn threaded_rides_of_requests_being_promoted_are_never_refused() {
                     Outcome::Done(ans) => assert_eq!(**ans, i + 1),
                     Outcome::Unanswered => panic!("unanswered"),
                     Outcome::Refused => panic!("refused"),
+                    Outcome::Full => panic!("the pool had room"),
                 }
             }
         }

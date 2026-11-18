@@ -256,13 +256,12 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
                         // Dispatched, the ordinary way.
                         let payload = (caller as u64) << 32 | i as u64;
                         let mut ticket = loop {
-                            match pool.submit(Submission::new(profile, payload)) {
-                                Ok(ticket) => break ticket,
-                                Err(_) => {
-                                    stats.full.fetch_add(1, SeqCst);
-                                    thread::yield_now();
-                                }
+                            let ticket = pool.submit(Submission::new(profile, payload));
+                            if ticket.index() != 0 {
+                                break ticket;
                             }
+                            stats.full.fetch_add(1, SeqCst);
+                            thread::yield_now();
                         };
                         match wait(&flag, &mut cx, stats, |cx| ticket.poll(cx)) {
                             Outcome::Done(answer) => assert_eq!(*answer, payload + 1),
@@ -270,6 +269,7 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
                                 stats.refused.fetch_add(1, SeqCst);
                             }
                             Outcome::Unanswered => panic!("every dispatched member is answered"),
+                            Outcome::Full => panic!("the pool had room"),
                         }
                         continue;
                     }
@@ -478,9 +478,7 @@ fn a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
     assert_eq!(pool.ledger().fence(), Fence::Held);
     // Compare: a forgotten ticket for a dispatched exclusive job.
     let (pool2, mut scheduler2) = Pool::<P, A>::new(2, 8, Policy::for_slots(2));
-    let ticket = pool2
-        .submit(Submission::new(exclusive_profile(Urgency::Interactive), 1))
-        .unwrap();
+    let ticket = pool2.submit(Submission::new(exclusive_profile(Urgency::Interactive), 1));
     core::mem::forget(ticket);
     let departures = pass(&mut scheduler2);
     assert_eq!(departures.len(), 1);
@@ -496,7 +494,7 @@ fn a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
 fn the_onset_window_lets_fast_leases_pass_a_pushed_request() {
     let (pool, mut scheduler) = Pool::<P, A>::new(1, 8, Policy::for_slots(1));
     let held = fast(&pool, Profile::write());
-    let mut ticket = pool.submit(Submission::new(Profile::write(), 1)).unwrap();
+    let mut ticket = pool.submit(Submission::new(Profile::write(), 1));
     drop(held);
     // The scheduler has not popped the ticket: a caller cycling fast leases keeps passing it.
     for _ in 0..100 {
@@ -533,12 +531,10 @@ fn opportunistic_work_is_refused_while_a_lessees_add_is_in_flight() {
     let (pool, mut scheduler) = Pool::<P, A>::new(4, 8, Policy::for_slots(4));
     // Opportunistic may hold two of the four.
     let held = fast(&pool, Profile::write());
-    let mut ticket = pool
-        .submit(Submission::new(
-            Profile::write().with_urgency(Urgency::Opportunistic),
-            1,
-        ))
-        .unwrap();
+    let mut ticket = pool.submit(Submission::new(
+        Profile::write().with_urgency(Urgency::Opportunistic),
+        1,
+    ));
     // The lessee's add, not yet undone (emulated by an add that stays, for this one pass).
     let in_flight =
         pool.shared()

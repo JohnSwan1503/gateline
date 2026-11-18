@@ -400,9 +400,8 @@ fn measure_pool(threads: &[usize]) -> Vec<Row> {
                             let start = Instant::now();
                             for _ in 0..POOL_ITERS {
                                 let ticket = loop {
-                                    if let Ok(ticket) =
-                                        pool.submit(Submission::new(Profile::write(), ()))
-                                    {
+                                    let ticket = pool.submit(Submission::new(Profile::write(), ()));
+                                    if ticket.index() != 0 {
                                         break ticket;
                                     }
                                     spin_loop();
@@ -502,9 +501,8 @@ fn measure_pool_woken(threads: &[usize]) -> Vec<Row> {
                             let start = Instant::now();
                             for _ in 0..POOL_ITERS {
                                 let mut ticket = loop {
-                                    if let Ok(ticket) =
-                                        pool.submit(Submission::new(Profile::write(), ()))
-                                    {
+                                    let ticket = pool.submit(Submission::new(Profile::write(), ()));
+                                    if ticket.index() != 0 {
                                         break ticket;
                                     }
                                     spin_loop();
@@ -589,10 +587,7 @@ fn submits<'p>(
     tickets: &mut Vec<Ticket<'p, (), ()>>,
     done: &mut Vec<Departure>,
 ) {
-    tickets.extend((0..RIDES).map(|_| {
-        pool.submit(Submission::new(Profile::write(), ()))
-            .expect("room")
-    }));
+    tickets.extend((0..RIDES).map(|_| pool.submit(Submission::new(Profile::write(), ()))));
     settle(pool, scheduler, done);
     tickets.clear();
 }
@@ -605,11 +600,9 @@ fn rides_in_flight<'p>(
     tickets: &mut Vec<Ticket<'p, (), ()>>,
     done: &mut Vec<Departure>,
 ) {
-    let target = pool
-        .submit(Submission::new(Profile::read(), ()))
-        .expect("room");
+    let target = pool.submit(Submission::new(Profile::read(), ()));
     scheduler.pass(Instant::now, &mut |departure| done.push(departure));
-    tickets.extend((0..RIDES).map(|_| pool.ride(&target).expect("room")));
+    tickets.extend((0..RIDES).map(|_| pool.ride(&target)));
     settle(pool, scheduler, done);
     tickets.clear();
 }
@@ -623,10 +616,8 @@ fn rides_waiting<'p>(
     done: &mut Vec<Departure>,
 ) {
     for _ in 0..RIDES {
-        let target = pool
-            .submit(Submission::new(Profile::read(), ()))
-            .expect("room");
-        let ride = pool.ride(&target).expect("room");
+        let target = pool.submit(Submission::new(Profile::read(), ()));
+        let ride = pool.ride(&target);
         tickets.extend([target, ride]);
     }
     settle(pool, scheduler, done);
@@ -642,10 +633,8 @@ fn rides_promoted<'p>(
     done: &mut Vec<Departure>,
 ) {
     for _ in 0..RIDES {
-        let target = pool
-            .submit(Submission::new(Profile::read(), ()))
-            .expect("room");
-        let ride = pool.ride(&target).expect("room");
+        let target = pool.submit(Submission::new(Profile::read(), ()));
+        let ride = pool.ride(&target);
         ride.promote(Urgency::Critical);
         tickets.extend([target, ride]);
     }
@@ -661,14 +650,9 @@ fn rides_chained_in_order<'p>(
     tickets: &mut Vec<Ticket<'p, (), ()>>,
     done: &mut Vec<Departure>,
 ) {
-    tickets.push(
-        pool.submit(Submission::new(Profile::read(), ()))
-            .expect("room"),
-    );
+    tickets.push(pool.submit(Submission::new(Profile::read(), ())));
     for _ in 0..RIDES {
-        let ride = pool
-            .ride(tickets.last().expect("the target"))
-            .expect("room");
+        let ride = pool.ride(tickets.last().expect("the target"));
         tickets.push(ride);
     }
     settle(pool, scheduler, done);
@@ -683,14 +667,9 @@ fn rides_chained<'p>(
     tickets: &mut Vec<Ticket<'p, (), ()>>,
     done: &mut Vec<Departure>,
 ) {
-    tickets.push(
-        pool.submit(Submission::new(Profile::read(), ()))
-            .expect("room"),
-    );
+    tickets.push(pool.submit(Submission::new(Profile::read(), ())));
     for _ in 0..RIDES {
-        let ride = pool
-            .ride(tickets.last().expect("the target"))
-            .expect("room");
+        let ride = pool.ride(tickets.last().expect("the target"));
         tickets.push(ride);
     }
     tickets
@@ -849,7 +828,7 @@ fn enters_as(
     for _ in 0..CALLS {
         let asked = Submission::new(Profile::read(), 7);
         let asked = if keyed { asked.keyed(7) } else { asked };
-        let mut entering = pool.enter(asked).expect("room");
+        let mut entering = pool.enter(asked);
         pass(scheduler);
         let Poll::Ready(Turn::Lead(lead)) = entering.poll(cx) else {
             panic!("a key of its own: it leads")
@@ -928,7 +907,7 @@ fn enters_directly(
     for _ in 0..CALLS {
         let asked = Submission::new(Profile::read(), 7);
         let asked = if keyed { asked.keyed(7) } else { asked };
-        let mut entering = pool.enter(asked).expect("room");
+        let mut entering = pool.enter(asked);
         // At once, unless its key is with the scheduler, whose thread then seats it.
         let lead = loop {
             match entering.poll(cx) {
@@ -937,7 +916,7 @@ fn enters_directly(
                 Poll::Pending => std::hint::spin_loop(),
             }
         };
-        let mut second = joined.then(|| pool.enter(asked).expect("room"));
+        let mut second = joined.then(|| pool.enter(asked));
         let _ = lead.answer(7);
         lead.finish();
         if let Some(second) = second.as_mut() {

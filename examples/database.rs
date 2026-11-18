@@ -27,6 +27,7 @@ use std::{
 };
 
 use gateline::{
+    LeaseError,
     Pool,
     Submission,
     Turn,
@@ -83,6 +84,12 @@ struct Database {
 #[derive(Debug)]
 struct Unavailable;
 
+impl From<LeaseError> for Unavailable {
+    fn from(_: LeaseError) -> Unavailable {
+        Unavailable
+    }
+}
+
 impl Database {
     /// Slots are numbered from one.
     fn connection(&self, slot: u16) -> &Connection {
@@ -107,12 +114,7 @@ impl Database {
 
     /// A write: a connection of its own, for as long as the lease is held.
     async fn write(&self, sql: &str) -> Result<String, Unavailable> {
-        let lease = self
-            .pool
-            .lease(Profile::write())
-            .map_err(|_| Unavailable)?
-            .await
-            .ok_or(Unavailable)?;
+        let lease = self.pool.lease(Profile::write()).await?;
         Ok(self.run(lease.slot(), sql).await)
     }
 
@@ -136,12 +138,7 @@ impl Database {
 
     /// A migration: alone in the database from the moment the lease is granted.
     async fn migrate(&self, sql: &str) -> Result<String, Unavailable> {
-        let lease = self
-            .pool
-            .lease(MIGRATION)
-            .map_err(|_| Unavailable)?
-            .await
-            .ok_or(Unavailable)?;
+        let lease = self.pool.lease(MIGRATION).await?;
         assert_eq!(
             self.running.load(Ordering::SeqCst),
             0,
@@ -159,12 +156,7 @@ impl Database {
 
     /// A health check. Says whether it ran while a migration did.
     async fn ping(&self) -> Result<bool, Unavailable> {
-        let lease = self
-            .pool
-            .lease(PING)
-            .map_err(|_| Unavailable)?
-            .await
-            .ok_or(Unavailable)?;
+        let lease = self.pool.lease(PING).await?;
         self.connection(lease.slot())
             .query("SELECT 1", Duration::from_millis(1))
             .await;
@@ -247,9 +239,9 @@ fn main() {
 
         // A subscription would hold a connection for good, so the pool will not give it one.
         // It wants a connection of its own, outside the pool.
-        let listen = database.pool.lease(LISTEN).unwrap().await;
-        println!("a subscription was turned away: {}", listen.is_none());
-        assert!(listen.is_none());
+        let listen = database.pool.lease(LISTEN).await;
+        println!("a subscription was turned away: {}", listen.is_err());
+        assert!(matches!(listen, Err(LeaseError::Refused)));
 
         scheduler.stop();
         scheduler.join().await.unwrap();

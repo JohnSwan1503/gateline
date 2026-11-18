@@ -28,7 +28,7 @@ fn main() {
 
         // Wait for a slot, ahead of whatever is less urgent, and work while holding it.
         let health_check = Profile::read().with_urgency(Urgency::Critical);
-        let lease = pool.lease(health_check).unwrap().await.expect("not refused");
+        let lease = pool.lease(health_check).await.expect("a slot");
         drop(lease);
 
         scheduler.stop();
@@ -145,7 +145,7 @@ fn main() {
 
         // lease: the caller does the work, under a slot. Critical work goes first.
         let urgent = Profile::write().with_urgency(Urgency::Critical);
-        let lease = pool.lease(urgent).unwrap().await.expect("not refused");
+        let lease = pool.lease(urgent).await.expect("a slot");
         assert!((1..=8).contains(&lease.slot()));
         drop(lease);
 

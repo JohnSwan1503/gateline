@@ -12,10 +12,16 @@ use std::{
             Ordering,
         },
     },
+    task::{
+        Context,
+        Poll,
+        Waker,
+    },
     time::Duration,
 };
 
 use gateline::{
+    LeaseError,
     Policy,
     Pool,
     Scheduler,
@@ -149,10 +155,14 @@ async fn assert_drained<A>(pool: &Pool<(), A>) {
         let ledger = pool.ledger();
         if (ledger.busy(), ledger.weight()) == (0, 0) {
             let held: Vec<_> = (0..SLOTS).map(|_| pool.lease(Profile::write())).collect();
-            let asked: Vec<_> = (0..REQUESTS)
+            let mut asked: Vec<_> = (0..REQUESTS)
                 .map(|_| pool.lease(Profile::write()))
                 .collect();
-            let whole = held.iter().chain(&asked).all(Result::is_ok);
+            // A lease the pool had no room for says so the first time it is polled.
+            let cx = &mut Context::from_waker(Waker::noop());
+            let whole = asked
+                .iter_mut()
+                .all(|leasing| !matches!(leasing.poll(cx), Poll::Ready(Err(LeaseError::Full))));
             drop(asked);
             drop(held);
             if whole {

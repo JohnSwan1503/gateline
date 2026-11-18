@@ -165,6 +165,7 @@ pub use self::{
     },
 };
 use crate::{
+    LeaseError,
     Submission,
     profile::Profile,
 };
@@ -172,8 +173,8 @@ use crate::{
 /// Why a request behind [`Admit`] got no response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error<E> {
-    /// The pool has no room for another request in flight: [`Full`](crate::Full), as a lease
-    /// that has to wait would be told. A request's place in the pool's table is its own until
+    /// The pool has no room for another request in flight:
+    /// [`LeaseError::Full`], as a lease that has to wait is told. A request's place in the pool's table is its own until
     /// the scheduler has retired it, a pass after it is done, so a pool hard pressed can be
     /// full of requests that are over. Give it room for several times the requests expected
     /// at once, and take this as the moment to shed load, or to ask again.
@@ -200,6 +201,16 @@ impl<E: std::error::Error + 'static> std::error::Error for Error<E> {
         match self {
             Error::Full | Error::Refused => None,
             Error::Service(error) => Some(error),
+        }
+    }
+}
+
+impl<E> From<LeaseError> for Error<E> {
+    /// What the pool said of a request it gave no slot.
+    fn from(error: LeaseError) -> Error<E> {
+        match error {
+            LeaseError::Full => Error::Full,
+            LeaseError::Refused => Error::Refused,
         }
     }
 }

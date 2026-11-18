@@ -64,10 +64,10 @@ fn cx() -> Context<'static> {
 
 /// A lease the fast path took at once.
 fn fast<'a>(pool: &'a Pool<P, A>, profile: Profile) -> Lease<'a, P, A> {
-    let mut leasing = pool.lease(profile).expect("room in the arena");
+    let mut leasing = pool.lease(profile);
     assert_eq!(leasing.index(), 0, "the fast path took it");
     match leasing.poll(&mut cx()) {
-        Poll::Ready(Some(lease)) => {
+        Poll::Ready(Ok(lease)) => {
             assert!(!lease.queued());
             lease
         }
@@ -77,7 +77,7 @@ fn fast<'a>(pool: &'a Pool<P, A>, profile: Profile) -> Lease<'a, P, A> {
 
 /// A lease request the fast path turned to the scheduler.
 fn queued<'a>(pool: &'a Pool<P, A>, profile: Profile) -> Leasing<'a, P, A> {
-    let mut leasing = pool.lease(profile).expect("room in the arena");
+    let mut leasing = pool.lease(profile);
     assert_ne!(leasing.index(), 0, "sent to the scheduler");
     assert!(leasing.poll(&mut cx()).is_pending(), "waiting for a grant");
     leasing
@@ -86,7 +86,7 @@ fn queued<'a>(pool: &'a Pool<P, A>, profile: Profile) -> Leasing<'a, P, A> {
 /// The lease `leasing` was granted.
 fn granted<'a>(leasing: &mut Leasing<'a, P, A>) -> Lease<'a, P, A> {
     match leasing.poll(&mut cx()) {
-        Poll::Ready(Some(lease)) => {
+        Poll::Ready(Ok(lease)) => {
             assert!(lease.queued(), "the scheduler granted it");
             lease
         }
@@ -130,7 +130,7 @@ fn a_lease_with_no_room_is_granted_by_the_scheduler_when_a_slot_comes_back() {
     let counter = Arc::new(Counter(AtomicUsize::new(0)));
     let waker = Waker::from(Arc::clone(&counter));
     let held = [(); 2].map(|()| fast(&pool, Profile::write()));
-    let mut leasing = pool.lease(Profile::write()).unwrap();
+    let mut leasing = pool.lease(Profile::write());
     assert!(
         leasing.poll(&mut Context::from_waker(&waker)).is_pending(),
         "no room: it waits for the scheduler"
@@ -286,13 +286,54 @@ fn an_overdue_deferred_trip_holds_back_interactive_leases_too() {
     drop((lease, deferred, interactive));
 }
 
+#[test]
+fn a_lease_the_pool_has_no_room_for_says_so_at_its_first_poll_and_holds_nothing() {
+    // One slot, and room for one request to wait.
+    let (pool, mut scheduler) = Pool::<P, A>::new(1, 1, Policy::for_slots(1));
+    let held = fast(&pool, Profile::write());
+    let mut waiting = queued(&pool, Profile::write());
+    let mut full = pool.lease(Profile::write());
+    assert!(full.is_full());
+    assert_eq!(full.index(), 0, "it has no request");
+    assert!(matches!(
+        full.poll(&mut cx()),
+        Poll::Ready(Err(LeaseError::Full))
+    ));
+    assert!(!full.is_full(), "said once");
+    drop(full);
+    // It took nothing, and is in nobody's way: the slot goes to the one that waits.
+    pass(&mut scheduler);
+    drop(held);
+    pass(&mut scheduler);
+    drop(granted(&mut waiting));
+    drop(waiting);
+    pass(&mut scheduler);
+    assert_eq!(pool.ledger(), crate::ledger::Ledger::new(1));
+    assert_eq!(
+        LeaseError::Full.to_string(),
+        "no slot free, and no room to wait for one"
+    );
+    assert_eq!(LeaseError::Refused.to_string(), "turned away by the pool");
+}
+
+#[test]
+#[should_panic(expected = "polled after it resolved")]
+fn a_lease_that_said_the_pool_was_full_is_not_polled_again() {
+    let (pool, _scheduler) = Pool::<P, A>::new(1, 1, Policy::for_slots(1));
+    let _held = fast(&pool, Profile::write());
+    let _waiting = queued(&pool, Profile::write());
+    let mut full = pool.lease(Profile::write());
+    assert!(full.poll(&mut cx()).is_ready());
+    let _ = full.poll(&mut cx());
+}
+
 fn fast_or_none<'a>(pool: &'a Pool<P, A>, profile: Profile) -> Option<Lease<'a, P, A>> {
-    let mut leasing = pool.lease(profile).ok()?;
+    let mut leasing = pool.lease(profile);
     if leasing.index() != 0 {
         return None;
     }
     match leasing.poll(&mut cx()) {
-        Poll::Ready(lease) => lease,
+        Poll::Ready(lease) => lease.ok(),
         Poll::Pending => None,
     }
 }
@@ -418,7 +459,10 @@ fn a_refused_lease_resolves_to_none() {
     let held = fast(&pool, Profile::write());
     let mut opportunistic = queued(&pool, at(Urgency::Opportunistic));
     pass(&mut scheduler);
-    assert!(matches!(opportunistic.poll(&mut cx()), Poll::Ready(None)));
+    assert!(matches!(
+        opportunistic.poll(&mut cx()),
+        Poll::Ready(Err(crate::LeaseError::Refused))
+    ));
     drop(opportunistic);
     drop(held);
     // An open-ended hold is kept out by the default policy, here and at the scheduler.
@@ -430,7 +474,10 @@ fn a_refused_lease_resolves_to_none() {
     );
     let mut leasing = queued(&pool, feed);
     pass(&mut scheduler);
-    assert!(matches!(leasing.poll(&mut cx()), Poll::Ready(None)));
+    assert!(matches!(
+        leasing.poll(&mut cx()),
+        Poll::Ready(Err(crate::LeaseError::Refused))
+    ));
     drop(leasing);
     assert_eq!(pool.ledger(), crate::ledger::Ledger::new(1));
     assert!((1..=32).all(|index| !pool.shared().requests.is_claimed(index)));
@@ -489,7 +536,7 @@ fn a_lease_from_a_thread_is_woken_by_a_driver_thread() {
     let held = fast(&pool, Profile::write());
     thread::scope(|scope| {
         let waiter = scope.spawn(|| {
-            let mut leasing = pool.lease(Profile::write()).unwrap();
+            let mut leasing = pool.lease(Profile::write());
             let me = thread::current();
             struct Unpark(thread::Thread);
             impl Wake for Unpark {
@@ -545,7 +592,7 @@ fn leases_from_many_threads_never_hold_more_than_the_slots() {
                     [Urgency::Deferred, Urgency::Interactive, Urgency::Critical][caller % 3];
                 let rounds = if cfg!(miri) { 20 } else { 2_000 };
                 for i in 0..rounds {
-                    let mut leasing = pool.lease(at(urgency)).unwrap();
+                    let mut leasing = pool.lease(at(urgency));
                     let deadline = Instant::now() + Duration::from_secs(10);
                     let lease = loop {
                         if let Poll::Ready(lease) = leasing.poll(&mut cx) {

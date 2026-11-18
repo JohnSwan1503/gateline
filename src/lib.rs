@@ -183,6 +183,7 @@ pub use enter::{
 };
 pub use lease::{
     Lease,
+    LeaseError,
     Leasing,
 };
 pub use ledger::{

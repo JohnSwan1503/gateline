@@ -46,7 +46,7 @@ use crate::{
 /// // Eight things at once. The scheduler runs on a thread of its own.
 /// let (pool, scheduler) = Pool::<(), ()>::builder(8).spawn();
 ///
-/// let lease = block_on(pool.lease(Profile::read()).unwrap()).expect("not refused");
+/// let lease = block_on(pool.lease(Profile::read())).expect("a slot");
 /// assert!((1..=8).contains(&lease.slot()));
 /// drop(lease);
 ///
@@ -122,8 +122,9 @@ impl<P, A> Pool<P, A> {
 
 impl<P, A> Builder<P, A> {
     /// How many requests the pool has room for at once, counting those that hold a slot and
-    /// those that wait for one. Past it, a caller is told [`Full`](crate::Full) at once
-    /// rather than queued: this is what bounds the queue.
+    /// those that wait for one. Past it, a caller is told the pool is full at once rather
+    /// than queued ([`Full`](crate::Full), or [`LeaseError::Full`](crate::LeaseError::Full)
+    /// for a lease): this is what bounds the queue.
     ///
     /// By default thirty-two for each slot, and at least sixty-four. A request keeps its
     /// place until its caller has dropped its answer, so leave room to spare.
@@ -412,14 +413,14 @@ mod tests {
     #[test]
     fn a_spawned_pool_leases_and_answers_a_submission_with_nothing() {
         let (pool, scheduler) = Pool::<u8, u8>::builder(1).spawn();
-        let lease = block_on(pool.lease(Profile::write()).unwrap()).expect("not refused");
+        let lease = block_on(pool.lease(Profile::write())).expect("not refused");
         assert_eq!(lease.slot(), 1);
         // Behind the lease, so through the scheduler: nothing performs it, and it is ended.
         let ticket = pool.submit(Submission::new(Profile::write(), 7)).unwrap();
         drop(lease);
         assert_eq!(block_on(ticket), Outcome::Unanswered);
         // The slot came back.
-        assert!(block_on(pool.lease(Profile::write()).unwrap()).is_some());
+        assert!(block_on(pool.lease(Profile::write())).is_ok());
         scheduler.stop();
         scheduler.join().unwrap();
     }
@@ -461,11 +462,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let (pool, scheduler) = Pool::<(), ()>::builder(1).spawn_tokio();
-            let lease = pool
-                .lease(Profile::write())
-                .unwrap()
-                .await
-                .expect("not refused");
+            let lease = pool.lease(Profile::write()).await.expect("not refused");
             let ticket = pool.submit(Submission::new(Profile::write(), ())).unwrap();
             drop(lease);
             assert_eq!(ticket.await, Outcome::Unanswered);

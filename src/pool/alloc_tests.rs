@@ -168,8 +168,8 @@ fn a_warm_pool_allocates_nothing_per_solo_request_or_per_trip_of_three() {
 
 /// One lease the fast path takes, start to finish: take it, poll it out, drop it.
 fn fast_lease(pool: &Pool<P, A>) {
-    let mut leasing = pool.lease(Profile::write()).unwrap();
-    let Poll::Ready(Some(lease)) = leasing.poll(&mut Context::from_waker(std::task::Waker::noop()))
+    let mut leasing = pool.lease(Profile::write());
+    let Poll::Ready(Ok(lease)) = leasing.poll(&mut Context::from_waker(std::task::Waker::noop()))
     else {
         panic!("taken at once")
     };
@@ -182,18 +182,18 @@ fn fast_lease(pool: &Pool<P, A>) {
 fn granted_lease(pool: &Pool<P, A>, scheduler: &mut Scheduler<P, A>, now: Instant) {
     let cx = &mut Context::from_waker(std::task::Waker::noop());
     let held = [(); 4].map(|()| {
-        let mut leasing = pool.lease(Profile::write()).unwrap();
-        let Poll::Ready(Some(lease)) = leasing.poll(cx) else {
+        let mut leasing = pool.lease(Profile::write());
+        let Poll::Ready(Ok(lease)) = leasing.poll(cx) else {
             panic!("room")
         };
         lease
     });
-    let mut leasing = pool.lease(Profile::write()).unwrap();
+    let mut leasing = pool.lease(Profile::write());
     assert!(leasing.poll(cx).is_pending());
     scheduler.pass(now, &mut |_| unreachable!("granted, not dispatched"));
     drop(held);
     scheduler.pass(now, &mut |_| unreachable!("granted, not dispatched"));
-    let Poll::Ready(Some(lease)) = leasing.poll(cx) else {
+    let Poll::Ready(Ok(lease)) = leasing.poll(cx) else {
         panic!("granted")
     };
     drop(lease);

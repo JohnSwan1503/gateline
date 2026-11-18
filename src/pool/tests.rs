@@ -3297,8 +3297,8 @@ fn a_submission_that_finds_no_room_marks_its_rank_and_rings_nobody() {
 fn a_lease_given_back_rings_for_a_submission_that_marked_its_rank() {
     let (pool, mut scheduler) = driven(Policy::for_slots(1));
     let mut cx = Context::from_waker(Waker::noop());
-    let mut leasing = pool.lease(Profile::write()).unwrap();
-    let Poll::Ready(Some(lease)) = Pin::new(&mut leasing).poll(&mut cx) else {
+    let mut leasing = pool.lease(Profile::write());
+    let Poll::Ready(Ok(lease)) = Pin::new(&mut leasing).poll(&mut cx) else {
         panic!("room")
     };
     // A pass since the lease took the slot has said that the pool is full.
@@ -3307,7 +3307,7 @@ fn a_lease_given_back_rings_for_a_submission_that_marked_its_rank() {
     let submitted = pool.submit(Submission::new(Profile::write(), "b")).unwrap();
     assert!(!scheduler.rung());
     // A lease that comes now does not pass it: the rank is marked, and it queues behind.
-    let mut behind = pool.lease(Profile::write()).unwrap();
+    let mut behind = pool.lease(Profile::write());
     assert!(Pin::new(&mut behind).poll(&mut cx).is_pending());
     assert!(
         scheduler.rung(),
@@ -3326,7 +3326,7 @@ fn a_lease_given_back_rings_for_a_submission_that_marked_its_rank() {
     pass(&mut scheduler, Instant::now());
     assert!(matches!(
         Pin::new(&mut behind).poll(&mut cx),
-        Poll::Ready(Some(_))
+        Poll::Ready(Ok(_))
     ));
 }
 
@@ -3337,8 +3337,8 @@ fn a_lease_given_back_rings_for_a_submission_that_marked_its_rank() {
 fn a_submission_to_a_pool_that_filled_since_the_last_pass_rings_and_the_next_does_not() {
     let (pool, mut scheduler) = driven(Policy::for_slots(1));
     let mut cx = Context::from_waker(Waker::noop());
-    let mut leasing = pool.lease(Profile::write()).unwrap();
-    let Poll::Ready(Some(lease)) = Pin::new(&mut leasing).poll(&mut cx) else {
+    let mut leasing = pool.lease(Profile::write());
+    let Poll::Ready(Ok(lease)) = Pin::new(&mut leasing).poll(&mut cx) else {
         panic!("room")
     };
     let first = pool.submit(Submission::new(Profile::write(), "a")).unwrap();

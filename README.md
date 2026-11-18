@@ -9,6 +9,46 @@ not stacked on top of each other and kept in step by hand.
 
 > **Status:** pre-release, version 0.0.0. Not on crates.io yet, and the API may still change.
 
+## Quick start
+
+```rust
+use gateline::{
+    Pool,
+    profile::{Profile, Urgency},
+};
+
+fn main() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // Eight things at once. The scheduler is a task on this runtime.
+        let (pool, scheduler) = Pool::<(), ()>::builder(8).spawn_tokio();
+
+        // Wait for a slot, ahead of whatever is less urgent, and work while holding it.
+        let health_check = Profile::read().with_urgency(Urgency::Critical);
+        let lease = pool.lease(health_check).unwrap().await.expect("not refused");
+        drop(lease);
+
+        scheduler.stop();
+        scheduler.join().await.unwrap();
+    });
+}
+```
+
+`Pool::builder` has a default for every setting and a method for the common ones; see
+`Builder`. The programs in `examples/` each do one job, check their own results, and run with
+`cargo run --example <name> --features tokio,tower`:
+
+| Example | What it shows |
+|---|---|
+| `priority_semaphore` | A semaphore that serves the most urgent caller first, and turns nice-to-have work away. |
+| `single_flight` | Three hundred callers, three cache misses, three fetches, two at a time. |
+| `dataloader` | Fifty `load(id)` calls answered by one or two queries. |
+| `overload` | A tower service under overload: latency by class with and without urgency, and shedding. |
+| `database` | Slots as connections: shared reads, a migration that runs alone, a health check let past it. |
+
 ## What the pool decides
 
 - **Urgency.** Four levels: critical, interactive, deferred, opportunistic. The most urgent

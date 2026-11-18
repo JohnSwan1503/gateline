@@ -37,6 +37,11 @@ jobs:
       - run: cargo test --features tokio,tower,internals
       # Three tests pin exact words, and only in release.
       - run: cargo test --release --features tokio,tower,internals
+      # The examples check their own results. `overload` compares timings, and is only built.
+      - run: cargo run --example priority_semaphore --features tokio
+      - run: cargo run --example single_flight --features tokio
+      - run: cargo run --example dataloader --features tokio
+      - run: cargo run --example database --features tokio
 
   lint:
     runs-on: ubuntu-latest

@@ -27,10 +27,9 @@ use std::{
 };
 
 use gateline::{
-    LeaseError,
+    Error,
     Pool,
     Submission,
-    Turn,
     profile::{
         Effect,
         Hold,
@@ -84,8 +83,8 @@ struct Database {
 #[derive(Debug)]
 struct Unavailable;
 
-impl From<LeaseError> for Unavailable {
-    fn from(_: LeaseError) -> Unavailable {
+impl From<Error> for Unavailable {
+    fn from(_: Error) -> Unavailable {
         Unavailable
     }
 }
@@ -120,20 +119,10 @@ impl Database {
 
     /// A read: callers asking the same query at the same moment share one run of it.
     async fn read(&self, sql: &str) -> Result<String, Unavailable> {
-        loop {
-            let asked = Submission::new(Profile::read(), ()).keyed_by(sql);
-            match self.pool.enter(asked).await {
-                Turn::Lead(lead) => {
-                    let rows = self.run(lead.slot(), sql).await;
-                    let _ = lead.answer(rows.clone());
-                    lead.finish();
-                    return Ok(rows);
-                }
-                Turn::Done(rows) => return Ok(String::clone(&rows)),
-                Turn::Unanswered => continue,
-                Turn::Refused | Turn::Full => return Err(Unavailable),
-            }
-        }
+        let asked = Submission::new(Profile::read(), ()).keyed_by(sql);
+        // Whoever asks first runs the query, on the connection of the slot it is given.
+        let rows = self.pool.share(asked, |slot| self.run(slot, sql)).await?;
+        Ok(rows)
     }
 
     /// A migration: alone in the database from the moment the lease is granted.
@@ -241,7 +230,7 @@ fn main() {
         // It wants a connection of its own, outside the pool.
         let listen = database.pool.lease(LISTEN).await;
         println!("a subscription was turned away: {}", listen.is_err());
-        assert!(matches!(listen, Err(LeaseError::Refused)));
+        assert!(matches!(listen, Err(Error::Refused)));
 
         scheduler.stop();
         scheduler.join().await.unwrap();

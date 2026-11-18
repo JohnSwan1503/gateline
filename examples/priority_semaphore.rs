@@ -15,7 +15,7 @@ use std::sync::{
 };
 
 use gateline::{
-    LeaseError,
+    Error,
     Pool,
     profile::{
         Profile,
@@ -53,7 +53,7 @@ fn main() {
         // Nice-to-have work does not wait for a busy pool: it is turned away at once. This
         // is `try_acquire`.
         let prefetch = Profile::read().with_urgency(Urgency::Opportunistic);
-        assert_eq!(pool.lease(prefetch).await.err(), Some(LeaseError::Refused));
+        assert_eq!(pool.lease(prefetch).await.err(), Some(Error::Refused));
 
         // Five callers get in line, the least urgent first.
         let arrivals = [

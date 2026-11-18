@@ -125,7 +125,7 @@ impl<P, A> Builder<P, A> {
     /// those that wait for one. Past it, a caller is told the pool is full at once rather
     /// than queued: [`Outcome::Full`](crate::Outcome::Full),
     /// [`Turn::Full`](crate::Turn::Full) or
-    /// [`LeaseError::Full`](crate::LeaseError::Full), by which way it came. This is what
+    /// [`Error::Full`](crate::Error::Full), by which way it came. This is what
     /// bounds the queue.
     ///
     /// By default thirty-two for each slot, and at least sixty-four. A request keeps its

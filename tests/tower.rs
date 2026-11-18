@@ -21,7 +21,6 @@ use std::{
 };
 
 use gateline::{
-    LeaseError,
     Policy,
     Pool,
     Scheduler,
@@ -160,9 +159,9 @@ async fn assert_drained<A>(pool: &Pool<(), A>) {
                 .collect();
             // A lease the pool had no room for says so the first time it is polled.
             let cx = &mut Context::from_waker(Waker::noop());
-            let whole = asked
-                .iter_mut()
-                .all(|leasing| !matches!(leasing.poll(cx), Poll::Ready(Err(LeaseError::Full))));
+            let whole = asked.iter_mut().all(|leasing| {
+                !matches!(leasing.poll(cx), Poll::Ready(Err(gateline::Error::Full)))
+            });
             drop(asked);
             drop(held);
             if whole {

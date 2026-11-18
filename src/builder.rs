@@ -1,0 +1,497 @@
+//! The short way to make a pool; see [`Pool::builder`].
+
+use core::{
+    marker::PhantomData,
+    time::Duration,
+};
+
+use crate::{
+    driver,
+    policy::Policy,
+    pool::Pool,
+    profile::Urgency,
+    scheduler::{
+        Departure,
+        Scheduler,
+    },
+};
+
+/// A pool being set up, from [`Pool::builder`]. Every setting has a default, so the shortest
+/// use is one line:
+///
+/// ```
+/// use gateline::{
+///     Pool,
+///     profile::Profile,
+/// };
+/// # fn block_on<F: std::future::Future>(future: F) -> F::Output {
+/// #     use std::{pin::pin, sync::Arc, task::{Context, Poll, Wake, Waker}, thread};
+/// #     struct Unpark(thread::Thread);
+/// #     impl Wake for Unpark {
+/// #         fn wake(self: Arc<Self>) {
+/// #             self.0.unpark();
+/// #         }
+/// #     }
+/// #     let waker = Waker::from(Arc::new(Unpark(thread::current())));
+/// #     let mut cx = Context::from_waker(&waker);
+/// #     let mut future = pin!(future);
+/// #     loop {
+/// #         if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+/// #             return output;
+/// #         }
+/// #         thread::park();
+/// #     }
+/// # }
+///
+/// // Eight things at once. The scheduler runs on a thread of its own.
+/// let (pool, scheduler) = Pool::<(), ()>::builder(8).spawn();
+///
+/// let lease = block_on(pool.lease(Profile::read()).unwrap()).expect("not refused");
+/// assert!((1..=8).contains(&lease.slot()));
+/// drop(lease);
+///
+/// scheduler.stop();
+/// scheduler.join().unwrap();
+/// ```
+///
+/// The settings most pools touch have a method each. Everything else is a field of the
+/// [`Policy`], which [`policy`](Builder::policy) hands over to change.
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use gateline::{
+///     Pool,
+///     profile::Urgency,
+/// };
+///
+/// let (pool, scheduler) = Pool::<u64, String>::builder(8)
+///     // As many as 1,000 callers may be waiting or working at once.
+///     .room_for(1_000)
+///     // Background work stops being let in once six of the eight slots are busy.
+///     .limit(Urgency::Deferred, 6)
+///     // A batch waits up to a millisecond for more to join it.
+///     .batch_hold(Duration::from_millis(1))
+///     // Two slots, not one, for urgent work while an exclusive job has the pool.
+///     .policy(|policy| policy.beside = 2)
+///     .build();
+/// assert_eq!(scheduler.policy().limits, [4, 6, 8, 8]);
+/// assert_eq!(pool.ledger().slots(), 8);
+/// ```
+///
+/// ## Finishing
+///
+/// - [`spawn`](Builder::spawn) and [`spawn_tokio`](Builder::spawn_tokio) start the scheduler,
+///   on a thread or a tokio task, for a pool whose callers do their own work under
+///   [`Pool::lease`] and [`Pool::enter`].
+/// - [`spawn_with`](Builder::spawn_with) and [`spawn_tokio_with`](Builder::spawn_tokio_with)
+///   do the same for a pool that work is [submitted](Pool::submit) to, and take the function
+///   that hands each piece of work to whatever performs it.
+/// - [`build`](Builder::build) starts nothing, and returns the scheduler to drive by hand or
+///   to give to a [`driver`].
+#[must_use = "a builder makes nothing until `build` or one of the `spawn` methods is called"]
+pub struct Builder<P = (), A = ()> {
+    slots: u16,
+    /// `None` until set: the default is worked out from the slots.
+    room: Option<u16>,
+    policy: Policy,
+    _carries: PhantomData<fn(P) -> A>,
+}
+
+/// Requests in flight for each slot, when nobody says: the README's eight slots and 256.
+const ROOM_PER_SLOT: u16 = 32;
+
+/// And at least this many, however few the slots.
+const ROOM_AT_LEAST: u16 = 64;
+
+impl<P, A> Pool<P, A> {
+    /// Start setting up a pool of `slots` slots: the most work that runs at once. See
+    /// [`Builder`] for the settings, all optional, and for the ways to finish.
+    ///
+    /// A pool nothing is submitted to carries nothing, so its types are `()`: write
+    /// `Pool::<(), ()>::builder(8)`, or let a `&Pool` it is passed to say so.
+    pub fn builder(slots: u16) -> Builder<P, A> {
+        Builder {
+            slots,
+            room: None,
+            policy: Policy::for_slots(slots),
+            _carries: PhantomData,
+        }
+    }
+}
+
+impl<P, A> Builder<P, A> {
+    /// How many requests the pool has room for at once, counting those that hold a slot and
+    /// those that wait for one. Past it, a caller is told [`Full`](crate::Full) at once
+    /// rather than queued: this is what bounds the queue.
+    ///
+    /// By default thirty-two for each slot, and at least sixty-four. A request keeps its
+    /// place until its caller has dropped its answer, so leave room to spare.
+    pub fn room_for(mut self, requests: u16) -> Builder<P, A> {
+        self.room = Some(requests);
+        self
+    }
+
+    /// Let work at `urgency` in only while fewer than `slots` of the pool's slots are busy,
+    /// which keeps the rest free for work that is more urgent.
+    ///
+    /// By default opportunistic work stops at half the slots, deferred work at three
+    /// quarters, and interactive and critical work use them all.
+    pub fn limit(mut self, urgency: Urgency, slots: u16) -> Builder<P, A> {
+        self.policy.limits[urgency.index()] = slots;
+        self
+    }
+
+    /// Let work at `urgency` in only while the work that holds slots weighs less than
+    /// `weight` in all, by the weights its callers gave it
+    /// ([`Submission::weighing`](crate::Submission::weighing),
+    /// [`Pool::lease_weighing`]). The work let in is not itself counted against the limit, so
+    /// the total can pass it by one piece of work.
+    ///
+    /// By default weight limits nothing.
+    pub fn weight_limit(mut self, urgency: Urgency, weight: u32) -> Builder<P, A> {
+        self.policy.weights[urgency.index()] = weight;
+        self
+    }
+
+    /// How long deferred work can be kept waiting by a steady stream of interactive work.
+    /// Once it has waited this long it goes first. By default a tenth of a second.
+    pub fn patience(mut self, patience: Duration) -> Builder<P, A> {
+        self.policy.patience = patience;
+        self
+    }
+
+    /// How long after shared work has started a caller asking for the same thing may still
+    /// be handed its answer, rather than start the work again. The answer can then be this
+    /// much older than the question. Zero shares only among callers that were waiting when
+    /// the work began. By default a millisecond.
+    ///
+    /// The policy keeps one window for each urgency, and this sets all four.
+    pub fn ride_window(mut self, window: Duration) -> Builder<P, A> {
+        self.policy.ride_window = [window; 4];
+        self
+    }
+
+    /// How long a batch that could still grow is kept back to let more work join it. By
+    /// default not at all: a batch is whatever gathered while it waited for a slot.
+    pub fn batch_hold(mut self, hold: Duration) -> Builder<P, A> {
+        self.policy.batch_hold = hold;
+        self
+    }
+
+    /// Change anything else: `change` is handed the [`Policy`] as set up so far, with every
+    /// field open to it.
+    pub fn policy(mut self, change: impl FnOnce(&mut Policy)) -> Builder<P, A> {
+        change(&mut self.policy);
+        self
+    }
+
+    /// The pool, and its scheduler with nothing driving it: for a
+    /// [`driver`] function, or to call [`Scheduler::pass`] by hand, as a test does.
+    pub fn build(self) -> (Pool<P, A>, Scheduler<P, A>) {
+        let room = self
+            .room
+            .unwrap_or_else(|| self.slots.saturating_mul(ROOM_PER_SLOT).max(ROOM_AT_LEAST));
+        Pool::new(self.slots, room, self.policy)
+    }
+}
+
+impl<P, A> Builder<P, A>
+where
+    P: Send + 'static,
+    A: Send + 'static,
+{
+    /// The pool, with its scheduler running on a thread of its own, for callers that do their
+    /// own work under [`Pool::lease`] and [`Pool::enter`]. Nothing performs what is
+    /// [submitted](Pool::submit) to such a pool: it is answered with nothing,
+    /// [`Outcome::Unanswered`](crate::Outcome::Unanswered).
+    ///
+    /// The handle stops the thread. Dropping it leaves the thread running for as long as the
+    /// process does.
+    pub fn spawn(self) -> (Pool<P, A>, driver::Handle) {
+        self.spawn_with(answer_nothing)
+    }
+
+    /// The pool, with its scheduler running on a thread of its own, for work that is
+    /// [submitted](Pool::submit).
+    ///
+    /// `dispatch` is called on that thread with each [`Departure`]: one piece of work, or one
+    /// batch, that now holds a slot. It is handed the pool as well, so it need own nothing.
+    /// It must not do the work itself, which would hold up everyone else's turn: it passes
+    /// the departure to whatever does, a channel or a thread pool, and returns. That runner
+    /// takes each member's [payload](Pool::payload), [answers](Pool::answer) it, and calls
+    /// [`Pool::complete`].
+    pub fn spawn_with(
+        self,
+        mut dispatch: impl FnMut(&Pool<P, A>, Departure) + Send + 'static,
+    ) -> (Pool<P, A>, driver::Handle) {
+        let (pool, scheduler) = self.build();
+        let handed = pool.clone();
+        let handle = driver::spawn(pool.clone(), scheduler, move |departure| {
+            dispatch(&handed, departure);
+        });
+        (pool, handle)
+    }
+
+    /// As [`spawn`](Builder::spawn), with the scheduler as a task on the tokio runtime this
+    /// is called from.
+    ///
+    /// The handle stops the task. Dropping it leaves the task running until the runtime
+    /// shuts down.
+    ///
+    /// ## Panics
+    ///
+    /// Panics outside a tokio runtime, or in one built without `enable_time`.
+    #[cfg(feature = "tokio")]
+    pub fn spawn_tokio(self) -> (Pool<P, A>, driver::tokio::Handle) {
+        self.spawn_tokio_with(answer_nothing)
+    }
+
+    /// As [`spawn_with`](Builder::spawn_with), with the scheduler as a task on the tokio
+    /// runtime this is called from. `dispatch` runs in that task, and usually hands the
+    /// departure to a task of its own:
+    ///
+    /// ```
+    /// use gateline::{
+    ///     Outcome,
+    ///     Pool,
+    ///     Submission,
+    ///     profile::Profile,
+    /// };
+    ///
+    /// # tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
+    /// let (pool, scheduler) = Pool::<String, usize>::builder(8).spawn_tokio_with(|pool, departure| {
+    ///     let pool = pool.clone();
+    ///     tokio::spawn(async move {
+    ///         for member in pool.members(&departure) {
+    ///             if let Some(text) = pool.payload(member) {
+    ///                 let _ = pool.answer(member, text.len());
+    ///             }
+    ///         }
+    ///         pool.complete(&departure);
+    ///     });
+    /// });
+    ///
+    /// let ticket = pool
+    ///     .submit(Submission::new(Profile::write(), "hello".to_string()))
+    ///     .unwrap();
+    /// let Outcome::Done(answer) = ticket.await else {
+    ///     panic!("answered")
+    /// };
+    /// assert_eq!(*answer, 5);
+    /// drop(answer);
+    ///
+    /// scheduler.stop();
+    /// scheduler.join().await.unwrap();
+    /// # });
+    /// ```
+    ///
+    /// This is [`driver::tokio::spawn`]. For
+    /// [`spawn_combining`](driver::tokio::spawn_combining), which is faster for submitted
+    /// work and asks more of `dispatch`, finish with [`build`](Builder::build) and call it.
+    ///
+    /// ## Panics
+    ///
+    /// Panics outside a tokio runtime, or in one built without `enable_time`.
+    #[cfg(feature = "tokio")]
+    pub fn spawn_tokio_with(
+        self,
+        mut dispatch: impl FnMut(&Pool<P, A>, Departure) + Send + 'static,
+    ) -> (Pool<P, A>, driver::tokio::Handle) {
+        let (pool, scheduler) = self.build();
+        let handed = pool.clone();
+        let handle = driver::tokio::spawn(pool.clone(), scheduler, move |departure| {
+            dispatch(&handed, departure);
+        });
+        (pool, handle)
+    }
+}
+
+/// What a pool with no runner does with submitted work: ends it at once, with no answer, so
+/// its caller reads [`Outcome::Unanswered`](crate::Outcome::Unanswered) and its slot goes
+/// back.
+fn answer_nothing<P, A>(pool: &Pool<P, A>, departure: Departure) {
+    pool.complete(&departure);
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::{
+            Arc,
+            mpsc,
+        },
+        task::{
+            Context,
+            Poll,
+            Wake,
+            Waker,
+        },
+        thread,
+    };
+
+    use super::*;
+    use crate::{
+        Outcome,
+        Submission,
+        policy::Lost,
+        profile::Profile,
+    };
+
+    fn block_on<F: Future>(future: F) -> F::Output {
+        struct Unpark(thread::Thread);
+        impl Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = Waker::from(Arc::new(Unpark(thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut future = pin!(future);
+        loop {
+            if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+                return output;
+            }
+            thread::park();
+        }
+    }
+
+    #[test]
+    fn the_defaults_are_the_policy_for_its_slots_and_room_by_the_slot() {
+        let (pool, scheduler) = Pool::<(), ()>::builder(8).build();
+        let policy = scheduler.policy();
+        let default = Policy::for_slots(8);
+        assert_eq!(policy.limits, default.limits);
+        assert_eq!(policy.weights, default.weights);
+        assert_eq!(policy.patience, default.patience);
+        assert_eq!(policy.ride_window, default.ride_window);
+        assert_eq!(policy.batch_hold, default.batch_hold);
+        assert_eq!(pool.ledger().slots(), 8);
+        assert_eq!(room(&pool), 256);
+        // Never too little to be useful, and never past what an index can name.
+        assert_eq!(room(&Pool::<(), ()>::builder(1).build().0), 64);
+        assert_eq!(room(&Pool::<(), ()>::builder(4_000).build().0), u16::MAX);
+        assert_eq!(room(&Pool::<(), ()>::builder(8).room_for(3).build().0), 3);
+    }
+
+    /// How many requests `pool` takes before it says it is full.
+    fn room(pool: &Pool<(), ()>) -> u16 {
+        let mut held = Vec::new();
+        while let Ok(ticket) = pool.submit(Submission::new(Profile::write(), ())) {
+            held.push(ticket);
+        }
+        u16::try_from(held.len()).expect("a pool's requests are counted in sixteen bits")
+    }
+
+    #[test]
+    fn each_setting_lands_in_its_field() {
+        let (_pool, scheduler) = Pool::<(), ()>::builder(8)
+            .limit(Urgency::Deferred, 2)
+            .limit(Urgency::Interactive, 6)
+            .weight_limit(Urgency::Opportunistic, 10)
+            .patience(Duration::from_millis(7))
+            .ride_window(Duration::from_millis(3))
+            .batch_hold(Duration::from_millis(5))
+            .policy(|policy| {
+                policy.beside = 2;
+                policy.on_lost = |_| Lost::Unanswered;
+            })
+            .build();
+        let policy = scheduler.policy();
+        assert_eq!(policy.limits, [4, 2, 6, 8]);
+        assert_eq!(policy.weights, [10, u32::MAX, u32::MAX, u32::MAX]);
+        assert_eq!(policy.patience, Duration::from_millis(7));
+        assert_eq!(policy.ride_window, [Duration::from_millis(3); 4]);
+        assert_eq!(policy.batch_hold, Duration::from_millis(5));
+        assert_eq!(policy.beside, 2);
+        assert_eq!((policy.on_lost)(Profile::read()), Lost::Unanswered);
+    }
+
+    #[test]
+    fn a_spawned_pool_leases_and_answers_a_submission_with_nothing() {
+        let (pool, scheduler) = Pool::<u8, u8>::builder(1).spawn();
+        let lease = block_on(pool.lease(Profile::write()).unwrap()).expect("not refused");
+        assert_eq!(lease.slot(), 1);
+        // Behind the lease, so through the scheduler: nothing performs it, and it is ended.
+        let ticket = pool.submit(Submission::new(Profile::write(), 7)).unwrap();
+        drop(lease);
+        assert_eq!(block_on(ticket), Outcome::Unanswered);
+        // The slot came back.
+        assert!(block_on(pool.lease(Profile::write()).unwrap()).is_some());
+        scheduler.stop();
+        scheduler.join().unwrap();
+    }
+
+    #[test]
+    fn a_dispatch_is_handed_the_pool_it_is_called_for() {
+        let (send, departures) = mpsc::channel();
+        let (pool, scheduler) = Pool::<u8, u8>::builder(2).spawn_with(move |pool, departure| {
+            let _ = send.send((pool.clone(), departure));
+        });
+        let runner = thread::spawn(move || {
+            for (pool, departure) in departures {
+                for member in pool.members(&departure) {
+                    if let Some(asked) = pool.payload(member) {
+                        let _ = pool.answer(member, asked + 1);
+                    }
+                }
+                pool.complete(&departure);
+            }
+        });
+        let ticket = pool.submit(Submission::new(Profile::write(), 7)).unwrap();
+        let Outcome::Done(answer) = block_on(ticket) else {
+            panic!("answered")
+        };
+        assert_eq!(*answer, 8);
+        drop(answer);
+        scheduler.stop();
+        scheduler.join().unwrap();
+        runner.join().unwrap();
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_pool_spawned_on_tokio_leases_and_runs_what_is_submitted() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (pool, scheduler) = Pool::<(), ()>::builder(1).spawn_tokio();
+            let lease = pool
+                .lease(Profile::write())
+                .unwrap()
+                .await
+                .expect("not refused");
+            let ticket = pool.submit(Submission::new(Profile::write(), ())).unwrap();
+            drop(lease);
+            assert_eq!(ticket.await, Outcome::Unanswered);
+            scheduler.stop();
+            scheduler.join().await.unwrap();
+
+            let (pool, scheduler) =
+                Pool::<u8, u8>::builder(2).spawn_tokio_with(|pool, departure| {
+                    let pool = pool.clone();
+                    tokio::spawn(async move {
+                        for member in pool.members(&departure) {
+                            if let Some(asked) = pool.payload(member) {
+                                let _ = pool.answer(member, asked + 1);
+                            }
+                        }
+                        pool.complete(&departure);
+                    });
+                });
+            let ticket = pool.submit(Submission::new(Profile::write(), 7)).unwrap();
+            let Outcome::Done(answer) = ticket.await else {
+                panic!("answered")
+            };
+            assert_eq!(*answer, 8);
+            drop(answer);
+            scheduler.stop();
+            scheduler.join().await.unwrap();
+        });
+    }
+}

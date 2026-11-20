@@ -1122,8 +1122,10 @@ const TRIES: usize = 16;
 ///   are the scheduler's to decide, and so is any key the scheduler holds a trip of its
 ///   own for.
 ///
-/// Only work that rides and does not batch leads here: a batch forms before its trip
-/// departs, among requests the scheduler seats together. Only once a driver has handed the
+/// Only work that rides takes a place here, and of that only what does not batch leads: a
+/// batch forms before its trip departs, among requests the scheduler seats together, and
+/// work that batches and does not ride is the scheduler's whatever flies for its key, as
+/// the scheduler itself joins no such request to a flight. Only once a driver has handed the
 /// pool its clock, and only while the policy lets a rider of every urgency join a trip in
 /// flight for some while.
 #[inline]
@@ -1151,14 +1153,18 @@ fn fly_by<P, A>(
     clock: fn() -> Instant,
 ) -> Result<(), ()> {
     let node = shared.requests.get(index);
+    let sharing = profile.sharing().needs();
+    // Work that only batches rides nothing: each member of a batch reads an answer of its
+    // own, and a flight has one answer for everyone on it.
     if !shared.terms.rides()
+        || !sharing.ride()
         || node.batch_max() != u16::MAX
         || matches!(profile.effect(), Effect::Exclusive)
     {
         return Err(());
     }
     let flights = &shared.flights;
-    let leads = !profile.sharing().needs().batch();
+    let leads = !sharing.batch();
     // The claim is the first look: it takes the slot, or returns what stands there. Whether
     // the policy takes the work at all is asked by the take that follows, as of a lease: a
     // leader it turns away is refused by the scheduler, and its flight ended with it.

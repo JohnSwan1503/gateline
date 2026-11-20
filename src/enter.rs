@@ -1672,7 +1672,10 @@ mod direct_tests {
         Scheduler,
         Submission,
         profile::{
+            Effect,
+            Hold,
             Profile,
+            Sharing,
             Urgency,
         },
         scheduler::still,
@@ -1780,6 +1783,50 @@ mod direct_tests {
         let mut c = pool.enter(read());
         lead(&mut c).finish();
         at_rest(&pool);
+        pass(&mut scheduler);
+        at_rest(&pool);
+    }
+
+    /// A batch's members each read an answer of their own, so work that batches and does not
+    /// ride is no rider of a flight, whatever flies for its key: by the callers' own path
+    /// as by the scheduler's. It once joined the flight there, and read the leader's answer
+    /// as its own.
+    #[test]
+    fn an_entry_that_only_batches_joins_no_flight_for_its_key() {
+        let (pool, mut scheduler) = pool(2, Policy::for_slots(2));
+        let mut a = pool.enter(read());
+        let leader = lead(&mut a);
+        // Other work under the same key: a lookup that batches, with an answer of its own.
+        let mut b = pool.enter(Submission::new(Profile::read_batched(), 9).keyed(7));
+        assert_eq!(slot(&pool, 7), (true, false, 0), "not on the flight's list");
+        // The scheduler's to seat: a trip of its own, beside the flight.
+        pass(&mut scheduler);
+        let batch = lead(&mut b);
+        assert_eq!(batch.payload(), Some(&9));
+        assert_eq!(pool.ledger().busy(), 2, "under a slot of its own");
+        assert_eq!(leader.answer(8), Ok(()));
+        leader.finish();
+        assert_eq!(batch.answer(10), Ok(()));
+        batch.finish();
+        pass(&mut scheduler);
+        drop((a, b));
+        at_rest(&pool);
+
+        // Work that may ride or batch rides, as before: it reads the leader's answer.
+        let either = Profile::new(
+            Effect::ReadOnly,
+            Hold::Brief,
+            Sharing::Any,
+            Urgency::Interactive,
+        );
+        let mut a = pool.enter(read());
+        let leader = lead(&mut a);
+        let mut c = pool.enter(Submission::new(either, 9).keyed(7));
+        assert_eq!(slot(&pool, 7), (true, true, 0), "on the flight's list");
+        assert_eq!(leader.answer(8), Ok(()));
+        leader.finish();
+        assert_eq!(answered(&mut c), 8);
+        drop((a, c));
         pass(&mut scheduler);
         at_rest(&pool);
     }

@@ -1690,7 +1690,7 @@ fn riders_read_the_leaders_answer_in_place() {
         "three tickets' claims and three answers"
     );
     assert!(
-        !pool.shared().requests.answer(rider.index()).is_full(),
+        !pool.shared().requests.response(rider.index()).is_full(),
         "a rider's own cell holds nothing"
     );
     assert_eq!(
@@ -1904,7 +1904,7 @@ fn the_index_is_freed_when_the_last_answer_drops() {
         "the last reader out frees it"
     );
     assert!(
-        !pool.shared().requests.answer(index).is_full(),
+        !pool.shared().requests.response(index).is_full(),
         "and drops the answer"
     );
 }
@@ -2061,7 +2061,7 @@ fn a_complete_under_the_runner_finishes_early_and_frees_each_index_once() {
     assert!(!pool.shared().requests.is_claimed(second));
     drop(answer);
     assert!(!pool.shared().requests.is_claimed(first));
-    assert!(!pool.shared().requests.answer(first).is_full());
+    assert!(!pool.shared().requests.response(first).is_full());
     assert!(!pool.shared().requests.payload(second).is_full());
 }
 
@@ -2762,7 +2762,7 @@ fn a_release_walks_a_chain_of_any_length_in_a_loop() {
             node.reset(&Submission::new(Profile::read(), ()), leader);
             leader = index;
         }
-        assert!(shared.requests.answer(leader).put(Box::new(7)).is_ok());
+        assert!(shared.requests.response(leader).put(Box::new(7)).is_ok());
         for index in 1..=LINKS {
             let readers = shared.requests.get(index).readers();
             assert!(!readers.finish().deserted(), "its ticket reads it");

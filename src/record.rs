@@ -47,7 +47,7 @@ pub(crate) struct Record<Req, Res> {
     pub(crate) node: Node,
     /// What the runner hands the request back. Second: every reader of the answer reads it in
     /// place, beside the node's reader word it counts itself on.
-    pub(crate) answer: Handoff<Res>,
+    pub(crate) response: Handoff<Res>,
     /// What the request carries to the runner.
     pub(crate) payload: Handoff<Req>,
 }
@@ -56,7 +56,7 @@ impl<Req, Res> Record<Req, Res> {
     fn new() -> Record<Req, Res> {
         Record {
             node: Node::new(),
-            answer: Handoff::new(),
+            response: Handoff::new(),
             payload: Handoff::new(),
         }
     }
@@ -65,7 +65,7 @@ impl<Req, Res> Record<Req, Res> {
 /// The request arena: a [`Record`] per index, each on lines of its own, and the arena's bitmap
 /// to claim and free them.
 pub(crate) struct Records<Req, Res> {
-    arena: Slab<CachePadded<Record<Req, Res>>>,
+    slab: Slab<CachePadded<Record<Req, Res>>>,
 }
 
 impl<Req, Res> Records<Req, Res> {
@@ -78,12 +78,12 @@ impl<Req, Res> Records<Req, Res> {
     /// `capacity` records, at indices `1..=capacity`.
     pub(crate) fn new(capacity: u16) -> Records<Req, Res> {
         Records {
-            arena: Slab::new(capacity, |_| CachePadded(Record::new())),
+            slab: Slab::new(capacity, |_| CachePadded(Record::new())),
         }
     }
 
     pub(crate) fn capacity(&self) -> u16 {
-        self.arena.capacity()
+        self.slab.capacity()
     }
 
     /// The record at `index`: its node and both cells, for one bounds check.
@@ -93,7 +93,7 @@ impl<Req, Res> Records<Req, Res> {
     /// Panics if `index` is zero or past the capacity.
     #[inline]
     pub(crate) fn record(&self, index: u16) -> &Record<Req, Res> {
-        &self.arena.get(index).0
+        &self.slab.get(index).0
     }
 
     /// The node at `index`.
@@ -122,25 +122,25 @@ impl<Req, Res> Records<Req, Res> {
     ///
     /// Panics if `index` is zero or past the capacity.
     #[inline]
-    pub(crate) fn answer(&self, index: u16) -> &Handoff<Res> {
-        &self.record(index).answer
+    pub(crate) fn response(&self, index: u16) -> &Handoff<Res> {
+        &self.record(index).response
     }
 
     /// Claim a free index; see [`Slab::claim`].
     #[inline]
     pub(crate) fn claim(&self) -> Option<u16> {
-        self.arena.claim()
+        self.slab.claim()
     }
 
     /// Give `index` back; see [`Slab::release`].
     #[inline]
     pub(crate) fn release(&self, index: u16) {
-        self.arena.release(index);
+        self.slab.release(index);
     }
 
     #[cfg(test)]
     pub(crate) fn is_claimed(&self, index: u16) -> bool {
-        self.arena.is_claimed(index)
+        self.slab.is_claimed(index)
     }
 }
 
@@ -206,12 +206,12 @@ mod tests {
         let line = CachePadded::<u8>::SIZE;
         assert_eq!(offset_of!(R, node), 0);
         assert_eq!(
-            offset_of!(R, answer),
+            offset_of!(R, response),
             size_of::<Node>(),
             "right after the node"
         );
         assert!(
-            offset_of!(R, answer) < line,
+            offset_of!(R, response) < line,
             "the answer's state on the node's line"
         );
         if line >= 128 {
@@ -223,7 +223,7 @@ mod tests {
         // A big payload spills past the first line; the answer's state stays on it, and so
         // does the payload's, where the line is long enough for the answer cell too.
         type Big = Record<[u64; 64], u64>;
-        assert!(offset_of!(Big, answer) < line);
+        assert!(offset_of!(Big, response) < line);
         if line >= 128 {
             assert!(
                 offset_of!(Big, payload) < line,
@@ -278,7 +278,7 @@ mod tests {
         type R = Record<u64, Over>;
         assert_eq!(
             (
-                offset_of!(R, answer),
+                offset_of!(R, response),
                 offset_of!(R, payload),
                 size_of::<CachePadded<R>>()
             ),

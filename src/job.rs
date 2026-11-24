@@ -115,7 +115,7 @@ impl<P, A> Drop for Job<'_, P, A> {
 impl<P, A> fmt::Debug for Job<'_, P, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Job")
-            .field("departure", &self.dispatch)
+            .field("dispatch", &self.dispatch)
             .finish()
     }
 }

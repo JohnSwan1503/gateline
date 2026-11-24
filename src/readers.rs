@@ -14,7 +14,7 @@
 //! lane, and the half above it is the margin for adds that have counted and not yet taken
 //! themselves back: one per thread, and no machine has 2^30 threads.
 //!
-//! The lane is thirty-one bits because a limit a real fan-out can reach is no use: 32,768 riders
+//! The lane is thirty-one bits because a limit a real fan-out can reach is no use: 32,768 followers
 //! each holding an answer is 65,536 readers, with nothing forgotten.
 //!
 //! Only a clone, a poll or a [`Pool::follow`] looks for the limit. The scheduler's adds do not:
@@ -38,7 +38,7 @@ use crate::sync::{
 /// instruction on a `u32`, and no carry or borrow reaches finished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Readers {
-    /// Who holds a claim on the cell: the ticket, each rider, each [`Response`] handed out.
+    /// Who holds a claim on the cell: the ticket, each follower, each [`Response`] handed out.
     ///
     /// [`Response`]: crate::pool::Response
     pub count: u32,

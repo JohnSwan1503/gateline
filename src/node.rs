@@ -46,7 +46,7 @@ pub struct Submission<Req> {
     pub key: u64,
     /// How heavy it is, in whatever unit the caller counts in: what it adds to the weight in
     /// flight while its group holds a slot, which the policy's weight marks are read against,
-    /// and to the weight of a batch it joins. A rider adds nothing: it reads its leader's
+    /// and to the weight of a batch it joins. A follower adds nothing: it reads its leader's
     /// answer and no work is done for it.
     pub weight: u16,
     /// The most members this caller will share a group with, itself included. A group's cap is
@@ -176,8 +176,8 @@ pub struct Node {
     waker: UniqueWaker,
     /// Who still reads the answer cell, and whether the scheduler is done with the request.
     readers: AtomicReaders,
-    /// For a rider, the request whose cell holds its answer; zero for anyone else. Set by the
-    /// scheduler as it attaches a rider or follows a ride, or by
+    /// For a follower, the request whose cell holds its answer; zero for anyone else. Set by the
+    /// scheduler as it attaches a follower or follows a ride, or by
     /// [`Pool::follow`](crate::pool::Pool::follow) before the index is published, which is how the
     /// scheduler tells a ride from a keyed request. Through `sync`, so loom checks it against
     /// the reader word.

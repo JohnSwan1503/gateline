@@ -42,7 +42,7 @@ fn with_weight_limits(weights: [u32; 4]) -> (Pool<Req, Res>, Scheduler<Req, Res>
     Pool::new(4, 32, policy)
 }
 
-/// A pass by a clock that stands still: a rider is in its window however long the test took.
+/// A pass by a clock that stands still: a follower is in its window however long the test took.
 fn tick(scheduler: &mut Scheduler<Req, Res>) -> Vec<Dispatch> {
     let mut dispatches = Vec::new();
     scheduler.tick(still(), &mut |dispatch| dispatches.push(dispatch));
@@ -257,7 +257,7 @@ fn a_fast_path_turned_away_by_the_weight_leaves_none_behind() {
 }
 
 #[test]
-fn a_batch_weighs_what_its_members_do_and_riders_weigh_nothing() {
+fn a_batch_weighs_what_its_members_do_and_followers_weigh_nothing() {
     let (pool, mut scheduler) = with_weight_limits([u32::MAX; 4]);
     let write = Submission::new(Profile::write_batched(), "work").with_key(9);
     let _batch: Vec<_> = [3, 4, 5]
@@ -276,11 +276,11 @@ fn a_batch_weighs_what_its_members_do_and_riders_weigh_nothing() {
     assert_eq!(
         pool.group(dispatches[1].group).weight(),
         6,
-        "the leader's: no work is done for a rider"
+        "the leader's: no work is done for a follower"
     );
     assert_eq!(pool.status().weight(), 18);
 
-    // A rider that joins in flight changes nothing the completion gives back.
+    // A follower that joins in flight changes nothing the completion gives back.
     let _late = pool.submit(read);
     assert!(tick(&mut scheduler).is_empty());
     assert_eq!(

@@ -232,7 +232,7 @@ fn a_key_of_zero_shares_nothing() {
 }
 
 #[test]
-fn a_rider_may_join_in_flight_within_the_window() {
+fn a_follower_may_join_in_flight_within_the_window() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let read = Submission::new(Profile::read(), "work").with_key(7);
@@ -265,14 +265,14 @@ fn a_rider_may_join_in_flight_within_the_window() {
     assert_eq!(
         (a.state(), b.state()),
         (State::Done, State::Done),
-        "the rider too"
+        "the follower too"
     );
     assert_eq!(dispatches.len(), 1, "and the late one goes");
     assert_eq!(dispatches[0].leader, late.index());
 }
 
 #[test]
-fn a_rider_cancelled_before_it_is_attached_leaves_no_ticket_to_the_group() {
+fn a_follower_cancelled_before_it_is_attached_leaves_no_ticket_to_the_group() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let read = Submission::new(Profile::read(), "work").with_key(7);
@@ -300,7 +300,7 @@ fn a_rider_cancelled_before_it_is_attached_leaves_no_ticket_to_the_group() {
 }
 
 #[test]
-fn a_rider_whose_group_closes_as_it_joins_leads_a_new_one() {
+fn a_follower_whose_group_closes_as_it_joins_leads_a_new_one() {
     let (pool, mut scheduler) = pool(2);
     let now = Instant::now();
     let read = Submission::new(Profile::read(), "work").with_key(7);
@@ -596,7 +596,7 @@ fn opportunistic_work_is_turned_away_when_there_is_no_room() {
     assert_eq!(
         (prefetch.state(), follower.state()),
         (State::Rejected, State::Rejected),
-        "turned away, its rider too: it never went"
+        "turned away, its follower too: it never went"
     );
     assert_eq!(prefetch.request().group(), 0, "and sits nowhere");
     assert_eq!(follower.request().group(), 0);
@@ -921,7 +921,7 @@ fn a_pass_reads_the_clock_only_for_what_is_timed() {
     assert_eq!(counted(&mut scheduler, now), (Vec::new(), 0));
     assert_eq!(b.state(), State::Done);
 
-    // A keyed read is stamped as it departs, for the ride window; a rider joining in flight
+    // A keyed read is stamped as it departs, for the ride window; a follower joining in flight
     // reads the same stamp's clock once more, in its own pass.
     let leader = pool.submit(Submission::new(Profile::read(), "row").with_key(7));
     let (running, reads) = counted(&mut scheduler, now);
@@ -1666,7 +1666,7 @@ fn answers_reach_callers_as_done() {
 }
 
 #[test]
-fn riders_read_the_leaders_answer_in_place() {
+fn followers_read_the_leaders_answer_in_place() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -1685,7 +1685,7 @@ fn riders_read_the_leaders_answer_in_place() {
             count: 3,
             finished: false
         },
-        "the leader's ticket and two riders"
+        "the leader's ticket and two followers"
     );
     assert_eq!(pool.respond(dispatches[0].leader, 42), Ok(()));
     pool.complete(&dispatches[0]);
@@ -1701,7 +1701,7 @@ fn riders_read_the_leaders_answer_in_place() {
         panic!("answered")
     };
     let Poll::Ready(Outcome::Done(b)) = follower.poll(&mut cx) else {
-        panic!("the rider too")
+        panic!("the follower too")
     };
     let Poll::Ready(Outcome::Done(c)) = late.poll(&mut cx) else {
         panic!("and the one that joined in flight")
@@ -1718,7 +1718,7 @@ fn riders_read_the_leaders_answer_in_place() {
     );
     assert!(
         !pool.shared().requests.response(follower.index()).is_full(),
-        "a rider's own cell holds nothing"
+        "a follower's own cell holds nothing"
     );
     assert_eq!(
         readers(&pool, follower.index()),
@@ -1747,7 +1747,7 @@ fn try_unwrap_takes_the_answer_only_for_the_sole_reader() {
         panic!("answered")
     };
     let Poll::Ready(Outcome::Done(b)) = follower.poll(&mut cx) else {
-        panic!("the rider too")
+        panic!("the follower too")
     };
     let b = b
         .try_unwrap()
@@ -1756,7 +1756,7 @@ fn try_unwrap_takes_the_answer_only_for_the_sole_reader() {
     drop(leader);
     let b = b
         .try_unwrap()
-        .expect_err("the rider's ticket still reads it");
+        .expect_err("the follower's ticket still reads it");
     drop(follower);
     assert!(pool.shared().requests.is_claimed(index));
     assert_eq!(b.try_unwrap(), Ok(42), "the sole reader takes it");
@@ -1806,7 +1806,7 @@ fn try_unwrap_frees_the_index_with_nothing_borrowed_from_the_cell() {
 }
 
 #[test]
-fn a_rider_dropped_in_flight_leaves_the_count_exact() {
+fn a_follower_dropped_in_flight_leaves_the_count_exact() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -1846,7 +1846,7 @@ fn a_rider_dropped_in_flight_leaves_the_count_exact() {
             count: 1,
             finished: true
         },
-        "left on the rider's behalf"
+        "left on the follower's behalf"
     );
     assert_eq!(responded(leader.poll(&mut cx)), Some(42));
     drop(leader);
@@ -1854,7 +1854,7 @@ fn a_rider_dropped_in_flight_leaves_the_count_exact() {
 }
 
 #[test]
-fn a_leader_dropped_in_flight_leaves_its_answer_to_its_riders() {
+fn a_leader_dropped_in_flight_leaves_its_answer_to_its_followers() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -1869,7 +1869,7 @@ fn a_leader_dropped_in_flight_leaves_its_answer_to_its_riders() {
     tick(&mut scheduler, now);
     assert!(
         pool.shared().requests.is_claimed(index),
-        "the rider still reads it"
+        "the follower still reads it"
     );
     let Poll::Ready(Outcome::Done(response)) = follower.poll(&mut cx) else {
         panic!("answered")
@@ -2152,7 +2152,7 @@ fn a_ride_of_a_finished_ticket_resolves_at_once() {
 }
 
 #[test]
-fn a_ride_of_a_rider_reads_the_leader() {
+fn a_ride_of_a_follower_reads_the_leader() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -2172,7 +2172,7 @@ fn a_ride_of_a_rider_reads_the_leader() {
         ),
         (3, 1)
     );
-    // A ride of a rider not yet attached targets the rider, and follows it to the leader when
+    // A ride of a follower not yet attached targets the follower, and follows it to the leader when
     // the scheduler attaches them both.
     let late = pool.submit(read);
     let mut following = pool.follow(&late);
@@ -2600,9 +2600,9 @@ fn a_ride_promoted_past_a_long_chain_is_attached_to_a_small_stack() {
 }
 
 /// A ride promoted past a keyed request that still waits: the request is attached first, as a
-/// rider of the group its key names, and the ride follows it to that group's leader.
+/// follower of the group its key names, and the ride follows it to that group's leader.
 #[test]
-fn a_ride_promoted_past_a_waiting_keyed_rider_follows_it_to_the_leader() {
+fn a_ride_promoted_past_a_waiting_keyed_follower_follows_it_to_the_leader() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -2948,7 +2948,7 @@ fn a_batch_member_gets_its_own_answer() {
     assert_eq!(
         no_response.poll(&mut cx),
         Poll::Ready(Outcome::NoResponse),
-        "not a rider: it reads its own cell"
+        "not a follower: it reads its own cell"
     );
 }
 
@@ -3374,11 +3374,11 @@ fn a_batch_is_finished_by_its_runner_with_no_pass_and_no_ring() {
     assert_eq!(pool.group(sent[0].group).progress(), Progress::Done);
 }
 
-/// A group still open to riders as it leaves may take one by its key at any moment, as a
+/// A group still open to followers as it leaves may take one by its key at any moment, as a
 /// reader of its leader's cell: its runner leaves its members to the scheduler, which
 /// finishes them on the pass the completion rings for, as it always did.
 #[test]
-fn a_group_open_to_riders_is_finished_by_the_scheduler() {
+fn a_group_open_to_followers_is_finished_by_the_scheduler() {
     let (pool, mut scheduler) = driven(Policy::for_slots(1));
     let now = Instant::now();
     let mut cx = Context::from_waker(Waker::noop());

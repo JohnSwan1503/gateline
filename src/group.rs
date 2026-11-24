@@ -17,7 +17,7 @@
 //!                   beside them, which no `Group` carries: somebody boarded after the group
 //!                   left, whom its runner was not sent with; see `AtomicGroup::join_late`
 //! 16..32  tickets   one per member, the leader's first; fetch_add by joiners
-//! 32..48  weight    what the leader and the batch weigh; fetch_add by joiners. A rider
+//! 32..48  weight    what the leader and the batch weigh; fetch_add by joiners. A follower
 //!                   adds none
 //! 48..64  slot      the slot it holds; written once, with departed
 //! ```
@@ -67,7 +67,7 @@
 //! assert_eq!(
 //!     group.join(Sharing::Coalesce, cap, 0, u16::MAX),
 //!     Ok(3),
-//!     "a rider may, within the window"
+//!     "a follower may, within the window"
 //! );
 //!
 //! // The window closed.
@@ -566,15 +566,15 @@ mod loom_tests {
 
     use super::*;
 
-    /// The scheduler attaches a rider to a group that has left, by name, as its runner ends the
+    /// The scheduler attaches a follower to a group that has left, by name, as its runner ends the
     /// group having finished whom it was sent with. One of the two sees the other: the
-    /// runner reads of the rider in the word its end returns, and rings for the scheduler
+    /// runner reads of the follower in the word its end returns, and rings for the scheduler
     /// to finish it; or the scheduler reads that the group is over in the word its boarding
-    /// returns, and finishes the rider there and then, with the answer the runner put
-    /// before the end there to read. Never neither, which strands the rider, and never
+    /// returns, and finishes the follower there and then, with the answer the runner put
+    /// before the end there to read. Never neither, which strands the follower, and never
     /// both, which finishes it twice.
     #[test]
-    fn loom_a_rider_that_boards_as_its_group_ends_is_seen_by_one_side() {
+    fn loom_a_follower_that_boards_as_its_group_ends_is_seen_by_one_side() {
         loom::model(|| {
             let group = Arc::new(AtomicGroup::new(Group::new(Sharing::Unshared, 1)));
             group.start(3);

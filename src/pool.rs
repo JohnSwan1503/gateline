@@ -15,7 +15,7 @@
 //! retires it, and rings only if something waits for the slot: wait-free too. The caller
 //! polls the ticket, which registers a
 //! waker and reads the word, until it reads done or refused, and gets its answer as an
-//! [`Response`]: a reference into the cell, which stays put. A rider reads its leader's cell the
+//! [`Response`]: a reference into the cell, which stays put. A follower reads its leader's cell the
 //! same way, so an answer is never copied and `Res` need not be `Clone`; it must be `Sync`, since
 //! readers on different threads hold a reference to it each, at once. Dropping a ticket
 //! cancels what is not finished. Every ticket and every answer is a reader of the cell it
@@ -78,14 +78,14 @@
 //! assert_eq!(pool.respond(leader, 42), Ok(()));
 //! pool.complete(&dispatches[0]);
 //!
-//! // The next pass finishes both callers; the rider reads the leader's answer in place.
+//! // The next pass finishes both callers; the follower reads the leader's answer in place.
 //! scheduler.tick(Instant::now(), &mut |_| unreachable!());
 //! let mut cx = Context::from_waker(Waker::noop());
 //! let Poll::Ready(Outcome::Done(answer)) = a.poll(&mut cx) else {
 //!     panic!("answered")
 //! };
 //! let Poll::Ready(Outcome::Done(shared)) = b.poll(&mut cx) else {
-//!     panic!("the rider too")
+//!     panic!("the follower too")
 //! };
 //! assert_eq!((*answer, *shared), (42, 42));
 //! assert!(std::ptr::eq(&*answer, &*shared), "one value, read by both");
@@ -183,7 +183,7 @@ pub struct Shared<Req, Res> {
     pub(crate) epoch: Instant,
     /// The scheduler's limits and `accepts`, for leases taken without it.
     pub(crate) published: PublishedPolicy,
-    /// By group index: the first member of the group as it departed, whose cell its riders
+    /// By group index: the first member of the group as it departed, whose cell its followers
     /// read; the last; and whether it went to a runner that finishes them itself
     /// ([`sent_with`]). Written by the scheduler before the group's word says it has
     /// departed, so whoever moves that word and finds it departed reads this group's.
@@ -425,7 +425,7 @@ impl<Req, Res> Shared<Req, Res> {
 }
 
 /// The callers' and runners' handle. Clone it freely; it is an `Arc`. `Req` is what a caller
-/// hands the runner and `Res` what the runner hands back; riders read their leader's in place.
+/// hands the runner and `Res` what the runner hands back; followers read their leader's in place.
 pub struct Pool<Req = (), Res = ()> {
     shared: Arc<Shared<Req, Res>>,
 }
@@ -714,7 +714,7 @@ impl<Req, Res> Pool<Req, Res> {
     /// lead.respond(row.len()).unwrap();
     /// lead.finish();
     ///
-    /// // The rider reads the leader's answer in place.
+    /// // The follower reads the leader's answer in place.
     /// scheduler.tick(Instant::now(), &mut |_| unreachable!());
     /// let Poll::Ready(Entered::Done(answer)) = second.poll(&mut cx) else {
     ///     panic!("answered")
@@ -1034,13 +1034,13 @@ impl<Req, Res> Pool<Req, Res> {
         Acquire::queued(self, index)
     }
 
-    /// Another ticket for the answer `of` will get: a rider of it, with no payload and no
+    /// Another ticket for the answer `of` will get: a follower of it, with no payload and no
     /// weight of its own. One arena claim, one reader added, a few stores, one push, one ring.
     ///
     /// The ride carries `of`'s profile, so it queues at `of`'s urgency. The scheduler attaches it
     /// on `of`'s group if that still stands, to be finished with it, and finishes it at once if
     /// `of` already is; either way it resolves to the answer `of` reads, or unanswered if the
-    /// runner gave none. A ride of a rider, or of another ride, reads the answer that one
+    /// runner gave none. A ride of a follower, or of another ride, reads the answer that one
     /// reads, even if that one was dropped meanwhile.
     ///
     /// It is refused if `of` is, or if the policy will not take it, and for nothing else. A
@@ -1102,7 +1102,7 @@ impl<Req, Res> Pool<Req, Res> {
     ///
     /// Walk it before [`complete`](Pool::complete), as a runner does. Until then no member is
     /// finished, so none is released and every link holds; after it, the members may be
-    /// finished and their indices claimed again. A rider that joins in flight is linked after
+    /// finished and their indices claimed again. A follower that joins in flight is linked after
     /// [`Dispatch::last`], where the walk stops.
     pub fn members(&self, dispatch: &Dispatch) -> impl Iterator<Item = u16> + use<'_, Req, Res> {
         let (requests, last) = (&self.shared.requests, dispatch.last);
@@ -1130,7 +1130,7 @@ impl<Req, Res> Pool<Req, Res> {
     /// if the scheduler has something to do now: a group waiting that the slot lets through,
     /// as for a lease given back, or a ride attached to the group after it left, which the
     /// scheduler finishes. Otherwise the group waits for whatever pass comes next. A group
-    /// still open to riders as it left, which may take one by its key at any moment, is the
+    /// still open to followers as it left, which may take one by its key at any moment, is the
     /// scheduler's to finish, on the pass this rings for, and so is every group of a pool
     /// too large to keep a group to spare for each slot. A dispatch that names no group, one
     /// its caller dispatched, is ended here whole unless something rode it: its slot and its
@@ -1331,7 +1331,7 @@ const WAKES: usize = 16;
 /// nothing.
 ///
 /// The ring is owed for what a lease given back owes it for ([`acquire::owed`]): a rank marked
-/// that the slot lets through, the fence, a lease that waits alone. And for a rider attached
+/// that the slot lets through, the fence, a lease that waits alone. And for a follower attached
 /// after the group left, which only the scheduler finishes: `late`, read in the word this
 /// group's end returned. Otherwise the group waits where it lies for the next pass, whatever
 /// brings it, and until then holds its index and its key, and nothing else.

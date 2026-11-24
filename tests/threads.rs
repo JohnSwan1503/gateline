@@ -1,5 +1,5 @@
 //! Real threads: a scheduler thread with an inline runner, and callers on other threads. Keyed
-//! reads that ride each other, reading answers in place from the record while other riders add
+//! reads that ride each other, reading answers in place from the record while other followers add
 //! to and leave the reader word on the same line; and rides of a request that another thread
 //! is promoting. For Miri's race detector.
 use std::{

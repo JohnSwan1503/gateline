@@ -44,7 +44,7 @@ pub struct Policy {
     /// pass earlier for work pushed while that pass runs. Work promoted to deferred counts from
     /// the pass that moves it.
     pub starvation_timeout: Duration,
-    /// How long after a group departs a rider may still join it, by the rider's urgency. Its
+    /// How long after a group departs a follower may still join it, by the follower's urgency. Its
     /// answer may then predate its arrival by this much.
     pub coalesce_window: [Duration; 4],
     /// How long a batch that still has room is held back to let it grow. It counts from the
@@ -114,7 +114,7 @@ impl Policy {
         Priority::ALL.map(|priority| self.limit(priority))
     }
 
-    /// May a rider of every urgency join a group in flight, for some while?
+    /// May a follower of every urgency join a group in flight, for some while?
     pub(crate) fn coalesces_in_flight(&self) -> bool {
         self.coalesce_window.iter().all(|window| !window.is_zero())
     }
@@ -128,7 +128,7 @@ impl Policy {
         })
     }
 
-    /// How long after a group departs a rider at `urgency` may still join it.
+    /// How long after a group departs a follower at `urgency` may still join it.
     #[inline]
     pub const fn coalesce_window(&self, priority: Priority) -> Duration {
         self.coalesce_window[priority.index()]

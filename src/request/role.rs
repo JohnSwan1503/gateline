@@ -3,7 +3,7 @@ use crate::bitfield::{
     thermometer,
 };
 
-/// How a request sits in its group. The bits nest: a member is a follower with an answer of its
+/// How a request sits in its group. The bits nest: a member is a follower with a response of its
 /// own, and a leader is a member who took the slot, so like [`Priority`](crate::profile::Priority) this is a thermometer
 /// code, and [`Role::in_group`], [`Role::own_response`] and [`Role::leads`] are each one bit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -11,9 +11,9 @@ use crate::bitfield::{
 pub enum Role {
     /// Not in a group: waiting, or rejected.
     None = 0b000,
-    /// Shares the group and its answer.
+    /// Shares the group and its response.
     Follower = 0b001,
-    /// Shares the group, gets its own answer.
+    /// Shares the group, gets its own response.
     Member = 0b011,
     /// Took the slot, runs the group, finishes everyone on it.
     Leader = 0b111,

@@ -1,9 +1,9 @@
 //! Filling a cache without a stampede.
 //!
 //! Three hundred callers want three pages that are not in the cache yet. Left alone, each
-//! would see a miss and fetch its page, three hundred fetches for three answers. Here the
+//! would see a miss and fetch its page, three hundred fetches for three responses. Here the
 //! first caller for a page fetches it and everyone else who asks meanwhile is handed that
-//! one answer. The same pool bounds how many fetches run at once: two.
+//! one response. The same pool bounds how many fetches run at once: two.
 //!
 //! ```sh
 //! cargo run --example single_flight --features tokio
@@ -50,7 +50,7 @@ impl Upstream {
 
 struct Pages {
     /// What has been fetched. The pool shares fetches that are under way and keeps nothing
-    /// afterwards, so finished answers live here. A real cache (moka, quick_cache) goes in
+    /// afterwards, so finished responses live here. A real cache (moka, quick_cache) goes in
     /// this field.
     cache: RwLock<HashMap<String, String>>,
     /// A slot for each fetch that may run at once. It carries nothing, and answers a page.

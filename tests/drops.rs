@@ -1,6 +1,6 @@
-//! Every payload and answer the pool is handed is dropped exactly once: across unshared requests,
+//! Every payload and response the pool is handed is dropped exactly once: across unshared requests,
 //! unanswered ones, keyed followers, an explicit ride, a cancellation, and a ticket that is
-//! forgotten (its cells must go with the pool), for a plain answer, an over-aligned answer, and
+//! forgotten (its cells must go with the pool), for a plain response, an over-aligned response, and
 //! ZSTs. Meant for Miri, which also checks alignment of the in-place references and leaks.
 use std::{
     mem,

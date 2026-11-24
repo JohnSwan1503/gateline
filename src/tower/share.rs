@@ -38,7 +38,7 @@ pub struct ShareLayer<C, Res> {
 }
 
 impl<C, Res> ShareLayer<C, Res> {
-    /// A layer over `pool`, whose answers are the service's responses. `classify` is asked of
+    /// A layer over `pool`, whose responses are the service's responses. `classify` is asked of
     /// each request what it asks of the pool, its key among it: a [`Submission`], or whatever
     /// turns into one.
     pub fn new(pool: Pool<(), Res>, classify: C) -> ShareLayer<C, Res> {
@@ -80,7 +80,7 @@ pub struct Share<S, C, Res> {
 }
 
 impl<S, C, Res> Share<S, C, Res> {
-    /// `inner` behind `pool`, whose answers are its responses. `classify` is asked of each
+    /// `inner` behind `pool`, whose responses are its responses. `classify` is asked of each
     /// request what it asks of the pool, its key among it: a [`Submission`], or whatever turns
     /// into one.
     pub fn new(inner: S, pool: Pool<(), Res>, classify: C) -> Share<S, C, Res> {

@@ -1,5 +1,5 @@
 //! A cell handed from one party to another. The submitter puts a payload and the runner takes
-//! it, or a caller that leads the group reads it where it lies; the runner puts an answer and the
+//! it, or a caller that leads the group reads it where it lies; the runner puts a response and the
 //! callers read it in place, until the last of them takes it or drops it. Nobody waits on it:
 //! the request word's lifecycle says whose turn it is, and the cell's state catches a party out
 //! of turn.

@@ -52,7 +52,7 @@ fn block_on_untimed<F: Future>(future: F) -> F::Output {
         .block_on(future)
 }
 
-/// A pool of `slots` slots driven by a task. Its runner answers each member with twice its
+/// A pool of `slots` slots driven by a task. Its runner responds to each member with twice its
 /// payload and completes the group the moment it departs.
 fn serve(slots: u16) -> (Pool<u64, u64>, Handle) {
     serve_with(Policy::for_slots(slots))
@@ -89,8 +89,8 @@ thread_local! {
 #[test]
 fn the_same_holds_when_ringers_tick_in_the_tasks_place() {
     COMBINING.set(true);
-    awaited_tickets_resolve_to_their_answers();
-    tasks_submit_at_once_and_each_gets_its_answer();
+    awaited_tickets_resolve_to_their_responses();
+    tasks_submit_at_once_and_each_gets_its_response();
     callers_on_plain_threads_wake_the_task();
     an_idle_task_parks_and_a_stop_wakes_it();
     a_held_batch_departs_when_the_timer_says_its_hold_is_up();
@@ -113,16 +113,16 @@ fn settled<'a>(ticket: &mut Ticket<'a, u64, u64>) -> Outcome<'a, u64, u64> {
     }
 }
 
-/// The answer in `outcome`, by value; a panic if there is none.
+/// The response in `outcome`, by value; a panic if there is none.
 fn response(outcome: Outcome<'_, u64, u64>) -> u64 {
     match outcome {
         Outcome::Done(response) => *response,
-        other => panic!("{other:?}: no answer"),
+        other => panic!("{other:?}: no response"),
     }
 }
 
 #[test]
-fn awaited_tickets_resolve_to_their_answers() {
+fn awaited_tickets_resolve_to_their_responses() {
     block_on(async {
         let (pool, handle) = serve(2);
         for i in 0..20u64 {
@@ -136,7 +136,7 @@ fn awaited_tickets_resolve_to_their_answers() {
 }
 
 #[test]
-fn tasks_submit_at_once_and_each_gets_its_answer() {
+fn tasks_submit_at_once_and_each_gets_its_response() {
     block_on(async {
         let (pool, handle) = serve(2);
         let tasks: Vec<_> = (0..8u64)
@@ -466,7 +466,7 @@ fn a_held_batch_departs_when_the_timer_says_its_hold_is_up() {
 }
 
 /// Under the driver whose ringers tick in its place, a submission that leaves nothing to
-/// decide is dispatched on the thread that submits, with no tick: a dispatch that answers and
+/// decide is dispatched on the thread that submits, with no tick: a dispatch that responds and
 /// completes has done both by the time `submit` returns, on a runtime whose one thread has
 /// not polled the task since it was spawned.
 #[test]
@@ -544,9 +544,9 @@ fn two_callers_are_inside_the_dispatch_at_once() {
 }
 
 /// A ride of a submission its caller dispatched itself: the scheduler adopts the dispatch, if
-/// it still flies, and the ride reads its answer either way.
+/// it still flies, and the ride reads its response either way.
 #[test]
-fn a_ride_of_a_submission_its_caller_dispatched_reads_its_answer() {
+fn a_ride_of_a_submission_its_caller_dispatched_reads_its_response() {
     block_on(async {
         let (pool, scheduler) = Pool::<u64, u64>::new(2, 8, Policy::for_slots(2));
         let (runner, dispatched) = (
@@ -584,9 +584,9 @@ fn a_ride_of_a_submission_its_caller_dispatched_reads_its_answer() {
 }
 
 /// Callers on every worker submit at once under the driver whose dispatch any of them may
-/// call, and does: each gets its own answer, and every slot comes back.
+/// call, and does: each gets its own response, and every slot comes back.
 #[test]
-fn callers_dispatch_at_once_and_each_gets_its_answer() {
+fn callers_dispatch_at_once_and_each_gets_its_response() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_time()
@@ -862,7 +862,7 @@ fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
 }
 
 /// A submission its caller dispatched is ridden, promoted and dropped as one the scheduler
-/// sent is: the same answers, nothing dispatched twice, nothing kept.
+/// sent is: the same responses, nothing dispatched twice, nothing kept.
 #[test]
 fn a_submission_its_caller_dispatched_reads_as_one_the_scheduler_sent() {
     let sent = ridden_promoted_and_dropped(false);
@@ -878,7 +878,7 @@ fn a_submission_its_caller_dispatched_reads_as_one_the_scheduler_sent() {
 /// Callers on every worker submit, ride, promote and drop at once, under the driver whose
 /// callers dispatch for themselves, with a runner spawned for each dispatch and with a
 /// dispatch that performs it there and then, on whichever thread called: every ticket still
-/// held reads its own answer, nobody is left waiting, and every slot and request index comes
+/// held reads its own response, nobody is left waiting, and every slot and request index comes
 /// back.
 #[test]
 fn callers_that_dispatch_ride_promote_and_drop_at_once() {

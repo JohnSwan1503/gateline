@@ -1,4 +1,4 @@
-//! `Send` and `Sync` of every public generic type, over a matrix of payload and answer types,
+//! `Send` and `Sync` of every public generic type, over a matrix of payload and response types,
 //! printed as a table and pinned: a change to a field's type that moves an auto trait fails
 //! here. Uses the inherent-const-over-trait-const trick, which resolves at compile time per
 //! concrete type.
@@ -80,7 +80,7 @@ fn auto_traits_table() {
     matrix!(out, String, String, "String,String");
     let table = out.join("\n");
     println!("{table}");
-    // What each type's fields make it, by intent: the record layout, and the answer's value as
+    // What each type's fields make it, by intent: the record layout, and the response's value as
     // a pointer with `Send` and `Sync` written out, must change none of it.
     assert_eq!(table, BASELINE.trim_end(), "auto traits moved");
     // Sanity: the trick distinguishes.

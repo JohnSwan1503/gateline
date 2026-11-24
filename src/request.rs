@@ -1,6 +1,6 @@
 //! A request is a profile and a seat. The [`Profile`] says how the work behaves; the rest of
 //! the word says where the request sits, waiting for the pool or attached to a group, and whether
-//! anyone still wants the answer. Whether the scheduler has finished it is kept on the
+//! anyone still wants the response. Whether the scheduler has finished it is kept on the
 //! [reader word](crate::readers) instead, so that finishing is one move on one word.
 //!
 //! ## The word
@@ -9,7 +9,7 @@
 //! bits    field      moves
 //!  0..32  profile   priority rises (fetch_or); the rest is fixed; see profile
 //! 32..40  history   0b1 cancelled; recorded once, never erased (fetch_or)
-//! 40..48  role      0b001 in a group, 0b011 and gets its own answer, 0b111 and leads it;
+//! 40..48  role      0b001 in a group, 0b011 and gets its own response, 0b111 and leads it;
 //!                   written once, with the group, by the attaching compare-and-swap, and
 //!                   cleared with it, by one fetch_and, if the group is abandoned
 //! 48..64  group      which group; written once, with the role, and cleared with it
@@ -35,9 +35,9 @@
 //! some      yes         Done       the group is over
 //! ```
 //!
-//! Cancellation is orthogonal to state: nobody wants the answer. Recorded while waiting, the
+//! Cancellation is orthogonal to state: nobody wants the response. Recorded while waiting, the
 //! scheduler rejects the request instead of attaching it; recorded once attached, the group runs
-//! regardless and the answer is dropped.
+//! regardless and the response is dropped.
 //!
 //! Attaching is the one place two fields must be read together, so it is a compare-and-swap: the
 //! scheduler loads the word, decides from the profile and history it saw, and swaps the seat in
@@ -163,7 +163,7 @@ impl Request {
         }
     }
 
-    /// Nobody wants the answer any more.
+    /// Nobody wants the response any more.
     #[cfg(any(test, feature = "internals"))]
     pub const fn cancelled(self) -> Request {
         Request {

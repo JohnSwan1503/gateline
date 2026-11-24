@@ -266,7 +266,7 @@ fn aborted_requests_give_everything_back_combining() {
 const KEYS: u32 = 8;
 
 /// A service behind `pool` that shares by key: it yields `yields` times under its slot and
-/// answers a request with its key, so whoever leads a group answers for everyone aboard.
+/// answers a request with its key, so whoever leads a group responds for everyone aboard.
 fn sharing(
     pool: &Pool<(), u32>,
     in_flight: &Arc<InFlight>,

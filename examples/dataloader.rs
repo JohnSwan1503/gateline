@@ -52,13 +52,13 @@ impl Database {
 type Users = Pool<u64, Option<String>>;
 
 /// No query answered the lookup: the pool had no room for it or rejected it, or the
-/// query's task ended before it had an answer.
+/// query's task ended before it had a response.
 #[derive(Debug, PartialEq)]
 struct Unavailable;
 
 /// The name of user `id`, or `None` if there is no such user.
 async fn load(users: &Users, id: u64) -> Result<Option<String>, Unavailable> {
-    // A read that may share a round group with other reads, each with an answer of its own.
+    // A read that may share a round group with other reads, each with a response of its own.
     let asked = Submission::new(Profile::read_batched(), id)
         // Everything with this key may go in one batch.
         .with_hashed_key("users")

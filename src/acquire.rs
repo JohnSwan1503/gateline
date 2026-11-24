@@ -783,7 +783,7 @@ fn hand_back<Req, Res>(shared: &Shared<Req, Res>, slot: u16, weight: u16) -> Opt
 /// published, with no fence up and no rank marked. A marked rank means the scheduler holds
 /// groups of its own, and which goes first is its to say. The slot goes on with the weight it
 /// was taken with, so only to work that weighs the same. The pool is read once, with a load:
-/// if the answer is yes then, the handover is a release and a take at that instant, which no
+/// if the response is yes then, the handover is a release and a take at that instant, which no
 /// consumer in between can tell from the two, since the count never moved. And the waiter it is
 /// for was waiting at that instant: the word carries its request's generation, so the
 /// compare-and-swap takes the waiter that was read before the look, and not one that came
@@ -1181,8 +1181,8 @@ fn enter_flight_by<Req, Res>(
 ) -> Result<(), ()> {
     let node = shared.requests.get(index);
     let sharing = profile.sharing();
-    // Work that only batches rides nothing: each member of a batch reads an answer of its
-    // own, and a flight has one answer for everyone on it.
+    // Work that only batches rides nothing: each member of a batch reads a response of its
+    // own, and a flight has one response for everyone on it.
     if !shared.published.coalesces_in_flight()
         || !sharing.coalesces()
         || node.max_batch_size() != u16::MAX
@@ -1427,11 +1427,11 @@ pub(crate) fn reversed<Req, Res>(shared: &Shared<Req, Res>, top: u16) -> u16 {
 }
 
 /// The flight `leader` led for `key` is over, and its list, which `top` heads, is closed:
-/// each request on it reads the leader's answer, in the leader's cell, and is finished and
+/// each request on it reads the leader's response, in the leader's cell, and is finished and
 /// woken here. By whoever closed the list, while the leader's request is still claimed: its
 /// own lead's claim, which goes after this.
 ///
-/// A request is given the answer only if its key is the leader's, whole. The slot's tag let
+/// A request is given the response only if its key is the leader's, whole. The slot's tag let
 /// it join, a few bits of a hash, and two keys in one slot may share those: such a request
 /// is sent on to the scheduler instead, as if it had found no flight.
 ///
@@ -1441,7 +1441,7 @@ pub(crate) fn reversed<Req, Res>(shared: &Shared<Req, Res>, top: u16) -> u16 {
 /// the other.
 ///
 /// One more reader of the leader's cell for each, counted here, under the leader's claim;
-/// then whose answer the request reads; then its finish, which is what its caller's poll
+/// then whose response the request reads; then its finish, which is what its caller's poll
 /// reads first. Its link is read before that, since the finish may free its index for a
 /// claimer to reset.
 pub(crate) fn finish_flight<Req, Res>(shared: &Shared<Req, Res>, leader: u16, key: u64, top: u16) {
@@ -1472,7 +1472,7 @@ pub(crate) fn finish_flight<Req, Res>(shared: &Shared<Req, Res>, leader: u16, ke
     }
 }
 
-/// The request at `follower` reads the answer in the cell of the request at `cell`, which is
+/// The request at `follower` reads the response in the cell of the request at `cell`, which is
 /// `leader`, and is finished: one more reader of that cell, then whose cell it is, then the
 /// finish, in that order, which is the order its caller's poll leans on. Returns the
 /// follower's reader word as the finish found it: deserted, and the request is the caller's
@@ -1582,7 +1582,7 @@ pub(crate) fn end_concluded<Req, Res>(
         finish(shared, leader);
     } else {
         // The lead's claim is the one left of its own: finished, then out, which frees the
-        // index once nobody reads its answer.
+        // index once nobody reads its response.
         node.readers().finish();
         leave(shared, leader);
     }
@@ -2306,7 +2306,7 @@ mod loom_tests {
     /// A flight ends while the caller of a request on its list polls or gives up. The
     /// request is counted as a reader of its leader's cell, and told whose cell it reads,
     /// before the finish its caller's poll goes by; so a caller that sees it finished reads
-    /// the leader's cell under a claim, and takes that claim over for its answer. Each of
+    /// the leader's cell under a claim, and takes that claim over for its response. Each of
     /// the two requests is freed exactly once, by whoever is last out, and the leader's
     /// never before the follower is done with its cell.
     #[test]
@@ -2323,8 +2323,8 @@ mod loom_tests {
             nodes[0].reset_as(&asked, 0, true);
             nodes[1].reset_as(&asked, 0, true);
             let freed = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
-            // What a caller does once it has seen its request finished: its answer takes
-            // over its claim on the leader's cell, its own index goes, and then the answer.
+            // What a caller does once it has seen its request finished: its response takes
+            // over its claim on the leader's cell, its own index goes, and then the response.
             fn read(nodes: &[Node; 2], freed: &[AtomicUsize; 2]) {
                 use loom::sync::atomic::Ordering::Relaxed;
                 assert_eq!(

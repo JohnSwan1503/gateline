@@ -570,7 +570,7 @@ mod loom_tests {
     /// group having finished whom it was sent with. One of the two sees the other: the
     /// runner reads of the follower in the word its end returns, and rings for the scheduler
     /// to finish it; or the scheduler reads that the group is over in the word its boarding
-    /// returns, and finishes the follower there and then, with the answer the runner put
+    /// returns, and finishes the follower there and then, with the response the runner put
     /// before the end there to read. Never neither, which strands the follower, and never
     /// both, which finishes it twice.
     #[test]
@@ -594,7 +594,7 @@ mod loom_tests {
                 assert_eq!(
                     response.load(Ordering::Relaxed),
                     7,
-                    "the answer is there to read"
+                    "the response is there to read"
                 );
             }
             let rang = runner.join().unwrap();

@@ -59,9 +59,9 @@ fn main() {
 - **Weight.** A request can weigh more than one. Each priority stops being admitted once the
   weight in flight reaches its mark, so a few heavy jobs do not count the same as a few light
   ones.
-- **Sharing.** Identical requests, by key, ride one group and read one answer, in place and
-  uncopied. Distinct requests to the same key batch into one group with an answer each, capped
-  by count and by weight. `Pool::follow` takes another ticket for an answer already asked for.
+- **Sharing.** Identical requests, by key, ride one group and read one response, in place and
+  uncopied. Distinct requests to the same key batch into one group with a response each, capped
+  by count and by weight. `Pool::follow` takes another ticket for a response already asked for.
 - **Exclusion.** An exclusive job fences the pool: admission stops for all but what the policy
   lets past, the work in flight drains, the job runs, and the fence comes down. By default
   brief critical work may pass, in one slot beside the job.
@@ -72,13 +72,13 @@ fn main() {
 | | Who runs the work | What the caller awaits | Closest familiar tool |
 |---|---|---|---|
 | `Pool::acquire` | the caller, under the slot it is given | a `Permit`, which gives the slot back when dropped | a semaphore permit |
-| `Pool::share` | the first caller for a key, once, for everyone waiting on that key | the answer: its own, or a clone of the first caller's | single-flight |
-| `Pool::submit` | a runner you supply, handed each group as a `Job` | an `Outcome`: the answer, read in place | a worker or connection pool with a queue in front |
+| `Pool::share` | the first caller for a key, once, for everyone waiting on that key | the response: its own, or a clone of the first caller's | single-flight |
+| `Pool::submit` | a runner you supply, handed each group as a `Job` | an `Outcome`: the response, read in place | a worker or connection pool with a queue in front |
 
 Each is one call and one await. The call takes the place in line, and the await says what
-came of it: a slot or an answer, or that the pool rejected the work, or had no room for it
+came of it: a slot or a response, or that the pool rejected the work, or had no room for it
 to wait. `Pool::enter` is `share` with the turns taken by hand: it returns an `Entered`, to lead
-the work or to read the leader's answer where it was put, uncopied.
+the work or to read the leader's response where it was put, uncopied.
 
 All of them wait in one order. A lease takes its turn by priority with everything submitted and
 entered, and stops at a fence like the rest. With room and nothing waiting, it is two atomic
@@ -108,7 +108,7 @@ fn name_len(user: u64) -> usize {
 async fn lookup(users: &Users, user: u64) -> Result<usize, Error> {
     // The same key is the same work. A key of zero is no key.
     let read = Submission::new(Profile::read(), user).with_key(user);
-    // The first caller in for a key runs this once, under a slot. The rest read its answer.
+    // The first caller in for a key runs this once, under a slot. The rest read its response.
     users.share(read, |_slot| async move { name_len(user) }).await
 }
 
@@ -167,7 +167,7 @@ that version.
 
 ## Describing work
 
-A `Profile` is four answers about a piece of work, and a `Submission` adds what it carries
+A `Profile` is four responses about a piece of work, and a `Submission` adds what it carries
 and what it may share with:
 
 ```rust
@@ -208,11 +208,11 @@ assert_eq!(by_path("users/7").key, by_path("users/7").key);
 ```
 
 A key is all the pool knows of what the work is. Requests with equal keys are the same work to
-it, and one may read another's answer; keys are compared whole, so two that differ never
+it, and one may read another's response; keys are compared whole, so two that differ never
 share. `keyed` takes a number that names the work already, a row's id. `keyed_by` takes
 anything that hashes, a path or a tenant and a row, and keys by its hash under a key the
 process draws at random: nobody outside can choose keys that collide, and two different keys
-in flight together share an answer once in 2^64.
+in flight together share a response once in 2^64.
 
 The scheduler decides by a `Policy`: plain data, with a default for every field. `Pool::builder`
 sets the common ones by name, and `Builder::policy` reaches the rest. It holds each priority's share of the slots and its weight mark, the starvation timeout
@@ -289,7 +289,7 @@ fn main() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        // The pool's answers are the service's responses.
+        // The pool's responses are the service's responses.
         let (pool, scheduler) = Pool::<(), usize>::builder(8).spawn_tokio();
 
         // The same path, asked for at the same moment, is looked up once.
@@ -337,7 +337,7 @@ away part way, the next request aboard calls, for a read.
   decide, with room, nothing waiting at its priority or above and no group open for its key,
   takes its own slot, as a lease always has, and writes its request into its key's word. A
   caller that finds its key in flight there, and may ride it by the policy, puts itself on
-  the flight's list by one compare-and-swap, and the leader answers it and wakes it as the
+  the flight's list by one compare-and-swap, and the leader responds to it and wakes it as the
   work ends: no ring and no tick for either. A leader that finds no room keeps its flight
   and waits for a slot, and whoever comes meanwhile joins it by the word just the same.
   And one lease, or one such leader, that waits with nothing else
@@ -349,12 +349,12 @@ away part way, the next request aboard calls, for a read.
   scheduler holds back to grow says so in its key's word, with the attaches it has left: a
   request for it takes a seat there and rings nobody, and the tick that ends the hold
   attaches everyone who did.
-- **Answers read in place.** A runner puts an answer once, and every reader holds a reference
-  into that one cell. The answer type need not be `Clone`.
+- **Answers read in place.** A runner puts a response once, and every reader holds a reference
+  into that one cell. The response type need not be `Clone`.
 - **No dependencies** unless a feature asks: `tokio` for tokio, and `tower` for
   `tower-layer`, `tower-service` and `pin-project-lite`.
 
-It uses `unsafe`, for the cells that hold payloads and answers and for the waker slots. Each
+It uses `unsafe`, for the cells that hold payloads and responds and for the waker slots. Each
 block says what it relies on. The words are checked under [loom](https://github.com/tokio-rs/loom),
 64 models of their interleavings; the pool and scheduler are tested tick by tick; and the
 drivers are tested on real threads and on a multi-thread tokio runtime.
@@ -398,8 +398,8 @@ tokio's semaphore:
 | `Pool::enter` | 366 | 236 | 76 | 312 |
 | `Pool::enter`, combining driver | 374 | 248 | 77 | 324 |
 | **Work a runner performs** | | | | |
-| a tokio permit, a spawned task, and its answer through a oneshot | 450 | 374 | 283 | 800 |
-| the same, its answer through the task's handle | 475 | 536 | 266 | 587 |
+| a tokio permit, a spawned task, and its response through a oneshot | 450 | 374 | 283 | 800 |
+| the same, its response through the task's handle | 475 | 536 | 266 | 587 |
 | `Pool::submit` | 569 | 475 | 784 | 580 |
 | `Pool::submit`, combining driver | 412 | 468 | 263 | 630 |
 | **Batched reads: a group key, and an id for each task** | | | | |
@@ -436,7 +436,7 @@ tokio's semaphore:
   35 to 70 ns apart, by a state of the runtime's that a run is in or is not, and its median
   is the one more of the seven runs were in: `benches/study/` has it.
 - With two tasks to each key, a caller that finds its key in flight joins it in the key's
-  own word and waits for the answer, with no tick of the scheduler. With a slot for every
+  own word and waits for the response, with no tick of the scheduler. With a slot for every
   task the pool reads 76 to 77 ns where the others read 102 to 350; with one task or two for
   one slot it is level with them; with four slots for sixteen it reads 312 to 324: ahead of
   the map behind one mutex, 339, and of `asyncband`, 389, and behind the map in sixty-four
@@ -458,7 +458,7 @@ tokio's semaphore:
   every task against 212 for tower's own limit, 368 to 374 against 355 with two tasks for one
   slot, and 375 to 383 against 585 with four slots for sixteen. A call shared by key costs an
   entry and a clone of the response: 123, and 437 to 462.
-- `Pool::share` is an entry with its turns taken for the caller and the answer cloned out,
+- `Pool::share` is an entry with its turns taken for the caller and the response cloned out,
   and is not in the table. In a later sitting of seven runs, with sixteen tasks, it read 119
   ns where `Pool::enter` read 111 with a slot for every task, and 429 where it read 403
   with four slots; with two tasks to each key, 84 against 82 and 351 against 324.

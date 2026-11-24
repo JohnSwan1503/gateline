@@ -152,9 +152,9 @@ fn a_warm_pool_allocates_nothing_per_solo_request_or_per_trip_of_three() {
         "nothing per solo request"
     );
 
-    const TRIPS: usize = 8;
+    const GROUPS: usize = 8;
     let before = tally();
-    for _ in 0..TRIPS {
+    for _ in 0..GROUPS {
         ride(&pool, &mut scheduler, now);
     }
     assert_eq!(
@@ -166,12 +166,12 @@ fn a_warm_pool_allocates_nothing_per_solo_request_or_per_trip_of_three() {
 
 /// One lease the fast path takes, start to finish: take it, poll it out, drop it.
 fn fast_lease(pool: &Pool<Req, Res>) {
-    let mut leasing = pool.acquire(Profile::write());
-    let Poll::Ready(Ok(lease)) = leasing.poll(&mut Context::from_waker(std::task::Waker::noop()))
+    let mut acquire = pool.acquire(Profile::write());
+    let Poll::Ready(Ok(permit)) = acquire.poll(&mut Context::from_waker(std::task::Waker::noop()))
     else {
         panic!("taken at once")
     };
-    drop(lease);
+    drop(permit);
 }
 
 /// One lease the scheduler grants, start to finish, with every slot held: queue it; a pass,
@@ -180,21 +180,21 @@ fn fast_lease(pool: &Pool<Req, Res>) {
 fn granted_lease(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Instant) {
     let cx = &mut Context::from_waker(std::task::Waker::noop());
     let held = [(); 4].map(|()| {
-        let mut leasing = pool.acquire(Profile::write());
-        let Poll::Ready(Ok(lease)) = leasing.poll(cx) else {
+        let mut acquire = pool.acquire(Profile::write());
+        let Poll::Ready(Ok(permit)) = acquire.poll(cx) else {
             panic!("room")
         };
-        lease
+        permit
     });
-    let mut leasing = pool.acquire(Profile::write());
-    assert!(leasing.poll(cx).is_pending());
+    let mut acquire = pool.acquire(Profile::write());
+    assert!(acquire.poll(cx).is_pending());
     scheduler.tick(now, &mut |_| unreachable!("granted, not dispatched"));
     drop(held);
     scheduler.tick(now, &mut |_| unreachable!("granted, not dispatched"));
-    let Poll::Ready(Ok(lease)) = leasing.poll(cx) else {
+    let Poll::Ready(Ok(permit)) = acquire.poll(cx) else {
         panic!("granted")
     };
-    drop(lease);
+    drop(permit);
     scheduler.tick(now, &mut |_| unreachable!("nothing else waits"));
 }
 

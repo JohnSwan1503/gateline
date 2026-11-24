@@ -194,7 +194,7 @@ a key join the key's flight with no pass, and a key no longer sticks to the sche
 two tasks to a key and a slot for every task `enter` reads 79 ns where it read 539, and the
 stacks 103 to 350.
 
-1. **`Departure::trip` is zero** for a submission its caller dispatched. A dispatch closure
+1. **`Dispatch::group` is zero** for a submission its caller dispatched. A dispatch closure
    that keys anything by the trip sees it. `slot` and `leader` are as before.
 2. **The scheduler's side is not under loom.** The three new words are: a key's slot in
    `flights` (six models, and one in `lease.rs` for what a leader does with its list), the
@@ -292,7 +292,7 @@ stacks 103 to 350.
     the closure the lock, the lock the scheduler, and the scheduler the pool, so no pool
     that driver had driven was freed, whatever its dispatch owned. The task now takes its
     scheduler out of the lock as it ends. Not built, for the first: a dispatch that is
-    handed the pool it is called for, `Fn(&Pool<P, A>, Departure)`, and so owns nothing,
+    handed the pool it is called for, `Fn(&Pool<P, A>, Dispatch)`, and so owns nothing,
     which changes every driver's signature; or a weak handle for it to hold, which costs
     each call an add and a subtract on a word all callers share. Until one is built the
     tokio drivers' tests run under Miri with leaks ignored: five of them have such a
@@ -617,7 +617,7 @@ lane: the runner's end and that boarding each move the word once, so one sees th
 Loom has it: `loom_a_rider_that_boards_as_its_trip_ends_is_seen_by_one_side`.
 
 Whom the runner finishes is the pool's own record of the trip as it left, never the
-members a `Departure` names, which safe code can make up. A trip still open to riders as
+members a `Dispatch` names, which safe code can make up. A trip still open to riders as
 it leaves, which may take one by its key at any moment, is the scheduler's to finish, as
 before; so the `pairs` rows under `submit` do not move. A trip whose members are gone
 stands until a pass retires it while their indices lead trips again, so a pool keeps a

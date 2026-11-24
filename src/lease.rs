@@ -167,7 +167,7 @@ use crate::{
         Role,
         State,
     },
-    scheduler::Departure,
+    scheduler::Dispatch,
     sync::{
         AtomicU64,
         Ordering,
@@ -212,7 +212,7 @@ const FLIGHT: u64 = 0b100_0000_0000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Granted {
     /// A trip the scheduler formed and sent, which the caller completes.
-    Trip(Departure),
+    Trip(Dispatch),
     /// A slot handed over with no trip: the caller's as one the fast path took is.
     Slot(u16),
 }
@@ -228,19 +228,19 @@ fn granted_as(word: u64, leader: u16) -> Option<Granted> {
 
 /// What the scheduler hands a caller that runs its own trip: a departure, less the leader,
 /// which is the caller's own request.
-fn encode(departure: &Departure) -> u64 {
+fn encode(departure: &Dispatch) -> u64 {
     GRANTED
         | if departure.exclusive { EXCLUSIVE } else { 0 }
         | if departure.passing { PASSING } else { 0 }
-        | u64::from(departure.trip) << 16
+        | u64::from(departure.group) << 16
         | u64::from(departure.slot) << 32
         | u64::from(departure.last) << 48
 }
 
 /// The departure in `word`, led by `leader`, if `word` holds a grant.
-fn decode(word: u64, leader: u16) -> Option<Departure> {
-    (word & GRANTED != 0).then_some(Departure {
-        trip: (word >> 16) as u16,
+fn decode(word: u64, leader: u16) -> Option<Dispatch> {
+    (word & GRANTED != 0).then_some(Dispatch {
+        group: (word >> 16) as u16,
         slot: (word >> 32) as u16,
         leader,
         last: (word >> 48) as u16,
@@ -293,7 +293,7 @@ impl AtomicLease {
     /// scheduler wakes it; `false` if it gave up first, and the scheduler completes the trip
     /// itself, since nobody else will.
     #[inline]
-    pub(crate) fn grant(&self, departure: &Departure) -> bool {
+    pub(crate) fn grant(&self, departure: &Dispatch) -> bool {
         let prior = self.0.swap(encode(departure), Ordering::AcqRel);
         debug_assert!(
             prior == WANTED || prior == BARE || prior == GONE,
@@ -340,7 +340,7 @@ impl AtomicLease {
     /// The departure granted to the caller, if there is one yet. One load, which pairs with
     /// the grant's swap, so the departure is the scheduler's whole.
     #[inline]
-    pub(crate) fn granted(&self, leader: u16) -> Option<Departure> {
+    pub(crate) fn granted(&self, leader: u16) -> Option<Dispatch> {
         decode(self.0.load(Ordering::Acquire), leader)
     }
 
@@ -353,7 +353,7 @@ impl AtomicLease {
     /// ahead of the swap says which, and only a grant can come between the two, which the
     /// swap then returns.
     #[inline]
-    pub(crate) fn leave(&self, leader: u16) -> Option<Departure> {
+    pub(crate) fn leave(&self, leader: u16) -> Option<Dispatch> {
         let gone = if self.0.load(Ordering::Relaxed) == WANTED | FLIGHT {
             GONE | FLIGHT
         } else {
@@ -432,7 +432,7 @@ impl AtomicLease {
     /// back in, marked over: for the caller that found it there as it gave up, and ends the
     /// flight itself. One store, by the one party the word then belongs to.
     #[inline]
-    pub(crate) fn restore_ended(&self, departure: &Departure) {
+    pub(crate) fn restore_ended(&self, departure: &Dispatch) {
         let passing = if departure.passing { PASSING } else { 0 };
         let word = GRANTED
             | DIRECT
@@ -1478,7 +1478,7 @@ pub(crate) fn answer(cell: &Node, rider: &Node, leader: u16) -> crate::readers::
 /// for an explicit ride of it, by its lease word, and then ends it, on a word put here.
 pub(crate) fn end_direct<P, A>(
     shared: &Shared<P, A>,
-    departure: &Departure,
+    departure: &Dispatch,
     runner: bool,
     lost: bool,
     ringer: Ringer,
@@ -1494,7 +1494,7 @@ pub(crate) fn end_direct<P, A>(
 /// grant.
 pub(crate) fn end_concluded<P, A>(
     shared: &Shared<P, A>,
-    departure: &Departure,
+    departure: &Dispatch,
     runner: bool,
     lost: bool,
     ringer: Ringer,
@@ -1705,7 +1705,7 @@ pub(crate) fn unmark(
 /// this instant is either passed over here, or finds the grant in its swap and reports the trip
 /// lost again, or left `GONE` first and the grant's swap finds it: the trip is some one
 /// caller's to lead, or nobody's, and never two's.
-pub(crate) fn offer(node: &Node, departure: &Departure) -> bool {
+pub(crate) fn offer(node: &Node, departure: &Dispatch) -> bool {
     node.lease().leased()
         && !node.word().load().history().cancelled()
         && node.lease().grant(departure)
@@ -1715,7 +1715,7 @@ pub(crate) fn offer(node: &Node, departure: &Departure) -> bool {
 /// the scheduler refuses it if it still waits; swap `GONE` into its lease word; then leave, as a
 /// ticket does. Returns the departure the scheduler granted meanwhile, if it had: nobody else
 /// will run that trip, so it is the caller's to complete, or to report lost.
-pub(crate) fn give_up<P, A>(shared: &Shared<P, A>, index: u16) -> Option<Departure> {
+pub(crate) fn give_up<P, A>(shared: &Shared<P, A>, index: u16) -> Option<Dispatch> {
     let node = shared.requests.get(index);
     if node.lease().flies() && withdraw(shared, index) {
         return None;
@@ -1723,7 +1723,7 @@ pub(crate) fn give_up<P, A>(shared: &Shared<P, A>, index: u16) -> Option<Departu
     node.word().cancel();
     let granted = node.lease().leave(index);
     if let Some(departure) = granted
-        && departure.trip == 0
+        && departure.group == 0
     {
         // The leader of its key's flight, granted its slot as it gave up. The swap that left
         // word took the grant, so the flight is this caller's to end, and lost: the grant
@@ -1785,7 +1785,7 @@ pub struct Permit<'a, P = (), A = ()> {
     weight: u16,
     /// The departure the scheduler granted, led by the caller's own request; `None` if the
     /// fast path took the slot.
-    granted: Option<Departure>,
+    granted: Option<Dispatch>,
 }
 
 impl<'a, P, A> Permit<'a, P, A> {
@@ -1798,7 +1798,7 @@ impl<'a, P, A> Permit<'a, P, A> {
         }
     }
 
-    fn granted(shared: &'a Shared<P, A>, departure: Departure) -> Permit<'a, P, A> {
+    fn granted(shared: &'a Shared<P, A>, departure: Dispatch) -> Permit<'a, P, A> {
         Permit {
             shared,
             slot: departure.slot,
@@ -1863,7 +1863,7 @@ impl<P, A> fmt::Debug for Permit<'_, P, A> {
 pub(crate) struct RawPermit {
     slot: u16,
     weight: u16,
-    granted: Option<Departure>,
+    granted: Option<Dispatch>,
 }
 
 #[cfg(feature = "tower")]
@@ -2150,9 +2150,9 @@ mod loom_tests {
 
     use super::*;
 
-    fn departure() -> Departure {
-        Departure {
-            trip: 3,
+    fn departure() -> Dispatch {
+        Dispatch {
+            group: 3,
             slot: 2,
             leader: 5,
             last: 5,
@@ -2243,7 +2243,7 @@ mod loom_tests {
             if let Some(departure) = found {
                 assert_eq!(
                     (
-                        departure.trip,
+                        departure.group,
                         departure.slot,
                         departure.leader,
                         departure.passing

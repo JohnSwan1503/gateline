@@ -4,7 +4,7 @@ use core::fmt;
 
 use crate::{
     pool::Pool,
-    scheduler::Departure,
+    scheduler::Dispatch,
 };
 
 impl<P, A> Pool<P, A> {
@@ -59,10 +59,10 @@ impl<P, A> Pool<P, A> {
     ///
     /// Under a driver the dispatch closure is handed each departure, and passes it to
     /// whatever makes the job of it; [`Builder::spawn_tokio_with`](crate::Builder) has that.
-    pub fn job(&self, departure: Departure) -> Job<'_, P, A> {
+    pub fn job(&self, departure: Dispatch) -> Job<'_, P, A> {
         Job {
             pool: self,
-            departure,
+            dispatch: departure,
         }
     }
 }
@@ -81,19 +81,19 @@ impl<P, A> Pool<P, A> {
 #[must_use = "dropping a job ends it at once: whoever it has not answered reads unanswered"]
 pub struct Job<'a, P, A> {
     pool: &'a Pool<P, A>,
-    departure: Departure,
+    dispatch: Dispatch,
 }
 
 impl<P, A> Job<'_, P, A> {
     /// The slot held, `1..=slots`: which connection or worker, say, the work goes through.
     /// Nothing else holds it until the job is dropped.
     pub fn slot(&self) -> u16 {
-        self.departure.slot
+        self.dispatch.slot
     }
 
     /// The departure this job was made from, as the dispatch closure was handed it.
-    pub fn departure(&self) -> &Departure {
-        &self.departure
+    pub fn dispatch(&self) -> &Dispatch {
+        &self.dispatch
     }
 
     /// The requests aboard, in the order they joined. One, for work that shares nothing; each
@@ -101,21 +101,21 @@ impl<P, A> Job<'_, P, A> {
     /// though only the first's answer is read: the rest read that one.
     pub fn members(&self) -> impl Iterator<Item = JobMember<'_, P, A>> + '_ {
         let pool = self.pool;
-        pool.members(&self.departure)
+        pool.members(&self.dispatch)
             .map(move |index| JobMember { pool, index })
     }
 }
 
 impl<P, A> Drop for Job<'_, P, A> {
     fn drop(&mut self) {
-        self.pool.complete(&self.departure);
+        self.pool.complete(&self.dispatch);
     }
 }
 
 impl<P, A> fmt::Debug for Job<'_, P, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Job")
-            .field("departure", &self.departure)
+            .field("departure", &self.dispatch)
             .finish()
     }
 }
@@ -181,7 +181,7 @@ mod tests {
     type A = usize;
 
     /// One pass, and the departures it sent.
-    fn pass(scheduler: &mut Scheduler<P, A>) -> Vec<Departure> {
+    fn pass(scheduler: &mut Scheduler<P, A>) -> Vec<Dispatch> {
         let mut departures = Vec::new();
         scheduler.tick(Instant::now(), &mut |departure| departures.push(departure));
         departures
@@ -198,7 +198,7 @@ mod tests {
         let departures = pass(&mut scheduler);
         let job = pool.job(departures[0]);
         assert_eq!(job.slot(), 1);
-        assert_eq!(job.departure(), &departures[0]);
+        assert_eq!(job.dispatch(), &departures[0]);
         let members: Vec<_> = job.members().collect();
         assert_eq!(members.len(), 1);
         assert_eq!(members[0].index(), ticket.index());

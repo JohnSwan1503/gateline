@@ -10,7 +10,7 @@ use std::{
 };
 
 use gateline::{
-    Departure,
+    Dispatch,
     Outcome,
     Pool,
     Response,
@@ -69,7 +69,7 @@ macro_rules! matrix {
 #[test]
 fn auto_traits_table() {
     let mut out = Vec::new();
-    row!(out, "Departure", Departure);
+    row!(out, "Dispatch", Dispatch);
     matrix!(out, u64, u64, "u64,u64");
     matrix!(out, Cell<u8>, u64, "Cell,u64");
     matrix!(out, Rc<u8>, u64, "Rc,u64");
@@ -89,7 +89,7 @@ fn auto_traits_table() {
 }
 
 const BASELINE: &str = "\
-Departure                                        send=true sync=true\n\
+Dispatch                                         send=true sync=true\n\
 Pool<u64,u64>                                    send=true sync=true\n\
 Ticket<u64,u64>                                  send=true sync=true\n\
 Response<u64,u64>                                send=true sync=true\n\

@@ -43,7 +43,7 @@ fn marked(weights: [u32; 4]) -> (Pool<P, A>, Scheduler<P, A>) {
 }
 
 /// A pass by a clock that stands still: a rider is in its window however long the test took.
-fn pass(scheduler: &mut Scheduler<P, A>) -> Vec<Departure> {
+fn pass(scheduler: &mut Scheduler<P, A>) -> Vec<Dispatch> {
     let mut departures = Vec::new();
     scheduler.tick(still(), &mut |departure| departures.push(departure));
     departures
@@ -267,10 +267,10 @@ fn a_batch_weighs_what_its_members_do_and_riders_weigh_nothing() {
     let departures = pass(&mut scheduler);
     assert_eq!(departures.len(), 2);
     assert_eq!(pool.members(&departures[0]).count(), 3);
-    assert_eq!(pool.trip(departures[0].trip).weight(), 12, "3 + 4 + 5");
+    assert_eq!(pool.trip(departures[0].group).weight(), 12, "3 + 4 + 5");
     assert_eq!(pool.members(&departures[1]).count(), 3);
     assert_eq!(
-        pool.trip(departures[1].trip).weight(),
+        pool.trip(departures[1].group).weight(),
         6,
         "the leader's: no work is done for a rider"
     );
@@ -279,7 +279,7 @@ fn a_batch_weighs_what_its_members_do_and_riders_weigh_nothing() {
     // A rider that joins in flight changes nothing the completion gives back.
     let _late = pool.submit(read);
     assert!(pass(&mut scheduler).is_empty());
-    assert_eq!(pool.trip(departures[1].trip).tickets(), 4, "it joined");
+    assert_eq!(pool.trip(departures[1].group).tickets(), 4, "it joined");
     assert_eq!(pool.ledger().weight(), 18);
     pool.complete(&departures[1]);
     assert_eq!(pool.ledger().weight(), 12);
@@ -311,7 +311,7 @@ fn a_batch_grows_to_the_least_weight_any_member_will_carry() {
         .map(|departure| {
             (
                 pool.members(departure).count(),
-                pool.trip(departure.trip).weight(),
+                pool.trip(departure.group).weight(),
             )
         })
         .collect();
@@ -347,7 +347,7 @@ fn a_batch_never_outgrows_its_weight_lane() {
     let departures = pass(&mut scheduler);
     let weights: Vec<u16> = departures
         .iter()
-        .map(|departure| pool.trip(departure.trip).weight())
+        .map(|departure| pool.trip(departure.group).weight())
         .collect();
     assert_eq!(
         weights,
@@ -355,7 +355,7 @@ fn a_batch_never_outgrows_its_weight_lane() {
         "full to the unit, and no further"
     );
     for departure in &departures {
-        assert_eq!(pool.trip(departure.trip).slot(), departure.slot);
+        assert_eq!(pool.trip(departure.group).slot(), departure.slot);
         pool.complete(departure);
     }
     pass(&mut scheduler);

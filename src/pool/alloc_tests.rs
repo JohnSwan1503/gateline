@@ -128,7 +128,7 @@ fn ride(pool: &Pool<P, A>, scheduler: &mut Scheduler<P, A>, now: Instant) {
 
 /// The numbers are the code's as it stands, not a wish. A request costs nothing on the heap:
 /// a trip's members are linked through their nodes, so standing a trip, joining it and
-/// handing it to a runner as a `Departure` allocate nothing, on the scheduler's side or the
+/// handing it to a runner as a `Dispatch` allocate nothing, on the scheduler's side or the
 /// runner's. The caller allocates nothing to submit, poll or drop, and nothing is allocated per
 /// pass. Change these on purpose or not at all.
 #[test]

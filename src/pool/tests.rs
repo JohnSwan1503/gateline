@@ -50,11 +50,11 @@ fn pool(slots: u16) -> (Pool<P, A>, Scheduler<P, A>) {
     Pool::new(slots, 32, Policy::for_slots(slots))
 }
 
-fn pass<P, A>(scheduler: &mut Scheduler<P, A>, now: Instant) -> Vec<Departure> {
+fn pass<P, A>(scheduler: &mut Scheduler<P, A>, now: Instant) -> Vec<Dispatch> {
     timed(scheduler, now).1
 }
 
-fn timed<P, A>(scheduler: &mut Scheduler<P, A>, now: Instant) -> (Passed, Vec<Departure>) {
+fn timed<P, A>(scheduler: &mut Scheduler<P, A>, now: Instant) -> (Passed, Vec<Dispatch>) {
     let mut departures = Vec::new();
     let passed = scheduler.tick(now, &mut |departure| departures.push(departure));
     (passed, departures)
@@ -105,7 +105,7 @@ fn solo_requests_each_take_a_slot_and_finish_as_their_runner_completes() {
         assert_eq!(pool.members(departure).next(), Some(departure.leader));
         assert_eq!(departure.last, departure.leader, "a trip of one");
         assert!(!departure.exclusive && !departure.passing);
-        assert_eq!(pool.trip(departure.trip).progress(), Progress::Underway);
+        assert_eq!(pool.trip(departure.group).progress(), Progress::Underway);
         pool.complete(departure);
     }
     assert_eq!(pool.ledger().busy(), 0);
@@ -144,11 +144,15 @@ fn identical_reads_ride_one_trip() {
     let departure = &departures[0];
     assert_eq!(pool.members(departure).count(), 3);
     assert_eq!(departure.leader, tickets[0].index());
-    assert_eq!(pool.trip(departure.trip).cohort(u16::MAX), 3);
+    assert_eq!(pool.trip(departure.group).cohort(u16::MAX), 3);
     assert_eq!(tickets[0].request().role(), Role::Leader);
     assert_eq!(tickets[1].request().role(), Role::Follower);
     assert_eq!(tickets[2].request().role(), Role::Follower);
-    assert!(tickets.iter().all(|t| t.request().trip() == departure.trip));
+    assert!(
+        tickets
+            .iter()
+            .all(|t| t.request().trip() == departure.group)
+    );
     pool.complete(departure);
     pass(&mut scheduler, now);
     assert!(tickets.iter().all(|t| t.state() == State::Done));
@@ -179,7 +183,7 @@ fn keys_made_by_hashing_agree_across_threads_and_share_a_trip() {
     );
     assert!(
         same.iter()
-            .all(|t| t.request().trip() == departures[0].trip)
+            .all(|t| t.request().trip() == departures[0].group)
     );
     pool.complete(&departures[0]);
     let departures = pass(&mut scheduler, now);
@@ -214,7 +218,7 @@ fn distinct_writes_batch_up_to_the_smallest_cap() {
     assert_eq!(tickets[1].request().role(), Role::Member);
     assert_eq!(tickets[3].request().role(), Role::Leader);
     assert_eq!(tickets[4].request().role(), Role::Member);
-    assert_eq!(pool.trip(departures[0].trip).weight(), 3);
+    assert_eq!(pool.trip(departures[0].group).weight(), 3);
 }
 
 #[test]
@@ -239,7 +243,7 @@ fn a_rider_may_join_in_flight_within_the_window() {
     assert!(pass(&mut scheduler, now).is_empty(), "no new trip");
     assert_eq!(b.request().role(), Role::Follower);
     assert_eq!(b.request().trip(), a.request().trip());
-    assert_eq!(pool.trip(departures[0].trip).cohort(u16::MAX), 2);
+    assert_eq!(pool.trip(departures[0].group).cohort(u16::MAX), 2);
     assert_eq!(
         pool.members(&departures[0]).collect::<Vec<_>>(),
         [a.index()],
@@ -282,7 +286,7 @@ fn a_rider_cancelled_before_it_is_seated_leaves_no_ticket_on_the_trip() {
         pool.members(&departures[0]).collect::<Vec<_>>(),
         [leader.index()]
     );
-    let trip = pool.trip(departures[0].trip);
+    let trip = pool.trip(departures[0].group);
     assert_eq!(
         trip.tickets(),
         1,
@@ -306,14 +310,14 @@ fn a_rider_whose_trip_closes_as_it_joins_leads_a_new_one() {
     let rider = pool.submit(read);
     // A runner's `complete` closes the trip word first and pushes it to be retired last.
     // This is the instant between: closed, and still the open trip for its key.
-    pool.shared().trips.get(first[0].trip).close();
+    pool.shared().trips.get(first[0].group).close();
     let second = pass(&mut scheduler, now);
     assert_eq!(second.len(), 1, "turned away from the trip: it leads");
     assert_eq!(second[0].leader, rider.index());
     assert_eq!(rider.request().role(), Role::Leader);
-    assert_ne!(rider.request().trip(), first[0].trip);
+    assert_ne!(rider.request().trip(), first[0].group);
     assert_eq!(
-        pool.trip(first[0].trip).tickets(),
+        pool.trip(first[0].group).tickets(),
         1,
         "no ticket on the closed trip"
     );
@@ -434,9 +438,9 @@ fn an_entry_that_outlives_its_request_is_not_taken_for_the_next_claim_of_its_ind
     assert_eq!(departures[0].leader, index);
     assert_eq!(pool.members(&departures[0]).collect::<Vec<_>>(), [index]);
     assert_eq!(b.state(), State::Scheduled);
-    assert_eq!(b.request().trip(), departures[0].trip);
+    assert_eq!(b.request().trip(), departures[0].group);
     assert_eq!(
-        pool.trip(departures[0].trip).progress(),
+        pool.trip(departures[0].group).progress(),
         Progress::Underway,
         "on a fresh trip"
     );
@@ -858,7 +862,7 @@ fn deferred_work_with_endless_patience_reports_no_deadline() {
 }
 
 /// A pass whose clock counts its reads: what departed, and how many reads.
-fn counted<P, A>(scheduler: &mut Scheduler<P, A>, now: Instant) -> (Vec<Departure>, usize) {
+fn counted<P, A>(scheduler: &mut Scheduler<P, A>, now: Instant) -> (Vec<Dispatch>, usize) {
     let mut reads = 0;
     let mut departures = Vec::new();
     scheduler.tick(
@@ -1033,7 +1037,7 @@ fn a_batch_admitted_while_the_policy_held_none_is_not_held_by_a_hold_set_since()
 }
 
 /// `timed`, through a function clock, as the drivers pass it.
-fn counted_timed<P, A>(scheduler: &mut Scheduler<P, A>, now: Instant) -> (Passed, Vec<Departure>) {
+fn counted_timed<P, A>(scheduler: &mut Scheduler<P, A>, now: Instant) -> (Passed, Vec<Dispatch>) {
     let mut departures = Vec::new();
     let passed = scheduler.tick(|| now, &mut |departure| departures.push(departure));
     (passed, departures)
@@ -1256,7 +1260,7 @@ fn a_completion_caught_half_way_holds_up_no_other() {
     pool.complete(&departures[1]);
     pool.shared()
         .retired
-        .begin_put(usize::from(departures[0].trip));
+        .begin_put(usize::from(departures[0].group));
     assert!(pass(&mut scheduler, now).is_empty());
     assert_eq!(done.state(), State::Done, "retired past the one caught");
     assert_eq!(caught.state(), State::Scheduled, "which is not over yet");
@@ -1997,8 +2001,8 @@ fn a_second_complete_is_nothing_and_a_made_up_one_is_wrong_counts_and_nothing_wo
         assert!(pass(&mut scheduler, now).is_empty());
     }
     let (pool, mut scheduler) = pool(2);
-    pool.complete(&Departure {
-        trip: 1,
+    pool.complete(&Dispatch {
+        group: 1,
         slot: 1,
         leader: 1,
         last: 1,
@@ -3316,7 +3320,7 @@ fn a_batch_is_finished_by_its_runner_with_no_pass_and_no_ring() {
         );
     }
     assert!(pass(&mut scheduler, now).is_empty());
-    assert_eq!(pool.trip(sent[0].trip).progress(), Progress::Done);
+    assert_eq!(pool.trip(sent[0].group).progress(), Progress::Done);
 }
 
 /// A trip still open to riders as it leaves may take one by its key at any moment, as a
@@ -3382,7 +3386,7 @@ fn a_ride_that_boards_as_its_runner_ends_the_trip_is_finished_by_the_scheduler()
     let departure = sent[0];
     assert_eq!(pool.respond(ridden.index(), 7), Ok(()));
     let shared = pool.shared();
-    let trip = shared.trips.get(departure.trip);
+    let trip = shared.trips.get(departure.group);
     trip.close();
     let (prior, late) = trip.end();
     assert!(!late);
@@ -3393,7 +3397,7 @@ fn a_ride_that_boards_as_its_runner_ends_the_trip_is_finished_by_the_scheduler()
         Some(7),
         "finished at once"
     );
-    let sent_with = shared.heads[usize::from(departure.trip)].load(Ordering::Relaxed);
+    let sent_with = shared.heads[usize::from(departure.group)].load(Ordering::Relaxed);
     finish_sent(
         shared,
         &departure,
@@ -3407,7 +3411,7 @@ fn a_ride_that_boards_as_its_runner_ends_the_trip_is_finished_by_the_scheduler()
     assert_eq!(pool.ledger().busy(), 0);
 }
 
-/// A `Departure` is plain data, and safe code can hand `complete` one it made up. What a
+/// A `Dispatch` is plain data, and safe code can hand `complete` one it made up. What a
 /// runner finishes is the pool's own record of whom the trip was sent with, never the
 /// members a departure names, so a made-up one finishes nobody who is not aboard.
 #[test]
@@ -3423,7 +3427,7 @@ fn a_runner_finishes_whom_its_trip_was_sent_with_not_whom_its_departure_names() 
     } else {
         (sent[1], sent[0])
     };
-    pool.complete(&Departure {
+    pool.complete(&Dispatch {
         leader: b.index(),
         last: b.index(),
         ..of_a

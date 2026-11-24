@@ -46,7 +46,7 @@ use std::{
 };
 
 use gateline::{
-    Departure,
+    Dispatch,
     Ledger,
     Limit,
     Policy,
@@ -558,14 +558,14 @@ type Rides = for<'p> fn(
     &'p Pool<(), ()>,
     &mut Scheduler<(), ()>,
     &mut Vec<Ticket<'p, (), ()>>,
-    &mut Vec<Departure>,
+    &mut Vec<Dispatch>,
 );
 
 /// How many rides a ride row takes at a time.
 const RIDES: usize = 64;
 
 /// Pass, complete what departed, and pass again, until a pass sends nothing.
-fn settle(pool: &Pool<(), ()>, scheduler: &mut Scheduler<(), ()>, done: &mut Vec<Departure>) {
+fn settle(pool: &Pool<(), ()>, scheduler: &mut Scheduler<(), ()>, done: &mut Vec<Dispatch>) {
     loop {
         scheduler.tick(Instant::now, &mut |departure| done.push(departure));
         if done.is_empty() {
@@ -584,7 +584,7 @@ fn submits<'p>(
     pool: &'p Pool<(), ()>,
     scheduler: &mut Scheduler<(), ()>,
     tickets: &mut Vec<Ticket<'p, (), ()>>,
-    done: &mut Vec<Departure>,
+    done: &mut Vec<Dispatch>,
 ) {
     tickets.extend((0..RIDES).map(|_| pool.submit(Submission::new(Profile::write(), ()))));
     settle(pool, scheduler, done);
@@ -597,7 +597,7 @@ fn rides_in_flight<'p>(
     pool: &'p Pool<(), ()>,
     scheduler: &mut Scheduler<(), ()>,
     tickets: &mut Vec<Ticket<'p, (), ()>>,
-    done: &mut Vec<Departure>,
+    done: &mut Vec<Dispatch>,
 ) {
     let target = pool.submit(Submission::new(Profile::read(), ()));
     scheduler.tick(Instant::now, &mut |departure| done.push(departure));
@@ -612,7 +612,7 @@ fn rides_waiting<'p>(
     pool: &'p Pool<(), ()>,
     scheduler: &mut Scheduler<(), ()>,
     tickets: &mut Vec<Ticket<'p, (), ()>>,
-    done: &mut Vec<Departure>,
+    done: &mut Vec<Dispatch>,
 ) {
     for _ in 0..RIDES {
         let target = pool.submit(Submission::new(Profile::read(), ()));
@@ -629,7 +629,7 @@ fn rides_promoted<'p>(
     pool: &'p Pool<(), ()>,
     scheduler: &mut Scheduler<(), ()>,
     tickets: &mut Vec<Ticket<'p, (), ()>>,
-    done: &mut Vec<Departure>,
+    done: &mut Vec<Dispatch>,
 ) {
     for _ in 0..RIDES {
         let target = pool.submit(Submission::new(Profile::read(), ()));
@@ -647,7 +647,7 @@ fn rides_chained_in_order<'p>(
     pool: &'p Pool<(), ()>,
     scheduler: &mut Scheduler<(), ()>,
     tickets: &mut Vec<Ticket<'p, (), ()>>,
-    done: &mut Vec<Departure>,
+    done: &mut Vec<Dispatch>,
 ) {
     tickets.push(pool.submit(Submission::new(Profile::read(), ())));
     for _ in 0..RIDES {
@@ -664,7 +664,7 @@ fn rides_chained<'p>(
     pool: &'p Pool<(), ()>,
     scheduler: &mut Scheduler<(), ()>,
     tickets: &mut Vec<Ticket<'p, (), ()>>,
-    done: &mut Vec<Departure>,
+    done: &mut Vec<Dispatch>,
 ) {
     tickets.push(pool.submit(Submission::new(Profile::read(), ())));
     for _ in 0..RIDES {

@@ -74,7 +74,7 @@ use crate::{
         lost,
     },
     request::State,
-    scheduler::Departure,
+    scheduler::Dispatch,
 };
 
 /// What an entered request resolves to.
@@ -118,7 +118,7 @@ impl<P, A: fmt::Debug> fmt::Debug for Turn<'_, P, A> {
 pub struct Lead<'a, P, A> {
     pool: &'a Pool<P, A>,
     /// The trip as granted. Its `leader` is this caller's own request.
-    departure: Departure,
+    dispatch: Dispatch,
     /// The trip's first member, whose cell its riders read. This caller's own request unless
     /// the trip was led before.
     head: u16,
@@ -129,12 +129,12 @@ impl<P, A> Lead<'_, P, A> {
     /// The slot held, `1..=slots`: which connection, say, the work goes through. Nothing else
     /// holds it until the trip is finished, however many times it is led.
     pub fn slot(&self) -> u16 {
-        self.departure.slot
+        self.dispatch.slot
     }
 
     /// This caller's own request: which of the [`members`](Lead::members) it is.
     pub fn index(&self) -> u16 {
-        self.departure.leader
+        self.dispatch.leader
     }
 
     /// The members aboard, the first first, in the order they joined, this caller's own
@@ -142,9 +142,9 @@ impl<P, A> Lead<'_, P, A> {
     /// for, and a rider may be reading its answer.
     pub fn members(&self) -> impl Iterator<Item = Member<'_, P, A>> + '_ {
         let pool = self.pool;
-        pool.members(&Departure {
+        pool.members(&Dispatch {
             leader: self.head,
-            ..self.departure
+            ..self.dispatch
         })
         .map(move |index| Member { pool, index })
     }
@@ -172,13 +172,13 @@ impl<P, A> Lead<'_, P, A> {
     pub fn finish(mut self) {
         self.finished = true;
         let shared = self.pool.shared();
-        if self.departure.trip == 0 {
-            end_direct(shared, &self.departure, false, false, Ringer::RunsOn);
+        if self.dispatch.group == 0 {
+            end_direct(shared, &self.dispatch, false, false, Ringer::RunsOn);
             return;
         }
         // Out of the request first, as a lease is; see `Permit`'s drop.
-        leave(shared, self.departure.leader);
-        complete(shared, &self.departure, Ringer::RunsOn);
+        leave(shared, self.dispatch.leader);
+        complete(shared, &self.dispatch, Ringer::RunsOn);
     }
 }
 
@@ -187,7 +187,7 @@ impl<P, A> Lead<'_, P, A> {
 /// back together, by [`Lead::from_raw`], and finished or dropped.
 #[cfg(feature = "tower")]
 pub(crate) struct RawLead {
-    departure: Departure,
+    dispatch: Dispatch,
     head: u16,
 }
 
@@ -197,7 +197,7 @@ impl<'a, P, A> Lead<'a, P, A> {
     /// owes one or the other.
     pub(crate) fn into_raw(self) -> RawLead {
         let raw = RawLead {
-            departure: self.departure,
+            dispatch: self.dispatch,
             head: self.head,
         };
         mem::forget(self);
@@ -213,7 +213,7 @@ impl<'a, P, A> Lead<'a, P, A> {
     pub(crate) unsafe fn from_raw(pool: &'a Pool<P, A>, raw: RawLead) -> Lead<'a, P, A> {
         Lead {
             pool,
-            departure: raw.departure,
+            dispatch: raw.dispatch,
             head: raw.head,
             finished: false,
         }
@@ -228,21 +228,21 @@ impl<P, A> Drop for Lead<'_, P, A> {
         // Gone mid-flight. Cancelled first, so the scheduler passes this request over as it
         // looks for the next leader.
         let shared = self.pool.shared();
-        shared.requests.get(self.departure.leader).word().cancel();
-        if self.departure.trip == 0 {
-            end_direct(shared, &self.departure, false, true, Ringer::RunsOn);
+        shared.requests.get(self.dispatch.leader).word().cancel();
+        if self.dispatch.group == 0 {
+            end_direct(shared, &self.dispatch, false, true, Ringer::RunsOn);
             return;
         }
-        leave(shared, self.departure.leader);
-        lost(shared, self.departure.trip, Ringer::RunsOn);
+        leave(shared, self.dispatch.leader);
+        lost(shared, self.dispatch.group, Ringer::RunsOn);
     }
 }
 
 impl<P, A> fmt::Debug for Lead<'_, P, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Lead")
-            .field("slot", &self.departure.slot)
-            .field("index", &self.departure.leader)
+            .field("slot", &self.dispatch.slot)
+            .field("index", &self.dispatch.leader)
             .finish()
     }
 }
@@ -469,14 +469,14 @@ impl<'a, P, A> Entering<'a, P, A> {
             // The lead holds the request's claim from here.
             mem::forget(self.ticket.take());
             // A departure the caller formed itself has no trip, and nobody led it before.
-            let head = match departure.trip {
+            let head = match departure.group {
                 0 => index,
                 trip => pool.shared().heads[usize::from(trip)]
                     .load(core::sync::atomic::Ordering::Relaxed) as u16,
             };
             return Poll::Ready(Turn::Lead(Lead {
                 pool,
-                departure,
+                dispatch: departure,
                 head,
                 finished: false,
             }));
@@ -540,7 +540,7 @@ impl<'a, P, A> Entering<'a, P, A> {
             return;
         }
         if let Some(departure) = give_up(shared, index) {
-            lost(shared, departure.trip, Ringer::RunsOn);
+            lost(shared, departure.group, Ringer::RunsOn);
         }
     }
 }
@@ -998,7 +998,7 @@ mod tests {
     fn a_runners_complete_of_a_trip_a_caller_leads_is_not_acted_on() {
         use std::sync::Arc;
 
-        use crate::scheduler::Departure;
+        use crate::scheduler::Dispatch;
 
         let (pool, mut scheduler) = Pool::<Arc<u64>, u64>::new(2, 8, Policy::for_slots(2));
         let payload = Arc::new(7);
@@ -1024,8 +1024,8 @@ mod tests {
         };
         let other = lease.slot();
         core::mem::forget(lease);
-        pool.complete(&Departure {
-            trip: pool
+        pool.complete(&Dispatch {
+            group: pool
                 .shared()
                 .requests
                 .get(leader.index())
@@ -1317,7 +1317,7 @@ mod tests {
             );
             // A runner for what is submitted and leads a trip of its own: the key's answer.
             let run = pool.clone();
-            let dispatch = move |departure: crate::Departure| {
+            let dispatch = move |departure: crate::Dispatch| {
                 let pool = run.clone();
                 tokio::spawn(async move {
                     tokio::task::yield_now().await;

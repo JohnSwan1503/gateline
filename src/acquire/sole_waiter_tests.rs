@@ -972,7 +972,11 @@ fn the_waiters_word_keeps_each_field_whole() {
 /// give-backs that hand it a slot, the tick that adopts it when a second waiter comes, and
 /// the callers that go away under all three. Never more holders than slots, nobody left
 /// waiting, and nothing left anywhere at the end: no slot, no request, no waiter's word.
-fn callers_that_wait_alone_and_give_up(slots: u16, callers: usize, spin: Option<Duration>) {
+fn callers_that_wait_as_sole_waiter_and_give_up(
+    slots: u16,
+    callers: usize,
+    spin: Option<Duration>,
+) {
     use std::{
         sync::atomic::AtomicBool,
         thread,
@@ -1091,22 +1095,22 @@ fn callers_that_wait_alone_and_give_up(slots: u16, callers: usize, spin: Option<
 
 #[test]
 fn two_callers_and_one_slot_wait_alone_and_give_up() {
-    callers_that_wait_alone_and_give_up(1, 2, Some(Duration::ZERO));
+    callers_that_wait_as_sole_waiter_and_give_up(1, 2, Some(Duration::ZERO));
 }
 
 #[test]
 fn three_callers_and_one_slot_wait_alone_and_give_up() {
-    callers_that_wait_alone_and_give_up(1, 3, Some(Duration::ZERO));
+    callers_that_wait_as_sole_waiter_and_give_up(1, 3, Some(Duration::ZERO));
 }
 
 #[test]
 fn five_callers_and_two_slots_wait_alone_and_give_up() {
-    callers_that_wait_alone_and_give_up(2, 5, Some(Duration::ZERO));
+    callers_that_wait_as_sole_waiter_and_give_up(2, 5, Some(Duration::ZERO));
 }
 
 #[test]
 fn two_callers_and_one_slot_wait_alone_and_give_up_beside_a_thread_that_spins() {
-    callers_that_wait_alone_and_give_up(1, 2, None);
+    callers_that_wait_as_sole_waiter_and_give_up(1, 2, None);
 }
 
 /// A flight is moved up, for a more urgent request the scheduler joined to it, before its

@@ -366,7 +366,7 @@ mod loom_tests {
     /// then parks the bell. If it sleeps having missed a push, a producer's wake reached it.
     /// `register_first: false` is the wait the other way round, which must fail, or the model
     /// could not tell.
-    fn a_ring_alone_wakes_the_task(register_first: bool) {
+    fn a_notify_alone_wakes_the_task(register_first: bool) {
         loom::model(move || {
             let park_state = Shared::new(AtomicParkState::new());
             let slot = Shared::new(SharedWaker::new());
@@ -412,13 +412,13 @@ mod loom_tests {
 
     #[test]
     fn loom_a_ring_alone_wakes_a_registered_task() {
-        a_ring_alone_wakes_the_task(true);
+        a_notify_alone_wakes_the_task(true);
     }
 
     #[test]
     #[should_panic(expected = "nobody woke it")]
     fn loom_a_task_that_parks_before_it_registers_can_sleep_through_a_ring() {
-        a_ring_alone_wakes_the_task(false);
+        a_notify_alone_wakes_the_task(false);
     }
 
     #[test]

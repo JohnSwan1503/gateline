@@ -1,7 +1,7 @@
 //! A pool does not care what a request is *called*; it cares how the request will behave once
 //! it has a slot. A [`Profile`] is that behaviour in four knobs: what the request changes
 //! ([`Effect`]), how long it keeps the slot ([`Hold`]), whether others may share the trip
-//! ([`Sharing`]), and how soon it needs one ([`Urgency`]). Translating a caller's own domain
+//! ([`Sharing`]), and how soon it needs one ([`Priority`]). Translating a caller's own domain
 //! enum (say `Commit` / `Read`) into a profile is the caller's job.
 //!
 //! The test for whether two kinds of work need separate variants in *your* enum: do they map to
@@ -35,7 +35,7 @@
 //! urgency are thermometer codes: each level keeps the bits of the one below, so the OR of two
 //! is the higher and `>=` is "at least". Hold is not a chain, so its bits are plain properties.
 //!
-//! Effect, hold and sharing are fixed for the life of a request. Urgency only rises, by one
+//! Effect, hold and sharing are fixed for the life of a request. Priority only rises, by one
 //! `fetch_or` on the request word that holds the profile.
 
 mod effect;
@@ -51,7 +51,7 @@ use core::hint::cold_path;
 pub use effect::Effect;
 pub use hold::Hold;
 pub use sharing::Sharing;
-pub use urgency::Urgency;
+pub use urgency::Priority;
 
 /// What a request does with a slot, and how urgently it wants one. Four bytes: effect, hold,
 /// sharing, urgency, in that order in memory, so [`Profile::to_bits`] is free and a request
@@ -70,7 +70,7 @@ pub struct Profile {
     /// May others share the trip? Only ever narrows.
     sharing: Sharing,
     /// How soon does it need to run? Only ever rises.
-    urgency: Urgency,
+    priority: Priority,
 }
 
 // Constructors
@@ -81,13 +81,13 @@ impl Profile {
         effect: Effect,
         hold: Hold,
         sharing: Sharing,
-        urgency: Urgency,
+        urgency: Priority,
     ) -> Option<Profile> {
         let profile = Profile {
             effect,
             hold,
             sharing,
-            urgency,
+            priority: urgency,
         };
         if profile.allows().covers(profile.sharing) {
             Some(profile)
@@ -109,14 +109,14 @@ impl Profile {
     ///     Hold,
     ///     Profile,
     ///     Sharing,
-    ///     Urgency
+    ///     Priority
     /// };
     /// let _ = const {
     ///     Profile::new(
     ///         Effect::Write,
     ///         Hold::Long,
     ///         Sharing::Batch,
-    ///         Urgency::Deferred
+    ///         Priority::Background
     ///     )
     /// };
     /// ```
@@ -128,21 +128,21 @@ impl Profile {
     /// use gateline::profile::{
     ///     Effect,
     ///     Hold,
+    ///     Priority,
     ///     Profile,
     ///     Sharing,
-    ///     Urgency,
     /// };
     /// let _ = const {
     ///     Profile::new(
     ///         Effect::Write,
     ///         Hold::Brief,
     ///         Sharing::Coalesce,
-    ///         Urgency::Interactive,
+    ///         Priority::Interactive,
     ///     )
     /// };
     /// ```
     #[inline]
-    pub const fn new(effect: Effect, hold: Hold, sharing: Sharing, urgency: Urgency) -> Profile {
+    pub const fn new(effect: Effect, hold: Hold, sharing: Sharing, urgency: Priority) -> Profile {
         let Some(profile) = Profile::try_new(effect, hold, sharing, urgency) else {
             panic!("inconsistent profile: sharing needs more than effect and hold grant")
         };
@@ -157,7 +157,7 @@ impl Profile {
             Effect::ReadOnly,
             Hold::Brief,
             Sharing::Coalesce,
-            Urgency::Interactive,
+            Priority::Interactive,
         )
     }
 
@@ -168,7 +168,7 @@ impl Profile {
             Effect::Write,
             Hold::Brief,
             Sharing::Unshared,
-            Urgency::Interactive,
+            Priority::Interactive,
         )
     }
 
@@ -181,7 +181,7 @@ impl Profile {
             Effect::ReadOnly,
             Hold::Brief,
             Sharing::Batch,
-            Urgency::Interactive,
+            Priority::Interactive,
         )
     }
 
@@ -192,21 +192,24 @@ impl Profile {
             Effect::Write,
             Hold::Brief,
             Sharing::Batch,
-            Urgency::Interactive,
+            Priority::Interactive,
         )
     }
 
     /// The same work at `urgency`, higher or lower.
     #[inline]
-    pub const fn with_urgency(self, urgency: Urgency) -> Profile {
-        Profile { urgency, ..self }
+    pub const fn with_priority(self, urgency: Priority) -> Profile {
+        Profile {
+            priority: urgency,
+            ..self
+        }
     }
 
     /// Raise urgency to `urgency` if that is higher. Never lowers it.
     #[inline]
-    pub const fn promoted(self, urgency: Urgency) -> Profile {
-        if urgency.discriminant() > self.urgency.discriminant() {
-            self.with_urgency(urgency)
+    pub const fn promoted(self, urgency: Priority) -> Profile {
+        if urgency.discriminant() > self.priority.discriminant() {
+            self.with_priority(urgency)
         } else {
             self
         }
@@ -237,7 +240,7 @@ impl Profile {
             self.effect.discriminant(),
             self.hold.discriminant(),
             self.sharing.discriminant(),
-            self.urgency.discriminant(),
+            self.priority.discriminant(),
         ])
     }
 
@@ -249,7 +252,7 @@ impl Profile {
             Effect::try_from_discriminant(effect),
             Hold::try_from_discriminant(hold),
             Sharing::try_from_discriminant(sharing),
-            Urgency::try_from_discriminant(urgency),
+            Priority::try_from_discriminant(urgency),
         ) && let Some(profile) = Profile::try_new(effect, hold, sharing, urgency)
         {
             Some(profile)
@@ -294,8 +297,8 @@ impl Profile {
     }
 
     /// How soon it needs a slot.
-    pub const fn urgency(&self) -> Urgency {
-        self.urgency
+    pub const fn priority(&self) -> Priority {
+        self.priority
     }
 
     /// What the effect and hold together let callers share.
@@ -306,6 +309,6 @@ impl Profile {
 }
 
 /// The word with only the urgency byte set, to OR into a packed profile.
-pub(crate) const fn urgency_bits(urgency: Urgency) -> u32 {
+pub(crate) const fn priority_bits(urgency: Priority) -> u32 {
     u32::from_ne_bytes([0, 0, 0, urgency.discriminant()])
 }

@@ -18,16 +18,21 @@ use gateline::{
     Error,
     Pool,
     profile::{
+        Priority,
         Profile,
-        Urgency,
     },
 };
 use tokio::sync::Barrier;
 
 /// One piece of work: take a place in line at `urgency`, wait for the slot, note that it ran.
-async fn work(pool: Pool, urgency: Urgency, in_line: Arc<Barrier>, ran: Arc<Mutex<Vec<Urgency>>>) {
+async fn work(
+    pool: Pool,
+    urgency: Priority,
+    in_line: Arc<Barrier>,
+    ran: Arc<Mutex<Vec<Priority>>>,
+) {
     // Asking takes the place in line. Awaiting waits for the turn.
-    let asking = pool.lease(Profile::write().with_urgency(urgency));
+    let asking = pool.lease(Profile::write().with_priority(urgency));
     in_line.wait().await;
     let lease = asking.await.expect("not turned away");
     ran.lock().unwrap().push(urgency);
@@ -52,16 +57,16 @@ fn main() {
 
         // Nice-to-have work does not wait for a busy pool: it is turned away at once. This
         // is `try_acquire`.
-        let prefetch = Profile::read().with_urgency(Urgency::Opportunistic);
+        let prefetch = Profile::read().with_priority(Priority::BestEffort);
         assert_eq!(pool.lease(prefetch).await.err(), Some(Error::Refused));
 
         // Five callers get in line, the least urgent first.
         let arrivals = [
-            Urgency::Deferred,
-            Urgency::Deferred,
-            Urgency::Interactive,
-            Urgency::Interactive,
-            Urgency::Critical,
+            Priority::Background,
+            Priority::Background,
+            Priority::Interactive,
+            Priority::Interactive,
+            Priority::Critical,
         ];
         let in_line = Arc::new(Barrier::new(arrivals.len() + 1));
         let ran = Arc::new(Mutex::new(Vec::new()));
@@ -89,11 +94,11 @@ fn main() {
         assert_eq!(
             ran,
             [
-                Urgency::Critical,
-                Urgency::Interactive,
-                Urgency::Interactive,
-                Urgency::Deferred,
-                Urgency::Deferred,
+                Priority::Critical,
+                Priority::Interactive,
+                Priority::Interactive,
+                Priority::Background,
+                Priority::Background,
             ]
         );
 

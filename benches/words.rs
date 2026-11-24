@@ -68,9 +68,9 @@ use gateline::{
         Trip,
     },
     profile::{
+        Priority,
         Profile,
         Sharing,
-        Urgency,
     },
 };
 
@@ -634,7 +634,7 @@ fn rides_promoted<'p>(
     for _ in 0..RIDES {
         let target = pool.submit(Submission::new(Profile::read(), ()));
         let ride = pool.ride(&target);
-        ride.promote(Urgency::Critical);
+        ride.promote(Priority::Critical);
         tickets.extend([target, ride]);
     }
     settle(pool, scheduler, done);
@@ -674,7 +674,7 @@ fn rides_chained<'p>(
     tickets
         .last()
         .expect("the last ride")
-        .promote(Urgency::Critical);
+        .promote(Priority::Critical);
     settle(pool, scheduler, done);
     tickets.clear();
 }
@@ -1048,12 +1048,12 @@ fn main() {
         &threads,
         || {
             AtomicRequest::new(Request::new(
-                Profile::read().with_urgency(Urgency::Opportunistic),
+                Profile::read().with_priority(Priority::BestEffort),
             ))
         },
         nothing,
         |request, _| {
-            black_box(request.promote(Urgency::Interactive));
+            black_box(request.promote(Priority::Interactive));
         },
     ));
     rows.extend(measure(
@@ -1134,7 +1134,7 @@ fn main() {
         nothing,
         |pool, _| {
             if pool
-                .take(Urgency::Interactive, 1, Limit::slots(u16::MAX))
+                .take(Priority::Interactive, 1, Limit::slots(u16::MAX))
                 .is_ok()
             {
                 black_box(pool.release(1));
@@ -1149,7 +1149,7 @@ fn main() {
         nothing,
         |pool, _| {
             if pool
-                .lease(Urgency::Interactive, 7, Limit::new(u16::MAX, 1 << 20))
+                .lease(Priority::Interactive, 7, Limit::new(u16::MAX, 1 << 20))
                 .is_ok()
             {
                 black_box(pool.release(7));
@@ -1163,7 +1163,7 @@ fn main() {
         || AtomicLedger::new(Ledger::new(8).raised()),
         nothing,
         |pool, _| {
-            black_box(pool.load().admits(Urgency::Interactive, Limit::slots(8)));
+            black_box(pool.load().admits(Priority::Interactive, Limit::slots(8)));
         },
     ));
 

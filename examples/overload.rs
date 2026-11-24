@@ -34,8 +34,8 @@ use std::{
 use gateline::{
     Pool,
     profile::{
+        Priority,
         Profile,
-        Urgency,
     },
     tower::AdmitLayer,
 };
@@ -60,11 +60,11 @@ fn alike(_: &Request) -> Profile {
 fn by_urgency(request: &Request) -> Profile {
     match request {
         // Must never wait behind users, or a busy service looks like a dead one.
-        Request::Health => Profile::read().with_urgency(Urgency::Critical),
+        Request::Health => Profile::read().with_priority(Priority::Critical),
         // Someone is waiting.
         Request::Page => Profile::read(),
         // Nobody is waiting, but it has to run eventually.
-        Request::Report => Profile::read().with_urgency(Urgency::Deferred),
+        Request::Report => Profile::read().with_priority(Priority::Background),
     }
 }
 
@@ -82,7 +82,7 @@ struct Measured {
 async fn run(describe: fn(&Request) -> Profile, shed: bool) -> Measured {
     let (pool, scheduler) = Pool::<(), ()>::builder(4).room_for(1_000).spawn_tokio();
     if shed {
-        pool.raise_floor(Urgency::Interactive);
+        pool.raise_floor(Priority::Interactive);
     }
 
     // The service: two milliseconds of work for whatever it is asked.
@@ -130,7 +130,7 @@ async fn run(describe: fn(&Request) -> Profile, shed: bool) -> Measured {
     // The reports served during the run. With the floor raised they are still waiting:
     // lower it, and they are served.
     let served = reports.load(Ordering::Relaxed);
-    pool.lower_floor(Urgency::Opportunistic);
+    pool.lower_floor(Priority::BestEffort);
     for reporter in reporters {
         reporter.await.unwrap();
     }

@@ -40,8 +40,8 @@ use gateline::{
     State,
     Submission,
     profile::{
+        Priority,
         Profile,
-        Urgency,
     },
 };
 
@@ -441,7 +441,7 @@ fn promote_after_a_finish_is_a_no_op() {
     let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 2, Policy::for_slots(1));
     let now = Instant::now();
     let mut ticket = pool.submit(Submission::new(
-        Profile::write().with_urgency(Urgency::Deferred),
+        Profile::write().with_priority(Priority::Background),
         1,
     ));
     scheduler.tick(now, &mut |departure| run(&pool, &departure));
@@ -450,8 +450,8 @@ fn promote_after_a_finish_is_a_no_op() {
         ticket.poll(&mut Context::from_waker(Waker::noop())),
         Poll::Ready(Outcome::Done(_))
     ));
-    ticket.promote(Urgency::Critical);
-    assert_eq!(ticket.profile().urgency(), Urgency::Deferred);
+    ticket.promote(Priority::Critical);
+    assert_eq!(ticket.profile().priority(), Priority::Background);
     assert_eq!(ticket.state(), State::Done);
     drop(ticket);
 }

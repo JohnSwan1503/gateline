@@ -12,7 +12,7 @@ use crate::{
 ///
 /// The low two bits of the discriminant are what the effect *withholds* from sharers, in
 /// [`Sharing`] bits, and [`Effect::WRITES`] is set when state changes. Each variant keeps the bits
-/// of the one before it, so like [`Urgency`](crate::profile::Urgency) this is a thermometer
+/// of the one before it, so like [`Priority`](crate::profile::Priority) this is a thermometer
 /// code: the OR of two effects is the stronger one, and [`Effect::allows`] is the complement of
 /// the low bits, not a table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

@@ -29,8 +29,8 @@ use crate::{
     Scheduler,
     Submission,
     profile::{
+        Priority,
         Profile,
-        Urgency,
     },
 };
 
@@ -59,7 +59,7 @@ fn pass(scheduler: &mut Scheduler<(), u32>) {
 /// work. A thousand and over carries no key, and nine hundred and over is opportunistic.
 fn describe(request: &u32) -> Submission<()> {
     let profile = match *request {
-        900..1_000 => Profile::read().with_urgency(Urgency::Opportunistic),
+        900..1_000 => Profile::read().with_priority(Priority::BestEffort),
         _ => Profile::read(),
     };
     match *request {

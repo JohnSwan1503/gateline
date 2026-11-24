@@ -30,8 +30,8 @@ use crate::{
     Ticket,
     pool::Outcome,
     profile::{
+        Priority,
         Profile,
-        Urgency,
     },
 };
 
@@ -60,7 +60,7 @@ fn serve(slots: u16) -> (Pool<u64, u64>, Handle) {
 
 /// The same, under `policy`, with as many slots as it has room for interactive work.
 fn serve_with(policy: Policy) -> (Pool<u64, u64>, Handle) {
-    let slots = policy.limits[Urgency::Interactive.index()];
+    let slots = policy.limits[Priority::Interactive.index()];
     let (pool, scheduler) = Pool::new(slots, 64, policy);
     let runner = pool.clone();
     let dispatch = move |departure| {
@@ -417,11 +417,11 @@ fn a_runtime_without_a_timer_drives_a_policy_that_times_nothing() {
         let (pool, handle) = serve_with(policy);
         for i in 0..20u64 {
             let urgency = if i % 2 == 0 {
-                Urgency::Deferred
+                Priority::Background
             } else {
-                Urgency::Interactive
+                Priority::Interactive
             };
-            let ticket = pool.submit(Submission::new(Profile::write().with_urgency(urgency), i));
+            let ticket = pool.submit(Submission::new(Profile::write().with_priority(urgency), i));
             assert_eq!(answer(ticket.await), 2 * i);
         }
         handle.stop();
@@ -792,12 +792,12 @@ fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
         // Promoted while it flies, and again once it is over.
         let ticket = pool.submit(Submission::new(Profile::write(), 1));
         pass().await;
-        ticket.promote(Urgency::Critical);
+        ticket.promote(Priority::Critical);
         pass().await;
         assert_eq!(flown.lock().unwrap().len(), 1, "dispatched once");
         perform(10);
         pass().await;
-        ticket.promote(Urgency::Critical);
+        ticket.promote(Priority::Critical);
         pass().await;
         read.push(format!("promoted: {:?}", ticket.await));
 
@@ -935,7 +935,7 @@ fn callers_that_dispatch_ride_promote_and_drop_at_once() {
                                     let _ = ride.await;
                                 }
                                 3 => {
-                                    ticket.promote(Urgency::Critical);
+                                    ticket.promote(Priority::Critical);
                                     assert_eq!(answer(ticket.await), 2 * payload);
                                 }
                                 4 => drop(ticket),

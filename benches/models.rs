@@ -121,9 +121,9 @@ use gateline::{
     profile::{
         Effect,
         Hold,
+        Priority,
         Profile,
         Sharing,
-        Urgency,
     },
 };
 use tokio::{
@@ -1216,7 +1216,7 @@ const BATCHED: Profile = Profile::new(
     Effect::ReadOnly,
     Hold::Brief,
     Sharing::Batch,
-    Urgency::Interactive,
+    Priority::Interactive,
 );
 
 /// The one group every batched read here belongs to.

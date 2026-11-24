@@ -185,7 +185,7 @@ fn wait<T>(
     }
 }
 
-fn exclusive_profile(urgency: Urgency) -> Profile {
+fn exclusive_profile(urgency: Priority) -> Profile {
     Profile::new(Effect::Exclusive, Hold::Brief, Sharing::Unshared, urgency)
 }
 
@@ -228,10 +228,10 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
         })
     };
     let urgencies = [
-        Urgency::Opportunistic,
-        Urgency::Deferred,
-        Urgency::Interactive,
-        Urgency::Critical,
+        Priority::BestEffort,
+        Priority::Background,
+        Priority::Interactive,
+        Priority::Critical,
     ];
     thread::scope(|scope| {
         for caller in 0..threads {
@@ -248,9 +248,9 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
                     let roll = rng.next() % 100;
                     let urgency = urgencies[(rng.next() % 4) as usize];
                     let profile = if rng.next() % 100 < 4 {
-                        exclusive_profile(urgency.max(Urgency::Deferred))
+                        exclusive_profile(urgency.max(Priority::Background))
                     } else {
-                        Profile::write().with_urgency(urgency)
+                        Profile::write().with_priority(urgency)
                     };
                     if (75..85).contains(&roll) {
                         // Dispatched, the ordinary way.
@@ -434,7 +434,7 @@ fn fast<'a>(pool: &'a Pool<P, A>, profile: Profile) -> Lease<'a, P, A> {
 fn an_exclusive_leasing_dropped_while_draining_lowers_the_fence() {
     let (pool, mut scheduler) = Pool::<P, A>::new(2, 8, Policy::for_slots(2));
     let held = fast(&pool, Profile::write());
-    let mut job = pool.lease(exclusive_profile(Urgency::Interactive));
+    let mut job = pool.lease(exclusive_profile(Priority::Interactive));
     assert!(job.poll(&mut cx()).is_pending());
     assert!(pass(&mut scheduler).is_empty());
     assert_eq!(pool.ledger().fence(), Fence::Raised);
@@ -458,7 +458,7 @@ fn an_exclusive_leasing_dropped_while_draining_lowers_the_fence() {
 #[test]
 fn a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
     let (pool, mut scheduler) = Pool::<P, A>::new(2, 8, Policy::for_slots(2));
-    let mut job = pool.lease(exclusive_profile(Urgency::Interactive));
+    let mut job = pool.lease(exclusive_profile(Priority::Interactive));
     assert!(job.poll(&mut cx()).is_pending());
     core::mem::forget(job);
     assert!(
@@ -478,7 +478,7 @@ fn a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
     assert_eq!(pool.ledger().fence(), Fence::Held);
     // Compare: a forgotten ticket for a dispatched exclusive job.
     let (pool2, mut scheduler2) = Pool::<P, A>::new(2, 8, Policy::for_slots(2));
-    let ticket = pool2.submit(Submission::new(exclusive_profile(Urgency::Interactive), 1));
+    let ticket = pool2.submit(Submission::new(exclusive_profile(Priority::Interactive), 1));
     core::mem::forget(ticket);
     let departures = pass(&mut scheduler2);
     assert_eq!(departures.len(), 1);
@@ -505,7 +505,7 @@ fn the_onset_window_lets_fast_leases_pass_a_pushed_request() {
     assert!(departures.is_empty(), "the ticket finds the slot taken");
     assert_eq!(
         pool.ledger().queued(),
-        crate::ledger::queued_bit(Urgency::Interactive)
+        crate::ledger::queued_bit(Priority::Interactive)
     );
     assert!(
         pool.lease(Profile::write()).index() != 0,
@@ -532,14 +532,14 @@ fn opportunistic_work_is_refused_while_a_lessees_add_is_in_flight() {
     // Opportunistic may hold two of the four.
     let held = fast(&pool, Profile::write());
     let mut ticket = pool.submit(Submission::new(
-        Profile::write().with_urgency(Urgency::Opportunistic),
+        Profile::write().with_priority(Priority::BestEffort),
         1,
     ));
     // The lessee's add, not yet undone (emulated by an add that stays, for this one pass).
     let in_flight =
         pool.shared()
             .ledger
-            .take(Urgency::Critical, 1, crate::ledger::Limit::slots(u16::MAX));
+            .take(Priority::Critical, 1, crate::ledger::Limit::slots(u16::MAX));
     assert!(in_flight.is_ok());
     assert!(pass(&mut scheduler).is_empty());
     assert!(
@@ -572,10 +572,13 @@ fn stress_leaves_no_index_claimed_but_by_a_late_complete() {
                 }
                 let waker = Waker::from(Arc::new(Unpark(thread::current())));
                 let mut cx = Context::from_waker(&waker);
-                let urgency =
-                    [Urgency::Deferred, Urgency::Interactive, Urgency::Critical][caller % 3];
+                let urgency = [
+                    Priority::Background,
+                    Priority::Interactive,
+                    Priority::Critical,
+                ][caller % 3];
                 for i in 0..if cfg!(miri) { 20 } else { 2_000 } {
-                    let mut leasing = pool.lease(Profile::write().with_urgency(urgency));
+                    let mut leasing = pool.lease(Profile::write().with_priority(urgency));
                     let lease = loop {
                         if let Poll::Ready(lease) = leasing.poll(&mut cx) {
                             break lease.expect("nothing here is refused");
@@ -751,7 +754,7 @@ fn cost_while_a_lower_rank_waits(waiting: bool, n: u32) -> (Duration, usize, u32
         };
         let held: Vec<_> = (0..6).map(|_| fast(&pool, Profile::write())).collect();
         let deferred = waiting.then(|| {
-            let mut leasing = pool.lease(Profile::write().with_urgency(Urgency::Deferred));
+            let mut leasing = pool.lease(Profile::write().with_priority(Priority::Background));
             assert!(leasing.poll(&mut cx()).is_pending());
             let deadline = Instant::now() + Duration::from_secs(5);
             while pool.ledger().queued() == 0 {

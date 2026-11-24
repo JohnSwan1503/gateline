@@ -26,9 +26,9 @@ use crate::{
     profile::{
         Effect,
         Hold,
+        Priority,
         Profile,
         Sharing,
-        Urgency,
     },
     readers::{
         LIMIT,
@@ -78,7 +78,7 @@ const EXCLUSIVE: Profile = Profile::new(
     Effect::Exclusive,
     Hold::Brief,
     Sharing::Unshared,
-    Urgency::Interactive,
+    Priority::Interactive,
 );
 
 #[test]
@@ -246,7 +246,7 @@ fn a_rider_may_join_in_flight_within_the_window() {
         "linked after the departure's last member, where its walk stops"
     );
     let late = pool.submit(read);
-    let after_window = now + scheduler.policy().ride_window(Urgency::Interactive) * 2;
+    let after_window = now + scheduler.policy().ride_window(Priority::Interactive) * 2;
     assert!(
         pass(&mut scheduler, after_window).is_empty(),
         "no slot for a new trip"
@@ -361,15 +361,15 @@ fn a_promotion_moves_a_waiting_trip_up() {
     let departures = pass(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
     let deferred = pool.submit(Submission::new(
-        Profile::write().with_urgency(Urgency::Deferred),
+        Profile::write().with_priority(Priority::Background),
         "work",
     ));
     let interactive = pool.submit(Submission::new(Profile::write(), "work"));
     assert!(pass(&mut scheduler, now).is_empty(), "no slot");
     assert_eq!(scheduler.waiting(), 2);
 
-    deferred.promote(Urgency::Critical);
-    assert_eq!(deferred.request().profile().urgency(), Urgency::Critical);
+    deferred.promote(Priority::Critical);
+    assert_eq!(deferred.request().profile().priority(), Priority::Critical);
     pool.complete(&departures[0]);
     let departures = pass(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
@@ -386,13 +386,13 @@ fn a_promotion_moves_a_waiting_trip_up() {
 fn an_entry_that_outlives_its_request_is_not_taken_for_the_next_claim_of_its_index() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
-    let opportunistic = pool.shared().queue.ring(Urgency::Opportunistic);
-    let low = Profile::write().with_urgency(Urgency::Opportunistic);
+    let opportunistic = pool.shared().queue.ring(Priority::BestEffort);
+    let low = Profile::write().with_priority(Priority::BestEffort);
     // A producer has taken the front ticket of the opportunistic ring and not yet published.
     let blocked = opportunistic.take_ticket();
     let a = pool.submit(Submission::new(low, "a"));
     let (index, serial) = (a.index(), pool.shared().requests.get(a.index()).serial());
-    a.promote(Urgency::Interactive);
+    a.promote(Priority::Interactive);
     let departures = pass(&mut scheduler, now);
     assert_eq!(departures.len(), 1, "seated from the interactive ring");
     assert_eq!(departures[0].leader, index);
@@ -451,7 +451,7 @@ fn an_entry_whose_serial_is_not_the_nodes_is_skipped_without_touching_the_node()
     let departures = pass(&mut scheduler, now);
     assert_eq!(departures.len(), 1, "the one slot is taken");
     // The request's own entry waits behind a producer that has not published.
-    let interactive = pool.shared().queue.ring(Urgency::Interactive);
+    let interactive = pool.shared().queue.ring(Priority::Interactive);
     let blocked = interactive.take_ticket();
     let ticket = pool.submit(Submission::new(Profile::write(), "work"));
     let node = pool.shared().requests.get(ticket.index());
@@ -460,10 +460,10 @@ fn an_entry_whose_serial_is_not_the_nodes_is_skipped_without_touching_the_node()
         index: ticket.index(),
         serial: serial.wrapping_add(1),
     };
-    pool.shared().queue.push(Urgency::Critical, wrong);
+    pool.shared().queue.push(Priority::Critical, wrong);
     assert!(pass(&mut scheduler, now).is_empty());
     assert!(
-        pool.shared().queue.ring(Urgency::Critical).is_empty(),
+        pool.shared().queue.ring(Priority::Critical).is_empty(),
         "popped"
     );
     assert_eq!(
@@ -495,7 +495,7 @@ fn deferred_goes_first_once_patience_runs_out() {
     let busy = pool.submit(Submission::new(Profile::write(), "work"));
     let departures = pass(&mut scheduler, now);
     let deferred = pool.submit(Submission::new(
-        Profile::write().with_urgency(Urgency::Deferred),
+        Profile::write().with_priority(Priority::Background),
         "work",
     ));
     let interactive = pool.submit(Submission::new(Profile::write(), "work"));
@@ -534,7 +534,7 @@ fn an_exclusive_job_fences_drains_and_runs_alone() {
         "nothing ordinary passes a fence"
     );
     let probe = pool.submit(Submission::new(
-        Profile::read().with_urgency(Urgency::Critical),
+        Profile::read().with_priority(Priority::Critical),
         "work",
     ));
     let passing = pass(&mut scheduler, now);
@@ -569,11 +569,11 @@ fn an_exclusive_job_fences_drains_and_runs_alone() {
 fn opportunistic_work_is_turned_away_when_there_is_no_room() {
     let (pool, mut scheduler) = pool(2);
     let now = Instant::now();
-    assert_eq!(scheduler.policy().limits[Urgency::Opportunistic.index()], 1);
+    assert_eq!(scheduler.policy().limits[Priority::BestEffort.index()], 1);
     let busy = pool.submit(Submission::new(Profile::write(), "work"));
     let departures = pass(&mut scheduler, now);
     let opportunistic =
-        Submission::new(Profile::read().with_urgency(Urgency::Opportunistic), "work").keyed(5);
+        Submission::new(Profile::read().with_priority(Priority::BestEffort), "work").keyed(5);
     let prefetch = pool.submit(opportunistic);
     let rider = pool.submit(opportunistic);
     assert!(pass(&mut scheduler, now).is_empty());
@@ -599,14 +599,14 @@ fn a_raised_floor_holds_work_below_it_until_it_is_lowered() {
     let (pool, mut scheduler) = pool(4);
     let now = Instant::now();
     assert_eq!(
-        pool.raise_floor(Urgency::Interactive).floor(),
-        Urgency::Opportunistic
+        pool.raise_floor(Priority::Interactive).floor(),
+        Priority::BestEffort
     );
-    assert_eq!(pool.ledger().floor(), Urgency::Interactive);
-    let at = |urgency| Submission::new(Profile::write().with_urgency(urgency), "work");
-    let deferred = pool.submit(at(Urgency::Deferred));
-    let prefetch = pool.submit(at(Urgency::Opportunistic));
-    let interactive = pool.submit(at(Urgency::Interactive));
+    assert_eq!(pool.ledger().floor(), Priority::Interactive);
+    let at = |urgency| Submission::new(Profile::write().with_priority(urgency), "work");
+    let deferred = pool.submit(at(Priority::Background));
+    let prefetch = pool.submit(at(Priority::BestEffort));
+    let interactive = pool.submit(at(Priority::Interactive));
     let departures = pass(&mut scheduler, now);
     assert_eq!(departures.len(), 1, "only what is at or above the floor");
     assert_eq!(departures[0].leader, interactive.index());
@@ -618,20 +618,20 @@ fn a_raised_floor_holds_work_below_it_until_it_is_lowered() {
     );
     assert!(scheduler.park(), "nothing more to do until the floor moves");
 
-    pool.raise_floor(Urgency::Deferred);
+    pool.raise_floor(Priority::Background);
     assert_eq!(
         pool.ledger().floor(),
-        Urgency::Interactive,
+        Priority::Interactive,
         "a raise never lowers"
     );
-    pool.lower_floor(Urgency::Critical);
+    pool.lower_floor(Priority::Critical);
     assert_eq!(
         pool.ledger().floor(),
-        Urgency::Interactive,
+        Priority::Interactive,
         "a lower never raises"
     );
 
-    pool.lower_floor(Urgency::Deferred);
+    pool.lower_floor(Priority::Background);
     assert!(!scheduler.park(), "lowering the floor rings");
     let departures = pass(&mut scheduler, now);
     assert_eq!(departures.len(), 1, "and what waited goes");
@@ -736,7 +736,7 @@ fn next_is_the_earliest_of_the_hold_expiry_and_the_patience_deadline() {
     assert_eq!(running.len(), 1);
 
     let deferred = pool.submit(Submission::new(
-        Profile::write().with_urgency(Urgency::Deferred),
+        Profile::write().with_priority(Priority::Background),
         "deferred",
     ));
     let admitted = now + Duration::from_millis(1);
@@ -842,7 +842,7 @@ fn deferred_work_with_endless_patience_reports_no_deadline() {
     let _busy = pool.submit(Submission::new(Profile::write(), "busy"));
     assert_eq!(pass(&mut scheduler, now).len(), 1);
     let _deferred = pool.submit(Submission::new(
-        Profile::write().with_urgency(Urgency::Deferred),
+        Profile::write().with_priority(Priority::Background),
         "deferred",
     ));
     let (passed, departures) = timed(&mut scheduler, now);
@@ -903,7 +903,7 @@ fn a_pass_reads_the_clock_only_for_what_is_timed() {
     // Deferred work waiting for a slot: its patience is timed, once a pass however many
     // decisions use it.
     let _deferred = pool.submit(Submission::new(
-        Profile::write().with_urgency(Urgency::Deferred),
+        Profile::write().with_priority(Priority::Background),
         "later",
     ));
     let (departures, reads) = counted(&mut scheduler, now);
@@ -935,7 +935,10 @@ fn timed_work_is_stamped_by_the_pass_that_admits_it_with_one_read() {
         "untimed, even with a hold set"
     );
 
-    let deferred = Submission::new(Profile::write().with_urgency(Urgency::Deferred), "later");
+    let deferred = Submission::new(
+        Profile::write().with_priority(Priority::Background),
+        "later",
+    );
     let _later: Vec<Ticket<'_, P, A>> = (0..3).map(|_| pool.submit(deferred)).collect();
     let rows = Submission::new(Profile::write_batched(), "rows")
         .keyed(9)
@@ -979,7 +982,7 @@ fn work_promoted_to_deferred_counts_its_patience_from_the_pass_that_moves_it() {
     // opportunistic write behind it waits too, untimed.
     let _exclusive = pool.submit(Submission::new(EXCLUSIVE, "migrate"));
     let low = pool.submit(Submission::new(
-        Profile::write().with_urgency(Urgency::Opportunistic),
+        Profile::write().with_priority(Priority::BestEffort),
         "low",
     ));
     let (passed, departures) = counted_timed(&mut scheduler, now);
@@ -988,7 +991,7 @@ fn work_promoted_to_deferred_counts_its_patience_from_the_pass_that_moves_it() {
     assert_eq!(low.state(), State::Seated, "waiting behind the fence");
     assert_eq!(passed.next, None, "nothing timed");
 
-    low.promote(Urgency::Deferred);
+    low.promote(Priority::Background);
     let moved = now + Duration::from_millis(3);
     let (passed, departures) = counted_timed(&mut scheduler, moved);
     assert!(departures.is_empty(), "still fenced");
@@ -1041,7 +1044,7 @@ fn a_pass_takes_at_most_a_ring_from_each_ring_and_rings_for_the_rest() {
     let (pool, mut scheduler) = Pool::<P, A>::new(N, N, Policy::for_slots(N));
     let now = Instant::now();
     let queue = &pool.shared().queue;
-    let ring = queue.ring(Urgency::Deferred);
+    let ring = queue.ring(Priority::Background);
     let capacity = ring.capacity();
     // A ring full of entries that outlived their requests: the first index, at a serial it
     // never had.
@@ -1050,9 +1053,9 @@ fn a_pass_takes_at_most_a_ring_from_each_ring_and_rings_for_the_rest() {
         serial: u16::MAX,
     };
     for _ in 0..capacity {
-        queue.push(Urgency::Deferred, stale);
+        queue.push(Priority::Background, stale);
     }
-    let deferred = Submission::new(Profile::write().with_urgency(Urgency::Deferred), "work");
+    let deferred = Submission::new(Profile::write().with_priority(Priority::Background), "work");
     thread::scope(|scope| {
         // Two more find it full, and wait for the scheduler to make room as it pops.
         let submitters: Vec<_> = (0..2)
@@ -1095,13 +1098,13 @@ fn stale_entries_of_requests_promoted_twice_are_swept_every_pass() {
     const N: u16 = 4;
     let (pool, mut scheduler) = Pool::<P, A>::new(N, N, Policy::for_slots(N));
     let now = Instant::now();
-    let deferred = Submission::new(Profile::write().with_urgency(Urgency::Deferred), "work");
+    let deferred = Submission::new(Profile::write().with_priority(Priority::Background), "work");
     let queue = &pool.shared().queue;
     for _round in 0..3 {
         let tickets: Vec<Ticket<'_, P, A>> = (0..N).map(|_| pool.submit(deferred)).collect();
         for ticket in &tickets {
-            ticket.promote(Urgency::Interactive);
-            ticket.promote(Urgency::Critical);
+            ticket.promote(Priority::Interactive);
+            ticket.promote(Priority::Critical);
         }
         assert_eq!(queue.len(), 3 * usize::from(N), "one entry in each ring");
         let departures = pass(&mut scheduler, now);
@@ -1131,7 +1134,8 @@ fn a_runner_inline_in_dispatch_that_submits_finds_room_in_its_ring() {
         const N: u16 = 4;
         let (pool, mut scheduler) = Pool::<P, A>::new(N, N, Policy::for_slots(N));
         let now = Instant::now();
-        let deferred = Submission::new(Profile::write().with_urgency(Urgency::Deferred), "work");
+        let deferred =
+            Submission::new(Profile::write().with_priority(Priority::Background), "work");
         let follow_up = core::cell::Cell::new(false);
         let mut previous: Vec<Ticket<'_, P, A>> = Vec::new();
         for round in 0..4 {
@@ -1140,13 +1144,13 @@ fn a_runner_inline_in_dispatch_that_submits_finds_room_in_its_ring() {
             let tickets: Vec<Ticket<'_, P, A>> =
                 (0..N / 2).map(|_| pool.submit(deferred)).collect();
             for ticket in &tickets {
-                ticket.promote(Urgency::Interactive);
-                ticket.promote(Urgency::Critical);
+                ticket.promote(Priority::Interactive);
+                ticket.promote(Priority::Critical);
             }
             // Only once the ring would have filled, had the stale entries been left: a
             // follow-up holds its index until the next pass refuses it, and the pool has four.
             follow_up.set(round == 3);
-            let ring = pool.shared().queue.ring(Urgency::Deferred);
+            let ring = pool.shared().queue.ring(Priority::Background);
             done_tx
                 .send(format!(
                     "round {round}: deferred ring {} of {} before its pass",
@@ -1266,7 +1270,7 @@ fn open_ended_holds_are_refused_by_the_default_policy() {
         Effect::ReadOnly,
         Hold::OpenEnded,
         Sharing::Coalesce,
-        Urgency::Interactive,
+        Priority::Interactive,
     );
     let ticket = pool.submit(Submission::new(feed, "work"));
     assert!(pass(&mut scheduler, Instant::now()).is_empty());
@@ -1281,21 +1285,25 @@ fn the_pool_fills_and_frees() {
     // No room for a third: its ticket names no request, and says so however often it is
     // polled.
     let mut full = pool.submit(Submission::new(
-        Profile::write().with_urgency(Urgency::Deferred),
+        Profile::write().with_priority(Priority::Background),
         "back",
     ));
     assert_eq!(full.index(), 0);
     assert_eq!(full.state(), State::Refused);
-    assert_eq!(full.profile().urgency(), Urgency::Deferred);
-    full.promote(Urgency::Critical);
+    assert_eq!(full.profile().priority(), Priority::Background);
+    full.promote(Priority::Critical);
     let mut cx = Context::from_waker(Waker::noop());
     assert_eq!(full.poll(&mut cx), Poll::Ready(Outcome::Full));
     assert_eq!(full.poll(&mut cx), Poll::Ready(Outcome::Full), "and again");
-    assert_eq!(full.profile().urgency(), Urgency::Deferred, "as submitted");
+    assert_eq!(
+        full.profile().priority(),
+        Priority::Background,
+        "as submitted"
+    );
     // A ride of it has no answer to come either, and takes nothing.
     let mut ride = pool.ride(&full);
     assert_eq!(ride.index(), 0);
-    assert_eq!(ride.profile().urgency(), Urgency::Deferred);
+    assert_eq!(ride.profile().priority(), Priority::Background);
     assert_eq!(ride.poll(&mut cx), Poll::Ready(Outcome::Full));
     drop((ride, full));
     let departures = pass(&mut scheduler, Instant::now());
@@ -1500,7 +1508,7 @@ fn a_refusal_wakes_too() {
         Effect::ReadOnly,
         Hold::OpenEnded,
         Sharing::Unshared,
-        Urgency::Interactive,
+        Priority::Interactive,
     );
     let mut ticket = pool.submit(Submission::new(feed, "work"));
     assert!(Pin::new(&mut ticket).poll(&mut cx).is_pending());
@@ -1968,7 +1976,7 @@ fn a_request_at_the_limit_turns_readers_away_and_carries_on() {
 fn a_second_complete_is_nothing_and_a_made_up_one_is_wrong_counts_and_nothing_worse() {
     /// The ledger's weight lane, full: thirty-one bits.
     const WEIGHT_ALL: u32 = (1 << 31) - 1;
-    let opportunistic = Urgency::Opportunistic;
+    let opportunistic = Priority::BestEffort;
     let now = Instant::now();
     {
         let (pool, mut scheduler) = pool(2);
@@ -2030,7 +2038,7 @@ fn a_complete_under_the_runner_finishes_early_and_frees_each_index_once() {
     assert_eq!(pool.payload(first).as_deref(), Some(&1));
     pool.complete(&departures[0]);
     assert!(pass(&mut scheduler, now).is_empty());
-    assert_eq!(pool.ledger().floor(), Urgency::Opportunistic);
+    assert_eq!(pool.ledger().floor(), Priority::BestEffort);
     drop(leader);
     assert_eq!(**answer, 9);
     drop(rider);
@@ -2297,11 +2305,11 @@ fn a_ride_promoted_past_its_target_is_seated_after_it() {
     assert_eq!(running.len(), 1);
     let ahead = pool.submit(Submission::new(Profile::write(), "work"));
     let target = pool.submit(Submission::new(
-        Profile::write().with_urgency(Urgency::Deferred),
+        Profile::write().with_priority(Priority::Background),
         "row",
     ));
     let mut ride = pool.ride(&target);
-    ride.promote(Urgency::Critical);
+    ride.promote(Priority::Critical);
     assert!(pass(&mut scheduler, now).is_empty(), "no slot");
     assert_eq!(target.request().role(), Role::Leader);
     assert_eq!(ride.request().role(), Role::Rider);
@@ -2336,7 +2344,7 @@ fn a_ride_taken_mid_promotion_of_its_target_is_seated_after_it() {
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let target = pool.submit(Submission::new(
-        Profile::read().with_urgency(Urgency::Deferred),
+        Profile::read().with_priority(Priority::Background),
         "row",
     ));
     let shared = pool.shared();
@@ -2344,9 +2352,9 @@ fn a_ride_taken_mid_promotion_of_its_target_is_seated_after_it() {
         .requests
         .get(target.index())
         .word()
-        .promote(Urgency::Critical);
+        .promote(Priority::Critical);
     let mut ride = pool.ride(&target);
-    assert_eq!(ride.request().profile().urgency(), Urgency::Critical);
+    assert_eq!(ride.request().profile().priority(), Priority::Critical);
     let departures = pass(&mut scheduler, now);
     assert_eq!(
         departures.len(),
@@ -2356,7 +2364,7 @@ fn a_ride_taken_mid_promotion_of_its_target_is_seated_after_it() {
     assert_eq!(departures[0].leader, target.index());
     assert_eq!(ride.state(), State::Seated);
     // The promotion's push, late: the request it names is long seated.
-    shared.push(target.index(), Urgency::Critical);
+    shared.push(target.index(), Priority::Critical);
     assert!(pass(&mut scheduler, now).is_empty());
     assert_eq!(pool.answer(target.index(), 42), Ok(()));
     pool.complete(&departures[0]);
@@ -2374,22 +2382,22 @@ fn a_ride_popped_mid_promotion_of_its_target_is_seated_after_it() {
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let target = pool.submit(Submission::new(
-        Profile::read().with_urgency(Urgency::Deferred),
+        Profile::read().with_priority(Priority::Background),
         "row",
     ));
     let mut ride = pool.ride(&target);
-    assert_eq!(ride.request().profile().urgency(), Urgency::Deferred);
+    assert_eq!(ride.request().profile().priority(), Priority::Background);
     let shared = pool.shared();
     shared
         .requests
         .get(target.index())
         .word()
-        .promote(Urgency::Critical);
+        .promote(Priority::Critical);
     let departures = pass(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
     assert_eq!(departures[0].leader, target.index());
     assert_eq!(ride.state(), State::Seated);
-    shared.push(target.index(), Urgency::Critical);
+    shared.push(target.index(), Priority::Critical);
     assert!(pass(&mut scheduler, now).is_empty());
     assert_eq!(pool.answer(target.index(), 42), Ok(()));
     pool.complete(&departures[0]);
@@ -2410,7 +2418,7 @@ fn a_ride_seated_above_its_trip_moves_the_trip_up() {
     let running = pass(&mut scheduler, now);
     let ahead = pool.submit(Submission::new(Profile::write(), "work"));
     let target = pool.submit(Submission::new(
-        Profile::write().with_urgency(Urgency::Deferred),
+        Profile::write().with_priority(Priority::Background),
         "row",
     ));
     let mut ride = pool.ride(&target);
@@ -2419,11 +2427,11 @@ fn a_ride_seated_above_its_trip_moves_the_trip_up() {
         .requests
         .get(ride.index())
         .word()
-        .promote(Urgency::Critical);
+        .promote(Priority::Critical);
     assert!(pass(&mut scheduler, now).is_empty(), "no slot");
     assert_eq!(target.state(), State::Seated);
     assert_eq!(ride.state(), State::Waiting, "left to the ring above");
-    shared.push(ride.index(), Urgency::Critical);
+    shared.push(ride.index(), Priority::Critical);
     assert!(pass(&mut scheduler, now).is_empty(), "no slot");
     assert_eq!(ride.request().trip(), target.request().trip());
     pool.complete(&running[0]);
@@ -2454,7 +2462,7 @@ fn a_ride_promoted_past_a_chain_of_waiting_rides_is_seated_after_them_all() {
     let mut first = pool.ride(&target);
     let mut second = pool.ride(&first);
     let mut third = pool.ride(&second);
-    third.promote(Urgency::Critical);
+    third.promote(Priority::Critical);
     let departures = pass(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
     let leader_of = |ticket: &Ticket<'_, P, A>| pool.shared().requests.get(ticket.index()).leader();
@@ -2503,7 +2511,7 @@ fn a_ride_promoted_past_a_long_chain_is_seated_on_a_small_stack() {
         rides
             .last()
             .expect("one at least")
-            .promote(Urgency::Critical);
+            .promote(Priority::Critical);
         let departures = pass(&mut scheduler, now);
         assert_eq!(departures.len(), 1);
         assert_eq!(
@@ -2553,7 +2561,7 @@ fn a_ride_promoted_past_a_waiting_keyed_rider_follows_it_to_the_leader() {
     assert!(pass(&mut scheduler, now).is_empty(), "no slot");
     let late = pool.submit(read);
     let mut ride = pool.ride(&late);
-    ride.promote(Urgency::Critical);
+    ride.promote(Priority::Critical);
     assert!(pass(&mut scheduler, now).is_empty(), "no slot");
     assert_eq!(late.request().role(), Role::Rider);
     assert_eq!(ride.request().trip(), leader.request().trip());
@@ -2587,7 +2595,7 @@ fn a_ride_promoted_past_a_dropped_target_is_refused_with_it() {
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let target = pool.submit(Submission::new(Profile::read(), "row"));
     let mut ride = pool.ride(&target);
-    ride.promote(Urgency::Critical);
+    ride.promote(Priority::Critical);
     let index = target.index();
     drop(target);
     assert!(pass(&mut scheduler, now).is_empty());
@@ -2605,7 +2613,7 @@ fn a_ride_promoted_past_a_dropped_target_is_refused_with_it() {
 #[test]
 fn a_ride_of_a_refused_ride_is_refused() {
     let policy = Policy {
-        may_take: |profile| profile.urgency() != Urgency::Critical,
+        may_take: |profile| profile.priority() != Priority::Critical,
         ..Policy::for_slots(1)
     };
     let (pool, mut scheduler) = Pool::<P, A>::new(1, 32, policy);
@@ -2613,7 +2621,7 @@ fn a_ride_of_a_refused_ride_is_refused() {
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let target = pool.submit(Submission::new(Profile::read(), "row"));
     let mut first = pool.ride(&target);
-    first.promote(Urgency::Critical);
+    first.promote(Priority::Critical);
     let departures = pass(&mut scheduler, now);
     assert_eq!(
         departures.len(),
@@ -2830,7 +2838,7 @@ fn a_ride_of_a_refused_ticket_is_refused() {
         Effect::ReadOnly,
         Hold::OpenEnded,
         Sharing::Unshared,
-        Urgency::Interactive,
+        Priority::Interactive,
     );
     let refused = pool.submit(Submission::new(feed, "work"));
     let index = refused.index();
@@ -3128,7 +3136,7 @@ fn a_scheduler_thread_serves_callers_until_told_to_stop() {
 /// A pool a driver has handed its clock, whose scheduler sleeps, as a driver's does between
 /// passes.
 fn driven(policy: Policy) -> (Pool<P, A>, Scheduler<P, A>) {
-    let (pool, scheduler) = Pool::new(policy.limits[Urgency::Critical.index()], 32, policy);
+    let (pool, scheduler) = Pool::new(policy.limits[Priority::Critical.index()], 32, policy);
     pool.hand_clock(Instant::now);
     assert!(scheduler.park());
     (pool, scheduler)
@@ -3141,7 +3149,7 @@ fn driven(policy: Policy) -> (Pool<P, A>, Scheduler<P, A>) {
 fn a_submission_that_finds_no_room_marks_its_rank_and_rings_nobody() {
     let (pool, mut scheduler) = driven(Policy::for_slots(1));
     let now = Instant::now();
-    let rank = queued_bit(Profile::write().urgency());
+    let rank = queued_bit(Profile::write().priority());
     let _first = pool.submit(Submission::new(Profile::write(), "a"));
     assert!(scheduler.rung(), "with room, there is a departure to make");
     let running = pass(&mut scheduler, now);
@@ -3279,7 +3287,7 @@ fn a_batch_is_finished_by_its_runner_with_no_pass_and_no_ring() {
         Effect::ReadOnly,
         Hold::Brief,
         Sharing::Batch,
-        Urgency::Interactive,
+        Priority::Interactive,
     );
     let mut tickets: Vec<_> = ["a", "b", "c"]
         .into_iter()
@@ -3449,7 +3457,7 @@ fn a_pool_with_no_trips_to_spare_has_its_scheduler_finish_every_member() {
 fn a_submission_the_scheduler_has_something_to_decide_for_rings() {
     fn quiet(policy: Policy, driver: bool, asked: Submission<P>) -> bool {
         let (pool, mut scheduler) =
-            Pool::<P, A>::new(policy.limits[Urgency::Critical.index()], 32, policy);
+            Pool::<P, A>::new(policy.limits[Priority::Critical.index()], 32, policy);
         if driver {
             pool.hand_clock(Instant::now);
         }
@@ -3465,21 +3473,21 @@ fn a_submission_the_scheduler_has_something_to_decide_for_rings() {
         Effect::ReadOnly,
         Hold::Brief,
         Sharing::Batch,
-        Urgency::Interactive,
+        Priority::Interactive,
     );
     assert!(quiet(one(), true, Submission::new(write, "b")));
     assert!(quiet(one(), true, Submission::new(write, "b").keyed(7)));
     assert!(quiet(one(), true, Submission::new(batch, "b").keyed(7)));
-    let urgent = write.with_urgency(Urgency::Critical);
+    let urgent = write.with_priority(Priority::Critical);
     assert!(quiet(one(), true, Submission::new(urgent, "b")));
 
     assert!(
         !quiet(one(), false, Submission::new(write, "b")),
         "no driver"
     );
-    let deferred = write.with_urgency(Urgency::Deferred);
+    let deferred = write.with_priority(Priority::Background);
     assert!(!quiet(one(), true, Submission::new(deferred, "b")), "timed");
-    let spare = write.with_urgency(Urgency::Opportunistic);
+    let spare = write.with_priority(Priority::BestEffort);
     assert!(
         !quiet(one(), true, Submission::new(spare, "b")),
         "turned away"
@@ -3500,7 +3508,7 @@ fn a_submission_the_scheduler_has_something_to_decide_for_rings() {
         "a batch's hold counts from the pass that seats it"
     );
     let mut picky = one();
-    picky.may_take = |profile| profile.urgency() != Urgency::Critical;
+    picky.may_take = |profile| profile.priority() != Priority::Critical;
     assert!(!quiet(picky, true, Submission::new(urgent, "b")), "refused");
 }
 
@@ -3509,7 +3517,9 @@ fn a_submission_the_scheduler_has_something_to_decide_for_rings() {
 #[test]
 fn a_mark_with_nothing_waiting_behind_it_is_cleared_by_the_next_pass() {
     let (pool, mut scheduler) = driven(Policy::for_slots(1));
-    pool.shared().ledger.queue(queued_bit(Urgency::Interactive));
+    pool.shared()
+        .ledger
+        .queue(queued_bit(Priority::Interactive));
     assert!(pass(&mut scheduler, Instant::now()).is_empty());
     assert_eq!(pool.ledger().queued(), 0);
     assert!(scheduler.park());
@@ -3655,14 +3665,14 @@ fn a_request_a_boarding_batch_must_change_for_rings() {
             .keyed(8)
             .sharing_at_most(3)
     ));
-    let urgent = Profile::write_batched().with_urgency(Urgency::Critical);
+    let urgent = Profile::write_batched().with_priority(Priority::Critical);
     assert!(rings(
         Submission::new(urgent, "row").keyed(9).sharing_at_most(3)
     ));
     assert!(rings(row().sharing_at_most(2)));
     assert!(rings(row().carrying_at_most(8)));
     // And less urgent work boards it as it stands.
-    let later = Profile::write_batched().with_urgency(Urgency::Deferred);
+    let later = Profile::write_batched().with_priority(Priority::Background);
     assert!(!rings(
         Submission::new(later, "row").keyed(9).sharing_at_most(3)
     ));

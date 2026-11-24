@@ -628,9 +628,9 @@ mod tests {
         profile::{
             Effect,
             Hold,
+            Priority,
             Profile,
             Sharing,
-            Urgency,
         },
     };
 
@@ -728,7 +728,7 @@ mod tests {
             Effect::Write,
             Hold::Brief,
             Sharing::Coalesce,
-            Urgency::Interactive,
+            Priority::Interactive,
         );
         let asked = Submission::new(write, 0).keyed(7);
         let mut first = Box::pin(pool.share(asked, |_| std::future::pending::<u64>()));
@@ -764,7 +764,7 @@ mod tests {
         let Poll::Ready(Ok(held)) = pool.lease(Profile::write()).poll(&mut cx()) else {
             panic!("the pool is empty")
         };
-        let prefetch = Profile::read().with_urgency(Urgency::Opportunistic);
+        let prefetch = Profile::read().with_priority(Priority::BestEffort);
         let mut refused = pin!(pool.share(Submission::new(prefetch, 0).keyed(7), work));
         pass(&mut scheduler);
         assert_eq!(
@@ -1297,7 +1297,7 @@ mod tests {
 
         use crate::{
             Outcome,
-            profile::Urgency,
+            profile::Priority,
         };
 
         const REQUESTS: u16 = 32;
@@ -1366,12 +1366,13 @@ mod tests {
                             seed ^= seed << 17;
                             let key = keys[(seed >> 8) as usize % keys.len()];
                             let urgency = match (seed >> 16) % 8 {
-                                0 => Urgency::Critical,
-                                1 => Urgency::Deferred,
-                                _ => Urgency::Interactive,
+                                0 => Priority::Critical,
+                                1 => Priority::Background,
+                                _ => Priority::Interactive,
                             };
-                            let asked = Submission::new(Profile::read().with_urgency(urgency), key)
-                                .keyed(key);
+                            let asked =
+                                Submission::new(Profile::read().with_priority(urgency), key)
+                                    .keyed(key);
                             if (seed >> 24).is_multiple_of(8) {
                                 // Submitted: a runner answers it, or a leader it rides. Or
                                 // work that shares nothing, or that batches, whose runner
@@ -1379,7 +1380,7 @@ mod tests {
                                 let asked = match (seed >> 44) % 3 {
                                     0 => asked,
                                     1 => Submission {
-                                        profile: Profile::write().with_urgency(urgency),
+                                        profile: Profile::write().with_priority(urgency),
                                         ..asked
                                     },
                                     _ => Submission {
@@ -1489,7 +1490,7 @@ mod tests {
             // The last ends may still be on their way to the scheduler. And a batch whose runner
             // finished it with nothing waiting for its slot rang for nobody, so its key is
             // the scheduler's until a pass retires the trip: ring for one.
-            pool.lower_floor(Urgency::Opportunistic);
+            pool.lower_floor(Priority::BestEffort);
             let at_rest = || {
                 pool.ledger().busy() == 0 && keys.iter().all(|&key| flights.load(key) == (0, 0, 0))
             };
@@ -1674,9 +1675,9 @@ mod direct_tests {
         profile::{
             Effect,
             Hold,
+            Priority,
             Profile,
             Sharing,
-            Urgency,
         },
         scheduler::still,
     };
@@ -1817,7 +1818,7 @@ mod direct_tests {
             Effect::ReadOnly,
             Hold::Brief,
             Sharing::Any,
-            Urgency::Interactive,
+            Priority::Interactive,
         );
         let mut a = pool.enter(read());
         let leader = lead(&mut a);
@@ -2303,14 +2304,14 @@ mod direct_tests {
     #[test]
     fn a_flight_moved_up_as_its_leader_waits_alone_goes_when_its_new_urgency_may() {
         let mut policy = Policy::for_slots(2);
-        policy.limits[Urgency::Interactive.index()] = 1;
+        policy.limits[Priority::Interactive.index()] = 1;
         let (pool, mut scheduler) = pool(2, policy);
         assert!(scheduler.park());
         let mut a = pool.enter(Submission::new(Profile::read(), 1).keyed(1));
         let first = lead(&mut a);
         let mut b = pool.enter(read());
         assert!(waits_alone(&pool), "interactive work has its one slot");
-        let urgent = Profile::read().with_urgency(Urgency::Critical);
+        let urgent = Profile::read().with_priority(Priority::Critical);
         let mut c = pool.enter(Submission::new(urgent, 7).keyed(7));
         assert!(
             scheduler.rung(),
@@ -2343,11 +2344,11 @@ mod direct_tests {
         let first = lead(&mut a);
         let mut b = pool.enter(read());
         assert!(waits_alone(&pool));
-        let urgent = Profile::read().with_urgency(Urgency::Critical);
+        let urgent = Profile::read().with_priority(Priority::Critical);
         let mut c = pool.enter(Submission::new(urgent, 7).keyed(7));
         pass(&mut scheduler);
         assert!(!waits_alone(&pool), "its leader is the scheduler's");
-        let critical = Urgency::Critical.index() as u8;
+        let critical = Priority::Critical.index() as u8;
         assert_eq!(pool.shared().flights.look(7).waits(), critical);
         assert!(scheduler.park());
         let mut d = pool.enter(Submission::new(urgent, 7).keyed(7));
@@ -2373,7 +2374,7 @@ mod direct_tests {
         let first = lead(&mut a);
         let mut b = pool.enter(read());
         assert!(waits_alone(&pool));
-        let urgent = Profile::read().with_urgency(Urgency::Critical);
+        let urgent = Profile::read().with_priority(Priority::Critical);
         // Critical work for another key, with no room and the place for one taken.
         let mut other = pool.enter(Submission::new(urgent, 9).keyed(9));
         let mut c = pool.enter(Submission::new(urgent, 7).keyed(7));
@@ -2399,7 +2400,7 @@ mod direct_tests {
     #[test]
     fn a_promotion_aboard_a_flight_whose_leader_waits_alone_moves_it_up() {
         let mut policy = Policy::for_slots(2);
-        policy.limits[Urgency::Interactive.index()] = 1;
+        policy.limits[Priority::Interactive.index()] = 1;
         let (pool, mut scheduler) = pool(2, policy);
         assert!(scheduler.park());
         let mut cx = Context::from_waker(Waker::noop());
@@ -2414,7 +2415,7 @@ mod direct_tests {
             waits_alone(&pool),
             "no more urgent than the flight: its leader waits where it did"
         );
-        submitted.promote(Urgency::Critical);
+        submitted.promote(Priority::Critical);
         pass(&mut scheduler);
         assert!(!waits_alone(&pool));
         let second = lead(&mut b);
@@ -2566,9 +2567,9 @@ mod direct_tests {
     #[test]
     fn work_the_policy_will_not_take_is_refused_and_keeps_no_flight() {
         let mut policy = Policy::for_slots(2);
-        policy.may_take = |profile| profile.urgency() != Urgency::Critical;
+        policy.may_take = |profile| profile.priority() != Priority::Critical;
         let (pool, mut scheduler) = pool(2, policy);
-        let unwanted = Profile::read().with_urgency(Urgency::Critical);
+        let unwanted = Profile::read().with_priority(Priority::Critical);
         // It claims its key's slot, as any leader does, and the take turns it away.
         let mut a = pool.enter(Submission::new(unwanted, 7).keyed(7));
         assert!(poll(&mut a).is_pending());
@@ -2601,7 +2602,7 @@ mod direct_tests {
         pass(&mut scheduler);
         // A critical request for the second key is the scheduler's to join: it moves the
         // flight up, past the one that came first.
-        let urgent = Profile::read().with_urgency(Urgency::Critical);
+        let urgent = Profile::read().with_priority(Priority::Critical);
         let mut c = pool.enter(Submission::new(urgent, 7).keyed(7));
         assert_eq!(slot(&pool, 7), (true, false, 0), "not joined by its caller");
         pass(&mut scheduler);
@@ -2627,7 +2628,7 @@ mod direct_tests {
         let mut ahead = pool.enter(Submission::new(Profile::read(), 1).keyed(9));
         let mut b = pool.enter(read());
         // The critical ring is popped first: the leader has no trip yet when this joins.
-        let urgent = Profile::read().with_urgency(Urgency::Critical);
+        let urgent = Profile::read().with_priority(Priority::Critical);
         let mut c = pool.enter(Submission::new(urgent, 7).keyed(7));
         pass(&mut scheduler);
         assert_eq!(slot(&pool, 7), (true, true, 0));

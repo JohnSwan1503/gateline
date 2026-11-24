@@ -155,7 +155,7 @@ fn a_second_waiter_puts_both_in_the_schedulers_hands_in_the_order_they_came() {
     pass(&mut scheduler);
     assert_eq!(alone(&pool), 0, "adopted");
     assert_eq!(scheduler.waiting(), 2, "both wait with the scheduler now");
-    assert_eq!(pool.ledger().queued(), queued_bit(Urgency::Interactive));
+    assert_eq!(pool.ledger().queued(), queued_bit(Priority::Interactive));
 
     drop(held);
     pass(&mut scheduler);
@@ -356,14 +356,14 @@ fn only_work_the_scheduler_would_simply_hold_waits_alone() {
         Effect::Exclusive,
         Hold::Long,
         Sharing::Unshared,
-        Urgency::Interactive,
+        Priority::Interactive,
     );
     let cases = [
         (Profile::read(), true),
         (Profile::write(), true),
-        (Profile::read().with_urgency(Urgency::Critical), true),
-        (Profile::write().with_urgency(Urgency::Deferred), false),
-        (Profile::write().with_urgency(Urgency::Opportunistic), false),
+        (Profile::read().with_priority(Priority::Critical), true),
+        (Profile::write().with_priority(Priority::Background), false),
+        (Profile::write().with_priority(Priority::BestEffort), false),
         (exclusive, false),
     ];
     for (profile, waits_alone) in cases {
@@ -379,7 +379,7 @@ fn only_work_the_scheduler_would_simply_hold_waits_alone() {
             assert_eq!(alone(&pool), 0, "{profile:?}");
             assert_eq!(pool.shared().queue.len(), 1, "{profile:?}: pushed");
             pass(&mut scheduler);
-            if profile.urgency() == Urgency::Opportunistic {
+            if profile.priority() == Priority::BestEffort {
                 assert!(
                     matches!(
                         leasing.poll(&mut cx()),
@@ -496,14 +496,14 @@ fn a_rank_marked_as_it_wrote_itself_in_sends_the_waiter_to_the_scheduler() {
     let (pool, _scheduler) = pool(1);
     let shared = pool.shared();
     let held = fast(&pool, Profile::write());
-    shared.ledger.queue(queued_bit(Urgency::Deferred));
-    let word = Alone::word(7, Urgency::Interactive, 1, 3);
+    shared.ledger.queue(queued_bit(Priority::Background));
+    let word = Alone::word(7, Priority::Interactive, 1, 3);
     assert_eq!(
         settle(&shared.alone, &shared.ledger, &shared.terms, word),
         Settled::Queue
     );
     assert_eq!(alone(&pool), 0, "taken back out");
-    shared.ledger.dequeue(queued_bit(Urgency::Deferred));
+    shared.ledger.dequeue(queued_bit(Priority::Background));
     assert_eq!(
         settle(&shared.alone, &shared.ledger, &shared.terms, word),
         Settled::Alone,
@@ -523,12 +523,12 @@ fn a_give_back_hands_nothing_on_past_a_marked_rank() {
     let held = fast(&pool, Profile::write());
     let mut leasing = waiting(&pool, Profile::write());
     assert_eq!(alone(&pool), leasing.index());
-    shared.ledger.queue(queued_bit(Urgency::Critical));
+    shared.ledger.queue(queued_bit(Priority::Critical));
     drop(held);
     assert_eq!(pool.ledger().busy(), 0, "given back, not handed on");
     assert_eq!(alone(&pool), leasing.index());
     assert!(pool.bell().is_rung());
-    shared.ledger.dequeue(queued_bit(Urgency::Critical));
+    shared.ledger.dequeue(queued_bit(Priority::Critical));
     pass(&mut scheduler);
     let Poll::Ready(Ok(lease)) = leasing.poll(&mut cx()) else {
         panic!("adopted, and handed the slot that was back")
@@ -689,7 +689,7 @@ fn a_lease_pushed_behind_a_waiter_alone_does_not_pass_it() {
 fn a_lease_that_is_all_that_waits_under_a_raised_floor_is_seated() {
     let (pool, mut scheduler) = pool(2);
     let held = fast(&pool, Profile::write());
-    pool.raise_floor(Urgency::Critical);
+    pool.raise_floor(Priority::Critical);
     let mut leasing = waiting(&pool, Profile::write());
     assert_eq!(alone(&pool), leasing.index(), "asleep, and nothing marked");
     drop(held);
@@ -703,7 +703,7 @@ fn a_lease_that_is_all_that_waits_under_a_raised_floor_is_seated() {
         "seated: the floor is the scheduler's to wait out"
     );
     assert!(leasing.poll(&mut cx()).is_pending());
-    pool.lower_floor(Urgency::Opportunistic);
+    pool.lower_floor(Priority::BestEffort);
     pass(&mut scheduler);
     let Poll::Ready(Ok(lease)) = leasing.poll(&mut cx()) else {
         panic!("the floor is down")
@@ -850,7 +850,7 @@ fn a_waiter_adopted_beside_more_urgent_work_waits_its_turn_by_urgency() {
     let held = fast(&pool, Profile::write());
     let mut waiter = waiting(&pool, Profile::write());
     assert_eq!(alone(&pool), waiter.index());
-    let mut critical = waiting(&pool, Profile::write().with_urgency(Urgency::Critical));
+    let mut critical = waiting(&pool, Profile::write().with_priority(Priority::Critical));
     assert_eq!(pool.shared().queue.len(), 1, "the place is taken: pushed");
     pass(&mut scheduler);
     assert_eq!(alone(&pool), 0, "adopted");
@@ -886,7 +886,7 @@ fn a_word_read_before_a_waiter_left_claims_nobody_who_came_after() {
     let index = first.index();
     // A give-back's read.
     let read = shared.alone.waiter();
-    assert_eq!(Alone::read(read), (index, Urgency::Interactive, 1));
+    assert_eq!(Alone::read(read), (index, Priority::Interactive, 1));
     // The waiter gives up, and another comes for the same index, urgency and weight.
     drop(first);
     let second = waiting(&pool, Profile::write());
@@ -904,7 +904,7 @@ fn a_word_read_before_a_waiter_left_claims_nobody_who_came_after() {
         adopt(&shared.alone),
         Some((
             index,
-            Urgency::Interactive,
+            Priority::Interactive,
             shared.requests.get(index).serial()
         ))
     );
@@ -917,9 +917,9 @@ fn a_word_read_before_a_waiter_left_claims_nobody_who_came_after() {
 #[test]
 fn the_waiters_word_keeps_each_lane_whole() {
     let cases = [
-        (u16::MAX, Urgency::Critical, u16::MAX, u16::MAX),
-        (1, Urgency::Opportunistic, 0, 0),
-        (0x1234, Urgency::Interactive, 0xabcd, 0x8001),
+        (u16::MAX, Priority::Critical, u16::MAX, u16::MAX),
+        (1, Priority::BestEffort, 0, 0),
+        (0x1234, Priority::Interactive, 0xabcd, 0x8001),
     ];
     for (index, urgency, weight, serial) in cases {
         let alone = Alone::new();
@@ -971,7 +971,7 @@ fn callers_that_wait_alone_and_give_up(slots: u16, callers: usize, spin: Option<
                 let waker = Waker::from(Arc::new(Unpark(thread::current())));
                 let mut cx = Context::from_waker(&waker);
                 let profile = if caller % 3 == 2 {
-                    Profile::read().with_urgency(Urgency::Critical)
+                    Profile::read().with_priority(Priority::Critical)
                 } else {
                     Profile::write()
                 };
@@ -1089,14 +1089,14 @@ fn a_leader_that_comes_to_rest_under_a_flight_moved_up_rings_to_be_seated() {
         .get(index)
         .reset_as(&Submission::new(profile, ()).keyed(7), 0, true);
     assert!(shared.flights.claim(7, index).is_ok());
-    shared.flights.wait(7, profile.urgency().index() as u8);
+    shared.flights.wait(7, profile.priority().index() as u8);
     shared.requests.get(index).lease().wait_flight();
     // The scheduler, meanwhile.
     let seen = shared.flights.hold(7);
     assert!(
         shared
             .flights
-            .raise(7, seen, Urgency::Critical.index() as u8)
+            .raise(7, seen, Priority::Critical.index() as u8)
     );
     shared.flights.unhold(7);
 
@@ -1108,7 +1108,7 @@ fn a_leader_that_comes_to_rest_under_a_flight_moved_up_rings_to_be_seated() {
     assert!(pool.bell().is_rung(), "and rang");
     pass(&mut scheduler);
     assert_eq!(alone(&pool), 0, "seated, at the urgency its word says");
-    assert_eq!(pool.ledger().queued(), queued_bit(Urgency::Critical));
+    assert_eq!(pool.ledger().queued(), queued_bit(Priority::Critical));
 
     drop(held);
     pass(&mut scheduler);

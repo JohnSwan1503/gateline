@@ -20,7 +20,7 @@ fn triples() -> impl Iterator<Item = (Effect, Hold, Sharing)> {
 
 fn profiles() -> impl Iterator<Item = Profile> {
     triples().flat_map(|(effect, hold, sharing)| {
-        Urgency::ALL
+        Priority::ALL
             .into_iter()
             .filter_map(move |urgency| Profile::try_new(effect, hold, sharing, urgency))
     })
@@ -40,24 +40,24 @@ fn index_all_and_discriminant_agree() {
         assert_eq!(v.index(), i);
         assert_eq!(Sharing::try_from_discriminant(v.discriminant()), Some(*v));
     }
-    for (i, v) in Urgency::ALL.iter().enumerate() {
+    for (i, v) in Priority::ALL.iter().enumerate() {
         assert_eq!(v.index(), i);
-        assert_eq!(Urgency::try_from_discriminant(v.discriminant()), Some(*v));
+        assert_eq!(Priority::try_from_discriminant(v.discriminant()), Some(*v));
     }
 }
 
 #[test]
 fn urgency_is_a_thermometer_code() {
-    for a in Urgency::ALL {
-        for b in Urgency::ALL {
+    for a in Priority::ALL {
+        for b in Priority::ALL {
             assert_eq!(
-                Urgency::try_from_discriminant(a.discriminant() | b.discriminant()),
+                Priority::try_from_discriminant(a.discriminant() | b.discriminant()),
                 Some(a.max(b))
             );
         }
     }
-    assert_eq!(Urgency::try_from_discriminant(0b010), None);
-    assert_eq!(Urgency::try_from_discriminant(0b100), None);
+    assert_eq!(Priority::try_from_discriminant(0b010), None);
+    assert_eq!(Priority::try_from_discriminant(0b100), None);
 }
 
 #[test]
@@ -154,7 +154,7 @@ fn consistency_is_one_mask() {
         let by_mask = sharing.discriminant() & (effect.discriminant() | hold.discriminant()) == 0;
         assert_eq!(by_sharing, by_mask, "{effect:?} {hold:?} {sharing:?}");
         assert_eq!(
-            Profile::try_new(effect, hold, sharing, Urgency::Deferred).is_some(),
+            Profile::try_new(effect, hold, sharing, Priority::Background).is_some(),
             by_mask
         );
     }
@@ -164,7 +164,7 @@ fn consistency_is_one_mask() {
 fn only_exclusive_and_pinned_work_share_nothing() {
     let mut built = 0;
     for (effect, hold, sharing) in triples() {
-        let profile = Profile::try_new(effect, hold, sharing, Urgency::Interactive);
+        let profile = Profile::try_new(effect, hold, sharing, Priority::Interactive);
         if effect == Effect::Exclusive && sharing != Sharing::Unshared {
             assert!(profile.is_none(), "exclusive work shares nothing");
         }
@@ -191,7 +191,7 @@ fn only_exclusive_and_pinned_work_share_nothing() {
             Effect::Write,
             Hold::Brief,
             Sharing::Coalesce,
-            Urgency::Interactive
+            Priority::Interactive
         )
         .is_some(),
         "an idempotent commit rides"
@@ -201,7 +201,7 @@ fn only_exclusive_and_pinned_work_share_nothing() {
             Effect::Write,
             Hold::Brief,
             Sharing::Any,
-            Urgency::Interactive
+            Priority::Interactive
         )
         .is_some(),
         "and batches"
@@ -210,7 +210,7 @@ fn only_exclusive_and_pinned_work_share_nothing() {
 
 #[test]
 fn the_ready_made_profiles_are_what_they_say() {
-    let made = |effect, sharing| Profile::new(effect, Hold::Brief, sharing, Urgency::Interactive);
+    let made = |effect, sharing| Profile::new(effect, Hold::Brief, sharing, Priority::Interactive);
     assert_eq!(Profile::read(), made(Effect::ReadOnly, Sharing::Coalesce));
     assert_eq!(
         Profile::read_batched(),
@@ -226,8 +226,8 @@ fn the_ready_made_profiles_are_what_they_say() {
 #[test]
 fn new_panics_exactly_where_try_new_is_none() {
     for (effect, hold, sharing) in triples() {
-        let strict = Profile::try_new(effect, hold, sharing, Urgency::Critical);
-        let loud = catch_unwind(|| Profile::new(effect, hold, sharing, Urgency::Critical)).ok();
+        let strict = Profile::try_new(effect, hold, sharing, Priority::Critical);
+        let loud = catch_unwind(|| Profile::new(effect, hold, sharing, Priority::Critical)).ok();
         assert_eq!(strict, loud, "{effect:?} {hold:?} {sharing:?}");
     }
 }
@@ -241,7 +241,7 @@ fn bits_round_trip_every_profile() {
         assert_eq!(unsafe { Profile::from_bits_unchecked(bits) }, profile);
         assert!(seen.insert(bits), "two profiles share a word");
     }
-    assert_eq!(seen.len(), CONSISTENT * Urgency::ALL.len());
+    assert_eq!(seen.len(), CONSISTENT * Priority::ALL.len());
 }
 
 #[test]
@@ -297,7 +297,7 @@ fn from_bits_rejects_junk() {
             Effect::Write,
             Hold::Brief,
             Sharing::Coalesce,
-            Urgency::Interactive
+            Priority::Interactive
         )),
         "an idempotent write rides"
     );
@@ -307,7 +307,7 @@ fn from_bits_rejects_junk() {
             Effect::Write,
             Hold::Brief,
             Sharing::Any,
-            Urgency::Interactive
+            Priority::Interactive
         )),
         "and batches"
     );
@@ -317,7 +317,7 @@ fn from_bits_rejects_junk() {
             Effect::ReadOnly,
             Hold::Brief,
             Sharing::Unshared,
-            Urgency::Opportunistic
+            Priority::BestEffort
         ))
     );
 }
@@ -326,9 +326,9 @@ fn from_bits_rejects_junk() {
 fn every_word_a_promotion_can_reach_is_a_profile() {
     for profile in profiles() {
         let bits = profile.to_bits();
-        for urgency in Urgency::ALL {
+        for urgency in Priority::ALL {
             assert_eq!(
-                Profile::from_bits(bits | urgency_bits(urgency)),
+                Profile::from_bits(bits | priority_bits(urgency)),
                 Some(profile.promoted(urgency))
             );
         }

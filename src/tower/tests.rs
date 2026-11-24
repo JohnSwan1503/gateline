@@ -41,9 +41,9 @@ pub(super) struct Seen {
     pub(super) held: AtomicBool,
 }
 
-/// A service that answers a request with twice it, once `held` is lowered, and fails an odd
-/// one. Each clone knows whether it was polled ready, as a service that reserves something
-/// does, and rejects a call it was not polled ready for.
+/// A service that responds to a request with twice it, once `held` is lowered, and fails an odd
+/// one. Each clone knows whether it was polled ready, as a service that reserves something does,
+/// and rejects a call it was not polled ready for.
 pub(super) struct Double {
     pub(super) seen: Arc<Seen>,
     pub(super) ready: bool,
@@ -127,7 +127,7 @@ fn pool(slots: u16, requests: u16) -> (Pooled, Scheduler<(), ()>) {
 
 fn tick(scheduler: &mut Scheduler<(), ()>) {
     scheduler.tick(Instant::now(), &mut |_| {
-        unreachable!("a layer leases: nothing is dispatched")
+        unreachable!("a layer acquires: nothing is dispatched")
     });
 }
 
@@ -257,7 +257,7 @@ fn the_more_urgent_request_goes_first() {
 }
 
 #[test]
-fn a_weight_counts_against_the_mark() {
+fn a_weight_counts_against_the_weight_limit() {
     let policy = Policy {
         weight_limits: [10; 4],
         ..Policy::for_slots(4)
@@ -282,7 +282,7 @@ fn a_weight_counts_against_the_mark() {
     tick(&mut scheduler);
     assert!(
         light.as_mut().poll(&mut cx()).is_pending(),
-        "three slots free, and the weight in flight over the mark"
+        "three slots free, and the weight in flight over the weight limit"
     );
 
     seen.held.store(false, Ordering::SeqCst);

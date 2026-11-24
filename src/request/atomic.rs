@@ -25,11 +25,11 @@ use crate::{
 /// every word ever stored is a valid request.
 ///
 /// The profile field only rises in priority: [`promote`] is one `fetch_or`. The history field only
-/// records: [`cancel`] is one `fetch_or`. The seat is written once, by [`attach`], which is one
-/// compare-and-swap against the word the scheduler decided from, and cleared at most once,
-/// by [`detach`], which is one `fetch_and`. All of these commute or fail cleanly, and because
-/// every field moves a bounded number of times a loop over the word retries a bounded number
-/// of times. Finishing is not a move of this word: it is one `fetch_or` on the
+/// records: [`cancel`] is one `fetch_or`. The attachment is written once, by [`attach`], which is
+/// one compare-and-swap against the word the scheduler decided from, and cleared at most once, by
+/// [`detach`], which is one `fetch_and`. All of these commute or fail cleanly, and because every
+/// field moves a bounded number of times a loop over the word retries a bounded number of times.
+/// Finishing is not a move of this word: it is one `fetch_or` on the
 /// [reader word](crate::readers::AtomicReaders).
 ///
 /// [`promote`]: AtomicRequest::promote
@@ -73,8 +73,8 @@ impl AtomicRequest {
 impl AtomicRequest {
     /// Nobody wants the response any more. One `fetch_or`.
     ///
-    /// Returns the request as it was: with no seat, the scheduler will reject it, if it has
-    /// not already; with one, the group runs regardless.
+    /// Returns the request as it was: with no attachment, the scheduler will reject it, if it
+    /// has not already; with one, the group runs regardless.
     #[inline]
     pub fn cancel(&self) -> Request {
         Self::decode(
@@ -84,14 +84,14 @@ impl AtomicRequest {
     }
 }
 
-// Seat field
+// Attachment field
 impl AtomicRequest {
-    /// Seat the request on `group` as `role`, if it is still exactly `waiting`. One
+    /// Attach the request to `group` as `role`, if it is still exactly `waiting`. One
     /// compare-and-swap.
     ///
     /// `waiting` is the word the decision was made from. `Ok` carries it; `Err` carries what
     /// was found instead, to decide from again. Whatever moved it in between, a promotion, a
-    /// cancellation or another seat, is in that word.
+    /// cancellation or another attachment, is in that word.
     ///
     /// ## Panics
     ///
@@ -104,9 +104,9 @@ impl AtomicRequest {
     /// Take the request off its group. One `fetch_and` that clears the role and the group
     /// together. Returns the request as it was.
     ///
-    /// For the scheduler, when a group is abandoned before it departs: the request sits
+    /// For the scheduler, when a group is abandoned before it starts: the request sits
     /// nowhere again, and the finish that follows reads as a rejection rather than as done.
-    /// Nothing else moves the seat field, so this commutes with every other operation.
+    /// Nothing else moves the attachment field, so this commutes with every other operation.
     #[inline]
     pub fn detach(&self) -> Request {
         Self::decode(self.0.fetch_and(!attachment_field(), Ordering::AcqRel))
@@ -134,8 +134,8 @@ impl AtomicRequest {
         // priority bits or the cancelled bit OR'd in, the role and group cleared together, or a
         // whole `Request` swapped in. The profile field stays a profile, since priority is a
         // thermometer code and no sharing needs it; the history field is closed under OR, and the
-        // seat is only ever swapped in whole or cleared whole, and no role with group zero is a
-        // request.
+        // attachment is only ever swapped in whole or cleared whole, and no role with group zero
+        // is a request.
         unsafe { Request::from_bits_unchecked(bits) }
     }
 }

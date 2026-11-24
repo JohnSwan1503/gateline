@@ -1,27 +1,27 @@
-//! A request is a profile and a seat. The [`Profile`] says how the work behaves; the rest of
-//! the word says where the request sits, waiting for the pool or attached to a group, and whether
-//! anyone still wants the response. Whether the scheduler has finished it is kept on the
+//! A request is a profile and an attachment. The [`Profile`] says how the work behaves; the rest
+//! of the word says where the request sits, waiting for the pool or attached to a group, and
+//! whether anyone still wants the response. Whether the scheduler has finished it is kept on the
 //! [reader word](crate::readers) instead, so that finishing is one move on one word.
 //!
 //! ## The word
 //!
 //! ```text
-//! bits    field      moves
+//! bits    field     moves
 //!  0..32  profile   priority rises (fetch_or); the rest is fixed; see profile
 //! 32..40  history   0b1 cancelled; recorded once, never erased (fetch_or)
 //! 40..48  role      0b001 in a group, 0b011 and gets its own response, 0b111 and leads it;
 //!                   written once, with the group, by the attaching compare-and-swap, and
 //!                   cleared with it, by one fetch_and, if the group is abandoned
-//! 48..64  group      which group; written once, with the role, and cleared with it
+//! 48..64  group     which group; written once, with the role, and cleared with it
 //! ```
 //!
-//! Every field is set-once or set-only, except the seat, which is set once and may be cleared
-//! once, so a word changes at most eight times in its life: three priority bits can rise, two
-//! sharing bits can fall, one event can be recorded, and the seat can be written and
+//! Every field is set-once or set-only, except the attachment, which is set once and may be
+//! cleared once, so a word changes at most eight times in its life: three priority bits can rise,
+//! two sharing bits can fall, one event can be recorded, and the attachment can be written and
 //! cleared. Any compare-and-swap loop on the word therefore retries at most eight times: it is
 //! wait-free with a constant bound, not merely lock-free. That is the property a counter cannot
-//! have, since counts go both ways, which is why the pool word, the
-//! [pool status](crate::status), moves by `fetch_add` with an undo rather than by loops.
+//! have, since counts go both ways, which is why the pool word, the [pool status](crate::status),
+//! moves by `fetch_add` with an undo rather than by loops.
 //!
 //! State is not stored; it is read off the role and the [reader word](crate::readers)'s
 //! finished bit, which the scheduler sets with one `fetch_or` as its last move on the request.
@@ -40,10 +40,9 @@
 //! regardless and the response is dropped.
 //!
 //! Attaching is the one place two fields must be read together, so it is a compare-and-swap: the
-//! scheduler loads the word, decides from the profile and history it saw, and swaps the seat in
-//! only if the word is still exactly that. Anything that moved it in between, a promotion, a
-//! cancellation, another seat, fails the swap and hands back the word to decide
-//! from again.
+//! scheduler loads the word, decides from the profile and history it saw, and swaps the attachment
+//! in only if the word is still exactly that. Anything that moved it in between, a promotion, a
+//! cancellation, another attachment, fails the swap and hands back the word to decide from again.
 #![cfg_attr(feature = "internals", doc = "```")]
 #![cfg_attr(not(feature = "internals"), doc = "```ignore")]
 //! use gateline::{
@@ -59,14 +58,14 @@
 //! let request = node.word();
 //! let group = 7;
 //!
-//! // The scheduler found a group this request can ride.
+//! // The scheduler found a group this request can follow.
 //! let seen = request.load();
 //! if node.state() == State::Queued
 //!     && !seen.history().cancelled()
 //!     && seen.profile().sharing().coalesces()
 //! {
 //!     match request.attach(seen, Role::Follower, group) {
-//!         Ok(_) => { /* it rides */ }
+//!         Ok(_) => { /* it follows */ }
 //!         Err(now) => { /* something moved it; decide again from `now` */ }
 //!     }
 //! }
@@ -97,8 +96,9 @@ pub use state::State;
 
 use crate::profile::Profile;
 
-/// A profile and a seat: eight bytes, profile, history, role, group, in that order in memory, so
-/// [`Request::to_bits`] is free and an [`AtomicRequest`] can hold one and move it in place.
+/// A profile and an attachment: eight bytes, profile, history, role, group, in that order in
+/// memory, so [`Request::to_bits`] is free and an [`AtomicRequest`] can hold one and move it in
+/// place.
 ///
 /// A request exists only if it sits somewhere or nowhere: a role of `None` goes with group zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -181,7 +181,11 @@ impl Request {
     #[cfg_attr(feature = "internals", doc = "```compile_fail")]
     #[cfg_attr(not(feature = "internals"), doc = "```ignore")]
     /// use gateline::{profile::Profile, internals::{Request, Role}};
-    /// let _ = const { Request::new(Profile::read()).attached(Role::Follower, 1).attached(Role::Leader, 2) };
+    /// let _ = const {
+    ///     Request::new(Profile::read())
+    ///         .attached(Role::Follower, 1)
+    ///         .attached(Role::Leader, 2)
+    /// };
     /// ```
     #[inline]
     pub const fn attached(self, role: Role, group: u16) -> Request {
@@ -189,7 +193,7 @@ impl Request {
             !self.role.in_group(),
             "only a request sitting nowhere can be attached"
         );
-        assert!(role.in_group(), "a seat is a role in a group");
+        assert!(role.in_group(), "an attachment is a role in a group");
         Request {
             role,
             group,

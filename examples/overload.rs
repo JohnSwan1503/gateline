@@ -179,10 +179,10 @@ fn main() {
         // waits for a slot to come free and no longer.
         assert!(p99(&mut urgent.health) * 2 < p99(&mut alike.health));
         assert!(p99(&mut urgent.pages) * 2 < p99(&mut alike.pages));
-        // So users, who ask again once they are answered, are served more pages in the
-        // same time. Reports give way and are still served: fewer of them, since by
-        // default a quarter of the slots is kept from background work, for whoever is
-        // waiting. `Builder::slot_limit` moves that.
+        // So users, who ask again once they have their response, are served more pages
+        // in the same time. Reports give way and are still served: fewer of them, since
+        // by default a quarter of the slots is kept from background work, for whoever
+        // is waiting. `Builder::slot_limit` moves that.
         assert!(urgent.pages.len() > alike.pages.len());
         assert!(urgent.reports > 0);
         // Shedding stops them until the floor comes down.

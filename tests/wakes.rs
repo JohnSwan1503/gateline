@@ -5,9 +5,9 @@
 //! check of the slot's read with no atomic against the release's take, for Miri; and a
 //! promotion after a finish. `GATELINE_ITERS` and `GATELINE_RACE_ITERS` lengthen the hunt.
 //!
-//! And callers on plain threads ringing the tokio driver at once, which a driver slot that
-//! woke in place could lose a ring to: the first wake still held the slot when a second ring
-//! found the task parked again, and that wake did nothing.
+//! And callers on plain threads notifying the tokio driver at once, which a driver slot that
+//! woke in place could lose a notification to: the first wake still held the slot when a second
+//! notification found the task parked again, and that wake did nothing.
 
 use std::{
     sync::{
@@ -45,7 +45,7 @@ use gateline::{
     },
 };
 
-/// Answer every member with its payload plus one, then complete.
+/// Respond to every member with its payload plus one, then complete.
 fn run(pool: &Pool<u64, u64>, dispatch: &Dispatch) {
     for member in pool.members(dispatch) {
         if let Some(payload) = pool.payload(member) {
@@ -89,7 +89,7 @@ struct Tally {
 /// One caller: `iters` requests, each awaited by parking, with a 2 s timeout that counts as a
 /// lost wake, and a 20 s one that fails the test outright. `fresh`: a new waker per request, so
 /// the registration always writes; otherwise one waker for the thread. `keyed`: every other
-/// request a keyed read, riding others.
+/// request a keyed read, following others.
 fn park_caller(
     pool: &Pool<u64, u64>,
     id: u64,
@@ -130,7 +130,7 @@ fn park_caller(
                     }
                     break;
                 }
-                Poll::Ready(Outcome::NoResponse) => panic!("unanswered"),
+                Poll::Ready(Outcome::NoResponse) => panic!("no response"),
                 Poll::Ready(Outcome::Rejected) => panic!("rejected"),
                 Poll::Ready(Outcome::Full) => panic!("the pool had room"),
                 Poll::Pending => {
@@ -176,7 +176,7 @@ fn iters() -> u64 {
 
 /// A spinning scheduler thread, eight parking callers on six request indices, so indices move
 /// between threads all the time: half the callers register a fresh waker per request, half keep
-/// one; some ride keys.
+/// one; some follow by key.
 #[test]
 #[cfg_attr(miri, ignore)]
 fn spinning_scheduler_parking_callers_lose_no_wake() {
@@ -291,12 +291,12 @@ fn tokio_driver_tasks_lose_no_wake() {
     assert_eq!(timeouts.load(Ordering::Relaxed), 0);
 }
 
-/// The tokio driver on a current-thread runtime, rung by callers on plain
-/// threads that spin on their tickets and submit again at once, so rings that find the task
-/// parked come from several threads close together, while the last one's wake may still be
-/// under way: a wake from a plain thread unparks the runtime's thread, a syscall. Every ring
-/// that finds the task parked must wake it; a lost one leaves the task asleep and every caller
-/// spinning until its deadline. With the slot woken in place, this lost a ring within a few
+/// The tokio driver on a current-thread runtime, notified by callers on plain threads that spin
+/// on their tickets and submit again at once, so notifications that find the task parked come
+/// from several threads close together, while the last one's wake may still be under way: a wake
+/// from a plain thread unparks the runtime's thread, a syscall. Every notification that finds
+/// the task parked must wake it; a lost one leaves the task asleep and every caller spinning
+/// until its deadline. With the slot woken in place, this lost a notification within a few
 /// hundred requests.
 #[cfg(feature = "tokio")]
 #[test]
@@ -333,7 +333,8 @@ fn tokio_driver_notified_by_plain_threads_at_once_loses_no_notification() {
                                 Poll::Pending => {
                                     assert!(
                                         Instant::now() < deadline,
-                                        "request {i} of caller {id} never settled: a ring lost"
+                                        "request {i} of caller {id} never settled: a \
+                                         notification lost"
                                     );
                                     thread::yield_now();
                                 }

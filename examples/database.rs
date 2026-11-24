@@ -7,7 +7,7 @@
 //! - a read is shared: the same query asked twenty times at once runs once;
 //! - a migration needs the database to itself: the pool stops letting work in, waits for
 //!   what is running to finish, runs the migration alone, and opens again;
-//! - a health check is let past a migration, so the database does not look dead meanwhile;
+//! - a health check bypasses a migration, so the database does not look dead meanwhile;
 //! - a subscription, which would keep its connection for good, is rejected.
 //!
 //! ```sh
@@ -70,7 +70,7 @@ impl Connection {
 }
 
 struct Database {
-    /// A slot for each connection. It carries nothing, and answers a query's result.
+    /// A slot for each connection. It carries nothing, and responds with a query's result.
     pool: Pool<(), String>,
     connections: Vec<Connection>,
     queries: AtomicUsize,
@@ -99,7 +99,7 @@ impl Database {
     async fn run(&self, slot: u16, sql: &str) -> String {
         assert!(
             !self.migrating.load(Ordering::SeqCst),
-            "nothing ordinary runs beside a migration"
+            "nothing ordinary bypasses a migration"
         );
         self.queries.fetch_add(1, Ordering::SeqCst);
         self.running.fetch_add(1, Ordering::SeqCst);
@@ -111,7 +111,7 @@ impl Database {
         rows
     }
 
-    /// A write: a connection of its own, for as long as the lease is held.
+    /// A write: a connection of its own, for as long as the permit is held.
     async fn write(&self, sql: &str) -> Result<String, Unavailable> {
         let permit = self.pool.acquire(Profile::write()).await?;
         Ok(self.run(permit.slot(), sql).await)
@@ -125,7 +125,7 @@ impl Database {
         Ok(rows)
     }
 
-    /// A migration: alone in the database from the moment the lease is granted.
+    /// A migration: alone in the database from the moment the permit is granted.
     async fn migrate(&self, sql: &str) -> Result<String, Unavailable> {
         let permit = self.pool.acquire(MIGRATION).await?;
         assert_eq!(
@@ -139,7 +139,7 @@ impl Database {
             .query(sql, Duration::from_millis(40))
             .await;
         self.migrating.store(false, Ordering::SeqCst);
-        // Dropping the lease opens the pool again.
+        // Dropping the permit opens the pool again.
         Ok(done)
     }
 
@@ -217,7 +217,7 @@ fn main() {
         writers.push(spawn_write(8));
         // A health check does not.
         let bypassed = database.ping().await.unwrap();
-        println!("the health check ran beside the migration: {bypassed}");
+        println!("the health check bypassed the migration: {bypassed}");
         assert!(bypassed);
 
         migration.await.unwrap();

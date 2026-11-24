@@ -1,7 +1,7 @@
 //! Real threads: a scheduler thread with an inline runner, and callers on other threads. Keyed
-//! reads that ride each other, reading answers in place from the record while other followers add
-//! to and leave the reader word on the same line; and rides of a request that another thread
-//! is promoting. For Miri's race detector.
+//! reads that follow each other, reading responses in place from the record while other followers
+//! add to and leave the reader word on the same line; and followers of a request that another
+//! thread is promoting. For Miri's race detector.
 use std::{
     sync::atomic::{
         AtomicBool,
@@ -34,8 +34,8 @@ use gateline::{
 const CALLERS: u64 = 3;
 const ROUNDS: u64 = if cfg!(miri) { 4 } else { 2000 };
 
-/// Tick and run what departs, inline, until `stop`: each group's leader is answered with its
-/// payload and one. Between passes the thread yields, or sleeps for `pause` if that is longer
+/// Tick and run what is dispatched, inline, until `stop`: each group's leader is responded to with
+/// its payload and one. Between ticks the thread yields, or sleeps for `pause` if that is longer
 /// than nothing, so that a tick finds what several callers pushed meanwhile.
 fn serve(
     pool: &Pool<u64, Box<u64>>,
@@ -111,7 +111,7 @@ fn threaded_keyed_followers_read_in_place() {
                                 drop(ans);
                                 assert_eq!(**again, key + 1);
                             }
-                            Outcome::NoResponse => panic!("unanswered"),
+                            Outcome::NoResponse => panic!("no response"),
                             Outcome::Rejected => panic!("rejected"),
                             Outcome::Full => panic!("the pool had room"),
                         }
@@ -125,10 +125,10 @@ fn threaded_keyed_followers_read_in_place() {
     });
 }
 
-/// Requests promoted on one thread while another rides each and promotes the ride, and a
-/// scheduler that passes now and then. A ride is pushed at a priority its target has not been
-/// pushed at yet, or is promoted past it, so a tick can come to the ride first: it attaches the
-/// target before it, and the ride reads the target's response, never rejected.
+/// Requests promoted on one thread while another follows each and promotes the follower, and a
+/// scheduler that ticks now and then. A follower is pushed at a priority its target has not been
+/// pushed at yet, or is promoted past it, so a tick can come to the follower first: it attaches
+/// the target before it, and the follower reads the target's response, never rejected.
 #[test]
 fn threaded_follows_of_requests_being_promoted_are_never_rejected() {
     const BATCH: u64 = 16;
@@ -171,7 +171,7 @@ fn threaded_follows_of_requests_being_promoted_are_never_rejected() {
                 };
                 match out {
                     Outcome::Done(ans) => assert_eq!(**ans, i + 1),
-                    Outcome::NoResponse => panic!("unanswered"),
+                    Outcome::NoResponse => panic!("no response"),
                     Outcome::Rejected => panic!("rejected"),
                     Outcome::Full => panic!("the pool had room"),
                 }

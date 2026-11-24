@@ -1,8 +1,8 @@
 //! A semaphore that knows what matters.
 //!
 //! One slot, and six callers that want it at once. A plain semaphore would serve them in the
-//! order they came. This one serves the health check first, then the people waiting on an
-//! answer, then the background jobs, and tells the nice-to-have work to go away, since there
+//! order they came. This one serves the health check first, then the people waiting on a
+//! response, then the background jobs, and tells the nice-to-have work to go away, since there
 //! is no room for it.
 //!
 //! ```sh
@@ -36,7 +36,7 @@ async fn work(
     in_line.wait().await;
     let permit = asking.await.expect("not rejected");
     ran.lock().unwrap().push(priority);
-    // The slot goes back when the lease is dropped.
+    // The slot goes back when the permit is dropped.
     drop(permit);
 }
 

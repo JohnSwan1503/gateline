@@ -46,7 +46,7 @@ impl<C, Res> ShareLayer<C, Res> {
     }
 }
 
-// Written out rather than derived: a derive would ask `R: Clone`.
+// Written out rather than derived: a derive would ask `Res: Clone`.
 impl<C: Clone, Res> Clone for ShareLayer<C, Res> {
     fn clone(&self) -> ShareLayer<C, Res> {
         ShareLayer {
@@ -161,7 +161,7 @@ where
 }
 
 /// What a response's future holds of the pool, as plain data beside the handle it came from,
-/// as `Admit`'s does: an entry that waits, or the lead of a group. Whatever is held when it
+/// as `Admit`'s does: an entry that waits, or the leader of a group. Whatever is held when it
 /// drops is given up: an entry leaves the queue, and a group led is lost, for the policy to
 /// lead again or end.
 struct ShareGuard<Res> {
@@ -173,17 +173,17 @@ enum Held {
     Nothing,
     /// An entry, not yet resolved.
     Entered(RawEnter),
-    /// The lead of a group: its slot, and everyone aboard waiting on this caller.
+    /// The leader of a group: its slot, and everyone in it waiting on this caller.
     Leading(RawLeader),
 }
 
 /// What an entry resolved to, with nothing borrowed.
 enum EnteredOwned<Res> {
-    /// This caller leads, and the hold has the lead.
+    /// This caller leads, and the guard has the leader.
     Leader,
     /// Someone else led: a clone of its response.
     Done(Res),
-    /// Whoever led answered nothing: its service failed it, or it went away.
+    /// Whoever led gave no response: its service failed it, or it went away.
     NoResponse,
     Rejected,
     /// The pool had no room for the request.
@@ -227,7 +227,7 @@ impl<Res> ShareGuard<Res> {
         }
     }
 
-    /// The group this caller leads is done: `response` for everyone aboard, if the service gave
+    /// The group this caller leads is done: `response` for everyone in it, if the service gave
     /// one, and the slot back.
     fn finish(&mut self, response: Option<&Res>)
     where
@@ -240,7 +240,7 @@ impl<Res> ShareGuard<Res> {
         // once.
         let leader = unsafe { Leader::from_raw(&self.pool, leading) };
         if let Some(response) = response {
-            // Rejected only if a leader before this one answered and then went away: what it
+            // Rejected only if a leader before this one responded and then went away: what it
             // put is what the others read.
             let _ = leader.respond(response.clone());
         }
@@ -269,7 +269,7 @@ pin_project! {
     /// The response of a service behind [`Share`]: the service's own if this request leads,
     /// and a clone of the leader's if another does. Dropping it gives up: a request still
     /// waiting leaves the queue, and one that leads loses its group, which the pool's policy
-    /// hands to the next request aboard or ends.
+    /// hands to the next request in it or ends.
     #[must_use = "a response does nothing unless polled; dropping it gives up"]
     pub struct ShareFuture<S, ServiceRequest>
     where
@@ -278,7 +278,7 @@ pin_project! {
         #[pin]
         state: State<S, ServiceRequest>,
         guard: ShareGuard<S::Response>,
-        // What the request asked, to ask again if whoever led it answers nothing.
+        // What the request asked, to ask again if whoever led it gives no response.
         asked: Submission<()>,
     }
 }
@@ -291,9 +291,9 @@ pin_project! {
         S: Service<ServiceRequest>,
     {
         /// Entered, with the service that was polled ready: it leads, or reads a leader's
-        /// answer.
+        /// response.
         Entered { service: S, request: ServiceRequest },
-        /// Leading: under the slot, for everyone aboard.
+        /// Leading: under the slot, for everyone in the group.
         Leading {
             #[pin]
             response: S::Future,

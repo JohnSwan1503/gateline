@@ -135,7 +135,7 @@ fn state_is_read_off_the_role_and_the_reader_word() {
     assert_eq!(
         detached.state(),
         State::Rejected,
-        "a seat taken back before the finish comes off as a rejection"
+        "an attachment taken back before the finish comes off as a rejection"
     );
     for node in [&queued, &scheduled, &rejected, &done] {
         let state = node.state();
@@ -150,7 +150,7 @@ fn state_is_read_off_the_role_and_the_reader_word() {
 }
 
 #[test]
-fn unseating_puts_a_attached_request_back_in_the_queue() {
+fn detaching_puts_an_attached_request_back_in_the_queue() {
     let attached = Request::new(COMMIT).attached(Role::Member, 9);
     let back = attached.detached();
     assert_eq!((back.role(), back.group()), (Role::None, 0));
@@ -184,7 +184,7 @@ fn attaching_is_off_the_queue_only() {
 }
 
 #[test]
-fn bits_round_group_every_request() {
+fn bits_round_trip_every_request() {
     let mut seen = HashSet::new();
     let mut count = 0;
     for request in requests() {
@@ -250,7 +250,7 @@ fn from_bits_rejects_junk() {
 }
 
 #[test]
-fn profile_field_moves_without_touching_the_seat() {
+fn profile_field_moves_without_touching_the_attachment() {
     let request = AtomicRequest::new(Request::new(COMMIT).attached(Role::Member, 42));
     assert_eq!(request.promote(Priority::Interactive).profile(), COMMIT);
     let now = request.load();
@@ -260,7 +260,7 @@ fn profile_field_moves_without_touching_the_seat() {
 }
 
 #[test]
-fn only_one_seat_wins() {
+fn only_one_attach_wins() {
     let request = Arc::new(AtomicRequest::new(Request::new(COMMIT)));
     let waiting = request.load();
     let winners: Vec<u16> = (1..=8u16)
@@ -283,7 +283,7 @@ fn only_one_seat_wins() {
 }
 
 #[test]
-fn a_cancel_fails_the_seat_decided_before_it() {
+fn a_cancel_fails_the_attach_decided_before_it() {
     let request = AtomicRequest::new(Request::new(COMMIT));
     let seen = request.load();
     assert_eq!(request.cancel(), seen, "cancelled in the queue");
@@ -299,7 +299,7 @@ fn a_cancel_fails_the_seat_decided_before_it() {
 }
 
 #[test]
-fn detach_clears_the_seat_in_one_move_and_leaves_a_valid_word() {
+fn detach_clears_the_attachment_in_one_move_and_leaves_a_valid_word() {
     let request = AtomicRequest::new(Request::new(COMMIT).attached(Role::Follower, 7));
     let prior = request.detach();
     assert_eq!(prior, Request::new(COMMIT).attached(Role::Follower, 7));
@@ -324,7 +324,7 @@ fn detach_clears_the_seat_in_one_move_and_leaves_a_valid_word() {
     assert_eq!(
         cancelled.detach(),
         cancelled.load(),
-        "unseating twice is once"
+        "detaching twice is once"
     );
 }
 

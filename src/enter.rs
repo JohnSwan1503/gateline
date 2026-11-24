@@ -305,7 +305,7 @@ impl<P, A> Pool<P, A> {
     /// to go through.
     ///
     /// This is [`enter`](Pool::enter) with the turns taken for the caller, for work that
-    /// [rides](crate::profile::Sharing::Rideable): `asked` says how urgent it is and gives the
+    /// [rides](crate::profile::Sharing::Coalesce): `asked` says how urgent it is and gives the
     /// key, by [`Submission::keyed`] or [`keyed_by`](Submission::keyed_by). The caller takes
     /// its place in line here, not when the future is first polled.
     ///
@@ -727,7 +727,7 @@ mod tests {
         let write = Profile::new(
             Effect::Write,
             Hold::Brief,
-            Sharing::Rideable,
+            Sharing::Coalesce,
             Urgency::Interactive,
         );
         let asked = Submission::new(write, 0).keyed(7);
@@ -1386,7 +1386,7 @@ mod tests {
                                         profile: Profile::new(
                                             crate::profile::Effect::ReadOnly,
                                             crate::profile::Hold::Brief,
-                                            crate::profile::Sharing::Batchable,
+                                            crate::profile::Sharing::Batch,
                                             urgency,
                                         ),
                                         ..asked

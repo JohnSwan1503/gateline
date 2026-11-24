@@ -1,6 +1,6 @@
 use crate::{
     lane::lane,
-    profile::grant::Grant,
+    profile::sharing::Sharing,
 };
 
 /// How long the work keeps its slot, and whether the resource can tell when it is done.
@@ -9,8 +9,8 @@ use crate::{
 /// cannot, so unlike [`Urgency`](crate::profile::Urgency) the OR of two holds is not a hold.
 ///
 /// The low two bits of the discriminant are what the hold *withholds* from sharers, in
-/// [`Grant`] bits, and [`Hold::RELEASE`] is set when the resource cannot tell when the slot is
-/// done, so the caller must say. So [`Hold::grants`] and [`Hold::needs_release`] are masks, not
+/// [`Sharing`] bits, and [`Hold::RELEASE`] is set when the resource cannot tell when the slot is
+/// done, so the caller must say. So [`Hold::allows`] and [`Hold::needs_release`] are masks, not
 /// tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -46,8 +46,8 @@ impl Hold {
 
     /// What callers may share of this work: everything the low bits do not withhold.
     #[inline(always)]
-    pub const fn grants(self) -> Grant {
-        Grant::from_bits(self.discriminant()).complement()
+    pub const fn allows(self) -> Sharing {
+        Sharing::from_bits(self.discriminant()).complement()
     }
 
     /// Must the caller release the slot? The resource cannot tell when a pinned or open-ended
@@ -71,12 +71,12 @@ impl Hold {
 
 /// The bits grant and require what the docs say.
 const _: () = {
-    assert!(matches!(Hold::Brief.grants(), Grant::Both));
+    assert!(matches!(Hold::Brief.allows(), Sharing::Any));
     assert!(!Hold::Brief.needs_release());
-    assert!(matches!(Hold::Long.grants(), Grant::Ride));
+    assert!(matches!(Hold::Long.allows(), Sharing::Coalesce));
     assert!(!Hold::Long.needs_release());
-    assert!(matches!(Hold::Pinned.grants(), Grant::None));
+    assert!(matches!(Hold::Pinned.allows(), Sharing::Unshared));
     assert!(Hold::Pinned.needs_release());
-    assert!(matches!(Hold::OpenEnded.grants(), Grant::Both));
+    assert!(matches!(Hold::OpenEnded.allows(), Sharing::Any));
     assert!(Hold::OpenEnded.needs_release());
 };

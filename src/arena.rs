@@ -23,7 +23,7 @@
 //!     profile::Sharing,
 //! };
 //!
-//! let trips = Arena::new(64, |_| AtomicTrip::new(Trip::new(Sharing::Singular, 0)));
+//! let trips = Arena::new(64, |_| AtomicTrip::new(Trip::new(Sharing::Unshared, 0)));
 //! let index = trips.claim().expect("room");
 //! assert_ne!(index, 0, "zero means none");
 //! trips.get(index).reset(Trip::new(Sharing::Any, 2));

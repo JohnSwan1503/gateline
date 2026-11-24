@@ -343,7 +343,7 @@ fn a_fence_stops_leases_and_waits_for_the_ones_out_to_drain() {
     let exclusive = Profile::new(
         Effect::Exclusive,
         Hold::Brief,
-        Sharing::Singular,
+        Sharing::Unshared,
         Urgency::Interactive,
     );
     let mut job = queued(&pool, exclusive);
@@ -467,7 +467,7 @@ fn a_refused_lease_resolves_to_none() {
     let feed = Profile::new(
         Effect::ReadOnly,
         Hold::OpenEnded,
-        Sharing::Singular,
+        Sharing::Unshared,
         Urgency::Interactive,
     );
     let mut leasing = queued(&pool, feed);

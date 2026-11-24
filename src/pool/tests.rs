@@ -77,7 +77,7 @@ fn readers(pool: &Pool<P, A>, index: u16) -> Readers {
 const EXCLUSIVE: Profile = Profile::new(
     Effect::Exclusive,
     Hold::Brief,
-    Sharing::Singular,
+    Sharing::Unshared,
     Urgency::Interactive,
 );
 
@@ -1265,7 +1265,7 @@ fn open_ended_holds_are_refused_by_the_default_policy() {
     let feed = Profile::new(
         Effect::ReadOnly,
         Hold::OpenEnded,
-        Sharing::Rideable,
+        Sharing::Coalesce,
         Urgency::Interactive,
     );
     let ticket = pool.submit(Submission::new(feed, "work"));
@@ -1499,7 +1499,7 @@ fn a_refusal_wakes_too() {
     let feed = Profile::new(
         Effect::ReadOnly,
         Hold::OpenEnded,
-        Sharing::Singular,
+        Sharing::Unshared,
         Urgency::Interactive,
     );
     let mut ticket = pool.submit(Submission::new(feed, "work"));
@@ -2829,7 +2829,7 @@ fn a_ride_of_a_refused_ticket_is_refused() {
     let feed = Profile::new(
         Effect::ReadOnly,
         Hold::OpenEnded,
-        Sharing::Singular,
+        Sharing::Unshared,
         Urgency::Interactive,
     );
     let refused = pool.submit(Submission::new(feed, "work"));
@@ -3278,7 +3278,7 @@ fn a_batch_is_finished_by_its_runner_with_no_pass_and_no_ring() {
     let batched = Profile::new(
         Effect::ReadOnly,
         Hold::Brief,
-        Sharing::Batchable,
+        Sharing::Batch,
         Urgency::Interactive,
     );
     let mut tickets: Vec<_> = ["a", "b", "c"]
@@ -3464,7 +3464,7 @@ fn a_submission_the_scheduler_has_something_to_decide_for_rings() {
     let batch = Profile::new(
         Effect::ReadOnly,
         Hold::Brief,
-        Sharing::Batchable,
+        Sharing::Batch,
         Urgency::Interactive,
     );
     assert!(quiet(one(), true, Submission::new(write, "b")));

@@ -318,7 +318,7 @@ impl<P, A> Shared<P, A> {
         // Whether a batch may board for it: the policy holds batches, and the scheduler's
         // last pass left one that boards, for some key.
         let batches = key != 0
-            && profile.sharing() == Sharing::Batchable
+            && profile.sharing() == Sharing::Batch
             && self.terms.holds()
             && self.terms.boards();
         // A take this caller undid owes the scheduler a ring, which only a push that rings
@@ -394,10 +394,10 @@ impl<P, A> Shared<P, A> {
     #[cold]
     #[inline(never)]
     fn waits_unseen(&self, seen: Ledger, profile: Profile, key: u64) -> bool {
-        let shares = key != 0 && profile.sharing() != Sharing::Singular;
+        let shares = key != 0 && profile.sharing() != Sharing::Unshared;
         profile.urgency() >= Urgency::Interactive
             && !matches!(profile.effect(), Effect::Exclusive)
-            && !(shares && (profile.sharing() != Sharing::Batchable || self.terms.holds()))
+            && !(shares && (profile.sharing() != Sharing::Batch || self.terms.holds()))
             && seen.fence() == Fence::Open
             && self.clock.get().is_some()
             && self.terms.may_take(profile)
@@ -613,7 +613,7 @@ impl<P, A> Pool<P, A> {
         let (retired, retired_head) = Pile::new(3 * (usize::from(trips) + 1));
         let shared = Arc::new(Shared {
             requests: Records::new(requests),
-            trips: Arena::new(trips, |_| AtomicTrip::new(Trip::new(Sharing::Singular, 0))),
+            trips: Arena::new(trips, |_| AtomicTrip::new(Trip::new(Sharing::Unshared, 0))),
             // Spread over up to sixteen lines, so the threads that lease slots without the
             // scheduler each claim and release on a line of their own.
             slots: Arena::spread(slots, usize::from(slots).div_ceil(16), |_| ()),
@@ -835,7 +835,7 @@ impl<P, A> Pool<P, A> {
         // `depart_direct`.
         let profile = submission.profile;
         let mut owed = false;
-        if (submission.key == 0 || profile.sharing() == Sharing::Singular)
+        if (submission.key == 0 || profile.sharing() == Sharing::Unshared)
             && let Some(dispatch) = shared.direct.get()
         {
             match lease::depart_direct(shared, index, profile, submission.weight, true) {

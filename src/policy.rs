@@ -186,7 +186,7 @@ mod tests {
         let feed = Profile::new(
             Effect::ReadOnly,
             Hold::OpenEnded,
-            Sharing::Rideable,
+            Sharing::Coalesce,
             Urgency::Interactive,
         );
         assert!(
@@ -202,7 +202,7 @@ mod tests {
         let migration = Profile::new(
             Effect::Exclusive,
             Hold::Brief,
-            Sharing::Singular,
+            Sharing::Unshared,
             Urgency::Critical,
         );
         assert!(!policy.passes_fence(migration), "nor another exclusive job");

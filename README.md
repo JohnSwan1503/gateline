@@ -187,7 +187,7 @@ let batched = Profile::write_batched(); // a write that may share a trip with ot
 const REPORT: Profile = Profile::new(
     Effect::ReadOnly,
     Hold::Long,
-    Sharing::Rideable,
+    Sharing::Coalesce,
     Urgency::Deferred,
 );
 

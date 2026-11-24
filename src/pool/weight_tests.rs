@@ -387,7 +387,7 @@ fn what_passes_a_fence_and_the_job_behind_it_move_no_weight() {
     let exclusive = Profile::new(
         Effect::Exclusive,
         Hold::Brief,
-        Sharing::Singular,
+        Sharing::Unshared,
         Urgency::Interactive,
     );
     let _job = pool.submit(Submission::new(exclusive, "job").weighing(500));

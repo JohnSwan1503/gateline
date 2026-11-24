@@ -146,7 +146,7 @@ where
         // place, as in `Admit`: this request may be the one that calls it.
         let clone = self.inner.clone();
         let service = mem::replace(&mut self.inner, clone);
-        let mut hold = Hold {
+        let mut hold = ShareGuard {
             pool: self.pool.clone(),
             held: Held::Nothing,
         };
@@ -164,7 +164,7 @@ where
 /// as `Admit`'s does: an entry that waits, or the lead of a trip. Whatever is held when it
 /// drops is given up: an entry leaves the queue, and a trip led is lost, for the policy to
 /// lead again or end.
-struct Hold<R> {
+struct ShareGuard<R> {
     pool: Pool<(), R>,
     held: Held,
 }
@@ -190,7 +190,7 @@ enum Turned<R> {
     Full,
 }
 
-impl<R> Hold<R> {
+impl<R> ShareGuard<R> {
     /// Enter the pool as `asked`.
     fn enter(&mut self, asked: Submission<()>) {
         debug_assert!(matches!(self.held, Held::Nothing));
@@ -257,7 +257,7 @@ impl<R> Hold<R> {
     }
 }
 
-impl<R> Drop for Hold<R> {
+impl<R> Drop for ShareGuard<R> {
     fn drop(&mut self) {
         self.release();
     }
@@ -275,7 +275,7 @@ pin_project! {
     {
         #[pin]
         state: State<S, Request>,
-        hold: Hold<S::Response>,
+        hold: ShareGuard<S::Response>,
         // What the request asked, to ask again if whoever led it answers nothing.
         asked: Submission<()>,
     }

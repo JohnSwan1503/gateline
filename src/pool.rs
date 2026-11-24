@@ -558,12 +558,12 @@ pub struct Ticket<'a, P, A> {
     /// The request, or zero if the pool had no room for one.
     index: u16,
     /// What the ticket has seen of its request, which says what dropping it owes.
-    seen: Seen,
+    seen: TicketPhase,
 }
 
 /// What a ticket has seen of its request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Seen {
+enum TicketPhase {
     /// Nothing final yet: dropping it cancels and leaves.
     Live,
     /// Finished: a poll returned ready. Dropping it leaves, with no cancel, since a finished
@@ -1379,7 +1379,7 @@ fn finish_sent<P, A>(
 #[cfg(feature = "tower")]
 pub(crate) struct RawTicket {
     index: u16,
-    seen: Seen,
+    seen: TicketPhase,
 }
 
 #[cfg(feature = "tower")]
@@ -1416,7 +1416,7 @@ impl<'a, P, A> Ticket<'a, P, A> {
         Ticket {
             pool,
             index,
-            seen: Seen::Live,
+            seen: TicketPhase::Live,
         }
     }
 
@@ -1426,7 +1426,7 @@ impl<'a, P, A> Ticket<'a, P, A> {
         Ticket {
             pool,
             index: 0,
-            seen: Seen::Full(profile),
+            seen: TicketPhase::Full(profile),
         }
     }
 
@@ -1454,7 +1454,7 @@ impl<'a, P, A> Ticket<'a, P, A> {
     /// The request's profile as it stands: as submitted, at the urgency it has been promoted
     /// to since. One load.
     pub fn profile(&self) -> Profile {
-        if let Seen::Full(profile) = self.seen {
+        if let TicketPhase::Full(profile) = self.seen {
             return profile;
         }
         self.shared()
@@ -1480,7 +1480,7 @@ impl<'a, P, A> Ticket<'a, P, A> {
     /// pushed again at the new urgency and the scheduler rung. Nothing, if the ticket has seen
     /// the request finished: a finished request goes nowhere.
     pub fn promote(&self, urgency: Urgency) {
-        if !matches!(self.seen, Seen::Live) {
+        if !matches!(self.seen, TicketPhase::Live) {
             return;
         }
         let shared = self.shared();
@@ -1545,7 +1545,7 @@ impl<'a, P, A> Ticket<'a, P, A> {
         unsafe { node.register(cx.waker()) };
         match node.state() {
             State::Done => {
-                self.seen = Seen::Finished;
+                self.seen = TicketPhase::Finished;
                 let at = match node.leader() {
                     0 => self.index,
                     leader => leader,
@@ -1568,7 +1568,7 @@ impl<'a, P, A> Ticket<'a, P, A> {
                 })
             }
             State::Refused => {
-                self.seen = Seen::Finished;
+                self.seen = TicketPhase::Finished;
                 Poll::Ready(Outcome::Refused)
             }
             State::Waiting | State::Seated => Poll::Pending,
@@ -1593,12 +1593,12 @@ impl<P, A> Drop for Ticket<'_, P, A> {
     fn drop(&mut self) {
         let shared = self.shared();
         match self.seen {
-            Seen::Live => {
+            TicketPhase::Live => {
                 shared.requests.get(self.index).word().cancel();
             }
-            Seen::Finished => {}
+            TicketPhase::Finished => {}
             // No request, and so nothing to cancel or to leave.
-            Seen::Full(_) => return,
+            TicketPhase::Full(_) => return,
         }
         leave(shared, self.index);
     }

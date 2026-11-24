@@ -10,10 +10,10 @@ use std::{
 };
 
 use gateline::{
-    Answer,
     Departure,
     Outcome,
     Pool,
+    Response,
     Scheduler,
     Ticket,
     internals::Shared,
@@ -59,7 +59,7 @@ macro_rules! matrix {
     ($out:ident, $p:ty, $a:ty, $label:expr) => {
         row!($out, format!("Pool<{}>", $label), Pool<$p, $a>);
         row!($out, format!("Ticket<{}>", $label), Ticket<'static, $p, $a>);
-        row!($out, format!("Answer<{}>", $label), Answer<'static, $p, $a>);
+        row!($out, format!("Response<{}>", $label), Response<'static, $p, $a>);
         row!($out, format!("Outcome<{}>", $label), Outcome<'static, $p, $a>);
         row!($out, format!("Scheduler<{}>", $label), Scheduler<$p, $a>);
         row!($out, format!("Shared<{}>", $label), Shared<$p, $a>);
@@ -92,49 +92,49 @@ const BASELINE: &str = "\
 Departure                                        send=true sync=true\n\
 Pool<u64,u64>                                    send=true sync=true\n\
 Ticket<u64,u64>                                  send=true sync=true\n\
-Answer<u64,u64>                                  send=true sync=true\n\
+Response<u64,u64>                                send=true sync=true\n\
 Outcome<u64,u64>                                 send=true sync=true\n\
 Scheduler<u64,u64>                               send=true sync=true\n\
 Shared<u64,u64>                                  send=true sync=true\n\
 Pool<Cell,u64>                                   send=true sync=true\n\
 Ticket<Cell,u64>                                 send=true sync=true\n\
-Answer<Cell,u64>                                 send=true sync=true\n\
+Response<Cell,u64>                               send=true sync=true\n\
 Outcome<Cell,u64>                                send=true sync=true\n\
 Scheduler<Cell,u64>                              send=true sync=true\n\
 Shared<Cell,u64>                                 send=true sync=true\n\
 Pool<Rc,u64>                                     send=false sync=false\n\
 Ticket<Rc,u64>                                   send=false sync=false\n\
-Answer<Rc,u64>                                   send=false sync=false\n\
+Response<Rc,u64>                                 send=false sync=false\n\
 Outcome<Rc,u64>                                  send=false sync=false\n\
 Scheduler<Rc,u64>                                send=false sync=false\n\
 Shared<Rc,u64>                                   send=false sync=false\n\
 Pool<MutexGuard,u64>                             send=false sync=false\n\
 Ticket<MutexGuard,u64>                           send=false sync=false\n\
-Answer<MutexGuard,u64>                           send=false sync=false\n\
+Response<MutexGuard,u64>                         send=false sync=false\n\
 Outcome<MutexGuard,u64>                          send=false sync=false\n\
 Scheduler<MutexGuard,u64>                        send=false sync=false\n\
 Shared<MutexGuard,u64>                           send=false sync=false\n\
 Pool<u64,Cell>                                   send=true sync=true\n\
 Ticket<u64,Cell>                                 send=true sync=true\n\
-Answer<u64,Cell>                                 send=false sync=false\n\
+Response<u64,Cell>                               send=false sync=false\n\
 Outcome<u64,Cell>                                send=false sync=false\n\
 Scheduler<u64,Cell>                              send=true sync=true\n\
 Shared<u64,Cell>                                 send=true sync=true\n\
 Pool<u64,Rc>                                     send=false sync=false\n\
 Ticket<u64,Rc>                                   send=false sync=false\n\
-Answer<u64,Rc>                                   send=false sync=false\n\
+Response<u64,Rc>                                 send=false sync=false\n\
 Outcome<u64,Rc>                                  send=false sync=false\n\
 Scheduler<u64,Rc>                                send=false sync=false\n\
 Shared<u64,Rc>                                   send=false sync=false\n\
 Pool<u64,MutexGuard>                             send=false sync=false\n\
 Ticket<u64,MutexGuard>                           send=false sync=false\n\
-Answer<u64,MutexGuard>                           send=false sync=false\n\
+Response<u64,MutexGuard>                         send=false sync=false\n\
 Outcome<u64,MutexGuard>                          send=false sync=false\n\
 Scheduler<u64,MutexGuard>                        send=false sync=false\n\
 Shared<u64,MutexGuard>                           send=false sync=false\n\
 Pool<String,String>                              send=true sync=true\n\
 Ticket<String,String>                            send=true sync=true\n\
-Answer<String,String>                            send=true sync=true\n\
+Response<String,String>                          send=true sync=true\n\
 Outcome<String,String>                           send=true sync=true\n\
 Scheduler<String,String>                         send=true sync=true\n\
 Shared<String,String>                            send=true sync=true\n\

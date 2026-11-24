@@ -64,9 +64,9 @@ use crate::{
         give_up,
     },
     pool::{
-        Answer,
         Error,
         Pool,
+        Response,
         Ringer,
         Ticket,
         complete,
@@ -82,9 +82,9 @@ pub enum Turn<'a, P, A> {
     /// This caller leads: it holds the slot and runs the work for everyone aboard.
     Lead(Lead<'a, P, A>),
     /// A leader ran it: its answer, read in place.
-    Done(Answer<'a, P, A>),
+    Done(Response<'a, P, A>),
     /// A leader ran it and answered nothing for this request, or every leader went away.
-    Unanswered,
+    NoResponse,
     /// Turned away before any trip.
     Refused,
     /// The pool had no room for another request in flight, and never took this one: its
@@ -98,7 +98,7 @@ impl<P, A: fmt::Debug> fmt::Debug for Turn<'_, P, A> {
         match self {
             Turn::Lead(lead) => f.debug_tuple("Lead").field(lead).finish(),
             Turn::Done(answer) => f.debug_tuple("Done").field(answer).finish(),
-            Turn::Unanswered => f.write_str("Unanswered"),
+            Turn::NoResponse => f.write_str("Unanswered"),
             Turn::Refused => f.write_str("Refused"),
             Turn::Full => f.write_str("Full"),
         }
@@ -106,7 +106,7 @@ impl<P, A: fmt::Debug> fmt::Debug for Turn<'_, P, A> {
 }
 
 /// The leader's hold on its trip: the slot, and the members aboard. The leader runs the work,
-/// puts an [`answer`](Lead::answer) for the trip's riders or one for each
+/// puts an [`respond`](Lead::respond) for the trip's riders or one for each
 /// [`member`](Lead::members) of a batch, and calls [`finish`](Lead::finish), which completes
 /// the trip.
 ///
@@ -163,8 +163,8 @@ impl<P, A> Lead<'_, P, A> {
     /// The answer the trip's riders read, in the first member's cell: for a ride, every member's
     /// answer. `Err` hands it back if one is there already, as when a leader before this one
     /// answered and then went away.
-    pub fn answer(&self, answer: A) -> Result<(), A> {
-        self.pool.answer(self.head, answer)
+    pub fn respond(&self, answer: A) -> Result<(), A> {
+        self.pool.respond(self.head, answer)
     }
 
     /// The trip is done: its members read their answers, and the slot goes back. A member
@@ -283,9 +283,9 @@ impl<'l, P, A> Member<'l, P, A> {
 
     /// The answer for this member alone: for a batch, where each member reads its own. `Err`
     /// hands it back if one is there already. A rider reads the trip's
-    /// [`answer`](Lead::answer) instead, and one put here for it is never read.
-    pub fn answer(&self, answer: A) -> Result<(), A> {
-        self.pool.answer(self.index, answer)
+    /// [`respond`](Lead::respond) instead, and one put here for it is never read.
+    pub fn respond(&self, answer: A) -> Result<(), A> {
+        self.pool.respond(self.index, answer)
     }
 }
 
@@ -399,14 +399,14 @@ impl<P, A> Pool<P, A> {
                         let answer = work(lead.slot()).await;
                         // Refused only if a caller that ran this before answered and then
                         // went away: what it put is what the others read.
-                        let _ = lead.answer(answer.clone());
+                        let _ = lead.respond(answer.clone());
                         lead.finish();
                         return Ok(answer);
                     }
                     Turn::Done(answer) => return Ok(A::clone(&answer)),
                     // Whoever ran it went away before answering, and the policy ended the
                     // work there: ask again, and perhaps run it.
-                    Turn::Unanswered => entering = self.enter(asked.clone()),
+                    Turn::NoResponse => entering = self.enter(asked.clone()),
                     Turn::Refused => return Err(Error::Refused),
                     Turn::Full => return Err(Error::Full),
                 }
@@ -497,7 +497,7 @@ impl<'a, P, A> Entering<'a, P, A> {
                 // on its leader's, given it by whoever finished it, before the finish that
                 // `state` acquired. Whichever it reads goes to the answer, and the other,
                 // if there is one, is left below.
-                match unsafe { Answer::inheriting(shared, at) } {
+                match unsafe { Response::inheriting(shared, at) } {
                     Some(answer) => {
                         mem::forget(self.ticket.take());
                         if leader != 0 {
@@ -508,7 +508,7 @@ impl<'a, P, A> Entering<'a, P, A> {
                         }
                         return Poll::Ready(Turn::Done(answer));
                     }
-                    None => Turn::Unanswered,
+                    None => Turn::NoResponse,
                 }
             }
         };
@@ -820,7 +820,7 @@ mod tests {
         let leader = lead(&mut a);
         assert_eq!(leader.members().count(), 2);
         assert_eq!(leader.payload(), Some(&7), "lent, not taken");
-        assert_eq!(leader.answer(8), Ok(()));
+        assert_eq!(leader.respond(8), Ok(()));
         leader.finish();
         pass(&mut scheduler);
         let Poll::Ready(Turn::Done(answer)) = poll(&mut b) else {
@@ -847,7 +847,7 @@ mod tests {
         assert_eq!(second.slot(), slot, "the trip keeps its slot");
         assert_eq!(pool.ledger().busy(), 1, "and holds it throughout");
         assert_eq!(second.payload(), Some(&7));
-        assert_eq!(second.answer(9), Ok(()));
+        assert_eq!(second.respond(9), Ok(()));
         second.finish();
         pass(&mut scheduler);
         let Poll::Ready(Turn::Done(answer)) = poll(&mut c) else {
@@ -873,7 +873,7 @@ mod tests {
         drop(b);
         pass(&mut scheduler);
         let third = lead(&mut c);
-        assert_eq!(third.answer(3), Ok(()));
+        assert_eq!(third.respond(3), Ok(()));
         third.finish();
         pass(&mut scheduler);
         assert_eq!(pool.ledger().busy(), 0);
@@ -914,7 +914,7 @@ mod tests {
                     assert!(releads, "the default ends a lost write");
                     second.finish();
                 }
-                Poll::Ready(Turn::Unanswered) => assert!(!releads, "asked to re-lead"),
+                Poll::Ready(Turn::NoResponse) => assert!(!releads, "asked to re-lead"),
                 _ => panic!("resolved one way or the other"),
             }
             pass(&mut scheduler);
@@ -943,9 +943,9 @@ mod tests {
         assert_eq!(asked, [&10, &20, &30]);
         for member in &members {
             let payload = *member.payload().expect("lent again: still there");
-            assert_eq!(member.answer(payload + 1), Ok(()));
+            assert_eq!(member.respond(payload + 1), Ok(()));
         }
-        assert_eq!(members[1].answer(0), Err(0), "one answer each");
+        assert_eq!(members[1].respond(0), Err(0), "one answer each");
         leader.finish();
         pass(&mut scheduler);
         for (entering, answered) in [(&mut b, 21), (&mut c, 31)] {
@@ -1046,7 +1046,7 @@ mod tests {
         assert_eq!(Arc::strong_count(&payload), 3, "and no payload is dropped");
         assert_eq!(**lent, 7, "so what was lent is still there to read");
         // The leader's own word retires it.
-        assert_eq!(leader.answer(8), Ok(()));
+        assert_eq!(leader.respond(8), Ok(()));
         let index = rider.index();
         leader.finish();
         scheduler.tick(Instant::now, &mut |_| unreachable!());
@@ -1065,7 +1065,7 @@ mod tests {
         pass(&mut scheduler);
         let leader = lead(&mut a);
         assert_eq!(leader.members().count(), 2);
-        assert_eq!(leader.answer(8), Ok(()));
+        assert_eq!(leader.respond(8), Ok(()));
         leader.finish();
         pass(&mut scheduler);
         let Poll::Ready(crate::Outcome::Done(answer)) = submitted.poll(cx) else {
@@ -1084,7 +1084,7 @@ mod tests {
         pass(&mut scheduler);
         assert!(matches!(
             submitted.poll(cx),
-            Poll::Ready(crate::Outcome::Unanswered)
+            Poll::Ready(crate::Outcome::NoResponse)
         ));
         drop(submitted);
         assert_eq!(pool.ledger(), crate::Ledger::new(1));
@@ -1103,7 +1103,7 @@ mod tests {
         let members: Vec<u16> = pool.members(&departures[0]).collect();
         assert_eq!(members.len(), 2);
         assert_eq!(pool.payload(members[1]), Some(7), "the runner takes it");
-        assert_eq!(pool.answer(departures[0].leader, 8), Ok(()));
+        assert_eq!(pool.respond(departures[0].leader, 8), Ok(()));
         pool.complete(&departures[0]);
         pass(&mut scheduler);
         let Poll::Ready(Turn::Done(answer)) = poll(&mut entered) else {
@@ -1132,7 +1132,7 @@ mod tests {
         let first = lead(&mut a);
         let done = first.members().nth(2).expect("the third member");
         assert_eq!(done.payload(), Some(&30));
-        assert_eq!(done.answer(31), Ok(()));
+        assert_eq!(done.respond(31), Ok(()));
         drop(first);
         drop(a);
         pass(&mut scheduler);
@@ -1142,7 +1142,7 @@ mod tests {
         let mut put = Vec::new();
         for member in second.members() {
             let payload = *member.payload().expect("still in its cell");
-            put.push(member.answer(payload + 1).is_ok());
+            put.push(member.respond(payload + 1).is_ok());
         }
         assert_eq!(put, [true, true, false], "the third was answered already");
         second.finish();
@@ -1212,7 +1212,7 @@ mod tests {
                                         drop(lead);
                                         lost_leads.fetch_add(1, Ordering::Relaxed);
                                     } else {
-                                        let _ = lead.answer(key * 10);
+                                        let _ = lead.respond(key * 10);
                                         lead.finish();
                                         led.fetch_add(1, Ordering::Relaxed);
                                     }
@@ -1222,7 +1222,7 @@ mod tests {
                                     rode.fetch_add(1, Ordering::Relaxed);
                                 }
                                 // Every leader of its trip went away.
-                                Turn::Unanswered => {}
+                                Turn::NoResponse => {}
                                 Turn::Refused => panic!("nothing refuses a read with room"),
                                 Turn::Full => panic!("the pool had room"),
                             }
@@ -1323,7 +1323,7 @@ mod tests {
                     tokio::task::yield_now().await;
                     for member in pool.members(&departure) {
                         if let Some(key) = pool.payload(member) {
-                            let _ = pool.answer(member, key * 10);
+                            let _ = pool.respond(member, key * 10);
                         }
                     }
                     pool.complete(&departure);
@@ -1417,7 +1417,7 @@ mod tests {
                                     Outcome::Done(answer) => {
                                         assert_eq!(*answer, key * 10, "the key's answer");
                                     }
-                                    Outcome::Unanswered => {}
+                                    Outcome::NoResponse => {}
                                     Outcome::Refused => panic!("nothing refuses a read"),
                                     Outcome::Full => panic!("the pool had room"),
                                 }
@@ -1426,7 +1426,7 @@ mod tests {
                                         Outcome::Done(answer) => {
                                             assert_eq!(*answer, key * 10, "the key's answer");
                                         }
-                                        Outcome::Unanswered => {}
+                                        Outcome::NoResponse => {}
                                         Outcome::Refused => panic!("nothing refuses a read"),
                                         Outcome::Full => panic!("the pool had room"),
                                     }
@@ -1462,7 +1462,7 @@ mod tests {
                                         // Gone mid-flight.
                                         drop(lead);
                                     } else {
-                                        let _ = lead.answer(key * 10);
+                                        let _ = lead.respond(key * 10);
                                         lead.finish();
                                         led.fetch_add(1, Ordering::Relaxed);
                                     }
@@ -1472,7 +1472,7 @@ mod tests {
                                     rode.fetch_add(1, Ordering::Relaxed);
                                 }
                                 // Every leader of its flight went away.
-                                Turn::Unanswered => {}
+                                Turn::NoResponse => {}
                                 Turn::Refused => panic!("nothing refuses a read"),
                                 Turn::Full => panic!("the pool had room"),
                             }
@@ -1751,7 +1751,7 @@ mod direct_tests {
             );
             assert_eq!(leader.members().count(), 1);
             assert_eq!(leader.payload(), Some(&7));
-            assert_eq!(leader.answer(8), Ok(()));
+            assert_eq!(leader.respond(8), Ok(()));
             leader.finish();
             at_rest(&pool);
         }
@@ -1774,7 +1774,7 @@ mod direct_tests {
             1,
             "which the leader does not walk"
         );
-        assert_eq!(leader.answer(8), Ok(()));
+        assert_eq!(leader.respond(8), Ok(()));
         leader.finish();
         // The leader answered it: nothing waits on the scheduler.
         assert_eq!(answered(&mut b), 8);
@@ -1805,9 +1805,9 @@ mod direct_tests {
         let batch = lead(&mut b);
         assert_eq!(batch.payload(), Some(&9));
         assert_eq!(pool.ledger().busy(), 2, "under a slot of its own");
-        assert_eq!(leader.answer(8), Ok(()));
+        assert_eq!(leader.respond(8), Ok(()));
         leader.finish();
-        assert_eq!(batch.answer(10), Ok(()));
+        assert_eq!(batch.respond(10), Ok(()));
         batch.finish();
         pass(&mut scheduler);
         drop((a, b));
@@ -1824,7 +1824,7 @@ mod direct_tests {
         let leader = lead(&mut a);
         let mut c = pool.enter(Submission::new(either, 9).keyed(7));
         assert_eq!(slot(&pool, 7), (true, true, 0), "on the flight's list");
-        assert_eq!(leader.answer(8), Ok(()));
+        assert_eq!(leader.respond(8), Ok(()));
         leader.finish();
         assert_eq!(answered(&mut c), 8);
         drop((a, c));
@@ -1845,7 +1845,7 @@ mod direct_tests {
         let mut b = pool.enter(read());
         let mut c = pool.enter(read());
         assert_eq!(pool.ledger().busy(), 1, "three callers, one flight");
-        assert_eq!(leader.answer(3), Ok(()));
+        assert_eq!(leader.respond(3), Ok(()));
         leader.finish();
         for rider in [&mut b, &mut c] {
             assert_eq!(answered(rider), 3);
@@ -1864,7 +1864,7 @@ mod direct_tests {
         let b = pool.enter(read());
         let mut c = pool.enter(read());
         drop(b);
-        assert_eq!(leader.answer(4), Ok(()));
+        assert_eq!(leader.respond(4), Ok(()));
         leader.finish();
         assert_eq!(answered(&mut c), 4);
         drop(c);
@@ -1900,7 +1900,7 @@ mod direct_tests {
         let second = lead(&mut b);
         assert_eq!(second.slot(), held, "the trip keeps its slot");
         assert_eq!(pool.ledger().busy(), 1, "and holds it throughout");
-        assert_eq!(second.answer(9), Ok(()));
+        assert_eq!(second.respond(9), Ok(()));
         second.finish();
         pass(&mut scheduler);
         at_rest(&pool);
@@ -1935,12 +1935,12 @@ mod direct_tests {
         let (pool, _scheduler) = pool(2, Policy::for_slots(2));
         let mut a = pool.enter(read());
         let leader = lead(&mut a);
-        assert_eq!(leader.answer(8), Ok(()));
+        assert_eq!(leader.respond(8), Ok(()));
         leader.finish();
         // Over: the next caller leads a flight of its own, and reads nothing of the last.
         let mut b = pool.enter(read());
         let second = lead(&mut b);
-        assert_eq!(second.answer(9), Ok(()));
+        assert_eq!(second.respond(9), Ok(()));
         second.finish();
         at_rest(&pool);
     }
@@ -1980,7 +1980,7 @@ mod direct_tests {
         pass_at(&mut scheduler, moved());
         assert!(poll(&mut c).is_pending());
         first.finish();
-        assert_eq!(second.answer(5), Ok(()));
+        assert_eq!(second.respond(5), Ok(()));
         second.finish();
         pass_at(&mut scheduler, moved());
         assert_eq!(answered(&mut c), 5);
@@ -1991,7 +1991,7 @@ mod direct_tests {
         let third = lead(&mut d);
         let mut e = pool.enter(read());
         assert_eq!(slot(&pool, 7), (true, true, 0));
-        assert_eq!(third.answer(6), Ok(()));
+        assert_eq!(third.respond(6), Ok(()));
         third.finish();
         assert_eq!(answered(&mut e), 6);
         drop(e);
@@ -2025,7 +2025,7 @@ mod direct_tests {
         assert_eq!(leader.members().count(), 2, "seated together, as ever");
         leader.finish();
         pass(&mut scheduler);
-        assert!(matches!(poll(&mut b), Poll::Ready(Turn::Unanswered)));
+        assert!(matches!(poll(&mut b), Poll::Ready(Turn::NoResponse)));
         at_rest(&pool);
         // A request capped in how many it shares with is the scheduler's to count.
         let (pool, mut scheduler) = self::pool(2, Policy::for_slots(2));
@@ -2063,7 +2063,7 @@ mod direct_tests {
         assert_eq!(slot(&pool, 7), (true, true, 0), "no trip, and nothing held");
         // And one that comes once it flies, in its window.
         let mut e = pool.enter(read());
-        assert_eq!(second.answer(2), Ok(()));
+        assert_eq!(second.respond(2), Ok(()));
         second.finish();
         for rider in [&mut c, &mut d, &mut e] {
             assert_eq!(answered(rider), 2);
@@ -2106,7 +2106,7 @@ mod direct_tests {
         // Two milliseconds after: too late, and the scheduler's to seat.
         GRANTED_LATER.store(7_000_000, Ordering::Relaxed);
         let mut e = pool.enter(read());
-        assert_eq!(second.answer(4), Ok(()));
+        assert_eq!(second.respond(4), Ok(()));
         second.finish();
         for rider in [&mut c, &mut d] {
             assert_eq!(answered(rider), 4);
@@ -2151,7 +2151,7 @@ mod direct_tests {
         // Two milliseconds after it: too late.
         PASSED_LATER.store(7_000_000, Ordering::Relaxed);
         let mut d = pool.enter(read());
-        assert_eq!(third.answer(4), Ok(()));
+        assert_eq!(third.respond(4), Ok(()));
         third.finish();
         assert_eq!(answered(&mut c), 4);
         assert!(poll(&mut d).is_pending(), "not on the flight's list");
@@ -2204,7 +2204,7 @@ mod direct_tests {
         assert_eq!(pool.ledger().busy(), 1, "the slot never went back");
         let second = lead(&mut b);
         assert_eq!(second.members().count(), 1);
-        assert_eq!(second.answer(5), Ok(()));
+        assert_eq!(second.respond(5), Ok(()));
         second.finish();
         assert_eq!(answered(&mut c), 5);
         drop(c);
@@ -2261,7 +2261,7 @@ mod direct_tests {
         assert!(!crate::lease::hand_slot(shared, waiter as u16, taken));
         shared.slots.release(taken);
         shared.ledger.release(1);
-        assert!(matches!(poll(&mut c), Poll::Ready(Turn::Unanswered)));
+        assert!(matches!(poll(&mut c), Poll::Ready(Turn::NoResponse)));
         drop(c);
         assert!(!scheduler.rung());
         at_rest(&pool);
@@ -2326,7 +2326,7 @@ mod direct_tests {
             2,
             "on the slot kept for critical work"
         );
-        assert_eq!(second.answer(9), Ok(()));
+        assert_eq!(second.respond(9), Ok(()));
         second.finish();
         assert_eq!(answered(&mut c), 9);
         drop(c);
@@ -2356,7 +2356,7 @@ mod direct_tests {
         first.finish();
         pass(&mut scheduler);
         let second = lead(&mut b);
-        assert_eq!(second.answer(9), Ok(()));
+        assert_eq!(second.respond(9), Ok(()));
         second.finish();
         assert_eq!(answered(&mut c), 9);
         assert_eq!(answered(&mut d), 9);
@@ -2387,7 +2387,7 @@ mod direct_tests {
         second.finish();
         pass(&mut scheduler);
         let third = lead(&mut b);
-        assert_eq!(third.answer(3), Ok(()));
+        assert_eq!(third.respond(3), Ok(()));
         third.finish();
         assert_eq!(answered(&mut c), 3);
         drop(c);
@@ -2424,7 +2424,7 @@ mod direct_tests {
             2,
             "on the slot kept for critical work"
         );
-        assert_eq!(second.answer(4), Ok(()));
+        assert_eq!(second.respond(4), Ok(()));
         second.finish();
         match submitted.poll(&mut cx) {
             Poll::Ready(Outcome::Done(answer)) => assert_eq!(*answer, 4),
@@ -2457,7 +2457,7 @@ mod direct_tests {
         pool.shared().flights.unhold(7);
         assert_eq!(slot(&pool, 7), (true, true, 0), "aboard");
         let second = lead(&mut b);
-        assert_eq!(second.answer(6), Ok(()));
+        assert_eq!(second.respond(6), Ok(()));
         second.finish();
         match submitted.poll(&mut cx) {
             Poll::Ready(Outcome::Done(answer)) => assert_eq!(*answer, 6),
@@ -2485,7 +2485,7 @@ mod direct_tests {
         first.finish();
         pass(&mut scheduler);
         let second = lead(&mut c);
-        assert_eq!(second.answer(3), Ok(()));
+        assert_eq!(second.respond(3), Ok(()));
         second.finish();
         assert_eq!(answered(&mut d), 3);
         drop(d);
@@ -2511,7 +2511,7 @@ mod direct_tests {
         // Its trip departs with nobody to run it, as a trip whose leader went before its
         // grant does: the slot goes back, and whoever joined reads unanswered.
         pass(&mut scheduler);
-        assert!(matches!(poll(&mut c), Poll::Ready(Turn::Unanswered)));
+        assert!(matches!(poll(&mut c), Poll::Ready(Turn::NoResponse)));
         drop(c);
         at_rest(&pool);
         // Every index is free again.
@@ -2546,7 +2546,7 @@ mod direct_tests {
             assert!(submitted.poll(&mut cx).is_pending());
             assert!(ride.poll(&mut cx).is_pending());
             assert!(ride_of_ride.poll(&mut cx).is_pending());
-            assert_eq!(first.answer(5), Ok(()));
+            assert_eq!(first.respond(5), Ok(()));
             first.finish();
             assert_eq!(done(submitted.poll(&mut cx)), 5);
             assert_eq!(done(ride.poll(&mut cx)), 5);
@@ -2611,7 +2611,7 @@ mod direct_tests {
         pass(&mut scheduler);
         assert!(poll(&mut ahead).is_pending(), "passed, by urgency");
         let second = lead(&mut b);
-        assert_eq!(second.answer(1), Ok(()));
+        assert_eq!(second.respond(1), Ok(()));
         second.finish();
         assert_eq!(answered(&mut c), 1);
         drop(c);
@@ -2637,7 +2637,7 @@ mod direct_tests {
         assert!(poll(&mut ahead).is_pending(), "passed, by urgency");
         let second = lead(&mut b);
         second.finish();
-        assert!(matches!(poll(&mut c), Poll::Ready(Turn::Unanswered)));
+        assert!(matches!(poll(&mut c), Poll::Ready(Turn::NoResponse)));
         drop(c);
         pass(&mut scheduler);
         lead(&mut ahead).finish();
@@ -2655,7 +2655,7 @@ mod direct_tests {
         assert_eq!(slot(&pool, 7), (true, true, 0), "joined, and nothing held");
         let mut cx = Context::from_waker(Waker::noop());
         assert!(ticket.poll(&mut cx).is_pending());
-        assert_eq!(leader.answer(8), Ok(()));
+        assert_eq!(leader.respond(8), Ok(()));
         leader.finish();
         let Poll::Ready(Outcome::Done(answer)) = ticket.poll(&mut cx) else {
             panic!("the leader answered it")
@@ -2680,7 +2680,7 @@ mod direct_tests {
         let leader = lead(&mut a);
         let mut b = pool.enter(Submission::new(Profile::read(), 1).keyed(twin));
         assert_eq!(slot(&pool, 7), (true, true, 0), "let in by the tag");
-        assert_eq!(leader.answer(8), Ok(()));
+        assert_eq!(leader.respond(8), Ok(()));
         leader.finish();
         // Its key is not the leader's: sent on to the scheduler, and it leads its own.
         assert!(poll(&mut b).is_pending());

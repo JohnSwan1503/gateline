@@ -959,7 +959,7 @@ fn dispatch_with(tasks: u64, slots: u16, combining: bool, runner: Runner) -> Rou
         let perform = |pool: &Pool<u64, u64>, departure: &Departure| {
             for member in pool.members(departure) {
                 if let Some(payload) = pool.payload(member) {
-                    let _ = pool.answer(member, payload);
+                    let _ = pool.respond(member, payload);
                 }
             }
             pool.complete(departure);
@@ -1080,7 +1080,7 @@ fn enter_with(tasks: u64, slots: u16, combining: bool, keyed: bool) -> Round {
                         match pool.enter(asked).await {
                             Turn::Lead(lead) => {
                                 yield_now().await;
-                                let _ = lead.answer(key);
+                                let _ = lead.respond(key);
                                 lead.finish();
                                 break;
                             }
@@ -1139,7 +1139,7 @@ fn enter_sharing(tasks: u64, slots: u16, combining: bool, per: u64) -> Round {
                             Turn::Lead(lead) => {
                                 led += 1;
                                 yield_now().await;
-                                let _ = lead.answer(key);
+                                let _ = lead.respond(key);
                                 lead.finish();
                                 break;
                             }
@@ -1177,7 +1177,7 @@ fn dispatch_pairs(tasks: u64, slots: u16, combining: bool) -> Round {
                 yield_now().await;
                 // One answer, in the leader's cell, which its riders read.
                 if let Some(key) = pool.payload(departure.leader) {
-                    let _ = pool.answer(departure.leader, key);
+                    let _ = pool.respond(departure.leader, key);
                 }
                 pool.complete(&departure);
             });
@@ -1255,7 +1255,7 @@ fn batch_with(tasks: u64, slots: u16, combining: bool, full: bool) -> Round {
                 yield_now().await;
                 for member in pool.members(&departure) {
                     if let Some(id) = pool.payload(member) {
-                        let _ = pool.answer(member, id);
+                        let _ = pool.respond(member, id);
                     }
                 }
                 pool.complete(&departure);

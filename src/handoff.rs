@@ -183,7 +183,7 @@ impl<T> Handoff<T> {
     ///
     /// The cell must stay full, and untaken, for as long as the reference lives. The pool
     /// keeps that with a reader count on the request: a take happens only through
-    /// [`Answer::try_unwrap`](crate::pool::Answer::try_unwrap), with the count at one, and
+    /// [`Response::try_unwrap`](crate::pool::Response::try_unwrap), with the count at one, and
     /// an `add` to the count is made only by a holder of a claim on it, so no take can race a
     /// read.
     pub unsafe fn peek(&self) -> Option<&T>

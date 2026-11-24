@@ -77,7 +77,7 @@
 //!             let job = pool.job(departure);
 //!             for member in job.members() {
 //!                 if let Some(text) = member.payload() {
-//!                     let _ = member.answer(text.len());
+//!                     let _ = member.respond(text.len());
 //!                 }
 //!             }
 //!         }
@@ -198,10 +198,10 @@ pub use policy::{
     Policy,
 };
 pub use pool::{
-    Answer,
     Error,
     Outcome,
     Pool,
+    Response,
     Ticket,
 };
 pub use request::State;

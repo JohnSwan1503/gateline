@@ -38,9 +38,9 @@ use crate::sync::{
 /// instruction on a `u32`, and no carry or borrow reaches finished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Readers {
-    /// Who holds a claim on the cell: the ticket, each rider, each [`Answer`] handed out.
+    /// Who holds a claim on the cell: the ticket, each rider, each [`Response`] handed out.
     ///
-    /// [`Answer`]: crate::pool::Answer
+    /// [`Response`]: crate::pool::Response
     pub count: u32,
     /// The scheduler is done: finished or refused, nothing more will be put in the cell.
     pub finished: bool,

@@ -219,7 +219,7 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
             occupancy.enter(departure.slot, departure.exclusive, departure.passing);
             for member in runner.members(&departure) {
                 if let Some(payload) = runner.payload(member) {
-                    let _ = runner.answer(member, payload + 1);
+                    let _ = runner.respond(member, payload + 1);
                 }
             }
             occupancy.leave(departure.slot, departure.exclusive, departure.passing);
@@ -268,7 +268,7 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
                             Outcome::Refused => {
                                 stats.refused.fetch_add(1, SeqCst);
                             }
-                            Outcome::Unanswered => panic!("every dispatched member is answered"),
+                            Outcome::NoResponse => panic!("every dispatched member is answered"),
                             Outcome::Full => panic!("the pool had room"),
                         }
                         continue;
@@ -518,7 +518,7 @@ fn the_onset_window_lets_fast_leases_pass_a_pushed_request() {
     pass(&mut scheduler);
     assert!(matches!(
         ticket.poll(&mut cx()),
-        Poll::Ready(Outcome::Unanswered)
+        Poll::Ready(Outcome::NoResponse)
     ));
 }
 

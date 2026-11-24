@@ -10,12 +10,12 @@
 //! shares nothing and finds room, with nothing waiting at its urgency or above, skips the push
 //! and the pass: its caller takes the slot and hands the departure over itself; see `submit`.
 //! The runner walks its [`members`], takes each one's [`payload`], performs the
-//! trip, puts an [`answer`] for each, and calls [`complete`], which finishes and wakes the
+//! trip, puts an [`respond`] for each, and calls [`complete`], which finishes and wakes the
 //! members it was sent with, gives the slot back and puts the trip where the scheduler
 //! retires it, and rings only if something waits for the slot: wait-free too. The caller
 //! polls the ticket, which registers a
 //! waker and reads the word, until it reads done or refused, and gets its answer as an
-//! [`Answer`]: a reference into the cell, which stays put. A rider reads its leader's cell the
+//! [`Response`]: a reference into the cell, which stays put. A rider reads its leader's cell the
 //! same way, so an answer is never copied and `A` need not be `Clone`; it must be `Sync`, since
 //! readers on different threads hold a reference to it each, at once. Dropping a ticket
 //! cancels what is not finished. Every ticket and every answer is a reader of the cell it
@@ -38,7 +38,7 @@
 //! [`submit`]: Pool::submit
 //! [`members`]: Pool::members
 //! [`payload`]: Pool::payload
-//! [`answer`]: Pool::answer
+//! [`respond`]: Pool::respond
 //! [`complete`]: Pool::complete
 //!
 //! ```
@@ -75,7 +75,7 @@
 //! // The runner takes the leader's payload, performs the trip, answers, and says so.
 //! let leader = departures[0].leader;
 //! assert_eq!(pool.payload(leader), Some("row 7"));
-//! assert_eq!(pool.answer(leader, 42), Ok(()));
+//! assert_eq!(pool.respond(leader, 42), Ok(()));
 //! pool.complete(&departures[0]);
 //!
 //! // The next pass finishes both callers; the rider reads the leader's answer in place.
@@ -457,9 +457,9 @@ impl std::error::Error for Error {}
 /// What a ticket resolves to.
 pub enum Outcome<'a, P, A> {
     /// The trip ran, and this is the answer, read in place.
-    Done(Answer<'a, P, A>),
+    Done(Response<'a, P, A>),
     /// The trip ran, and the runner answered nothing for this request.
-    Unanswered,
+    NoResponse,
     /// Turned away before any trip.
     Refused,
     /// The pool had no room for another request in flight, and never took this one: its
@@ -477,7 +477,7 @@ impl<'a, P, A> Clone for Outcome<'a, P, A> {
     fn clone(&self) -> Outcome<'a, P, A> {
         match self {
             Outcome::Done(answer) => Outcome::Done(answer.clone()),
-            Outcome::Unanswered => Outcome::Unanswered,
+            Outcome::NoResponse => Outcome::NoResponse,
             Outcome::Refused => Outcome::Refused,
             Outcome::Full => Outcome::Full,
         }
@@ -489,7 +489,7 @@ impl<P, A: fmt::Debug> fmt::Debug for Outcome<'_, P, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Outcome::Done(answer) => f.debug_tuple("Done").field(answer).finish(),
-            Outcome::Unanswered => f.write_str("Unanswered"),
+            Outcome::NoResponse => f.write_str("Unanswered"),
             Outcome::Refused => f.write_str("Refused"),
             Outcome::Full => f.write_str("Full"),
         }
@@ -500,7 +500,7 @@ impl<P, A: PartialEq> PartialEq for Outcome<'_, P, A> {
     fn eq(&self, other: &Outcome<'_, P, A>) -> bool {
         match (self, other) {
             (Outcome::Done(a), Outcome::Done(b)) => a == b,
-            (Outcome::Unanswered, Outcome::Unanswered) => true,
+            (Outcome::NoResponse, Outcome::NoResponse) => true,
             (Outcome::Refused, Outcome::Refused) => true,
             (Outcome::Full, Outcome::Full) => true,
             _ => false,
@@ -517,8 +517,8 @@ impl<P, A: Eq> Eq for Outcome<'_, P, A> {}
 /// payload no runner took, and frees the index. [`try_unwrap`] takes the value out when nobody
 /// else reads it.
 ///
-/// [`try_unwrap`]: Answer::try_unwrap
-pub struct Answer<'a, P, A> {
+/// [`try_unwrap`]: Response::try_unwrap
+pub struct Response<'a, P, A> {
     /// The value, in its cell. A pointer rather than a reference, so that no reference into the
     /// cell is an argument of a call that frees it, as `try_unwrap` does.
     value: NonNull<A>,
@@ -531,7 +531,7 @@ pub struct Answer<'a, P, A> {
 
 // SAFETY: an answer is a shared reference to the value, held as a pointer, and one to what
 // every party shares. `Deref` hands out nothing more.
-unsafe impl<'a, P, A> Send for Answer<'a, P, A>
+unsafe impl<'a, P, A> Send for Response<'a, P, A>
 where
     &'a A: Send,
     &'a Shared<P, A>: Send,
@@ -539,7 +539,7 @@ where
 }
 
 // SAFETY: as for `Send`.
-unsafe impl<'a, P, A> Sync for Answer<'a, P, A>
+unsafe impl<'a, P, A> Sync for Response<'a, P, A>
 where
     &'a A: Sync,
     &'a Shared<P, A>: Sync,
@@ -583,7 +583,7 @@ const _: () = {
     type Payload = core::cell::Cell<u8>;
     crosses::<Pool<Payload, u64>>();
     crosses::<Ticket<'static, Payload, u64>>();
-    crosses::<Answer<'static, Payload, u64>>();
+    crosses::<Response<'static, Payload, u64>>();
     crosses::<Outcome<'static, Payload, u64>>();
     moves::<Scheduler<Payload, u64>>();
 };
@@ -706,7 +706,7 @@ impl<P, A> Pool<P, A> {
     /// // The leader does the work once, under the slot, in its own task.
     /// assert_eq!(lead.members().count(), 2);
     /// let row = lead.payload().expect("what it asked for, lent");
-    /// lead.answer(row.len()).unwrap();
+    /// lead.respond(row.len()).unwrap();
     /// lead.finish();
     ///
     /// // The rider reads the leader's answer in place.
@@ -1115,7 +1115,7 @@ impl<P, A> Pool<P, A> {
 
     /// The runner's answer for the request at `index`, before [`complete`](Pool::complete).
     /// One compare-and-swap and one store; `Err` hands it back if one is there already.
-    pub fn answer(&self, index: u16, answer: A) -> Result<(), A> {
+    pub fn respond(&self, index: u16, answer: A) -> Result<(), A> {
         self.shared.requests.answer(index).put(answer)
     }
 
@@ -1439,7 +1439,7 @@ impl<'a, P, A> Ticket<'a, P, A> {
     }
 
     /// The request's index, `1..=requests`: how a runner names it, in
-    /// [`Pool::members`], [`Pool::payload`] and [`Pool::answer`]. The pool hands the index out
+    /// [`Pool::members`], [`Pool::payload`] and [`Pool::respond`]. The pool hands the index out
     /// again once the request is finished and nothing reads it. Zero, which names no request,
     /// if the pool had no room for this one.
     pub fn index(&self) -> u16 {
@@ -1557,14 +1557,14 @@ impl<'a, P, A> Ticket<'a, P, A> {
                 Poll::Ready(match unsafe { shared.requests.answer(at).peek() } {
                     Some(value) => {
                         shared.requests.get(at).readers().add();
-                        Outcome::Done(Answer {
+                        Outcome::Done(Response {
                             value: NonNull::from(value),
                             shared,
                             index: at,
                             _value: PhantomData,
                         })
                     }
-                    None => Outcome::Unanswered,
+                    None => Outcome::NoResponse,
                 })
             }
             State::Refused => {
@@ -1604,7 +1604,7 @@ impl<P, A> Drop for Ticket<'_, P, A> {
     }
 }
 
-impl<'a, P, A> Answer<'a, P, A> {
+impl<'a, P, A> Response<'a, P, A> {
     /// The answer in the cell of the finished request at `index`, if one was put: read on
     /// the strength of a claim on that cell which the caller hands over to it, so that no
     /// reader is counted in and none out. `None`, and the claim is still the caller's, if
@@ -1621,7 +1621,7 @@ impl<'a, P, A> Answer<'a, P, A> {
         // SAFETY: the caller's claim keeps the cell full and untaken, and the answer holds
         // that claim from here.
         let value = unsafe { shared.requests.answer(index).peek() }?;
-        Some(Answer {
+        Some(Response {
             value: NonNull::from(value),
             shared,
             index,
@@ -1630,7 +1630,7 @@ impl<'a, P, A> Answer<'a, P, A> {
     }
 }
 
-impl<P, A> Answer<'_, P, A> {
+impl<P, A> Response<'_, P, A> {
     /// The answer by value, if this is the one reader left of a finished request: one load,
     /// then one take and one release. Otherwise the answer comes back as it was. A ticket
     /// that still lives is a reader too; awaiting it consumes it.
@@ -1657,7 +1657,7 @@ impl<P, A> Answer<'_, P, A> {
     }
 }
 
-impl<P, A> Deref for Answer<'_, P, A> {
+impl<P, A> Deref for Response<'_, P, A> {
     type Target = A;
 
     #[inline]
@@ -1668,20 +1668,20 @@ impl<P, A> Deref for Answer<'_, P, A> {
     }
 }
 
-impl<'a, P, A> Clone for Answer<'a, P, A> {
+impl<'a, P, A> Clone for Response<'a, P, A> {
     /// One more reader. One `fetch_add`, on the strength of this one's claim.
     ///
     /// ## Panics
     ///
     /// Panics if the answer has 2^30 readers already: answers handed out and not dropped,
     /// tickets and rides.
-    fn clone(&self) -> Answer<'a, P, A> {
+    fn clone(&self) -> Response<'a, P, A> {
         self.shared.requests.get(self.index).readers().add();
-        Answer { ..*self }
+        Response { ..*self }
     }
 }
 
-impl<P, A> Drop for Answer<'_, P, A> {
+impl<P, A> Drop for Response<'_, P, A> {
     /// One reader out. If it was the last out of the finished request, the value is dropped
     /// and the index freed.
     fn drop(&mut self) {
@@ -1689,19 +1689,19 @@ impl<P, A> Drop for Answer<'_, P, A> {
     }
 }
 
-impl<P, A: fmt::Debug> fmt::Debug for Answer<'_, P, A> {
+impl<P, A: fmt::Debug> fmt::Debug for Response<'_, P, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&**self, f)
     }
 }
 
-impl<P, A: PartialEq> PartialEq for Answer<'_, P, A> {
-    fn eq(&self, other: &Answer<'_, P, A>) -> bool {
+impl<P, A: PartialEq> PartialEq for Response<'_, P, A> {
+    fn eq(&self, other: &Response<'_, P, A>) -> bool {
         **self == **other
     }
 }
 
-impl<P, A: Eq> Eq for Answer<'_, P, A> {}
+impl<P, A: Eq> Eq for Response<'_, P, A> {}
 
 /// The request's trip is over, or it never had one: whoever decides that is done with it. One
 /// `fetch_or` on the reader word, the only move that finishes a request. If nobody was

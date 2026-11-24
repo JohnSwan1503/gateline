@@ -832,7 +832,7 @@ fn enters_as(
         let Poll::Ready(Turn::Lead(lead)) = entering.poll(cx) else {
             panic!("a key of its own: it leads")
         };
-        let _ = lead.answer(7);
+        let _ = lead.respond(7);
         lead.finish();
         pass(scheduler);
     }
@@ -916,7 +916,7 @@ fn enters_directly(
             }
         };
         let mut second = joined.then(|| pool.enter(asked));
-        let _ = lead.answer(7);
+        let _ = lead.respond(7);
         lead.finish();
         if let Some(second) = second.as_mut() {
             // Under a scheduler that seats it, its turn comes with a pass on that thread:
@@ -924,7 +924,7 @@ fn enters_directly(
             loop {
                 match second.poll(cx) {
                     Poll::Ready(Turn::Lead(lead)) => {
-                        let _ = lead.answer(7);
+                        let _ = lead.respond(7);
                         lead.finish();
                     }
                     Poll::Ready(_) => {}

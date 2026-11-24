@@ -69,7 +69,7 @@ async fn load(users: &Users, id: u64) -> Result<Option<String>, Unavailable> {
         Outcome::Done(name) => Ok(Option::clone(&name)),
         // Nothing was said of this id, which is not the same as no such user. Nor is a
         // lookup the pool turned away, or had no room for.
-        Outcome::Unanswered | Outcome::Refused | Outcome::Full => Err(Unavailable),
+        Outcome::NoResponse | Outcome::Refused | Outcome::Full => Err(Unavailable),
     }
 }
 
@@ -103,7 +103,7 @@ fn main() {
                     let names = database.users_by_id(&ids).await;
                     // Every lookup is answered: with its row, or with none.
                     for (id, lookup) in &lookups {
-                        let _ = lookup.answer(names.get(id).cloned());
+                        let _ = lookup.respond(names.get(id).cloned());
                     }
                     // As `batch` is dropped every lookup is told, and the slot goes back:
                     // here, or if the query panics.

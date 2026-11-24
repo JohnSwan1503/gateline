@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::{
-    line::Line,
+    line::CachePadded,
     sync::{
         AtomicU64,
         Ordering,
@@ -32,7 +32,7 @@ pub struct Pile {
     /// The value on top, in the low half, the place it was put at, plus one, above it, and
     /// [`UNDER`] if that place holds another: zero for an empty pile. Moved by a putter's
     /// compare-and-swap and by the taker's swap, and by nothing else.
-    top: Line<AtomicU64>,
+    top: CachePadded<AtomicU64>,
     /// By place: the word its putter found on top, when it found one. Written by the place's
     /// putter before its compare-and-swap, and read by the taker after its swap, and only for
     /// a value put with [`UNDER`].
@@ -55,7 +55,7 @@ impl Pile {
             "a place and one more fit thirty-one bits"
         );
         let pile = Arc::new(Pile {
-            top: Line(AtomicU64::new(0)),
+            top: CachePadded(AtomicU64::new(0)),
             places: (0..places).map(|_| AtomicU64::new(0)).collect(),
         });
         let taker = Taker {

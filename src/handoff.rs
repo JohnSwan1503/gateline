@@ -19,7 +19,7 @@ use crate::{
 /// compare-and-swap that only the party in turn can win.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
-pub enum Hand {
+pub enum HandoffState {
     /// Nothing in it.
     Empty = 0,
     /// The giver is writing.
@@ -33,7 +33,7 @@ pub enum Hand {
     Lent = 4,
 }
 
-bitfield!(Hand {
+bitfield!(HandoffState {
     Empty,
     Filling,
     Full,
@@ -41,17 +41,17 @@ bitfield!(Hand {
     Lent
 });
 
-impl Hand {
+impl HandoffState {
     /// The hand in the low three bits of `bits`. Every value reads as one, so this cannot
     /// fail, and a cell's state, only ever stored from a hand, decodes with no check.
     #[inline(always)]
-    pub const fn from_bits(bits: u8) -> Hand {
+    pub const fn from_bits(bits: u8) -> HandoffState {
         match bits & 0b111 {
-            0 => Hand::Empty,
-            1 => Hand::Filling,
-            2 => Hand::Full,
-            3 => Hand::Busy,
-            _ => Hand::Lent,
+            0 => HandoffState::Empty,
+            1 => HandoffState::Filling,
+            2 => HandoffState::Full,
+            3 => HandoffState::Busy,
+            _ => HandoffState::Lent,
         }
     }
 }
@@ -59,10 +59,10 @@ impl Hand {
 /// Every hand is its own three bits.
 const _: () = {
     let mut i = 0;
-    while i < Hand::ALL.len() {
-        let hand = Hand::ALL[i];
+    while i < HandoffState::ALL.len() {
+        let state = HandoffState::ALL[i];
         assert!(
-            Hand::from_bits(hand.discriminant()).discriminant() == hand.discriminant(),
+            HandoffState::from_bits(state.discriminant()).discriminant() == state.discriminant(),
             "a hand decodes to itself"
         );
         i += 1;
@@ -98,28 +98,31 @@ unsafe impl<T: Send> Sync for Handoff<T> {}
 impl<T> Handoff<T> {
     pub fn new() -> Handoff<T> {
         Handoff {
-            state: AtomicU8::new(Hand::Empty.discriminant()),
+            state: AtomicU8::new(HandoffState::Empty.discriminant()),
             value: UnsafeCell::new(MaybeUninit::uninit()),
         }
     }
 
-    pub fn state(&self) -> Hand {
-        Hand::from_bits(self.state.load(Ordering::Acquire))
+    pub fn state(&self) -> HandoffState {
+        HandoffState::from_bits(self.state.load(Ordering::Acquire))
     }
 
     pub fn is_full(&self) -> bool {
-        self.state() == Hand::Full
+        self.state() == HandoffState::Full
     }
 
     /// Put `value` in, if the cell is empty. `Err` hands it back otherwise.
     pub fn put(&self, value: T) -> Result<(), T> {
-        if self.swing(Hand::Empty, Hand::Filling).is_err() {
+        if self
+            .swing(HandoffState::Empty, HandoffState::Filling)
+            .is_err()
+        {
             return Err(value);
         }
         // SAFETY: we hold `Filling`; nobody else reads or writes until we store `Full`.
         self.value.with_mut(|slot| unsafe { (*slot).write(value) });
         self.state
-            .store(Hand::Full.discriminant(), Ordering::Release);
+            .store(HandoffState::Full.discriminant(), Ordering::Release);
         Ok(())
     }
 
@@ -136,32 +139,32 @@ impl<T> Handoff<T> {
     /// No other [`put`](Handoff::put) or `put_owned` of this cell runs at the same time.
     #[inline]
     pub(crate) unsafe fn put_owned(&self, value: T) -> Result<(), T> {
-        if self.state.load(Ordering::Acquire) != Hand::Empty.discriminant() {
+        if self.state.load(Ordering::Acquire) != HandoffState::Empty.discriminant() {
             return Err(value);
         }
         // SAFETY: empty, and only this giver can move it on, by the caller's promise.
         self.value.with_mut(|slot| unsafe { (*slot).write(value) });
         self.state
-            .store(Hand::Full.discriminant(), Ordering::Release);
+            .store(HandoffState::Full.discriminant(), Ordering::Release);
         Ok(())
     }
 
     /// Take the value out, if the cell is full. A cell whose value was lent is not: nothing
     /// takes a value from under a reference to it.
     pub fn take(&self) -> Option<T> {
-        self.take_from(Hand::Full)
+        self.take_from(HandoffState::Full)
     }
 
     /// Take the value out, if the cell is in `from`, which says there is one: full, or lent.
-    fn take_from(&self, from: Hand) -> Option<T> {
-        self.swing(from, Hand::Busy).ok()?;
+    fn take_from(&self, from: HandoffState) -> Option<T> {
+        self.swing(from, HandoffState::Busy).ok()?;
         // SAFETY: we hold `Busy`, and `from` meant the value was initialised; reading it out
         // leaves the cell uninitialised, which `Empty` records.
         let value = self
             .value
             .with_mut(|slot| unsafe { (*slot).assume_init_read() });
         self.state
-            .store(Hand::Empty.discriminant(), Ordering::Release);
+            .store(HandoffState::Empty.discriminant(), Ordering::Release);
         Some(value)
     }
 
@@ -190,7 +193,7 @@ impl<T> Handoff<T> {
     where
         T: Sync,
     {
-        if self.state.load(Ordering::Acquire) != Hand::Full.discriminant() {
+        if self.state.load(Ordering::Acquire) != HandoffState::Full.discriminant() {
             return None;
         }
         // SAFETY: `Full` means initialised, and the caller promises it stays so, and untaken,
@@ -214,10 +217,10 @@ impl<T> Handoff<T> {
     where
         T: Sync,
     {
-        match self.swing(Hand::Full, Hand::Lent) {
+        match self.swing(HandoffState::Full, HandoffState::Lent) {
             // SAFETY: full or lent means initialised, lent means no take moves it out, and the
             // caller promises nothing clears it while the reference lives.
-            Ok(()) | Err(Hand::Lent) => {
+            Ok(()) | Err(HandoffState::Lent) => {
                 Some(self.value.with(|slot| unsafe { (*slot).assume_init_ref() }))
             }
             Err(_) => None,
@@ -228,14 +231,14 @@ impl<T> Handoff<T> {
     /// a take if it is full, or lent.
     #[inline]
     pub fn clear(&self) {
-        let state = Hand::from_bits(self.state.load(Ordering::Acquire));
-        if matches!(state, Hand::Full | Hand::Lent) {
+        let state = HandoffState::from_bits(self.state.load(Ordering::Acquire));
+        if matches!(state, HandoffState::Full | HandoffState::Lent) {
             drop(self.take_from(state));
         }
     }
 
     /// One compare-and-swap from `from` to `to`.
-    fn swing(&self, from: Hand, to: Hand) -> Result<(), Hand> {
+    fn swing(&self, from: HandoffState, to: HandoffState) -> Result<(), HandoffState> {
         self.state
             .compare_exchange(
                 from.discriminant(),
@@ -244,7 +247,7 @@ impl<T> Handoff<T> {
                 Ordering::Acquire,
             )
             .map(drop)
-            .map_err(Hand::from_bits)
+            .map_err(HandoffState::from_bits)
     }
 }
 
@@ -256,8 +259,8 @@ impl<T> Default for Handoff<T> {
 
 impl<T> Drop for Handoff<T> {
     fn drop(&mut self) {
-        let state = Hand::from_bits(self.state.load(Ordering::Acquire));
-        if matches!(state, Hand::Full | Hand::Lent) {
+        let state = HandoffState::from_bits(self.state.load(Ordering::Acquire));
+        if matches!(state, HandoffState::Full | HandoffState::Lent) {
             // SAFETY: full or lent means initialised, and `&mut self` means nobody else is
             // here.
             self.value
@@ -278,7 +281,7 @@ mod tests {
     #[test]
     fn put_then_take_then_empty() {
         let cell = Handoff::new();
-        assert_eq!(cell.state(), Hand::Empty);
+        assert_eq!(cell.state(), HandoffState::Empty);
         assert!(cell.take().is_none());
         assert_eq!(cell.put(String::from("a")), Ok(()));
         assert!(cell.is_full());
@@ -290,7 +293,7 @@ mod tests {
         // SAFETY: nothing takes it while the reference lives.
         assert_eq!(unsafe { cell.peek() }.map(String::as_str), Some("a"));
         assert_eq!(cell.take(), Some(String::from("a")));
-        assert_eq!(cell.state(), Hand::Empty);
+        assert_eq!(cell.state(), HandoffState::Empty);
         // SAFETY: as above.
         assert_eq!(unsafe { cell.peek() }, None, "empty: nothing to see");
     }
@@ -311,7 +314,7 @@ mod tests {
         cell.clear();
         assert_eq!(
             cell.state(),
-            Hand::Empty,
+            HandoffState::Empty,
             "clearing an empty cell is a load"
         );
         // SAFETY: as above.
@@ -331,7 +334,7 @@ mod tests {
         cell.put(Arc::clone(&dropped)).unwrap();
         cell.clear();
         assert_eq!(Arc::strong_count(&dropped), 1);
-        assert_eq!(cell.state(), Hand::Empty);
+        assert_eq!(cell.state(), HandoffState::Empty);
     }
 
     #[test]
@@ -343,7 +346,7 @@ mod tests {
         cell.put(Arc::clone(&dropped)).unwrap();
         // SAFETY: as above.
         let lent = unsafe { cell.lend() }.expect("full");
-        assert_eq!(cell.state(), Hand::Lent);
+        assert_eq!(cell.state(), HandoffState::Lent);
         assert!(!cell.is_full());
         assert!(cell.take().is_none(), "nothing takes a lent value");
         assert!(
@@ -355,7 +358,7 @@ mod tests {
         assert!(core::ptr::eq(lent, again), "in place");
         assert_eq!(Arc::strong_count(&dropped), 2, "and not dropped");
         cell.clear();
-        assert_eq!(cell.state(), Hand::Empty);
+        assert_eq!(cell.state(), HandoffState::Empty);
         assert_eq!(Arc::strong_count(&dropped), 1, "the clear drops it");
 
         // A take that came first leaves nothing to lend.
@@ -441,12 +444,12 @@ mod loom_tests {
             assert!(lent.is_some() != taken.is_some(), "exactly one has it");
             assert_eq!(lent.or(taken), Some(7));
             if lent.is_some() {
-                assert_eq!(cell.state(), Hand::Lent);
+                assert_eq!(cell.state(), HandoffState::Lent);
                 // SAFETY: as above.
                 assert_eq!(unsafe { cell.lend() }, Some(&7), "and it stays");
                 cell.clear();
             }
-            assert_eq!(cell.state(), Hand::Empty);
+            assert_eq!(cell.state(), HandoffState::Empty);
         });
     }
 
@@ -464,7 +467,7 @@ mod loom_tests {
             // SAFETY: as above.
             assert_eq!(unsafe { cell.lend() }.copied(), Some(7));
             assert_eq!(other.join().unwrap(), Some(7));
-            assert_eq!(cell.state(), Hand::Lent);
+            assert_eq!(cell.state(), HandoffState::Lent);
         });
     }
 

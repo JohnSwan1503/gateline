@@ -2,7 +2,7 @@ use core::hint::spin_loop;
 use std::sync::Arc;
 
 use crate::{
-    line::Line,
+    line::CachePadded,
     sync::{
         AtomicU32,
         AtomicUsize,
@@ -32,11 +32,11 @@ use crate::{
 /// reading, not each other's slots.
 pub struct Ring {
     /// The next ticket. Producers' side.
-    tail: Line<AtomicUsize>,
+    tail: CachePadded<AtomicUsize>,
     /// The next slot to pop. Written by the head only.
-    head: Line<AtomicUsize>,
+    head: CachePadded<AtomicUsize>,
     /// How many pushes found the ring full and had to wait.
-    stalls: Line<AtomicUsize>,
+    stalls: CachePadded<AtomicUsize>,
     slots: Box<[RingSlot]>,
     mask: usize,
 }
@@ -72,9 +72,9 @@ impl Ring {
             .collect::<Vec<_>>()
             .into_boxed_slice();
         let ring = Arc::new(Ring {
-            tail: Line(AtomicUsize::new(0)),
-            head: Line(AtomicUsize::new(0)),
-            stalls: Line(AtomicUsize::new(0)),
+            tail: CachePadded(AtomicUsize::new(0)),
+            head: CachePadded(AtomicUsize::new(0)),
+            stalls: CachePadded(AtomicUsize::new(0)),
             slots,
             mask: capacity - 1,
         });

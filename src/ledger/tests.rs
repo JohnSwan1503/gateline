@@ -33,11 +33,11 @@ fn pools() -> impl Iterator<Item = PoolStatus> {
 fn the_word_is_one_word_and_the_slots_sit_beside_it() {
     assert_eq!(size_of::<PoolStatus>(), 16);
     // The word alone on its line, and the slots on the next.
-    assert_eq!(align_of::<AtomicPoolStatus>(), Line::<()>::SIZE);
-    assert_eq!(size_of::<AtomicPoolStatus>(), 2 * Line::<()>::SIZE);
+    assert_eq!(align_of::<AtomicPoolStatus>(), CachePadded::<()>::SIZE);
+    assert_eq!(size_of::<AtomicPoolStatus>(), 2 * CachePadded::<()>::SIZE);
     let pool = AtomicPoolStatus::new(PoolStatus::new(8));
     let (word, slots) = (&raw const pool.word, &raw const pool.slots);
-    assert!(word.addr().abs_diff(slots.addr()) >= Line::<()>::SIZE);
+    assert!(word.addr().abs_diff(slots.addr()) >= CachePadded::<()>::SIZE);
 }
 
 #[test]

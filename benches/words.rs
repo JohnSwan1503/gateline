@@ -57,7 +57,6 @@ use gateline::{
     Submission,
     Ticket,
     internals::{
-        Arena,
         AtomicPoolStatus,
         AtomicRequest,
         AtomicTrip,
@@ -65,6 +64,7 @@ use gateline::{
         Request,
         Ring,
         Role,
+        Slab,
         Trip,
     },
     profile::{
@@ -1105,10 +1105,10 @@ fn main() {
     rows.extend(measure_ring(&threads));
     rows.extend(measure_pile(&threads));
     rows.extend(measure(
-        "Arena::claim + release",
+        "Slab::claim + release",
         ITERS,
         &threads,
-        || Arena::new(1024, |_| ()),
+        || Slab::new(1024, |_| ()),
         nothing,
         |arena, _| {
             let index = arena.claim().expect("room");
@@ -1116,10 +1116,10 @@ fn main() {
         },
     ));
     rows.extend(measure(
-        "Arena::claim_from(1) + release (no offset)",
+        "Slab::claim_from(1) + release (no offset)",
         ITERS,
         &threads,
-        || Arena::new(1024, |_| ()),
+        || Slab::new(1024, |_| ()),
         nothing,
         |arena, _| {
             let index = arena.claim_from(1).expect("room");

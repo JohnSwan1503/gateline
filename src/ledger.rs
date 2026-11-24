@@ -138,7 +138,7 @@ use core::fmt;
 pub use fence::ExclusiveState;
 
 use crate::{
-    line::Line,
+    line::CachePadded,
     profile::Priority,
     sync::{
         AtomicU64,
@@ -580,7 +580,7 @@ const _: () = assert!(
 /// [`lower_floor`]: AtomicPoolStatus::lower_floor
 pub struct AtomicPoolStatus {
     /// On a line of its own: every taker and every releaser writes it.
-    word: Line<AtomicU64>,
+    word: CachePadded<AtomicU64>,
     /// How many slots there are. Never written again, and off the word's line: a taker reads
     /// it after its add, by when the word's line may be another thread's again, and a read of
     /// that line would wait for it.
@@ -591,7 +591,7 @@ impl AtomicPoolStatus {
     #[cfg(not(loom))]
     pub const fn new(pool: PoolStatus) -> AtomicPoolStatus {
         AtomicPoolStatus {
-            word: Line(AtomicU64::new(pool.bits)),
+            word: CachePadded(AtomicU64::new(pool.bits)),
             slots: pool.slots,
         }
     }
@@ -599,7 +599,7 @@ impl AtomicPoolStatus {
     #[cfg(loom)]
     pub fn new(pool: PoolStatus) -> AtomicPoolStatus {
         AtomicPoolStatus {
-            word: Line(AtomicU64::new(pool.bits)),
+            word: CachePadded(AtomicU64::new(pool.bits)),
             slots: pool.slots,
         }
     }

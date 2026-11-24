@@ -35,9 +35,9 @@
 //! `u64` answer make a record of 136 bytes, which costs 256.
 
 use crate::{
-    arena::Arena,
+    arena::Slab,
     handoff::Handoff,
-    line::Line,
+    line::CachePadded,
     node::Node,
 };
 
@@ -65,7 +65,7 @@ impl<Req, Res> Record<Req, Res> {
 /// The request arena: a [`Record`] per index, each on lines of its own, and the arena's bitmap
 /// to claim and free them.
 pub(crate) struct Records<Req, Res> {
-    arena: Arena<Line<Record<Req, Res>>>,
+    arena: Slab<CachePadded<Record<Req, Res>>>,
 }
 
 impl<Req, Res> Records<Req, Res> {
@@ -73,12 +73,12 @@ impl<Req, Res> Records<Req, Res> {
     /// claim bitmap, which is a line per 64 indices.
     #[cfg(all(test, not(loom)))]
     pub(crate) const BYTES_PER_INDEX: usize =
-        size_of::<Line<Record<Req, Res>>>() + Line::<u8>::SIZE / 64;
+        size_of::<CachePadded<Record<Req, Res>>>() + CachePadded::<u8>::SIZE / 64;
 
     /// `capacity` records, at indices `1..=capacity`.
     pub(crate) fn new(capacity: u16) -> Records<Req, Res> {
         Records {
-            arena: Arena::new(capacity, |_| Line(Record::new())),
+            arena: Slab::new(capacity, |_| CachePadded(Record::new())),
         }
     }
 
@@ -126,13 +126,13 @@ impl<Req, Res> Records<Req, Res> {
         &self.record(index).answer
     }
 
-    /// Claim a free index; see [`Arena::claim`].
+    /// Claim a free index; see [`Slab::claim`].
     #[inline]
     pub(crate) fn claim(&self) -> Option<u16> {
         self.arena.claim()
     }
 
-    /// Give `index` back; see [`Arena::release`].
+    /// Give `index` back; see [`Slab::release`].
     #[inline]
     pub(crate) fn release(&self, index: u16) {
         self.arena.release(index);
@@ -160,9 +160,9 @@ const _: () = {
         size_of::<Record<u64, u64>>() <= 128,
         "a u64 request fits 128 bytes"
     );
-    if align_of::<Line<()>>() >= 128 {
+    if align_of::<CachePadded<()>>() >= 128 {
         assert!(
-            size_of::<Line<Record<u64, u64>>>() == align_of::<Line<()>>(),
+            size_of::<CachePadded<Record<u64, u64>>>() == align_of::<CachePadded<()>>(),
             "a u64 request is one line, where a line is 128 bytes or more"
         );
     }
@@ -176,13 +176,13 @@ mod tests {
 
     /// Whole lines, rounding up: what `n` bytes of record take on this target.
     fn lines(n: usize) -> usize {
-        n.div_ceil(Line::<u8>::SIZE) * Line::<u8>::SIZE
+        n.div_ceil(CachePadded::<u8>::SIZE) * CachePadded::<u8>::SIZE
     }
 
     #[test]
     fn each_record_starts_a_line_of_its_own() {
         let records = Records::<u64, u64>::new(5);
-        let line = Line::<u8>::SIZE;
+        let line = CachePadded::<u8>::SIZE;
         for index in 1..=5 {
             let at = core::ptr::from_ref(records.record(index)).addr();
             assert_eq!(at % line, 0, "index {index} starts a line");
@@ -203,7 +203,7 @@ mod tests {
     #[test]
     fn the_cells_states_sit_on_the_first_line_beside_the_node() {
         type R = Record<u64, u64>;
-        let line = Line::<u8>::SIZE;
+        let line = CachePadded::<u8>::SIZE;
         assert_eq!(offset_of!(R, node), 0);
         assert_eq!(
             offset_of!(R, answer),
@@ -230,12 +230,12 @@ mod tests {
                 "its state, first in the cell"
             );
         }
-        assert_eq!(size_of::<Line<Big>>(), lines(size_of::<Big>()));
+        assert_eq!(size_of::<CachePadded<Big>>(), lines(size_of::<Big>()));
     }
 
     #[test]
     fn an_index_costs_its_padded_record_and_its_bit() {
-        let line = Line::<u8>::SIZE;
+        let line = CachePadded::<u8>::SIZE;
         let bit = line / 64;
         assert_eq!(
             Records::<u64, u64>::BYTES_PER_INDEX,
@@ -265,7 +265,7 @@ mod tests {
         fn costs<Req, Res>() -> (usize, usize) {
             (
                 size_of::<Record<Req, Res>>(),
-                size_of::<Line<Record<Req, Res>>>(),
+                size_of::<CachePadded<Record<Req, Res>>>(),
             )
         }
         assert_eq!(size_of::<Node>(), 64, "half a line");
@@ -280,7 +280,7 @@ mod tests {
             (
                 offset_of!(R, answer),
                 offset_of!(R, payload),
-                size_of::<Line<R>>()
+                size_of::<CachePadded<R>>()
             ),
             (256, 768, 1024)
         );

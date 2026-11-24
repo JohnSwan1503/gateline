@@ -836,7 +836,7 @@ The rules the study went by:
 - A number is not explained until a measurement explains it. Add rows that do the same work
   on both sides, and break a difference down by switching parts off.
 - The scheduler's hot path is sensitive to inlining: a second call site for `seat`,
-  `seat_ride`, `follow` or `lease::take` shows up in `words`.
+  `seat_ride`, `resolve_target` or `lease::take` shows up in `words`.
 - Keep `-C target-feature=+lse`, and run nothing else heavy meanwhile, loom least of all.
 
 The scripts:

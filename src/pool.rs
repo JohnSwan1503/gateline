@@ -1756,7 +1756,7 @@ pub(crate) fn leave<P, A>(shared: &Shared<P, A>, index: u16) {
 /// if there was one, and no reader is left.
 ///
 /// A loop, not a call back through `leave`, so the stack is the same however long the chain
-/// of leaders. The scheduler keeps a chain to one link, bar a race (see its `follow`), but
+/// of leaders. The scheduler keeps a chain to one link, bar a race (see its `resolve_target`), but
 /// nothing here leans on that. The leader is read before the index is freed, since a claim
 /// resets it.
 #[inline]

@@ -45,7 +45,7 @@ fn pool(slots: u16) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
 fn pool_of(slots: u16, requests: u16) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
     let (pool, scheduler) = Pool::new(slots, requests, Policy::for_slots(slots));
     pool.hand_clock(Instant::now);
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
     (pool, scheduler)
 }
 
@@ -55,7 +55,7 @@ fn tick(scheduler: &mut Scheduler<Req, Res>) {
     scheduler.tick(Instant::now(), &mut |dispatch| {
         panic!("{dispatch:?}: leases are not dispatched")
     });
-    scheduler.park();
+    scheduler.try_park();
 }
 
 fn cx() -> Context<'static> {
@@ -139,7 +139,7 @@ fn a_lease_that_waits_alone_is_handed_the_slot_with_no_pass() {
     drop(lease);
     assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
     assert!(!pool.park_state().is_notified());
-    assert!(scheduler.park(), "nothing ever rang");
+    assert!(scheduler.try_park(), "nothing ever rang");
 }
 
 /// A second waiter is the scheduler's to order, and so is the first from then on: the pass the
@@ -212,7 +212,7 @@ fn a_waiter_alone_that_gives_up_leaves_nothing_behind() {
     assert!(!pool.park_state().is_notified());
     drop(held);
     assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
 }
 
 /// A slot handed to a caller that then goes away, unpolled, is given back by its drop, or
@@ -241,7 +241,7 @@ fn a_slot_handed_on_and_never_taken_goes_back_or_on() {
     drop(lease);
     assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
     assert!(nothing_claimed(&pool));
-    assert!(scheduler.park(), "nothing ever rang");
+    assert!(scheduler.try_park(), "nothing ever rang");
 }
 
 /// The pieces of the race a single thread cannot run whole: the give-back claims the waiter,
@@ -311,7 +311,7 @@ fn a_waiter_the_slot_would_not_let_through_is_not_handed_it() {
     };
     let (pool, mut scheduler) = Pool::<Req, Res>::new(3, 32, policy);
     pool.hand_clock(Instant::now);
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
     let weighing = |weight| match pool
         .acquire_weighted(Profile::write(), weight)
         .poll(&mut cx())
@@ -414,7 +414,7 @@ fn only_work_the_scheduler_would_simply_hold_waits_alone() {
 #[test]
 fn without_a_driver_every_waiter_is_the_schedulers() {
     let (pool, mut scheduler) = Pool::<Req, Res>::new(1, 32, Policy::for_slots(1));
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
     let held = fast(&pool, Profile::write());
     let mut leasing = waiting(&pool, Profile::write());
     assert_eq!(alone(&pool), 0);
@@ -452,7 +452,7 @@ fn room_that_came_as_it_wrote_itself_in_is_taken_by_the_waiter() {
     assert!(nothing_claimed(&pool));
     drop(Permit::fast(shared, slot, 1));
     assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
 }
 
 /// The same for the leader of a key's flight that found no room: with room back as it
@@ -496,7 +496,7 @@ fn room_that_came_as_a_flights_leader_wrote_itself_in_sends_the_flight_off() {
     assert!(shared.flights.look(7).free());
     assert!(nothing_claimed(&pool));
     assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
 }
 
 /// A rank marked between a waiter's writing itself in and its look is in the word the look
@@ -583,7 +583,7 @@ fn a_caller_turned_away_by_a_full_table_rings_for_a_waiter_alone() {
 fn a_lead_that_finishes_hands_its_slot_to_a_lease_that_waits_alone() {
     let (pool, scheduler) = Pool::<(), u32>::new(1, 32, Policy::for_slots(1));
     pool.hand_clock(Instant::now);
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
     let Poll::Ready(Entered::Leader(lead)) = pool
         .enter(Submission::new(Profile::write(), ()))
         .poll(&mut cx())
@@ -601,7 +601,7 @@ fn a_lead_that_finishes_hands_its_slot_to_a_lease_that_waits_alone() {
     };
     drop(lease);
     assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
 }
 
 /// A lease the scheduler pops with nothing else waiting is not seated. With a slot free it
@@ -790,7 +790,7 @@ fn one_waiter_at_a_time_comes_to_rest_on_slots_handed_on() {
     drop(lease);
     assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
     assert!(nothing_claimed(&pool));
-    assert!(scheduler.park(), "nothing rang");
+    assert!(scheduler.try_park(), "nothing rang");
 }
 
 /// A waiter comes to the place only while the scheduler sleeps with nothing rung. Then no

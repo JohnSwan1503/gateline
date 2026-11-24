@@ -540,7 +540,7 @@ impl AtomicGroup {
     fn decode(bits: u64) -> Group {
         // SAFETY: the word was written by `new` or `reset` from a `Group`, then only ever had
         // open bits cleared, progress bits OR'd in, tickets or weight added within their
-        // lanes, the slot OR'd in by `depart` after it cleared batching, or a whole `Group`
+        // lanes, the slot OR'd in by `start` after it cleared batching, or a whole `Group`
         // swapped in, or the bit for a late boarder OR'd in, which is taken off here. Every
         // two-bit value is a sharing and a progress, the number lanes admit anything, and
         // departed and the slot are only ever set together.

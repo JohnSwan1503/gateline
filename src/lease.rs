@@ -3088,7 +3088,7 @@ mod loom_tests {
 
         /// As a driver passes, and once more if something rang meanwhile. A pass looks, seats
         /// what the ring holds, and then takes whoever waits alone, ahead of the rest, as
-        /// `Scheduler::admit` does. Nothing here is ever given a slot, so what is seated
+        /// `Scheduler::attach_queued` does. Nothing here is ever given a slot, so what is seated
         /// waits, and its rank is marked before the scheduler sleeps.
         fn tick(&mut self, words: &Words, ring: &Pushed) {
             for _ in 0..2 {

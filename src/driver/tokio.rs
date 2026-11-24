@@ -279,11 +279,11 @@ where
         if scheduler.tick(Instant::now, dispatch).wake_at.is_some() {
             break;
         }
-        if scheduler.park() {
+        if scheduler.try_park() {
             return;
         }
     }
-    scheduler.ring();
+    scheduler.notify();
     drop(held);
     wake_driver(waker);
 }
@@ -365,7 +365,7 @@ async fn serve<Req, Res>(mut seat: impl Seat<Req, Res>, wake: Arc<Wake>, timer: 
         let (passed, rung) = seat.with(|scheduler, dispatch| {
             probe!(TickDriver);
             let passed = scheduler.tick(Instant::now, dispatch);
-            (passed, scheduler.rung())
+            (passed, scheduler.notified())
         });
         if wake.stop.load(Ordering::Acquire) && passed.dispatched == 0 {
             return;
@@ -387,7 +387,8 @@ async fn serve<Req, Res>(mut seat: impl Seat<Req, Res>, wake: Arc<Wake>, timer: 
         );
         poll_fn(|cx| {
             wake.waker.register(cx.waker());
-            if wake.stop.load(Ordering::Acquire) || !seat.with(|scheduler, _| scheduler.park()) {
+            if wake.stop.load(Ordering::Acquire) || !seat.with(|scheduler, _| scheduler.try_park())
+            {
                 return Poll::Ready(());
             }
             match (passed.wake_at, timer.as_mut().as_pin_mut()) {

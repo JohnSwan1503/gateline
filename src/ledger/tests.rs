@@ -355,9 +355,9 @@ fn the_release_that_drains_a_raised_fence_knows_it() {
     );
     assert_eq!(pool.hold().fence(), Fence::Raised);
     assert_eq!(pool.load().fence(), Fence::Held);
-    assert_eq!(pool.pass(1).map(|p| p.passing()), Ok(0));
+    assert_eq!(pool.take_bypass(1).map(|p| p.passing()), Ok(0));
     assert!(
-        pool.pass(1).is_err(),
+        pool.take_bypass(1).is_err(),
         "only as much beside it as the policy allows"
     );
     assert_eq!(pool.release_passing().passing(), 1);
@@ -368,7 +368,7 @@ fn the_release_that_drains_a_raised_fence_knows_it() {
             .is_ok(),
         "open again"
     );
-    assert!(pool.pass(1).is_err(), "nothing to pass while open");
+    assert!(pool.take_bypass(1).is_err(), "nothing to pass while open");
 
     let empty = AtomicLedger::new(Ledger::new(4));
     assert_eq!(
@@ -699,7 +699,7 @@ fn work_is_admitted_while_the_weight_in_flight_is_below_its_mark() {
 
     // Passing a fence moves no weight.
     atomic.raise();
-    atomic.pass(1).unwrap();
+    atomic.take_bypass(1).unwrap();
     assert_eq!(atomic.load().weight(), 0);
     atomic.release_passing();
     assert_eq!(atomic.lower().weight(), 0);

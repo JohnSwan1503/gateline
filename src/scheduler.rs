@@ -2149,7 +2149,7 @@ impl<P, A> Scheduler<P, A> {
             if self.policy.passes_fence(profile) {
                 self.shared
                     .ledger
-                    .pass(self.policy.beside)
+                    .take_bypass(self.policy.beside)
                     .map(|_| true)
                     .map_err(|_| ())
             } else {

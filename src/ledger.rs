@@ -103,11 +103,11 @@
 //! );
 //! pool.hold();
 //! assert!(
-//!     pool.pass(1).is_ok(),
+//!     pool.take_bypass(1).is_ok(),
 //!     "brief critical work may run beside it"
 //! );
 //! assert!(
-//!     pool.pass(1).is_err(),
+//!     pool.take_bypass(1).is_err(),
 //!     "but only as much as the policy allows"
 //! );
 //! pool.release_passing();
@@ -551,7 +551,7 @@ const _: () = assert!(
 /// instruction, and every word is a pool. It pads itself: the word has a cache line to itself,
 /// so the callers' takes and releases take no other field's line from whoever reads it next.
 ///
-/// [`take`], [`lease`] and [`pass`] are one `fetch_add`, and one `fetch_sub` if the word that
+/// [`take`], [`lease`] and [`take_bypass`] are one `fetch_add`, and one `fetch_sub` if the word that
 /// came back turned the taker away after all. [`release`] and [`release_passing`] are one
 /// `fetch_sub`. [`raise`], [`hold`], [`raise_floor`] and [`queue`] are one `fetch_or`;
 /// [`lower`], [`lower_floor`] and [`dequeue`] one `fetch_and`. Each returns the pool as it was.
@@ -562,7 +562,7 @@ const _: () = assert!(
 /// [`lease`]: AtomicLedger::lease
 /// [`queue`]: AtomicLedger::queue
 /// [`dequeue`]: AtomicLedger::dequeue
-/// [`pass`]: AtomicLedger::pass
+/// [`take_bypass`]: AtomicLedger::take_bypass
 /// [`release`]: AtomicLedger::release
 /// [`release_passing`]: AtomicLedger::release_passing
 /// [`raise`]: AtomicLedger::raise
@@ -675,7 +675,7 @@ impl AtomicLedger {
     /// shape as [`take`](AtomicLedger::take), in the passing lane, and with no weight: what
     /// runs beside an exclusive job is counted by the slot.
     #[inline]
-    pub fn pass(&self, limit: u8) -> Result<Ledger, Ledger> {
+    pub fn take_bypass(&self, limit: u8) -> Result<Ledger, Ledger> {
         let seen = self.load();
         if !seen.admits_past(limit) {
             return Err(seen);

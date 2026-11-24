@@ -12,7 +12,7 @@
 //! ```text
 //! bits    lane      moves
 //!  0..8   open      who may still join, a Sharing; narrows only (fetch_and). Batching ends
-//!                   at departure, riding when the policy's window does
+//!                   at dispatch, riding when the policy's window does
 //!  8..16  progress  0b01 departed, 0b10 over; each recorded once (fetch_or). And 0b100
 //!                   beside them, which no `Group` carries: somebody boarded after the group
 //!                   left, whom its runner was not sent with; see `AtomicGroup::join_late`
@@ -31,7 +31,7 @@
 //!
 //! Open and progress are monotone, so like the request word they bound the changes they can
 //! make. Tickets and weight are not, until the group closes, so a compare-and-swap loop on a
-//! forming group retries once per join. Nothing here needs one: departure is a narrowing then
+//! forming group retries once per join. Nothing here needs one: dispatch is a narrowing then
 //! a record, two instructions, and the word is valid between them.
 #![cfg_attr(feature = "internals", doc = "```")]
 #![cfg_attr(not(feature = "internals"), doc = "```ignore")]
@@ -114,7 +114,7 @@ pub struct Group {
     progress: Progress,
     /// Members so far, the leader's ticket first. Only ever grows.
     members: u16,
-    /// What the leader and the members batched with it weigh. Settled at departure.
+    /// What the leader and the members batched with it weigh. Settled at dispatch.
     weight: u16,
     /// The slot it holds. Written once, with departed; zero means none.
     slot: u16,
@@ -493,7 +493,7 @@ impl AtomicGroup {
     ///
     /// ## Panics
     ///
-    /// Panics if `slot` is zero. A group departs once; a second departure is a bug, caught in
+    /// Panics if `slot` is zero. A group departs once; a second dispatch is a bug, caught in
     /// debug builds.
     #[inline]
     pub fn start(&self, slot: u16) -> Group {

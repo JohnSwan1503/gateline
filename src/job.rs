@@ -8,13 +8,13 @@ use crate::{
 };
 
 impl<Req, Res> Pool<Req, Res> {
-    /// The work `departure` names, for the runner that performs it: what each request aboard
+    /// The work `dispatch` names, for the runner that performs it: what each request aboard
     /// asked for, somewhere to put each one's answer, and the slot, which goes back when the
-    /// [`Job`] is dropped. Once for each departure the dispatch closure is handed.
+    /// [`Job`] is dropped. Once for each dispatch the dispatch closure is handed.
     ///
     /// It stands for [`members`](Pool::members), [`payload`](Pool::payload),
     /// [`respond`](Pool::respond) and [`complete`](Pool::complete) called in turn with the
-    /// same departure, and ends the work however the runner leaves it, a panic included.
+    /// same dispatch, and ends the work however the runner leaves it, a panic included.
     ///
     /// ```
     /// use std::{
@@ -33,7 +33,7 @@ impl<Req, Res> Pool<Req, Res> {
     ///     profile::Profile,
     /// };
     ///
-    /// // The scheduler is passed by hand here, and hands the one departure to this thread.
+    /// // The scheduler is passed by hand here, and hands the one dispatch to this thread.
     /// let (pool, mut scheduler) = Pool::<String, usize>::builder(8).build();
     /// let mut ticket = pool.submit(Submission::new(Profile::write(), "hello".to_string()));
     /// let mut dispatches = Vec::new();
@@ -57,7 +57,7 @@ impl<Req, Res> Pool<Req, Res> {
     /// assert_eq!(*answer, 5);
     /// ```
     ///
-    /// Under a driver the dispatch closure is handed each departure, and passes it to
+    /// Under a driver the dispatch closure is handed each dispatch, and passes it to
     /// whatever makes the job of it; [`Builder::spawn_tokio_with`](crate::Builder) has that.
     pub fn job(&self, dispatch: Dispatch) -> Job<'_, Req, Res> {
         Job {
@@ -91,7 +91,7 @@ impl<Req, Res> Job<'_, Req, Res> {
         self.dispatch.slot
     }
 
-    /// The departure this job was made from, as the dispatch closure was handed it.
+    /// The dispatch this job was made from, as the dispatch closure was handed it.
     pub fn dispatch(&self) -> &Dispatch {
         &self.dispatch
     }
@@ -180,7 +180,7 @@ mod tests {
     type Req = &'static str;
     type Res = usize;
 
-    /// One pass, and the departures it sent.
+    /// One pass, and the dispatches it sent.
     fn tick(scheduler: &mut Scheduler<Req, Res>) -> Vec<Dispatch> {
         let mut dispatches = Vec::new();
         scheduler.tick(Instant::now(), &mut |dispatch| dispatches.push(dispatch));

@@ -8,7 +8,7 @@
 //! scheduler thread forms groups and takes slots, and hands each group to a runner
 //! as a [`Dispatch`]. Under a driver that lets a caller call its dispatch, a submission that
 //! shares nothing and finds room, with nothing waiting at its urgency or above, skips the push
-//! and the pass: its caller takes the slot and hands the departure over itself; see `submit`.
+//! and the pass: its caller takes the slot and hands the dispatch over itself; see `submit`.
 //! The runner walks its [`members`], takes each one's [`payload`], performs the
 //! group, puts a [`respond`] for each, and calls [`complete`], which finishes and wakes the
 //! members it was sent with, gives the slot back and puts the group where the scheduler
@@ -259,8 +259,8 @@ impl<Req, Res> Shared<Req, Res> {
     /// scheduler has popped it before the index names another group. The second is a leader's,
     /// by the group it ends or leaves, [`LED`] or [`LEADER_LOST`]: a group has one leader at a time,
     /// and the next is given the lead by the pass that popped the last one's entry. The third
-    /// is for a departure its caller formed, by its leader: its lease word lets one side end
-    /// it, once. So a runner's `complete` of a departure it was never handed, which safe code
+    /// is for a dispatch its caller formed, by its leader: its lease word lets one side end
+    /// it, once. So a runner's `complete` of a dispatch it was never handed, which safe code
     /// can write, lands in the first row whatever group it names, and never under a leader's
     /// own entry for that group.
     ///
@@ -299,7 +299,7 @@ impl<Req, Res> Shared<Req, Res> {
     /// scheduler has nothing to decide for it until a slot comes back. By whoever holds
     /// the index.
     ///
-    /// With room for its urgency the scheduler has a departure to make, and is rung for it:
+    /// With room for its urgency the scheduler has a dispatch to make, and is rung for it:
     /// one load says so, of the line a taker moves. With no room, a pass could only attach
     /// the request in a group and leave the group waiting, if it is work the scheduler simply
     /// holds until a slot comes ([`waits_unseen`](Shared::waits_unseen)). Then the request
@@ -322,7 +322,7 @@ impl<Req, Res> Shared<Req, Res> {
             && self.published.lingers()
             && self.published.open_batches();
         // A take this caller undid owes the scheduler a ring, which only a push that rings
-        // settles. And a pool the last pass left with room has a departure to make, as far
+        // settles. And a pool the last pass left with room has a dispatch to make, as far
         // as anyone can say without looking: push and ring, and read no word that moves.
         // Unless a batch boards: a batch is held back to grow while there is room.
         if owed || (!batches && !self.tight.load(core::sync::atomic::Ordering::Relaxed)) {
@@ -766,7 +766,7 @@ impl<Req, Res> Pool<Req, Res> {
         let _ = self.shared.wake.set(Box::new(wake));
     }
 
-    /// The clock the driver passes by: handing it over lets callers form departures of their
+    /// The clock the driver passes by: handing it over lets callers form dispatches of their
     /// own, with no pass, and join one another's; see
     /// [`dispatch_direct`](crate::acquire::dispatch_direct) and [`enter_flight`](crate::acquire::enter_flight). A
     /// flight notes when it left by this clock, a caller that joins it reads this clock, and
@@ -777,7 +777,7 @@ impl<Req, Res> Pool<Req, Res> {
         let _ = self.shared.clock.set(clock);
     }
 
-    /// How a thread that submits hands a departure it formed itself to the driver's dispatch,
+    /// How a thread that submits hands a dispatch it formed itself to the driver's dispatch,
     /// whatever other threads are doing the same. Set once, by a driver whose dispatch may
     /// run on callers' threads. Without it every submission goes through the scheduler.
     #[cfg(feature = "tokio")]
@@ -880,7 +880,7 @@ impl<Req, Res> Pool<Req, Res> {
     /// holds no group waiting at that urgency or above, the slot is taken here and then: one
     /// `fetch_add` and one `fetch_or`, with no request index, no queue and no wake, and the
     /// [`Acquire`] is ready at once. Otherwise the request goes to the scheduler, at its
-    /// urgency, like any other, and its departure is granted to this caller rather than handed
+    /// urgency, like any other, and its dispatch is granted to this caller rather than handed
     /// to the dispatch closure. If that route needs a request index and there is none, the
     /// [`Acquire`] holds nothing, and says [`Error::Full`](crate::Error::Full) the
     /// first time it is polled.
@@ -1097,7 +1097,7 @@ impl<Req, Res> Pool<Req, Res> {
         Ticket::live(self, index)
     }
 
-    /// The members of `departure`, the leader first, in the order they joined: a walk along
+    /// The members of `dispatch`, the leader first, in the order they joined: a walk along
     /// the links the scheduler made in their nodes, one load per member, allocating nothing.
     ///
     /// Walk it before [`complete`](Pool::complete), as a runner does. Until then no member is
@@ -1132,22 +1132,22 @@ impl<Req, Res> Pool<Req, Res> {
     /// scheduler finishes. Otherwise the group waits for whatever pass comes next. A group
     /// still open to riders as it left, which may take one by its key at any moment, is the
     /// scheduler's to finish, on the pass this rings for, and so is every group of a pool
-    /// too large to keep a group to spare for each slot. A departure that names no group, one
+    /// too large to keep a group to spare for each slot. A dispatch that names no group, one
     /// its caller dispatched, is ended here whole unless something rode it: its slot and its
     /// count back and its request finished, with no pass.
     ///
-    /// Once per departure, and only one the scheduler handed to the dispatch closure. A
+    /// Once per dispatch, and only one the scheduler handed to the dispatch closure. A
     /// second call for a group not yet retired does nothing. Past that nothing here can tell,
     /// and anything else is a bug, though never undefined behaviour: members finished before
     /// their runner is done, so a late answer lands in the cell of whoever claims the index
     /// next, a fence lowered early, a slot index handed out twice, and counts that stay
     /// wrong, so the pool admits too little or too much. A group a caller leads, under
-    /// [`Pool::enter`], is never finished by this, whatever departure it is given: only its
+    /// [`Pool::enter`], is never finished by this, whatever dispatch it is given: only its
     /// leader ends it.
     ///
     /// ## Panics
     ///
-    /// Panics if `departure` names a group or slot index past the pool's, a slot of zero, or no
+    /// Panics if `dispatch` names a group or slot index past the pool's, a slot of zero, or no
     /// group and a leader that is no request of the pool's; a slot after the ledger has moved.
     pub fn complete(&self, dispatch: &Dispatch) {
         conclude(&self.shared, dispatch, 0, Notifier::Waits);
@@ -1198,7 +1198,7 @@ impl<Req, Res> Pool<Req, Res> {
 /// bits.
 pub(crate) const LEADER_LOST: u32 = 1 << 16;
 
-/// The mark for a direct departure whose end is the scheduler's to make: one it gave a group
+/// The mark for a direct dispatch whose end is the scheduler's to make: one it gave a group
 /// for a request that rides it by name, or a flight lost with requests aboard. The entry
 /// names its leader, a request, where any other names a group. Beside [`LED`] if its caller
 /// led it, and [`LEADER_LOST`] if that caller went away.
@@ -1206,7 +1206,7 @@ pub(crate) const DIRECT: u32 = 1 << 18;
 
 /// The mark for a group completed from its caller's side: by the caller that ran it, or for it
 /// by the scheduler. A runner's [`Pool::complete`] puts none. The scheduler
-/// retires a group only on its own side's word, so a `complete` of a departure no runner was
+/// retires a group only on its own side's word, so a `complete` of a dispatch no runner was
 /// handed, which is a bug but one safe code can write, never finishes the members of a group a
 /// caller leads: their payloads may be lent to it; see [`enter`](crate::enter).
 pub(crate) const LED: u32 = 1 << 17;
@@ -1245,7 +1245,7 @@ fn conclude<Req, Res>(
     notifier: Notifier,
 ) {
     if dispatch.group == 0 {
-        // A departure its caller formed, with no group: its lease word says who ends it.
+        // A dispatch its caller formed, with no group: its lease word says who ends it.
         acquire::end_direct(shared, dispatch, side != LED, false, notifier);
         return;
     }
@@ -1319,7 +1319,7 @@ const WAKES: usize = 16;
 /// the scheduler finds it to retire; give the slot back; wake the members; and ring only if
 /// the scheduler has something to do now.
 ///
-/// The members are the pool's own record of the departure, not the caller's: a `Dispatch`
+/// The members are the pool's own record of the dispatch, not the caller's: a `Dispatch`
 /// is plain data that safe code can write. They are finished before the group is put, so the
 /// scheduler never retires a group a member still sits on. The slot goes back after the put,
 /// which is what bounds the groups that stand with their members gone ([`groups_for`]). And
@@ -1726,7 +1726,7 @@ impl<Req, Res: Eq> Eq for Response<'_, Req, Res> {}
 /// place, by reference, and whoever is last out releases it, waker and all. The wake holds the
 /// waker slot while the waker's `wake_by_ref` runs; see `UniqueWaker`.
 ///
-/// By the scheduler, of every request it attaches; and by whoever ends a direct departure nobody
+/// By the scheduler, of every request it attaches; and by whoever ends a direct dispatch nobody
 /// joined, of its one request. One finisher a request either way.
 pub(crate) fn finish<Req, Res>(shared: &Shared<Req, Res>, index: u16) {
     let node = shared.requests.get(index);

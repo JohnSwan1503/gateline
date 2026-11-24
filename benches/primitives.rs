@@ -365,7 +365,7 @@ fn measure_ring(threads: &[usize]) -> Vec<Row> {
 /// against one scheduler thread whose runner completes every group the moment it departs. So
 /// a row is end-to-end requests per second through one scheduler, as callers see it.
 ///
-/// The main thread holds the barrier until the counters are read, and the departure list and
+/// The main thread holds the barrier until the counters are read, and the dispatch list and
 /// the spans are made before that, so the span's allocations are the pool's own.
 fn measure_pool(threads: &[usize]) -> Vec<Row> {
     const NAME: &str = "Pool: submit, schedule, complete (N callers, 1 scheduler)";

@@ -121,7 +121,7 @@ const AGAIN: u8 = 0b100;
 /// wakes again.
 ///
 /// A request has one finisher for each life of its index: the scheduler, or whoever ends a
-/// departure its caller formed. They are different threads, one after another, and a wake
+/// dispatch its caller formed. They are different threads, one after another, and a wake
 /// overlaps the next only if its thread is still inside it when the index has been freed,
 /// claimed again and finished again. That is rare.
 ///
@@ -1395,7 +1395,7 @@ mod loom_tests {
     }
 
     /// Two claims of a request index and a finisher for each, on threads of their own, as a
-    /// runner that ends a departure and the scheduler are. The first finish's wake may still
+    /// runner that ends a dispatch and the scheduler are. The first finish's wake may still
     /// hold the slot when the last reader has released the index, the next claimer has
     /// registered, and the second finisher comes to wake it: it leaves word, and the first
     /// wakes again. The next claimer, the same task or another, never waits for ever: each

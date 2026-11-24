@@ -247,7 +247,7 @@ fn a_rider_may_join_in_flight_within_the_window() {
     assert_eq!(
         pool.members(&dispatches[0]).collect::<Vec<_>>(),
         [a.index()],
-        "linked after the departure's last member, where its walk stops"
+        "linked after the dispatch's last member, where its walk stops"
     );
     let late = pool.submit(read);
     let after_window = now + scheduler.policy().coalesce_window(Priority::Interactive) * 2;
@@ -3206,7 +3206,7 @@ fn a_submission_that_finds_no_room_marks_its_rank_and_rings_nobody() {
     let _first = pool.submit(Submission::new(Profile::write(), "a"));
     assert!(
         scheduler.notified(),
-        "with room, there is a departure to make"
+        "with room, there is a dispatch to make"
     );
     let running = tick(&mut scheduler, now);
     assert_eq!(running.len(), 1);
@@ -3468,9 +3468,9 @@ fn a_ride_that_boards_as_its_runner_ends_the_group_is_finished_by_the_scheduler(
 
 /// A `Dispatch` is plain data, and safe code can hand `complete` one it made up. What a
 /// runner finishes is the pool's own record of whom the group was sent with, never the
-/// members a departure names, so a made-up one finishes nobody who is not aboard.
+/// members a dispatch names, so a made-up one finishes nobody who is not aboard.
 #[test]
-fn a_runner_finishes_whom_its_group_was_sent_with_not_whom_its_departure_names() {
+fn a_runner_finishes_whom_its_group_was_sent_with_not_whom_its_dispatch_names() {
     let (pool, mut scheduler) = driven(Policy::for_slots(2));
     let now = Instant::now();
     let a = pool.submit(Submission::new(Profile::write(), "a"));

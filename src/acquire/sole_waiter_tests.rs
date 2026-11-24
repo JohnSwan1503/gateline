@@ -485,7 +485,7 @@ fn room_that_came_as_a_flights_leader_wrote_itself_in_sends_the_flight_off() {
         crate::flights::CLOSED,
         "at a moment"
     );
-    // Its caller finds the departure granted, and ends it as one it formed.
+    // Its caller finds the dispatch granted, and ends it as one it formed.
     let dispatch = shared
         .requests
         .get(index)

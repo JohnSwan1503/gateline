@@ -79,7 +79,7 @@
 //! );
 //! ```
 
-pub mod bell;
+pub mod park;
 pub mod pile;
 pub mod ring;
 
@@ -88,9 +88,9 @@ mod tests;
 
 use std::sync::Arc;
 
-pub use bell::AtomicParkState;
+pub use park::AtomicParkState;
 #[cfg(any(test, feature = "internals"))]
-pub use bell::ParkState;
+pub use park::ParkState;
 pub use pile::{
     Stack,
     StackConsumer,

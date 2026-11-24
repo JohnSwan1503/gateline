@@ -6,8 +6,8 @@
 //! write out what every lane has, and check at compile time what each one claims.
 
 /// What every lane has: its variants in the order declared, its bits, and the way back from
-/// bits. `lane!(ExclusiveState { Open, Draining, Held })`, after the `#[repr(u8)]` enum itself.
-macro_rules! lane {
+/// bits. `bitfield!(ExclusiveState { Open, Draining, Held })`, after the `#[repr(u8)]` enum itself.
+macro_rules! bitfield {
     ($name:ident { $($variant:ident),+ $(,)? }) => {
         impl $name {
             /// Every variant, in the order declared.
@@ -58,7 +58,7 @@ macro_rules! thermometer {
 
 /// A lane closed under OR: any two variants' bits together are a variant's. So recording an
 /// event is one `fetch_or`, and `record` is that OR, by value.
-macro_rules! records {
+macro_rules! or_closed {
     ($name:ident) => {
         impl $name {
             /// This with `event` recorded as well: the OR of the two.
@@ -90,6 +90,6 @@ macro_rules! records {
     };
 }
 
-pub(crate) use lane;
-pub(crate) use records;
+pub(crate) use bitfield;
+pub(crate) use or_closed;
 pub(crate) use thermometer;

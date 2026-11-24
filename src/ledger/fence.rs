@@ -1,5 +1,5 @@
 use crate::lane::{
-    lane,
+    bitfield,
     thermometer,
 };
 
@@ -20,7 +20,7 @@ pub enum ExclusiveState {
     Held = 0b11,
 }
 
-lane!(ExclusiveState {
+bitfield!(ExclusiveState {
     Open,
     Draining,
     Held

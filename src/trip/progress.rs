@@ -1,6 +1,6 @@
 use crate::lane::{
-    lane,
-    records,
+    bitfield,
+    or_closed,
 };
 
 /// What has happened to the trip that cannot unhappen: it departed, which is to say took a
@@ -20,7 +20,7 @@ pub enum Progress {
     Done = 0b11,
 }
 
-lane!(Progress {
+bitfield!(Progress {
     Pending,
     Underway,
     Abandoned,
@@ -40,4 +40,4 @@ impl Progress {
 }
 
 // Recording is OR: the lane is closed under it, which is what lets a record be one `fetch_or`.
-records!(Progress);
+or_closed!(Progress);

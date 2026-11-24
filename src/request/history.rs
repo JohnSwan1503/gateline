@@ -1,6 +1,6 @@
 use crate::lane::{
-    lane,
-    records,
+    bitfield,
+    or_closed,
 };
 
 /// What has happened to the request that cannot unhappen. One event, recorded at most once
@@ -16,7 +16,7 @@ pub enum History {
     Cancelled = 0b1,
 }
 
-lane!(History { Empty, Cancelled });
+bitfield!(History { Empty, Cancelled });
 
 impl History {
     #[inline(always)]
@@ -26,4 +26,4 @@ impl History {
 }
 
 // Recording is OR: the lane is closed under it, which is what lets a record be one `fetch_or`.
-records!(History);
+or_closed!(History);

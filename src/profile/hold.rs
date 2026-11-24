@@ -1,5 +1,5 @@
 use crate::{
-    lane::lane,
+    lane::bitfield,
     profile::sharing::Sharing,
 };
 
@@ -33,7 +33,7 @@ pub enum Hold {
     OpenEnded = 0b100,
 }
 
-lane!(Hold {
+bitfield!(Hold {
     Brief,
     Long,
     Pinned,

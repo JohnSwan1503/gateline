@@ -1,7 +1,7 @@
 use crate::{
     lane::{
-        lane,
-        records,
+        bitfield,
+        or_closed,
     },
     sync::{
         AtomicU8,
@@ -27,7 +27,7 @@ pub enum Bell {
     Woken = 0b11,
 }
 
-lane!(Bell {
+bitfield!(Bell {
     Quiet,
     Parked,
     Rung,
@@ -59,7 +59,7 @@ impl Bell {
 }
 
 // Recording is OR: the lane is closed under it, which is what lets a record be one `fetch_or`.
-records!(Bell);
+or_closed!(Bell);
 
 const _: () = {
     let mut i = 0;

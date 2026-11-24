@@ -181,7 +181,7 @@ fn main() {
         assert!(p99(&mut urgent.pages) * 2 < p99(&mut alike.pages));
         // So users, who ask again once they are answered, are served more pages in the
         // same time. Reports give way and are still served: fewer of them, since by
-        // default a quarter of the slots is kept from deferred work, for whoever is
+        // default a quarter of the slots is kept from background work, for whoever is
         // waiting. `Builder::slot_limit` moves that.
         assert!(urgent.pages.len() > alike.pages.len());
         assert!(urgent.reports > 0);

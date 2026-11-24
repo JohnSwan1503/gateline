@@ -114,7 +114,7 @@
 //! pool.end_exclusive();
 //! assert_eq!(pool.load().exclusive(), ExclusiveState::Open);
 //!
-//! // Under load, shed the opportunistic work.
+//! // Under load, shed the best-effort work.
 //! pool.raise_floor(Priority::Background);
 //! assert!(pool.take(Priority::BestEffort, 1, all).is_err());
 //! assert!(pool.take(Priority::Background, 1, all).is_ok());
@@ -949,8 +949,8 @@ mod loom_tests {
         });
     }
 
-    /// Deferred work may hold one of two slots, and both are held. Two holders give theirs back
-    /// while the scheduler is turned away: the first release leaves deferred work at its limit,
+    /// Background work may hold one of two slots, and both are held. Two holders give theirs back
+    /// while the scheduler is turned away: the first release leaves background work at its limit,
     /// so it need not ring; the one that brings the count under the limit must, or the
     /// scheduler's second look must see it.
     #[test]
@@ -980,7 +980,7 @@ mod loom_tests {
         });
     }
 
-    /// Deferred work goes while the weight in flight is below three, and two holders have five
+    /// Background work goes while the weight in flight is below three, and two holders have five
     /// in flight between them, with slots to spare. They give theirs back while the scheduler is
     /// turned away: the release that leaves the weight at the mark need not ring; the one that
     /// brings it under must, or the scheduler's second look must see it.
@@ -1015,9 +1015,9 @@ mod loom_tests {
         });
     }
 
-    /// The scheduler raises deferred work's limit from one to two of three slots, with deferred
+    /// The scheduler raises background work's limit from one to two of three slots, with background
     /// work marked waiting from before, while a holder gives one of the two held slots back. The
-    /// new limit lets deferred work through with that slot back and the old does not, so the
+    /// new limit lets background work through with that slot back and the old does not, so the
     /// give-back must read the new limit if it lands after the scheduler's look: the scheduler
     /// marks its ranks again after it stores the limits, and the give-back reads them after its
     /// release, which that mark orders.

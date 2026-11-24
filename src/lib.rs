@@ -6,7 +6,7 @@
 //! queue, a single-flight group and a batcher:
 //!
 //! - **Priority.** The most urgent work goes first, each priority has its share of the slots, and
-//!   deferred work is not starved: past the policy's patience it goes ahead of interactive work.
+//!   background work is not starved: past the policy's patience it goes ahead of interactive work.
 //! - **Weight.** Work may weigh more than one, and each priority stops being admitted at its
 //!   weight mark, so a few heavy jobs do not count the same as a few light ones.
 //! - **Sharing.** Identical requests, by key, ride one group and read one answer, in place and

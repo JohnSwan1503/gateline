@@ -51,10 +51,10 @@ fn main() {
 
 ## What the pool decides
 
-- **Priority.** Four levels: critical, interactive, deferred, opportunistic. The most urgent
-  work goes first, and each level has its own share of the slots. Deferred work is not
+- **Priority.** Four levels: critical, interactive, background, best-effort. The most urgent
+  work goes first, and each level has its own share of the slots. Background work is not
   starved: once it has waited the policy's patience it goes ahead of interactive work.
-  Opportunistic work that finds no room is turned away, not queued. A request that waits can
+  Best-effort work that finds no room is turned away, not queued. A request that waits can
   be promoted.
 - **Weight.** A request can weigh more than one. Each priority stops being admitted once the
   weight in flight reaches its mark, so a few heavy jobs do not count the same as a few light
@@ -216,7 +216,7 @@ in flight together share an answer once in 2^64.
 
 The scheduler decides by a `Policy`: plain data, with a default for every field. `Pool::builder`
 sets the common ones by name, and `Builder::policy` reaches the rest. It holds each priority's share of the slots and its weight mark, the patience
-deferred work is owed, how long after a group departs an identical request may still ride it,
+background work is owed, how long after a group departs an identical request may still ride it,
 how long a batch is held to grow, and what may pass a fence.
 
 ## Behind a tower service

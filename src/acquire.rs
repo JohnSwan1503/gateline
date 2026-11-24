@@ -40,8 +40,8 @@
 //! The scheduler would have decided the same. The slot is handed on only if the pool, with
 //! that slot counted back, admits the waiter's priority under the limit the scheduler last
 //! published; and only work the scheduler would simply hold until a slot came waits here at
-//! all: interactive or critical, and not exclusive. Deferred work, which is timed,
-//! opportunistic work, which is turned away, and exclusive jobs go to the scheduler as they
+//! all: interactive or critical, and not exclusive. Background work, which is timed,
+//! best-effort work, which is turned away, and exclusive jobs go to the scheduler as they
 //! did. So does a second waiter, and the first with it: every pass takes whoever waits alone
 //! into the scheduler's own queues, ahead of whatever it popped. So the place is in use only
 //! while the scheduler sleeps with nothing to order, and whatever wakes it puts the waiter
@@ -928,7 +928,7 @@ pub(crate) enum Wait {
 /// and never meets the scheduler: no push, no ring, no pass.
 ///
 /// Only work the scheduler would simply hold until a slot comes: interactive or critical,
-/// not exclusive, that the policy takes. Deferred work is timed and opportunistic work with no
+/// not exclusive, that the policy takes. Background work is timed and best-effort work with no
 /// room is turned away, and both are the scheduler's to do. Only with nothing marked and no
 /// fence up, since what the scheduler holds goes in its order. Only while the scheduler
 /// sleeps with nothing rung since it looked: awake, it may be attaching what came first, and
@@ -1320,7 +1320,7 @@ fn wait_or_finish<Req, Res>(
     clock: fn() -> Instant,
 ) -> Result<(), ()> {
     if profile.priority() < Priority::Interactive {
-        // Deferred work is timed and opportunistic work with no room is turned away, each
+        // Background work is timed and best-effort work with no room is turned away, each
         // with its group and everyone on it: the scheduler's to do, in a group of its own.
         send_on(shared, shared.flights.end(key));
         return Err(());
@@ -1603,7 +1603,7 @@ pub(crate) fn end_concluded<Req, Res>(
 ///   below its rank's limit whatever it weighs, so this is exact, with no word of what waits.
 ///
 /// Anything else cannot use the slot, and a ring would wake the scheduler for nothing: an
-/// interactive lease given back beside deferred work that waits at its share, say. The scheduler
+/// interactive lease given back beside background work that waits at its share, say. The scheduler
 /// marks a rank before it leaves a group waiting at it, then looks once more, so a give-back that
 /// finds no mark landed before that second look, which sees the slot. A give-back may also count
 /// another consumer's add that is about to be undone, a lessee's or the scheduler's own, and find

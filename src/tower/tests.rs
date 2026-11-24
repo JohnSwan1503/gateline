@@ -409,7 +409,7 @@ fn work_the_pool_turns_away_says_so() {
         seen: Arc::clone(&seen),
         ready: false,
     };
-    // Opportunistic work is not queued: with no room it is turned away.
+    // Best-effort work is not queued: with no room it is turned away.
     let mut service = Admit::new(inner, pool.clone(), |request: &u32| {
         if *request >= 100 {
             Profile::write().with_priority(Priority::BestEffort)

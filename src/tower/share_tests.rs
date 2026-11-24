@@ -56,7 +56,7 @@ fn tick(scheduler: &mut Scheduler<(), u32>) {
 }
 
 /// What a request asks: a read, keyed by its tens, so forty to forty-nine are one piece of
-/// work. A thousand and over carries no key, and nine hundred and over is opportunistic.
+/// work. A thousand and over carries no key, and nine hundred and over is best-effort.
 fn classify(request: &u32) -> Submission<()> {
     let profile = match *request {
         900..1_000 => Profile::read().with_priority(Priority::BestEffort),
@@ -284,7 +284,7 @@ fn work_the_pool_turns_away_says_so() {
     let mut holder = call(&mut service, 42);
     tick(&mut scheduler);
     assert!(holder.as_mut().poll(&mut cx()).is_pending());
-    // Opportunistic work is not queued: with no room it is turned away.
+    // Best-effort work is not queued: with no room it is turned away.
     let mut spare = call(&mut service, 950);
     tick(&mut scheduler);
     assert_eq!(

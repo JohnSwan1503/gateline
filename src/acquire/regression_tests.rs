@@ -528,12 +528,12 @@ fn the_onset_window_lets_fast_leases_pass_a_pushed_request() {
 
 /// A lessee caught between its `fetch_add` and its undo (emulated by holding the count it
 /// added) is a slot nobody holds, as far as anyone else can tell. The scheduler now looks twice
-/// before it turns opportunistic work away, which covers a lessee's add and undo in flight for a
+/// before it turns best-effort work away, which covers a lessee's add and undo in flight for a
 /// moment; one stopped between them for the whole pass, as here, still turns it away.
 #[test]
-fn opportunistic_work_is_refused_while_a_lessees_add_is_in_flight() {
+fn best_effort_work_is_refused_while_a_lessees_add_is_in_flight() {
     let (pool, mut scheduler) = Pool::<Req, Res>::new(4, 8, Policy::for_slots(4));
-    // Opportunistic may hold two of the four.
+    // Best-effort may hold two of the four.
     let held = fast(&pool, Profile::write());
     let mut ticket = pool.submit(Submission::new(
         Profile::write().with_priority(Priority::BestEffort),
@@ -693,10 +693,10 @@ fn driver_stop_strands_a_caller_completed_group() {
 }
 
 /// A fast-path give-back must not ring, and wake a parked scheduler, just because some rank is
-/// marked: only if the slot could serve what waits. Here a deferred lease waits
+/// marked: only if the slot could serve what waits. Here a background lease waits
 /// at its limit (six of eight) while one thread cycles interactive fast leases between six and
 /// seven busy, which can never admit it. Prints the cost per fast lease and the scheduler passes
-/// per lease, without and with the deferred lease waiting; run explicitly, for timing. The
+/// per lease, without and with the background lease waiting; run explicitly, for timing. The
 /// assertion is `a_give_back_that_cannot_serve_a_waiting_rank_wakes_nobody`.
 #[test]
 #[ignore]
@@ -704,13 +704,13 @@ fn fast_path_cost_while_a_lower_rank_waits() {
     for waiting in [false, true, false, true] {
         let (per, woke, n) = cost_while_a_lower_rank_waits(waiting, 200_000);
         eprintln!(
-            "deferred waiting: {waiting:5}  {per:?} per fast lease, {woke} scheduler passes \
+            "background waiting: {waiting:5}  {per:?} per fast lease, {woke} scheduler passes \
              for {n} leases"
         );
     }
 }
 
-/// While a deferred lease waits at its share, interactive give-backs that leave the count at
+/// While a background lease waits at its share, interactive give-backs that leave the count at
 /// or over that share cannot serve it, so they ring nobody and the scheduler stays parked.
 #[test]
 fn a_give_back_that_cannot_serve_a_waiting_rank_wakes_nobody() {
@@ -723,7 +723,7 @@ fn a_give_back_that_cannot_serve_a_waiting_rank_wakes_nobody() {
 }
 
 /// One run of the above: `n` interactive fast leases taken and given back, six of eight slots
-/// held, and a deferred lease waiting at its limit of six if `waiting`. Returns the time per
+/// held, and a background lease waiting at its limit of six if `waiting`. Returns the time per
 /// lease, how many scheduler passes they caused, and `n`.
 fn cost_while_a_lower_rank_waits(waiting: bool, n: u32) -> (Duration, usize, u32) {
     {

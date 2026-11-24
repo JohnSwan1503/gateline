@@ -38,10 +38,10 @@ pub struct Policy {
     /// no mark, and no mark is above [`Limit::WEIGHT_MAX`], 2^30. Work that passes a fence,
     /// and the exclusive job behind it, is not weighed.
     pub weight_limits: [u32; 4],
-    /// How long steady foreground traffic may keep deferred work waiting before deferred work
+    /// How long steady foreground traffic may keep background work waiting before background work
     /// goes first. It counts from the scheduler's pass that admits the work, not from its
     /// submission, which reads no clock: a wake of the scheduler later, at most, and up to a
-    /// pass earlier for work pushed while that pass runs. Work promoted to deferred counts from
+    /// pass earlier for work pushed while that pass runs. Work promoted to background counts from
     /// the pass that moves it.
     pub starvation_timeout: Duration,
     /// How long after a group departs a follower may still join it, by the follower's priority. Its
@@ -69,8 +69,8 @@ pub struct Policy {
 }
 
 impl Policy {
-    /// Sensible knobs for a pool of `slots` slots: opportunistic work may hold half of them,
-    /// deferred three quarters, interactive and critical all, and never none; no weight marks;
+    /// Sensible knobs for a pool of `slots` slots: best-effort work may hold half of them,
+    /// background three quarters, interactive and critical all, and never none; no weight marks;
     /// a tenth of a second of patience; a millisecond's ride window; no batch hold; one slot
     /// beside an exclusive job, which waits for the drain for ever.
     pub const fn for_slots(slots: u16) -> Policy {

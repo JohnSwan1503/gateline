@@ -168,7 +168,7 @@ pub enum Error<E> {
     /// full of requests that are over. Give it room for several times the requests expected
     /// at once, and take this as the moment to shed load, or to ask again.
     Full,
-    /// The pool turned the request away: opportunistic work that found no room, or work the
+    /// The pool turned the request away: best-effort work that found no room, or work the
     /// policy will not take.
     Rejected,
     /// The service's own error.

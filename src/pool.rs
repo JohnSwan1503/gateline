@@ -380,8 +380,8 @@ impl<Req, Res> Shared<Req, Res> {
     /// for a slot without the scheduler having seen it?
     ///
     /// Only work the scheduler would do nothing for but hold it until a slot comes, so that
-    /// a pass now and a pass then decide the same: interactive or critical, since deferred
-    /// work is timed and opportunistic work with no room is turned away; not exclusive,
+    /// a pass now and a pass then decide the same: interactive or critical, since background
+    /// work is timed and best-effort work with no room is turned away; not exclusive,
     /// which raises the fence as it is attached; work the policy takes, since a refusal is
     /// owed at once; nothing that rides, which may join a group in flight and be answered
     /// by it; and nothing that batches while the policy holds batches to grow, since the
@@ -438,7 +438,7 @@ pub enum Error {
     /// moment to shed load, or to ask again later. [`Builder::max_requests`](crate::Builder::max_requests)
     /// sets the room.
     Full,
-    /// The pool will not give this work a slot: opportunistic work that found none free,
+    /// The pool will not give this work a slot: best-effort work that found none free,
     /// which never waits, or work the policy does not take
     /// ([`Policy::accepts`](crate::Policy::accepts)).
     Rejected,
@@ -786,7 +786,7 @@ impl<Req, Res> Pool<Req, Res> {
     }
 
     /// Submit a request. One arena claim, a few stores, one handoff, one push, at most one
-    /// ring. No clock: deferred work's patience and a batch's hold count from the pass that
+    /// ring. No clock: background work's patience and a batch's hold count from the pass that
     /// admits the request, which reads the time only for those.
     ///
     /// Await the [`Ticket`] for the request's [`Outcome`]. If the pool has no room for
@@ -1161,9 +1161,9 @@ impl<Req, Res> Pool<Req, Res> {
     /// Shed load: admit nothing less urgent than `floor` from now on. One `fetch_or`; it never
     /// lowers the floor. Returns the pool as it was.
     ///
-    /// Work below the floor is not refused for it. Deferred and interactive groups wait for the
+    /// Work below the floor is not refused for it. Background and interactive groups wait for the
     /// floor to come down, and the groups behind them at their priority wait with them;
-    /// opportunistic work is turned away, as it is whenever it finds no room. Critical work is
+    /// best-effort work is turned away, as it is whenever it finds no room. Critical work is
     /// never below the floor, and what already holds a slot keeps it.
     pub fn raise_floor(&self, floor: Priority) -> PoolStatus {
         self.shared.status.raise_floor(floor)

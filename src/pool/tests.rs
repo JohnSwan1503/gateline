@@ -398,7 +398,7 @@ fn an_entry_that_outlives_its_request_is_not_taken_for_the_next_claim_of_its_ind
     let now = Instant::now();
     let best_effort = pool.shared().queue.ring(Priority::BestEffort);
     let low = Profile::write().with_priority(Priority::BestEffort);
-    // A producer has taken the front ticket of the opportunistic ring and not yet published.
+    // A producer has taken the front ticket of the best-effort ring and not yet published.
     let blocked = best_effort.claim_position();
     let a = pool.submit(Submission::new(low, "a"));
     let (index, generation) = (
@@ -502,7 +502,7 @@ fn an_entry_whose_generation_is_not_the_nodes_is_skipped_without_touching_the_no
 }
 
 #[test]
-fn deferred_goes_first_once_patience_runs_out() {
+fn background_goes_first_once_patience_runs_out() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let busy = pool.submit(Submission::new(Profile::write(), "work"));
@@ -579,7 +579,7 @@ fn an_exclusive_job_fences_drains_and_runs_alone() {
 }
 
 #[test]
-fn opportunistic_work_is_turned_away_when_there_is_no_room() {
+fn best_effort_work_is_turned_away_when_there_is_no_room() {
     let (pool, mut scheduler) = pool(2);
     let now = Instant::now();
     assert_eq!(
@@ -634,7 +634,7 @@ fn a_raised_floor_holds_work_below_it_until_it_is_lowered() {
     assert_eq!(
         prefetch.state(),
         State::Rejected,
-        "opportunistic: turned away"
+        "best-effort: turned away"
     );
     assert!(
         scheduler.try_park(),
@@ -760,7 +760,7 @@ fn next_is_the_earliest_of_the_hold_expiry_and_the_patience_deadline() {
 
     let background = pool.submit(Submission::new(
         Profile::write().with_priority(Priority::Background),
-        "deferred",
+        "background",
     ));
     let attached_at = now + Duration::from_millis(1);
     let (ticked, dispatches) = timed(&mut scheduler, attached_at);
@@ -866,7 +866,7 @@ fn an_exclusive_job_with_endless_patience_reports_no_deadline() {
 }
 
 #[test]
-fn deferred_work_with_endless_patience_reports_no_deadline() {
+fn background_work_with_endless_patience_reports_no_deadline() {
     let (pool, mut scheduler) = pool(1);
     scheduler.policy_mut().starvation_timeout = Duration::MAX;
     let now = Instant::now();
@@ -874,7 +874,7 @@ fn deferred_work_with_endless_patience_reports_no_deadline() {
     assert_eq!(tick(&mut scheduler, now).len(), 1);
     let _background = pool.submit(Submission::new(
         Profile::write().with_priority(Priority::Background),
-        "deferred",
+        "background",
     ));
     let (ticked, dispatches) = timed(&mut scheduler, now);
     assert!(dispatches.is_empty(), "no slot");
@@ -931,7 +931,7 @@ fn a_pass_reads_the_clock_only_for_what_is_timed() {
     assert_eq!((dispatches.len(), reads), (0, 1), "the ride window");
     assert_eq!(follower.request().role(), Role::Follower);
 
-    // Deferred work waiting for a slot: its patience is timed, once a pass however many
+    // Background work waiting for a slot: its patience is timed, once a pass however many
     // decisions use it.
     let _background = pool.submit(Submission::new(
         Profile::write().with_priority(Priority::Background),
@@ -942,7 +942,11 @@ fn a_pass_reads_the_clock_only_for_what_is_timed() {
 
     pool.complete(&running[0]);
     let (dispatches, _) = counted(&mut scheduler, now);
-    assert_eq!(dispatches.len(), 1, "the deferred write, now there is room");
+    assert_eq!(
+        dispatches.len(),
+        1,
+        "the background write, now there is room"
+    );
     assert_eq!(
         (leader.state(), follower.state()),
         (State::Done, State::Done)
@@ -951,7 +955,7 @@ fn a_pass_reads_the_clock_only_for_what_is_timed() {
     counted(&mut scheduler, now);
 }
 
-/// Deferred work and held batches are timed from the pass that admits them, which reads its
+/// Background work and held batches are timed from the pass that admits them, which reads its
 /// clock once however many it admits; the work beside them that needs no time costs nothing
 /// more. The hold and the patience count from that pass's instant.
 #[test]
@@ -988,7 +992,7 @@ fn timed_work_is_stamped_by_the_pass_that_admits_it_with_one_read() {
         },
         &mut |_| panic!("no slot"),
     );
-    assert_eq!(reads, 1, "three deferred groups and a batch: one read");
+    assert_eq!(reads, 1, "three background groups and a batch: one read");
     assert_eq!(
         ticked.wake_at,
         Some(attached_at + linger),
@@ -1002,10 +1006,10 @@ fn timed_work_is_stamped_by_the_pass_that_admits_it_with_one_read() {
     pool.complete(&running[0]);
 }
 
-/// Opportunistic work needs no time, so it is admitted untimed. Promoted to deferred while it
+/// Best-effort work needs no time, so it is admitted untimed. Promoted to background while it
 /// waits, here behind a raised fence, it counts its patience from the pass that moves it.
 #[test]
-fn work_promoted_to_deferred_counts_its_patience_from_the_pass_that_moves_it() {
+fn work_promoted_to_background_counts_its_patience_from_the_pass_that_moves_it() {
     let (pool, mut scheduler) = pool(1);
     let starvation_timeout = scheduler.policy().starvation_timeout;
     let now = Instant::now();
@@ -1013,7 +1017,7 @@ fn work_promoted_to_deferred_counts_its_patience_from_the_pass_that_moves_it() {
     let running = tick(&mut scheduler, now);
     assert_eq!(running.len(), 1);
     // An exclusive job raises the fence and waits for the drain, for ever by default; the
-    // opportunistic write behind it waits too, untimed.
+    // best-effort write behind it waits too, untimed.
     let _exclusive = pool.submit(Submission::new(EXCLUSIVE, "migrate"));
     let low = pool.submit(Submission::new(
         Profile::write().with_priority(Priority::BestEffort),
@@ -1032,7 +1036,7 @@ fn work_promoted_to_deferred_counts_its_patience_from_the_pass_that_moves_it() {
     assert_eq!(
         ticked.wake_at,
         Some(moved + starvation_timeout),
-        "deferred now, from the pass that moved it"
+        "background now, from the pass that moved it"
     );
     let (ticked, _) = counted_timed(&mut scheduler, moved + starvation_timeout / 2);
     assert_eq!(
@@ -1164,9 +1168,9 @@ fn stale_entries_of_requests_promoted_twice_are_swept_every_pass() {
     assert_eq!(queue.stalls(), 0, "no push ever found a ring full");
 }
 
-/// The same, with a runner inline in dispatch that submits a deferred follow-up on the
+/// The same, with a runner inline in dispatch that submits a background follow-up on the
 /// scheduler's own thread, in rounds that overlap. Were the stale entries left to pile up, the
-/// follow-up would find the deferred ring full and wait for its one consumer, the thread it
+/// follow-up would find the background ring full and wait for its one consumer, the thread it
 /// runs on, and the pass would never return.
 #[test]
 fn a_runner_inline_in_dispatch_that_submits_finds_room_in_its_ring() {
@@ -1194,7 +1198,7 @@ fn a_runner_inline_in_dispatch_that_submits_finds_room_in_its_ring() {
             let ring = pool.shared().queue.ring(Priority::Background);
             done_tx
                 .send(format!(
-                    "round {round}: deferred ring {} of {} before its pass",
+                    "round {round}: background ring {} of {} before its pass",
                     ring.len(),
                     ring.capacity()
                 ))

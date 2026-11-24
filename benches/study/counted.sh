@@ -1,5 +1,5 @@
 #!/bin/bash
-# The workloads bench as a counting build: `--cfg probe`, against a copy of tokio patched to count
+# The workloads bench as a counting build: `--cfg gateline_probe`, against a copy of tokio patched to count
 # what its workers do. Under each row comes a second line: wakes and the ones that crossed
 # workers, polls, passes and who made them, steals, parks, each per operation.
 #
@@ -32,7 +32,7 @@ if [ ! -f "$copy/src/probe.rs" ]; then
     (cd "$copy" && patch -p1 --quiet < "$here/tokio-$version-probe.patch")
 fi
 # RUSTFLAGS replaces the flags .cargo/config.toml sets, so say them again.
-flags="--cfg probe"
+flags="--cfg gateline_probe"
 case "$(uname -m)" in
     aarch64 | arm64) flags="$flags -C target-feature=+lse" ;;
 esac

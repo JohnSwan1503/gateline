@@ -3,7 +3,7 @@
 A study of where a request's time goes, made on 2026-11-11 against commit `1967e3d`, on the
 8-core aarch64 Linux machine the top-level README's figures come from. What it measured with
 is in this tree: the rows of `benches/workloads.rs` and `benches/primitives.rs`, the counters behind
-`--cfg probe`, and the scripts beside this file. What it found worth having is in the
+`--cfg gateline_probe`, and the scripts beside this file. What it found worth having is in the
 commits after `1967e3d`. This file is the findings, and the list of what is left to harden.
 
 The question: one admission decision does the work of a semaphore, a priority queue, a
@@ -65,7 +65,7 @@ four workers unless it says otherwise; each commit's message has the runs and th
 
 | Commit | What it does | What it bought |
 |---|---|---|
-| counters for the cost study, behind `--cfg probe` | Counts passes, rings, wakes and leases per thread. Nothing without the cfg. | The counts below. |
+| counters for the cost study, behind `--cfg gateline_probe` | Counts passes, rings, wakes and leases per thread. Nothing without the cfg. | The counts below. |
 | bench rows for the floors, and for what a user would stack up | `bare`, `baton`, `stack: flight`, `stack: oneshot`, `stack: join`, `spawn, join`, and rows that switch a part of a pool row off. | The comparisons below. |
 | the slot a thread gives back is the one it tries next | One thread-local store beside the release. | `lease` 16/16: 98 to 69 on that commit alone. A lease with room, alone on a thread, pays the store: half a nanosecond to a nanosecond. |
 | a thread keeps a home in four arenas, not two | A pool's requests and slots are numbered two apart and threw each other's home out. | `enter` through the scheduler, alone on a thread: 84.2 to 75.3. `enter` that leads at once, 16/16: 153 to 111. |
@@ -853,7 +853,7 @@ WORKERS=1 benches/study/ab.py --runs 3 base=/tmp/base new=. -- "=lease" "=enter"
 # One tree built several ways, to switch a part off behind a cfg for the length of a measurement.
 benches/study/variants.py --runs 5 base@/tmp/base plain off=x_no_attempt -- "=enter" 16/4
 
-# The counts: --cfg probe, against a copy of tokio 1.54.1 patched to count.
+# The counts: --cfg gateline_probe, against a copy of tokio 1.54.1 patched to count.
 benches/study/counted.sh "=enter" 16/16
 
 # With the crates a user would reach for in the same loop: --cfg gateline_baselines, beside a build without.

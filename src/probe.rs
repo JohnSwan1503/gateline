@@ -1,4 +1,4 @@
-//! Counters for the cost study, compiled in only under `--cfg probe`: what the scheduler and
+//! Counters for the cost study, compiled in only under `--cfg gateline_probe`: what the scheduler and
 //! the drivers did, per thread, so counting moves no shared line. Not an API.
 
 use std::{

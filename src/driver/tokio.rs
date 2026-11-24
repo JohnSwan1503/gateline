@@ -237,7 +237,7 @@ fn wire<Req, Res>(scheduler: &Scheduler<Req, Res>) -> (Arc<Wake>, Option<Sleep>)
 /// Wake the driver's task.
 #[inline]
 fn wake_driver(waker: &SharedWaker) {
-    #[cfg(probe)]
+    #[cfg(gateline_probe)]
     crate::probe::driver_woken();
     waker.wake();
 }
@@ -408,7 +408,7 @@ async fn serve<Req, Res>(
             }
         })
         .await;
-        #[cfg(probe)]
+        #[cfg(gateline_probe)]
         crate::probe::driver_resumed();
     }
 }

@@ -74,7 +74,7 @@
 //! Words after `--` pick rows by a part of their name, or all of it after `=`; a word like
 //! `16/4` picks a column. `WORKERS`, `ROUNDS` and `OPS` in the environment change the defaults.
 //!
-//! Built with `--cfg probe`, against a tokio that counts, a second line gives what happened per
+//! Built with `--cfg gateline_probe`, against a tokio that counts, a second line gives what happened per
 //! operation; see `probe`. `benches/study/counted.sh` makes that build, and
 //! `benches/study/README.md` says what the rows were made to find out. `benches/study/variants.py
 //! plain baselines=gateline_baselines` builds this file with and without the crates and runs the two in turn.
@@ -220,8 +220,8 @@ fn usage() -> Usage {
 }
 
 /// What happened, counted: by the pool, by the runtime, and by the tasks themselves. Only in a
-/// build made with `--cfg probe`, against a tokio patched to count.
-#[cfg(probe)]
+/// build made with `--cfg gateline_probe`, against a tokio patched to count.
+#[cfg(gateline_probe)]
 mod probe {
     use std::{
         future::Future,
@@ -384,11 +384,11 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    #[cfg(probe)]
+    #[cfg(gateline_probe)]
     {
         tokio::spawn(probe::Probed::new(future))
     }
-    #[cfg(not(probe))]
+    #[cfg(not(gateline_probe))]
     {
         tokio::spawn(future)
     }
@@ -405,14 +405,14 @@ struct Round {
     /// How many times the work ran, for a row whose callers share it: flights, trips or
     /// batches. Zero for a row that does not say.
     ran: u64,
-    #[cfg(probe)]
+    #[cfg(gateline_probe)]
     counts: probe::Counts,
 }
 
 /// The span of a round, begun.
 struct Meter {
     usage: Usage,
-    #[cfg(probe)]
+    #[cfg(gateline_probe)]
     counts: probe::Counts,
     began: Instant,
 }
@@ -421,7 +421,7 @@ impl Meter {
     fn begin() -> Meter {
         Meter {
             usage: usage(),
-            #[cfg(probe)]
+            #[cfg(gateline_probe)]
             counts: probe::snapshot(),
             began: Instant::now(),
         }
@@ -437,7 +437,7 @@ impl Meter {
             sys: after.sys.saturating_sub(self.usage.sys),
             sleeps: after.sleeps - self.usage.sleeps,
             ran: 0,
-            #[cfg(probe)]
+            #[cfg(gateline_probe)]
             counts: probe::snapshot().since(&self.counts),
         }
     }
@@ -1624,7 +1624,7 @@ fn measure(name: &str, tasks: u64, slots: u16, combining: bool, workload: Worklo
         median.sleeps as f64 / total as f64,
         median.first.as_secs_f64() / median.wall.as_secs_f64(),
     );
-    #[cfg(probe)]
+    #[cfg(gateline_probe)]
     median.counts.print(total);
 }
 

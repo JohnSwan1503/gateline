@@ -284,7 +284,7 @@ impl<Req, Res> Shared<Req, Res> {
     }
 
     /// Queue the request at `index` for the scheduler, at `priority`: one push and one ring.
-    /// By whoever holds the index, whose reset wrote the serial the entry carries.
+    /// By whoever holds the index, whose reset wrote the generation the entry carries.
     #[inline]
     pub(crate) fn push(&self, index: u16, priority: Priority) {
         let entry = Entry {

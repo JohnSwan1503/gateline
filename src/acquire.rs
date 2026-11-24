@@ -4,7 +4,7 @@
 //! the profile's priority and nothing at that priority or above is queued, the caller takes the
 //! slot there and then: one `fetch_add` on the pool status and one `fetch_or` on the slot slab, at
 //! the caller's home, on a line other threads seldom touch, with no load before either, no
-//! request index, no queue, no scheduler pass and no wake. That is the fast path. The
+//! request index, no queue, no scheduler tick and no wake. That is the fast path. The
 //! [`Permit`] it gets gives the slot back when it drops: one `fetch_and` and one `fetch_sub`,
 //! and a ring only if the scheduler waits for a slot this one could fill: a fence draining, or
 //! a rank it has marked whose take the slot would let through.
@@ -26,7 +26,7 @@
 //! word of its own ([`SoleWaiter`]), and whoever next gives a slot back hands that slot straight on
 //! ([`hand_on`]): the count and the slot's index stay taken, the waiter's lease word is
 //! swapped to say which slot, and its caller is woken. One load, one compare-and-swap and one
-//! swap for the give-back; no push, no ring and no pass; and no moment between the release
+//! swap for the give-back; no push, no ring and no tick; and no moment between the release
 //! and the grant in which a newcomer could take the slot. The lease that comes of it is as
 //! one the fast path took, and hands its slot on in turn.
 //!
@@ -42,17 +42,17 @@
 //! published; and only work the scheduler would simply hold until a slot came waits here at
 //! all: interactive or critical, and not exclusive. Background work, which is timed,
 //! best-effort work, which is rejected, and exclusive jobs go to the scheduler as they
-//! did. So does a second waiter, and the first with it: every pass takes whoever waits alone
+//! did. So does a second waiter, and the first with it: every tick takes whoever waits alone
 //! into the scheduler's own queues, ahead of whatever it popped. So the place is in use only
 //! while the scheduler sleeps with nothing to order, and whatever wakes it puts the waiter
 //! in its hands: a second waiter's push, a slot that could not be handed on, a floor
 //! lowered.
 //!
 //! And the waiter keeps its place in the order requests came. What was pushed before it
-//! came is ahead of it: that push rang, and until a pass has attached what was pushed and the
+//! came is ahead of it: that push rang, and until a tick has attached what was pushed and the
 //! scheduler has gone back to sleep, a lease finds it awake or rung for, and is pushed like
 //! any other, behind it; and by then whatever was attached and could not go has its rank
-//! marked. What is pushed once the waiter is in is behind it: the pass that pops it takes
+//! marked. What is pushed once the waiter is in is behind it: the tick that pops it takes
 //! the waiter too, once its rings are empty, and attaches the waiter at the front of its rank.
 //! And a slot is handed on only while no rank is marked, which is before the scheduler has
 //! had to leave anything waiting. What a waiter of one can pass is what the fast path can,
@@ -86,7 +86,7 @@
 //! weight in flight than one holder leaving would clear.
 //!
 //! Only once a driver drives the pool, as for every dispatch made without the scheduler: one
-//! passed by hand decides everything itself, pass by pass.
+//! passed by hand decides everything itself, tick by tick.
 //!
 //! ## The lease word
 //!
@@ -602,7 +602,7 @@ impl SoleWaiter {
 }
 
 /// What a caller leasing without the scheduler goes by: the scheduler's limits and `accepts`,
-/// as of its last pass. Plain atomics; the scheduler stores them, callers load them. The limits
+/// as of its last tick. Plain atomics; the scheduler stores them, callers load them. The limits
 /// go through `sync`, so loom checks that a give-back reads the ones its ring decision needs;
 /// see [`wanted`].
 pub(crate) struct PublishedPolicy {
@@ -618,13 +618,13 @@ pub(crate) struct PublishedPolicy {
     /// `Policy::coalesce_window` for each priority, by its index, in nanoseconds: how long after a
     /// flight left a caller at that priority may still join it.
     windows: [core::sync::atomic::AtomicU64; 4],
-    /// Does the policy hold a batch back to grow? Then a batch's hold counts from the pass
-    /// that attaches its first request, and a request that batches rings for that pass.
+    /// Does the policy hold a batch back to grow? Then a batch's hold counts from the tick
+    /// that attaches its first request, and a request that batches rings for that tick.
     /// `true` until the scheduler has said.
     lingers: AtomicBool,
     /// Does some batch say in its key's word that it boards? A hint, for a request that
     /// batches to go by before it looks at that word, which the scheduler moves for every
-    /// group of the key: the scheduler stores it as a pass ends, when it has changed.
+    /// group of the key: the scheduler stores it as a tick ends, when it has changed.
     open_batches: AtomicBool,
 }
 
@@ -652,7 +652,7 @@ impl PublishedPolicy {
     }
 
     /// Whether some batch may say in its key's word that it boards. Stored by the scheduler
-    /// as a pass ends, when it has changed; a request that reads it wrong only rings where
+    /// as a tick ends, when it has changed; a request that reads it wrong only rings where
     /// it need not have, or looks where it need not have.
     pub(crate) fn publish_open_batches(&self, open_batches: bool) {
         self.open_batches
@@ -690,8 +690,8 @@ impl PublishedPolicy {
             .load(core::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Store new terms. For the scheduler, at the start of a pass that finds its policy
-    /// changed since it last stored them; so a change waits for the next pass, which a parked
+    /// Store new terms. For the scheduler, at the start of a tick that finds its policy
+    /// changed since it last stored them; so a change waits for the next tick, which a parked
     /// scheduler makes only when something rings or its deadline comes.
     pub(crate) fn publish(&self, limits: [Limit; 4], may_take: fn(Profile) -> bool) {
         for (stored, limit) in self.limits.iter().zip(limits) {
@@ -925,7 +925,7 @@ pub(crate) enum Wait {
 
 /// The lease whose request is `index`, claimed and reset and not yet published, found no room.
 /// If it is the only thing that waits, it waits in the pool's one place for such a waiter,
-/// and never meets the scheduler: no push, no ring, no pass.
+/// and never meets the scheduler: no push, no ring, no tick.
 ///
 /// Only work the scheduler would simply hold until a slot comes: interactive or critical,
 /// not exclusive, that the policy takes. Background work is timed and best-effort work with no
@@ -934,7 +934,7 @@ pub(crate) enum Wait {
 /// sleeps with nothing rung since it looked: awake, it may be attaching what came first, and
 /// rung for, something was pushed that it has not seen, and a waiter here would be handed a
 /// slot ahead of either. And only once a driver drives the pool: a scheduler passed by hand
-/// decides everything itself, pass by pass.
+/// decides everything itself, tick by tick.
 ///
 /// It writes itself in, and then looks at the pool once more, by a move on the pool status
 /// ([`look`](crate::status::AtomicPoolStatus::look)) and not a load. A release before that move is
@@ -1061,16 +1061,16 @@ pub(crate) fn shares(profile: Profile, key: u64) -> bool {
 
 /// A direct dispatch of work that shares nothing: the request at `index`, which its caller
 /// has claimed and reset and not yet published, takes its slot as a lease's fast path does,
-/// [`take`], and departs at once with no group, no pass and no wake. Its caller leads it, or
+/// [`take`], and departs at once with no group, no tick and no wake. Its caller leads it, or
 /// its `runner` performs it. `Ok` is the slot. `Err` sends the request to the scheduler, with
 /// nothing changed, and says whether a ring is owed for a take that was undone ([`take`]):
 /// a push that rings settles it, and one that would not must ring for it.
 ///
 /// So it passes what a lease may pass: a request pushed and not yet popped, for at most the
-/// scheduler's next pass.
+/// scheduler's next tick.
 ///
 /// Only once a driver has handed the pool its clock; see [`Pool::hand_clock`]. A scheduler
-/// passed by hand decides everything itself, pass by pass, by whatever clock it is given.
+/// passed by hand decides everything itself, tick by tick, by whatever clock it is given.
 ///
 /// The request is attached as it stands, the leader of group zero: no group. The scheduler gives
 /// it one only for an explicit [ride](Pool::follow) of it, by its lease word; see
@@ -1209,7 +1209,7 @@ fn enter_flight_by<Req, Res>(
     }
     let priority = profile.priority();
     // The clock is read once, for the first flight that asks it: a later look in this call
-    // goes by the same moment, as every request a pass attaches goes by the pass's one read.
+    // goes by the same moment, as every request a tick attaches goes by the tick's one read.
     let mut now = None;
     // Attached as a follower of no group while it tries to join, and as it was before it leaves
     // here any other way: nobody reads the word of a request that is on no list.
@@ -1334,8 +1334,8 @@ fn wait_or_finish<Req, Res>(
 /// whoever gives a slot back hands it that slot, and otherwise with the scheduler.
 ///
 /// The scheduler moves a flight up for a more urgent request it joins to it, in the
-/// flight's word, and the pass that does so takes the leader out of the place to attach it at
-/// that priority. A leader that was not there yet for that pass to find looks at its word
+/// flight's word, and the tick that does so takes the leader out of the place to attach it at
+/// that priority. A leader that was not there yet for that tick to find looks at its word
 /// once it is, and rings if it was moved up: one of the two sees the other, so no flight
 /// rests alone at a priority below the one it waits at.
 fn wait_alone_or_finish<Req, Res>(
@@ -1495,7 +1495,7 @@ pub(crate) fn share_response(cell: &Node, follower: &Node, leader: u16) -> crate
 /// A dispatch that led its key's flight ends the flight: the list of whoever joined is
 /// closed in the instruction that frees the key's slot, and each request on it is answered
 /// and woken here ([`finish_flight`]), after the slot of the pool has gone back, so that one of them
-/// that asks again at once finds room. No pass is made at all. A ring only if the scheduler
+/// that asks again at once finds room. No tick is made at all. A ring only if the scheduler
 /// waits for the slot; see [`wanted`].
 ///
 /// A flight that is lost with somebody aboard is the scheduler's to lead again or to end,
@@ -1623,7 +1623,7 @@ fn wanted(prior: PoolStatus, weight: u16, published: &PublishedPolicy) -> bool {
 /// give-back returned, a release's or an undo's. If the scheduler wants the slot
 /// ([`wanted`]); or if a lease waits alone, read after the release: one that wrote itself in
 /// as the slot went back, or one this slot could not be handed to. The scheduler adopts it
-/// on its next pass, and from then on it waits as anything waits.
+/// on its next tick, and from then on it waits as anything waits.
 ///
 /// That second read is what [`wait_as_sole_waiter`]'s look pairs with, and it is one load of a line
 /// nobody writes while nobody waits alone. Whoever gives a count back and does not come here,
@@ -1670,7 +1670,7 @@ pub(crate) struct Inbox<'a> {
 /// one that may wait unseen, in the pool as this found it, the request marks its rank and
 /// waits ([`waits_marked`]). And with room or without, a request that `boards` a batch the
 /// scheduler holds back to grow, by a seat in its key's word that is not the last
-/// ([`Flights::join_batch`](crate::flights::Flights::join_batch)), waits for the pass that
+/// ([`Flights::join_batch`](crate::flights::Flights::join_batch)), waits for the tick that
 /// sends the batch off.
 ///
 /// The push comes first. The scheduler clears a rank's mark when it holds nothing at that
@@ -1716,7 +1716,7 @@ fn waits_marked(status: &AtomicPoolStatus, priority: Priority, limit: Limit) -> 
 }
 
 /// The scheduler clears `stale`, the marks of ranks it holds nothing at: `true` if it must
-/// pass again. One `fetch_and`, and then a look at the ring of each rank cleared, which
+/// tick again. One `fetch_and`, and then a look at the ring of each rank cleared, which
 /// `pushed` answers. A request that marked its rank before the clearing, and did not ring
 /// ([`waits_marked`]), pushed before it marked, so it is in its ring by that look; one that
 /// marks after the clearing keeps its mark.
@@ -2746,7 +2746,7 @@ mod loom_tests {
     /// it, or is granted it; or the scheduler holds it and a release rings for it; or the
     /// scheduler is told of it and does not sleep. Never asleep beside a waiter and a free slot.
     #[test]
-    fn loom_a_waiter_of_one_a_give_back_and_a_pass_strand_nobody() {
+    fn loom_a_waiter_of_one_a_give_back_and_a_tick_strand_nobody() {
         loom::model(|| {
             let words = Words::new();
             let holder = {
@@ -2802,7 +2802,7 @@ mod loom_tests {
     }
 
     /// A submission finds no room, marks its rank and does not ring, as the slot is given
-    /// back and the scheduler passes. The request is sent off by that pass; or somebody
+    /// back and the scheduler ticks. The request is sent off by that tick; or somebody
     /// rang, and the scheduler is awake or woken to pass again. Never the scheduler asleep
     /// beside a request nobody rang for and a slot it could have.
     #[test]
@@ -2823,7 +2823,7 @@ mod loom_tests {
             let scheduler = {
                 let words = Arc::clone(&words);
                 thread::spawn(move || {
-                    // A pass, in the order `Scheduler::tick` has: the rings, then the marks.
+                    // A tick, in the order `Scheduler::tick` has: the rings, then the marks.
                     words.park_state.begin_tick();
                     let popped = consumer.pop_from(I).is_some();
                     let mut queued = words.status.load().queued();
@@ -2876,7 +2876,7 @@ mod loom_tests {
     /// takes the batch's word back and looks at its rings. A request with a seat is found
     /// by that look; one with none rang, and the scheduler is awake or woken for it.
     #[test]
-    fn loom_a_request_that_takes_a_seat_and_does_not_ring_is_found_by_the_pass() {
+    fn loom_a_request_that_takes_a_seat_and_does_not_ring_is_found_by_the_tick() {
         use crate::flights::{
             BatchJoin,
             Flights,
@@ -2892,7 +2892,7 @@ mod loom_tests {
             let scheduler = {
                 let (words, flights) = (Arc::clone(&words), Arc::clone(&flights));
                 thread::spawn(move || {
-                    // A pass, in the order `Scheduler::tick` has.
+                    // A tick, in the order `Scheduler::tick` has.
                     words.park_state.begin_tick();
                     flights.close_batch(7);
                     let popped = consumer.pop_from(I).is_some();
@@ -2919,7 +2919,7 @@ mod loom_tests {
             let woke = !quiet && words.park_state.notify();
             let (popped, parked) = scheduler.join().unwrap();
             if quiet {
-                assert!(popped, "it took a seat, and the pass did not find it");
+                assert!(popped, "it took a seat, and the tick did not find it");
             } else {
                 assert!(popped || !parked || woke, "it rang, and nobody heard");
             }
@@ -2927,10 +2927,10 @@ mod loom_tests {
     }
 
     /// The scheduler moves a flight up, for a more urgent request it has joined to it, as
-    /// the flight's leader comes to rest where it waits alone. The pass that moved it up
+    /// the flight's leader comes to rest where it waits alone. The tick that moved it up
     /// looks in the place afterwards, and the leader looks at its flight's word once it is
     /// in the place: one of the two sees the other. So a leader left there under a flight
-    /// that waits at a higher priority than its own has rung for a pass to attach it.
+    /// that waits at a higher priority than its own has rung for a tick to attach it.
     #[test]
     fn loom_a_flight_moved_up_as_its_leader_comes_to_rest_is_found_or_rung_for() {
         loom::model(|| {
@@ -3071,7 +3071,7 @@ mod loom_tests {
         }
     }
 
-    /// The scheduler's side of the order: its passes, and what waits with it, in the order it
+    /// The scheduler's side of the order: its ticks, and what waits with it, in the order it
     /// would be given slots.
     struct Attachments {
         popped: usize,
@@ -3086,7 +3086,7 @@ mod loom_tests {
             }
         }
 
-        /// As a driver passes, and once more if something rang meanwhile. A pass looks, seats
+        /// As a driver ticks, and once more if something rang meanwhile. A tick looks, seats
         /// what the ring holds, and then takes whoever waits alone, ahead of the rest, as
         /// `Scheduler::attach_queued` does. Nothing here is ever given a slot, so what is attached
         /// waits, and its rank is marked before the scheduler sleeps.
@@ -3132,7 +3132,7 @@ mod loom_tests {
     }
 
     /// A request is pushed and rung for, and then a lease comes that finds no room, while
-    /// the scheduler passes. The lease is never put ahead of the request: the scheduler puts
+    /// the scheduler ticks. The lease is never put ahead of the request: the scheduler puts
     /// a waiter of one at the front, and the lease can be one only once the scheduler
     /// sleeps again, by when the request is attached and its rank marked, which sends the
     /// lease to the ring behind it. With the scheduler asleep at first, and awake.
@@ -3154,11 +3154,11 @@ mod loom_tests {
                 let mut attachments = Attachments::new();
                 attachments.tick(&words, &ring);
                 let settled = waiter.join().unwrap();
-                // The pass its push rang for, if it was pushed.
+                // The tick its push rang for, if it was pushed.
                 attachments.tick(&words, &ring);
                 let other = attachments
                     .attached(OTHER)
-                    .expect("pushed before any pass looked");
+                    .expect("pushed before any tick looked");
                 match attachments.attached(ACQUIRER) {
                     Some(waiter) => assert!(
                         other < waiter,
@@ -3172,7 +3172,7 @@ mod loom_tests {
 
     /// A lease comes while the scheduler sleeps, and once its call is over a request is
     /// pushed; and the scheduler passes at a moment of its own, as a deadline would make
-    /// it. The request is never ahead of the lease: the pass that pops it takes the waiter
+    /// it. The request is never ahead of the lease: the tick that pops it takes the waiter
     /// too, once its ring is empty, and puts the waiter in front.
     #[test]
     fn loom_what_is_pushed_once_a_lease_waits_alone_is_attached_behind_it() {
@@ -3207,7 +3207,7 @@ mod loom_tests {
             attachments.tick(&words, &ring);
             let settled = waiter.join().unwrap();
             let after = later.join().unwrap();
-            // The pass the push rang for.
+            // The tick the push rang for.
             attachments.tick(&words, &ring);
             if let Some(other) = attachments.attached(OTHER) {
                 assert!(after);

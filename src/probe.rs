@@ -20,11 +20,11 @@ use std::{
 pub enum Event {
     /// A `Scheduler::tick`.
     Tick,
-    /// A pass that retired, admitted and sent nothing.
+    /// A tick that retired, admitted and sent nothing.
     TickIdle,
-    /// A pass made by the driver's own task or thread.
+    /// A tick made by the driver's own task or thread.
     TickDriver,
-    /// A pass made by a caller in the driver's place.
+    /// A tick made by a caller in the driver's place.
     TickCaller,
     Retired,
     Attached,
@@ -46,12 +46,12 @@ pub enum Event {
     AcquireQueued,
     /// A caller found the scheduler's seat taken, and woke the task instead.
     CombineBusy,
-    /// A request decided on its caller's own thread, with no pass.
+    /// A request decided on its caller's own thread, with no tick.
     Direct,
     /// A dispatch its caller formed, given a group by the scheduler: for an explicit ride of
     /// it, or as a flight lost with somebody aboard.
     Adopted,
-    /// A request that joined its key's flight on its caller's own thread, with no pass.
+    /// A request that joined its key's flight on its caller's own thread, with no tick.
     Joined,
 }
 

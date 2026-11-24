@@ -493,9 +493,9 @@ fn a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
 }
 
 /// The onset window, as documented: a request pushed and not yet popped is passed by a fast
-/// lease at the same priority, and by any number of them until the scheduler's next pass.
+/// lease at the same priority, and by any number of them until the scheduler's next tick.
 #[test]
-fn the_onset_window_lets_fast_leases_pass_a_pushed_request() {
+fn the_onset_window_lets_fast_leases_tick_a_pushed_request() {
     let (pool, mut scheduler) = Pool::<Req, Res>::new(1, 8, Policy::for_slots(1));
     let held = fast(&pool, Profile::write());
     let mut ticket = pool.submit(Submission::new(Profile::write(), 1));
@@ -529,7 +529,7 @@ fn the_onset_window_lets_fast_leases_pass_a_pushed_request() {
 /// A lessee caught between its `fetch_add` and its undo (emulated by holding the count it
 /// added) is a slot nobody holds, as far as anyone else can tell. The scheduler now looks twice
 /// before it rejects best-effort work, which covers a lessee's add and undo in flight for a
-/// moment; one stopped between them for the whole pass, as here, still rejects it.
+/// moment; one stopped between them for the whole tick, as here, still rejects it.
 #[test]
 fn best_effort_work_is_rejected_while_a_lessees_add_is_in_flight() {
     let (pool, mut scheduler) = Pool::<Req, Res>::new(4, 8, Policy::for_slots(4));
@@ -539,7 +539,7 @@ fn best_effort_work_is_rejected_while_a_lessees_add_is_in_flight() {
         Profile::write().with_priority(Priority::BestEffort),
         1,
     ));
-    // The lessee's add, not yet undone (emulated by an add that stays, for this one pass).
+    // The lessee's add, not yet undone (emulated by an add that stays, for this one tick).
     let in_flight =
         pool.shared()
             .status
@@ -627,7 +627,7 @@ fn stress_leaves_no_index_claimed_but_by_a_late_complete() {
     eprintln!("left claimed after stop: {}", left.len());
 }
 
-/// The driver's `stop` returns after a pass that sent nothing, and that pass may have retired
+/// The driver's `stop` returns after a tick that sent nothing, and that tick may have retired
 /// before a caller's last `complete` landed: the granted lease's request index is then left
 /// claimed for good. Repeats a small contended run and counts the indices stranded.
 #[test]
@@ -695,7 +695,7 @@ fn driver_stop_strands_a_caller_completed_group() {
 /// A fast-path give-back must not ring, and wake a parked scheduler, just because some rank is
 /// marked: only if the slot could serve what waits. Here a background lease waits
 /// at its limit (six of eight) while one thread cycles interactive fast leases between six and
-/// seven busy, which can never admit it. Prints the cost per fast lease and the scheduler passes
+/// seven busy, which can never admit it. Prints the cost per fast lease and the scheduler ticks
 /// per lease, without and with the background lease waiting; run explicitly, for timing. The
 /// assertion is `a_give_back_that_cannot_serve_a_waiting_rank_wakes_nobody`.
 #[test]
@@ -704,7 +704,7 @@ fn fast_path_cost_while_a_lower_rank_waits() {
     for waiting in [false, true, false, true] {
         let (per, woke, n) = cost_while_a_lower_rank_waits(waiting, 200_000);
         eprintln!(
-            "background waiting: {waiting:5}  {per:?} per fast lease, {woke} scheduler passes \
+            "background waiting: {waiting:5}  {per:?} per fast lease, {woke} scheduler ticks \
              for {n} leases"
         );
     }
@@ -718,7 +718,7 @@ fn a_give_back_that_cannot_serve_a_waiting_rank_wakes_nobody() {
     let (_, woke, _) = cost_while_a_lower_rank_waits(true, n);
     assert!(
         woke <= 2,
-        "{woke} scheduler passes for {n} give-backs that could serve nothing"
+        "{woke} scheduler ticks for {n} give-backs that could serve nothing"
     );
 }
 

@@ -333,12 +333,12 @@ away part way, the next request aboard calls, for a read.
   hand it work through lock-free rings, whoever ends a group puts it on a stack the scheduler
   takes whole, and each is woken through its own waker. A runner that ends a group nothing can
   still board finishes and wakes whoever it was sent with itself, and rings only if a slot is
-  wanted, so a submission costs one pass and not two. A caller that leaves it nothing to
+  wanted, so a submission costs one tick and not two. A caller that leaves it nothing to
   decide, with room, nothing waiting at its priority or above and no group open for its key,
   takes its own slot, as a lease always has, and writes its request into its key's word. A
   caller that finds its key in flight there, and may ride it by the policy, puts itself on
   the flight's list by one compare-and-swap, and the leader answers it and wakes it as the
-  work ends: no ring and no pass for either. A leader that finds no room keeps its flight
+  work ends: no ring and no tick for either. A leader that finds no room keeps its flight
   and waits for a slot, and whoever comes meanwhile joins it by the word just the same.
   And one lease, or one such leader, that waits with nothing else
   waiting leaves it nothing to order: whoever gives a slot back hands it that slot, if the
@@ -347,7 +347,7 @@ away part way, the next request aboard calls, for a read.
   marks its rank in the pool status, as the scheduler marks the rank of a group it leaves
   waiting, and whoever gives back a slot that rank may take rings for it. And a batch the
   scheduler holds back to grow says so in its key's word, with the attaches it has left: a
-  request for it takes a seat there and rings nobody, and the pass that ends the hold
+  request for it takes a seat there and rings nobody, and the tick that ends the hold
   attaches everyone who did.
 - **Answers read in place.** A runner puts an answer once, and every reader holds a reference
   into that one cell. The answer type need not be `Clone`.
@@ -356,7 +356,7 @@ away part way, the next request aboard calls, for a read.
 
 It uses `unsafe`, for the cells that hold payloads and answers and for the waker slots. Each
 block says what it relies on. The words are checked under [loom](https://github.com/tokio-rs/loom),
-64 models of their interleavings; the pool and scheduler are tested pass by pass; and the
+64 models of their interleavings; the pool and scheduler are tested tick by tick; and the
 drivers are tested on real threads and on a multi-thread tokio runtime.
 
 ## What it costs
@@ -426,9 +426,9 @@ tokio's semaphore:
   for tokio's semaphore and 626 for `asyncband`'s, which hand a permit to whoever has waited
   longest as the pool does; an entry 402 to 427 against 667 to 866; and a submission 580 to
   630 against 587 to 800. A submission that finds no room while the scheduler sleeps
-  rings nobody, and its runner finishes and wakes it, so it costs one pass, not three.
+  rings nobody, and its runner finishes and wakes it, so it costs one tick, not three.
 - With two tasks for one slot, the lease that waits is all that waits, and whoever gives the
-  slot back hands it on with no pass of the scheduler: 347 to 349 ns, where the semaphores
+  slot back hands it on with no tick of the scheduler: 347 to 349 ns, where the semaphores
   read 318 to 328. So does the scheduler, of a lease it finds alone, so a pool with one
   waiter at a time comes to rest there. An entry for a key is handed its slot the same
   way, as the leader of its key's flight: 418 to 422 ns, where what is built on a
@@ -436,7 +436,7 @@ tokio's semaphore:
   35 to 70 ns apart, by a state of the runtime's that a run is in or is not, and its median
   is the one more of the seven runs were in: `benches/study/` has it.
 - With two tasks to each key, a caller that finds its key in flight joins it in the key's
-  own word and waits for the answer, with no pass of the scheduler. With a slot for every
+  own word and waits for the answer, with no tick of the scheduler. With a slot for every
   task the pool reads 76 to 77 ns where the others read 102 to 350; with one task or two for
   one slot it is level with them; with four slots for sixteen it reads 312 to 324: ahead of
   the map behind one mutex, 339, and of `asyncband`, 389, and behind the map in sixty-four
@@ -447,11 +447,11 @@ tokio's semaphore:
   the pool reads 525 to 526 and 385 to 388 against 609 and 403 for the channel and its
   task, and it is ahead of `dataloader`'s loader in every column; that loader runs one
   batch at a time behind a lock, and yields ten times before each. With one task or two, a
-  batch of one or two is a group sent by a pass: 530 to 569 and 492 to 535 against 522 and
+  batch of one or two is a group sent by a tick: 530 to 569 and 492 to 535 against 522 and
   461. Held until full, with sixteen tasks the pool reads 230 to 240 against 212 to 221 for
   the channel, and with one task or two 538 to 582 and 459 to 493 against 514 and 398: a
   member takes a seat in a held batch with one compare-and-swap and rings nobody, and is
-  still pushed, and attached by the pass that sends the batch off. Against the loader told to
+  still pushed, and attached by the tick that sends the batch off. Against the loader told to
   run a batch as large as the tasks it is ahead in every column but one task, where the two
   are level, 582 against 576.
 - As a tower layer the pool costs a lease and one count on its handle: 85 ns with a slot for
@@ -495,7 +495,7 @@ The parts, on their own (`cargo bench --bench primitives --features internals`):
 | take a lease with room and give it back | 9.8 |
 | ride a request already in flight, on one thread that also schedules | 21 |
 | submit a request, schedule it, complete it, on one thread | 48 |
-| queue for a lease, be granted the slot by a pass, give it back, on one thread | 84 |
+| queue for a lease, be granted the slot by a tick, give it back, on one thread | 84 |
 | submit, schedule, complete, from one caller's thread to a scheduler thread and back | 370 |
 | the same with four callers, per request | 170 |
 

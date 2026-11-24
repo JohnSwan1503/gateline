@@ -370,7 +370,7 @@ impl Wake for Count {
 }
 
 /// For Miri's race detector: two callers spin-poll on two request indices while the scheduler
-/// thread passes, so indices move between the callers, each registering kept and fresh wakers in
+/// thread ticks, so indices move between the callers, each registering kept and fresh wakers in
 /// turn, the second poll of each ticket reading the slot with no atomic, while the scheduler wakes
 /// in place and the last reader out takes the waker as it frees the index.
 #[test]

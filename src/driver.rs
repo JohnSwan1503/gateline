@@ -2,11 +2,11 @@
 //!
 //! The core is sans-io. It never sleeps, never spawns, and never reads a clock it was not
 //! handed. [`Scheduler::tick`] does one round of work by the clock it is given, read only if
-//! the pass has something timed to decide, and says when it next has something timed to do;
+//! the tick has something timed to decide, and says when it next has something timed to do;
 //! [`Scheduler::try_park`] says whether the thread may sleep; [`Pool::on_notify`] is how a producer
 //! wakes it. A driver is the thin loop around those three: it decides when to call `tick` and
 //! how to wait, and nothing else. Both drivers hand `tick` the function `Instant::now`, so an
-//! idle pass, or one that admits and sends unkeyed, untimed work, reads no clock.
+//! idle tick, or one that admits and sends unkeyed, untimed work, reads no clock.
 //!
 //! This module is the `std::thread` driver: it spins on the bell, then yields, then parks; see
 //! [`spawn`]. The `tokio` module is the task one, behind the `tokio` feature: it never spins,
@@ -82,12 +82,12 @@ impl Control {
 
 /// Spawn a thread that drives `scheduler` until told to [`stop`](Handle::stop).
 ///
-/// The thread passes, then waits for the next ring, or for the deadline the pass named,
+/// The thread ticks, then waits for the next ring, or for the deadline the tick named,
 /// whichever comes first. It waits by spinning on the bell for a couple of microseconds, then
 /// yielding between looks at it, and only then sleeping, so a caller that comes back soon, as
 /// a closed loop does, finds it awake and pays no wake. How long it waits awake adapts to how
 /// soon rings come, up to a ceiling of 50 microseconds unless [`Handle::spin_up_to`] says
-/// otherwise. The pool's ring is wired to the thread's `unpark` before its first pass, so no
+/// otherwise. The pool's ring is wired to the thread's `unpark` before its first tick, so no
 /// ring is lost. Keep a clone of `pool` to submit with; this one is only used to wire the ring.
 pub fn spawn<Req, Res>(
     pool: Pool<Req, Res>,
@@ -130,8 +130,8 @@ where
     Handle { control, thread }
 }
 
-/// The loop. A pass, then a wait if nothing rang during it, until a pass after `stop` sends
-/// nothing. The pass reads the clock only if it has something timed to decide.
+/// The loop. A tick, then a wait if nothing rang during it, until a tick after `stop` sends
+/// nothing. The tick reads the clock only if it has something timed to decide.
 fn serve<Req, Res>(
     mut scheduler: Scheduler<Req, Res>,
     control: &Control,
@@ -144,7 +144,7 @@ fn serve<Req, Res>(
             return;
         }
         if scheduler.notified() {
-            // Rung during the pass: look again at once.
+            // Rung during the tick: look again at once.
             continue;
         }
         let ceiling = Duration::from_nanos(control.ceiling.load(Ordering::Relaxed));
@@ -176,7 +176,7 @@ fn serve<Req, Res>(
     }
 }
 
-/// How the thread waits once a pass has found nothing more to do: it spins on the bell, then
+/// How the thread waits once a tick has found nothing more to do: it spins on the bell, then
 /// yields between looks at it, and only then parks. A park costs the next caller a wake, a
 /// futex call on its side and a scheduling delay on this one, some microseconds each on bare
 /// metal and more under a hypervisor. A spin that sees the ring in time costs neither: it
@@ -196,7 +196,7 @@ fn serve<Req, Res>(
 ///
 /// What it costs: while rings come within the ceiling, one core, as a polling loop would; idle,
 /// one spin to the ceiling and then nothing. [`Handle::spin_up_to`] trades latency for that
-/// core; a ceiling of zero parks as soon as a pass finds nothing, with no spin and no yield.
+/// core; a ceiling of zero parks as soon as a tick finds nothing, with no spin and no yield.
 struct Spin {
     budget: Duration,
 }
@@ -222,7 +222,7 @@ impl Spin {
         }
     }
     /// Wait for a ring without parking, until the budget, the ceiling or the deadline runs
-    /// out. `true` if the thread should pass again now: a ring, the deadline, or a stop.
+    /// out. `true` if the thread should tick again now: a ring, the deadline, or a stop.
     ///
     /// Spin hints only for the floor, which is what a closed loop needs; past it, a yield
     /// between looks. A yield with nobody else to run costs a few hundred nanoseconds and
@@ -281,7 +281,7 @@ impl Spin {
         }
     }
 
-    /// The thread parked, and the next ring (or deadline, or stop) came `gap` after the pass
+    /// The thread parked, and the next ring (or deadline, or stop) came `gap` after the tick
     /// that went idle.
     fn woke(&mut self, ceiling: Duration, gap: Duration) {
         let floor = Spin::FLOOR.min(ceiling);
@@ -299,7 +299,7 @@ fn nanos(duration: Duration) -> u64 {
 }
 
 impl Handle {
-    /// Ask the thread to stop. It returns at the end of the first pass after this that sends
+    /// Ask the thread to stop. It returns at the end of the first tick after this that sends
     /// nothing. Requests still waiting stay waiting. One store and one unpark; call it from
     /// anywhere.
     pub fn stop(&self) {
@@ -308,7 +308,7 @@ impl Handle {
     }
 
     /// Spin at most `ceiling` before sleeping, from the thread's next wait on; `Duration::ZERO`
-    /// parks as soon as a pass finds nothing, with no spin and no yield. The default is 50
+    /// parks as soon as a tick finds nothing, with no spin and no yield. The default is 50
     /// microseconds. A lower ceiling gives back the core a busy pool's thread spins on, and
     /// costs a caller that comes back later than it a wake. A ceiling past a second counts as
     /// a second: no spin is that long. One store; call it from anywhere.
@@ -389,7 +389,7 @@ mod loom_tests {
                     })
                 })
                 .collect();
-            // What the task's last pass took.
+            // What the task's last tick took.
             let seen = pushed.load(Ordering::Acquire);
             let slept = if register_first {
                 slot.register(&waker);
@@ -459,7 +459,7 @@ mod loom_tests {
 /// The combining driver's handshake, as a protocol; see `driver::tokio::combine`. A producer
 /// whose ring finds the bell parked takes the scheduler's lock if it can, passes, and parks the
 /// bell again for the driver, who sleeps on; if it cannot, or a second park fails, it wakes the
-/// driver. Loom has no tokio, so the driver is a thread taking one turn and a pass is a look at
+/// driver. Loom has no tokio, so the driver is a thread taking one turn and a tick is a look at
 /// what producers pushed, but the bell and the waker slot are the shipped ones.
 #[cfg(all(test, loom))]
 mod loom_combining {
@@ -500,7 +500,7 @@ mod loom_combining {
     }
 
     struct Host {
-        /// The scheduler: what its last pass saw of `pushed`.
+        /// The scheduler: what its last tick saw of `pushed`.
         seen: Mutex<usize>,
         park_state: AtomicParkState,
         waker: SharedWaker,
@@ -508,7 +508,7 @@ mod loom_combining {
     }
 
     impl Host {
-        /// A pass, by whoever holds the lock: look, then take what was pushed.
+        /// A tick, by whoever holds the lock: look, then take what was pushed.
         fn tick(&self, seen: &mut usize) {
             self.park_state.begin_tick();
             *seen = self.pushed.load(Ordering::Acquire);
@@ -536,7 +536,7 @@ mod loom_combining {
             self.waker.wake();
         }
 
-        /// The driver's turn: a pass under the lock, its waker registered, then the bell parked
+        /// The driver's turn: a tick under the lock, its waker registered, then the bell parked
         /// under the lock. `true` if it went to sleep.
         fn drive(&self, waker: &Waker) -> bool {
             self.tick(&mut self.seen.lock().unwrap());
@@ -547,7 +547,7 @@ mod loom_combining {
     }
 
     /// Two producers push while the driver takes its turn. If the driver ends asleep, whether
-    /// nobody woke it or it was woken and parked again, then a pass, its own or a producer's,
+    /// nobody woke it or it was woken and parked again, then a tick, its own or a producer's,
     /// saw both pushes, and the bell is left parked, so the next ring finds a scheduler to wake
     /// or to stand in for.
     fn model(ticks: usize) {
@@ -582,7 +582,7 @@ mod loom_combining {
             let seen = *host.seen.lock().unwrap();
             assert!(
                 !asleep || seen == 2,
-                "asleep, woken {woken}, and the last pass saw {seen} of 2 pushes"
+                "asleep, woken {woken}, and the last tick saw {seen} of 2 pushes"
             );
             assert!(
                 !asleep || host.park_state.is_parked(),
@@ -592,12 +592,12 @@ mod loom_combining {
     }
 
     #[test]
-    fn loom_a_notifier_with_one_pass_strands_no_push() {
+    fn loom_a_notifier_with_one_tick_strands_no_push() {
         model(1);
     }
 
     #[test]
-    fn loom_a_notifier_with_two_passes_strands_no_push() {
+    fn loom_a_notifier_with_two_ticks_strands_no_push() {
         model(2);
     }
 }

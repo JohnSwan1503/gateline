@@ -11,7 +11,7 @@
 //! share, takes its slot itself as a lease's fast path does, and leads at once. A caller
 //! that comes for the key while it flies, within the policy's ride window, puts itself on
 //! the flight's list by one swap, and the leader answers and wakes it as it finishes. No
-//! pass is made for any of them; see `flights` and `acquire::fly`. A leader that finds no room
+//! tick is made for any of them; see `flights` and `acquire::fly`. A leader that finds no room
 //! keeps its flight and waits for a slot with the scheduler, which hands it one as a grant,
 //! and whoever comes for the key meanwhile joins the flight all the same. Work that shares
 //! nothing leads the same way, with room and nothing waiting at its priority or above, and
@@ -658,7 +658,7 @@ mod tests {
         Submission::new(Profile::read(), 7).with_key(7)
     }
 
-    /// A noop context, for futures polled by hand between passes.
+    /// A noop context, for futures polled by hand between ticks.
     fn cx() -> Context<'static> {
         Context::from_waker(Waker::noop())
     }
@@ -1500,7 +1500,7 @@ mod tests {
             }
             // The last ends may still be on their way to the scheduler. And a batch whose runner
             // finished it with nothing waiting for its slot rang for nobody, so its key is
-            // the scheduler's until a pass retires the group: ring for one.
+            // the scheduler's until a tick retires the group: ring for one.
             pool.lower_floor(Priority::BestEffort);
             let at_rest = || {
                 pool.status().busy() == 0 && keys.iter().all(|&key| flights.load(key) == (0, 0, 0))
@@ -1565,7 +1565,7 @@ mod tests {
     }
 
     /// Sixteen tasks share work by four keys under the tokio driver, where callers join one
-    /// another's flights with no pass, and now and then one gives up part way: as the caller
+    /// another's flights with no tick, and now and then one gives up part way: as the caller
     /// running the work, or as one waiting on it. Everyone who stays is answered for its own
     /// key, the work runs less often than it is asked for, and nothing is left held.
     #[cfg(feature = "tokio")]
@@ -1658,7 +1658,7 @@ mod tests {
 }
 
 /// Dispatches a caller forms itself, on a pool whose driver has handed over its clock: here
-/// the tests hand it over, and pass by hand to see exactly which passes are needed.
+/// the tests hand it over, and tick by hand to see exactly which ticks are needed.
 #[cfg(all(test, not(loom)))]
 mod direct_tests {
     use std::{
@@ -1744,7 +1744,7 @@ mod direct_tests {
     }
 
     #[test]
-    fn with_room_an_entry_leads_at_once_and_ends_with_no_pass() {
+    fn with_room_an_entry_leads_at_once_and_ends_with_no_tick() {
         let (pool, mut scheduler) = pool(1, Policy::for_slots(1));
         for keyed in [true, false] {
             let asked = if keyed {
@@ -1772,7 +1772,7 @@ mod direct_tests {
     }
 
     #[test]
-    fn an_entry_for_a_key_in_flight_joins_it_with_no_pass() {
+    fn an_entry_for_a_key_in_flight_joins_it_with_no_tick() {
         let (pool, mut scheduler) = pool(2, Policy::for_slots(2));
         let mut a = pool.enter(read());
         let leader = lead(&mut a);
@@ -2010,7 +2010,7 @@ mod direct_tests {
     }
 
     #[test]
-    fn work_the_scheduler_must_seat_waits_for_its_pass() {
+    fn work_the_scheduler_must_seat_waits_for_its_tick() {
         // A batch forms before it departs.
         let (pool, mut scheduler) = pool(2, Policy::for_slots(2));
         let mut a = pool.enter(Submission::new(Profile::write_batched(), 1).with_key(7));
@@ -2142,9 +2142,9 @@ mod direct_tests {
     }
 
     /// The same for a leader that waited with the scheduler, behind another: its flight
-    /// leaves at the moment of the pass that hands it its slot.
+    /// leaves at the moment of the tick that hands it its slot.
     #[test]
-    fn a_flight_granted_by_a_pass_counts_its_window_from_that_pass() {
+    fn a_flight_granted_by_a_tick_counts_its_window_from_that_tick() {
         let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
         pool.hand_clock(moved_since_tick);
         let mut a = pool.enter(Submission::new(Profile::read(), 1).with_key(1));
@@ -2159,7 +2159,7 @@ mod direct_tests {
         second.finish();
         scheduler.tick(moved_since_tick, &mut |_| unreachable!());
         let third = lead(&mut b);
-        // Half a millisecond after that pass: in the window.
+        // Half a millisecond after that tick: in the window.
         TICKED_LATER.store(5_500_000, Ordering::Relaxed);
         let mut c = pool.enter(read());
         assert_eq!(slot(&pool, 7), (true, true, 0), "joined");
@@ -2178,7 +2178,7 @@ mod direct_tests {
         at_rest(&pool);
     }
 
-    /// A pool whose scheduler sleeps, as a driver's does between passes: only then does a
+    /// A pool whose scheduler sleeps, as a driver's does between ticks: only then does a
     /// request wait where a slot given back is handed to it.
     fn asleep(slots: u16) -> (Pool<u64, u64>, Scheduler<u64, u64>) {
         let (pool, scheduler) = pool(slots, Policy::for_slots(slots));
@@ -2191,7 +2191,7 @@ mod direct_tests {
     }
 
     #[test]
-    fn a_leader_with_no_room_waits_alone_and_is_handed_its_slot_with_no_pass() {
+    fn a_leader_with_no_room_waits_alone_and_is_handed_its_slot_with_no_tick() {
         let (pool, scheduler) = asleep(1);
         let mut a = pool.enter(Submission::new(Profile::read(), 1).with_key(1));
         let first = lead(&mut a);
@@ -2211,7 +2211,7 @@ mod direct_tests {
         let mut c = pool.enter(read());
         assert_eq!(slot(&pool, 7), (true, true, 0));
         assert!(poll(&mut c).is_pending());
-        // The slot goes from hand to hand: the flight leaves on it, with no pass.
+        // The slot goes from hand to hand: the flight leaves on it, with no tick.
         first.finish();
         assert!(!has_sole_waiter(&pool));
         assert_eq!(pool.shared().flights.look(7).waits(), 0, "it has left");
@@ -2287,7 +2287,7 @@ mod direct_tests {
         let (pool, mut scheduler) = pool(1, Policy::for_slots(1));
         let mut a = pool.enter(Submission::new(Profile::read(), 1).with_key(1));
         let first = lead(&mut a);
-        // The scheduler is awake, so the leader is pushed: and the pass that pops it attaches
+        // The scheduler is awake, so the leader is pushed: and the tick that pops it attaches
         // it in no group, with nothing to order it against.
         let mut b = pool.enter(read());
         assert!(!has_sole_waiter(&pool));
@@ -2300,7 +2300,7 @@ mod direct_tests {
         let second = lead(&mut b);
         second.finish();
         at_rest(&pool);
-        // With a slot free by the time it is popped, the pass hands it that slot there.
+        // With a slot free by the time it is popped, the tick hands it that slot there.
         let mut a = pool.enter(Submission::new(Profile::read(), 1).with_key(1));
         let first = lead(&mut a);
         let mut b = pool.enter(read());
@@ -2367,7 +2367,7 @@ mod direct_tests {
         assert_eq!(pool.shared().flights.look(7).waits(), critical);
         assert!(scheduler.try_park());
         let mut d = pool.enter(Submission::new(urgent, 7).with_key(7));
-        assert!(!scheduler.notified(), "by the word, with no pass");
+        assert!(!scheduler.notified(), "by the word, with no tick");
         first.finish();
         tick(&mut scheduler);
         let second = lead(&mut b);
@@ -2538,7 +2538,7 @@ mod direct_tests {
 
     /// A request submitted for a key in flight is joined to the flight by the scheduler, and
     /// a ride of that request, taken by name, is joined beside it: both read the leader's
-    /// answer. Whether the ride comes round after what it rides or in the same pass.
+    /// answer. Whether the ride comes round after what it rides or in the same tick.
     #[test]
     fn a_ride_of_a_request_aboard_a_flight_is_joined_beside_it() {
         let (pool, mut scheduler) = pool(2, Policy::for_slots(2));

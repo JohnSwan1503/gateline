@@ -18,12 +18,12 @@
 //! it, the request's word says so, already attached or more urgent than this ring, and it is
 //! skipped. A ring therefore holds at most one live entry per request plus the stale ones not
 //! yet swept. Sizing each ring at twice the request slab keeps it from ever filling, provided
-//! the scheduler sweeps every ring each pass, which it does. Should a ring fill regardless,
+//! the scheduler sweeps every ring each tick, which it does. Should a ring fill regardless,
 //! the producer whose slot is still occupied waits for the one consumer, and the ring counts
 //! the stall so that it can be seen.
 //!
 //! A stale entry can outlive its request, too. A pop stops at a slot whose producer has not
-//! published yet, and what is behind it waits for a later pass, by when the request may be
+//! published yet, and what is behind it waits for a later tick, by when the request may be
 //! finished, its index freed and claimed again. So an entry carries the request's generation
 //! beside its index, and the scheduler skips one whose generation is not the node's.
 //!

@@ -222,7 +222,7 @@ where
     ///
     /// `dispatch` is called on that thread with each [`Dispatch`]: one piece of work, or one
     /// batch, that now holds a slot. It is handed the pool as well, so it need own nothing.
-    /// It must not do the work itself, which would hold up everyone else's turn: it passes
+    /// It must not do the work itself, which would hold up everyone else's turn: it ticks
     /// the dispatch to whatever does, a channel or a thread pool, and returns. That runner
     /// makes a [`Job`](crate::Job) of it with [`Pool::job`], which has what each request
     /// aboard asked for and takes its answer, and gives the slot back as it is dropped.

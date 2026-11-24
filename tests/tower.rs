@@ -125,7 +125,7 @@ fn service(
 }
 
 /// Call `service` until the pool has room for the request. A place in the pool's table is a
-/// request's until the scheduler has retired it, a pass after it is done, so a table can be
+/// request's until the scheduler has retired it, a tick after it is done, so a table can be
 /// full for a moment of requests that are over: sixteen tasks filled sixty-four places that
 /// way, on a machine with more threads running than cores, in five runs of 120.
 async fn call<S>(service: &mut S, request: u32) -> u32
@@ -145,7 +145,7 @@ where
 /// Nothing is held of the pool: no slot, no weight, and no place in its table of requests.
 ///
 /// Looked for, not read once. A slot given back rings the scheduler, which retires what it
-/// granted on its next pass; a request given up is released a pass after the scheduler comes
+/// granted on its next tick; a request given up is released a tick after the scheduler comes
 /// to it, and one it had granted just as its caller went takes a slot for a moment and gives
 /// it back. So the pool is drained once it is seen with nothing busy and, with every slot
 /// held, a place in the table for every request it has room for.

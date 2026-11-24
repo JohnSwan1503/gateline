@@ -34,9 +34,9 @@ use gateline::{
 const CALLERS: u64 = 3;
 const ROUNDS: u64 = if cfg!(miri) { 4 } else { 2000 };
 
-/// Pass and run what departs, inline, until `stop`: each group's leader is answered with its
+/// Tick and run what departs, inline, until `stop`: each group's leader is answered with its
 /// payload and one. Between passes the thread yields, or sleeps for `pause` if that is longer
-/// than nothing, so that a pass finds what several callers pushed meanwhile.
+/// than nothing, so that a tick finds what several callers pushed meanwhile.
 fn serve(
     pool: &Pool<u64, Box<u64>>,
     mut scheduler: Scheduler<u64, Box<u64>>,
@@ -127,7 +127,7 @@ fn threaded_keyed_followers_read_in_place() {
 
 /// Requests promoted on one thread while another rides each and promotes the ride, and a
 /// scheduler that passes now and then. A ride is pushed at a priority its target has not been
-/// pushed at yet, or is promoted past it, so a pass can come to the ride first: it attaches the
+/// pushed at yet, or is promoted past it, so a tick can come to the ride first: it attaches the
 /// target before it, and the ride reads the target's answer, never rejected.
 #[test]
 fn threaded_follows_of_requests_being_promoted_are_never_rejected() {

@@ -12,7 +12,7 @@ use crate::{
 /// How producers wake the one scheduler without a lock and without a lost wakeup. Two bits:
 /// parked, set by the scheduler just before it sleeps, and rung, set by a producer just after
 /// it pushes. Every combination is a state, so the field is closed under OR, and within one
-/// pass each bit goes on once, so recording either is a `fetch_or`. Like
+/// tick each bit goes on once, so recording either is a `fetch_or`. Like
 /// [`History`](crate::request::History), the enum is the state and [`AtomicParkState`] moves it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -73,7 +73,7 @@ const _: () = {
     }
 };
 
-/// The scheduler's pass is [`begin_tick`], which makes the bell quiet, then drain every ring,
+/// The scheduler's tick is [`begin_tick`], which makes the bell quiet, then drain every ring,
 /// then [`park`], which sleeps only if nothing rang since the look. A producer pushes, then
 /// calls [`notify`]. The producer whose ring finds the bell parked and not yet rung is the one that
 /// wakes the scheduler; every other producer in that idle period sees it rung already and does
@@ -168,8 +168,8 @@ impl AtomicParkState {
     }
 
     /// Is the scheduler asleep, or about to be, with nothing rung since it last looked? One
-    /// load and no write. Then no pass is under way, and every push that rang before this
-    /// was there for a pass that is over: the rings hold only what is being pushed now, or
+    /// load and no write. Then no tick is under way, and every push that rang before this
+    /// was there for a tick that is over: the rings hold only what is being pushed now, or
     /// what stands behind a push not yet finished.
     #[inline]
     pub fn is_asleep(&self) -> bool {

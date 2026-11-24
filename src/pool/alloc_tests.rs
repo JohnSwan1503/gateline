@@ -101,8 +101,8 @@ unsafe impl GlobalAlloc for Counting {
 type Req = &'static str;
 type Res = u32;
 
-/// One unshared write, start to finish, on this thread: submit; a pass, which departs it and
-/// whose dispatch is the runner, completing it on the spot; a pass, which finishes it; and
+/// One unshared write, start to finish, on this thread: submit; a tick, which departs it and
+/// whose dispatch is the runner, completing it on the spot; a tick, which finishes it; and
 /// the drop of the ticket, which frees the index.
 fn unshared(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Instant) {
     let ticket = pool.submit(Submission::new(Profile::write(), "unshared"));
@@ -130,7 +130,7 @@ fn coalesce(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Ins
 /// a group's members are linked through their nodes, so standing a group, joining it and
 /// handing it to a runner as a `Dispatch` allocate nothing, on the scheduler's side or the
 /// runner's. The caller allocates nothing to submit, poll or drop, and nothing is allocated per
-/// pass. Change these on purpose or not at all.
+/// tick. Change these on purpose or not at all.
 #[test]
 fn a_warm_pool_allocates_nothing_per_unshared_request_or_per_group_of_three() {
     let (pool, mut scheduler) = Pool::<Req, Res>::new(4, 64, Policy::for_slots(4));
@@ -174,9 +174,9 @@ fn fast_permit(pool: &Pool<Req, Res>) {
     drop(permit);
 }
 
-/// One lease the scheduler grants, start to finish, with every slot held: queue it; a pass,
-/// which finds no room and marks its rank; give a slot back; a pass, which grants it; poll it
-/// out and drop it, which completes the group; a pass, which retires it.
+/// One lease the scheduler grants, start to finish, with every slot held: queue it; a tick,
+/// which finds no room and marks its rank; give a slot back; a tick, which grants it; poll it
+/// out and drop it, which completes the group; a tick, which retires it.
 fn granted_permit(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Instant) {
     let cx = &mut Context::from_waker(std::task::Waker::noop());
     let held = [(); 4].map(|()| {

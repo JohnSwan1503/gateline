@@ -281,7 +281,7 @@ impl Node {
     /// word, the two of [`Node::state`], and the generation again.
     ///
     /// An entry can outlive its request. One stuck behind a ring slot whose producer had not
-    /// published is popped a pass late, by when its request may be finished, its index freed
+    /// published is popped a tick late, by when its request may be finished, its index freed
     /// and claimed again, and the claimer part way through [`Node::reset`]. The first look at
     /// the generation rejects an entry whose request is long gone, before anything else is
     /// read; the second, one whose index was claimed again while this read. A claimer moves

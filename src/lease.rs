@@ -2045,7 +2045,7 @@ impl<'a, P, A> Acquire<'a, P, A> {
             None => {}
         }
         match node.state() {
-            State::Waiting | State::Seated => Poll::Pending,
+            State::Queued | State::Scheduled => Poll::Pending,
             state => {
                 // Refused. A leased request is done only after its grant is completed, which
                 // only its caller does while it is here.

@@ -383,8 +383,8 @@ impl Node {
     pub fn state(&self) -> State {
         let finished = self.readers.load().finished;
         match (self.word.load().role().on_trip(), finished) {
-            (false, false) => State::Waiting,
-            (true, false) => State::Seated,
+            (false, false) => State::Queued,
+            (true, false) => State::Scheduled,
             (false, true) => State::Rejected,
             (true, true) => State::Done,
         }
@@ -402,8 +402,8 @@ impl Node {
     pub(crate) fn seat_and_state(&self) -> (Request, State) {
         let word = self.word.load();
         let state = match (word.role().on_trip(), self.readers.load().finished) {
-            (false, false) => State::Waiting,
-            (true, false) => State::Seated,
+            (false, false) => State::Queued,
+            (true, false) => State::Scheduled,
             (false, true) => State::Rejected,
             (true, true) => State::Done,
         };
@@ -477,7 +477,7 @@ mod loom_tests {
             assert_eq!(node.state_for(serial), None);
             assert_eq!(
                 node.state_for(serial.wrapping_add(1)),
-                Some((Request::new(Profile::write()), State::Waiting))
+                Some((Request::new(Profile::write()), State::Queued))
             );
         });
     }
@@ -503,7 +503,7 @@ mod loom_tests {
             while node.serial() != serial {
                 thread::yield_now();
             }
-            if let Some((_, State::Waiting)) = node.state_for(serial) {
+            if let Some((_, State::Queued)) = node.state_for(serial) {
                 assert_eq!((node.leader(), node.next()), (0, 0), "the claimer's");
             }
             claimer.join().unwrap();

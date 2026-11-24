@@ -1143,7 +1143,7 @@ impl<P, A> Scheduler<P, A> {
             return false;
         }
         let node = self.shared.requests.get(entry.index);
-        let Some((word, State::Waiting)) = node.state_for(entry.serial) else {
+        let Some((word, State::Queued)) = node.state_for(entry.serial) else {
             return false;
         };
         let profile = word.profile();
@@ -1214,7 +1214,7 @@ impl<P, A> Scheduler<P, A> {
             return;
         };
         match state {
-            State::Waiting => {
+            State::Queued => {
                 if word.profile().priority() > urgency {
                     // Promoted since: the higher ring has it.
                     return;
@@ -1224,7 +1224,7 @@ impl<P, A> Scheduler<P, A> {
             // A promotion of a request already on a trip: the trip moves up. One the
             // scheduler joined to a flight is on no trip, and moves the flight up, if it
             // still waits.
-            State::Seated => match word.trip() {
+            State::Scheduled => match word.trip() {
                 0 if word.role() == Role::Rider => {
                     self.raise_aboard(index, word.profile().priority(), now);
                 }
@@ -1741,10 +1741,10 @@ impl<P, A> Scheduler<P, A> {
         let shared = &self.shared;
         let (seat, state) =
             resolve_target(shared, index, target, self.refused[usize::from(target)]);
-        if state == State::Waiting {
+        if state == State::Queued {
             return false;
         }
-        if state == State::Seated && seat.trip() == 0 && seat.role() == Role::Rider {
+        if state == State::Scheduled && seat.trip() == 0 && seat.role() == Role::Rider {
             // What it rides is aboard a flight, and has yet to be told whose cell it reads.
             self.ride_beside(index, word, target, now);
             return true;
@@ -2400,7 +2400,7 @@ fn resolve_target<P, A>(
     let leader = node.leader();
     if seat.role().own_answer()
         || leader == 0
-        || state == State::Waiting
+        || state == State::Queued
         || (refused && state == State::Rejected)
     {
         return (seat, state);

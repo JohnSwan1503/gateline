@@ -365,7 +365,7 @@ Measured on an 8-core aarch64 Linux machine with Rust 1.99.1, by the benchmarks 
 Nanoseconds per operation, so lower is better.
 
 Tokio tasks on four workers each take a slot, hold it across one yield, and give it back
-(`cargo bench --bench models --features tokio,tower`, medians of seven runs). Each way in is read
+(`cargo bench --bench workloads --features tokio,tower`, medians of seven runs). Each way in is read
 against the crates a user would reach for in its place, and against what one would build from
 tokio's semaphore:
 

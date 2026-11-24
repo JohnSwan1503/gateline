@@ -64,10 +64,10 @@ struct Stats {
     lost_caller_wakes: AtomicUsize,
     granted: AtomicUsize,
     fast: AtomicUsize,
-    refused: AtomicUsize,
+    rejected: AtomicUsize,
     dropped_waiting: AtomicUsize,
     exclusive: AtomicUsize,
-    passing: AtomicUsize,
+    bypass: AtomicUsize,
     dispatched: AtomicUsize,
     full: AtomicUsize,
 }
@@ -76,27 +76,27 @@ struct Stats {
 struct Occupancy {
     slot: Vec<AtomicBool>,
     ordinary: AtomicUsize,
-    passing: AtomicUsize,
+    bypass: AtomicUsize,
     exclusive: AtomicUsize,
     peak_ordinary: AtomicUsize,
     slots: usize,
-    beside: usize,
+    bypass_slots: usize,
 }
 
 impl Occupancy {
-    fn new(slots: u16, beside: u8) -> Occupancy {
+    fn new(slots: u16, bypass_slots: u8) -> Occupancy {
         Occupancy {
             slot: (0..=slots).map(|_| AtomicBool::new(false)).collect(),
             ordinary: AtomicUsize::new(0),
-            passing: AtomicUsize::new(0),
+            bypass: AtomicUsize::new(0),
             exclusive: AtomicUsize::new(0),
             peak_ordinary: AtomicUsize::new(0),
             slots: usize::from(slots),
-            beside: usize::from(beside),
+            bypass_slots: usize::from(bypass_slots),
         }
     }
 
-    fn enter(&self, slot: u16, exclusive: bool, passing: bool) {
+    fn enter(&self, slot: u16, exclusive: bool, bypass: bool) {
         assert!(
             !self.slot[usize::from(slot)].swap(true, SeqCst),
             "slot {slot} handed to two holders at once"
@@ -112,12 +112,12 @@ impl Occupancy {
                 0,
                 "an exclusive holder beside ordinary work (patience is for ever)"
             );
-        } else if passing {
-            let now = self.passing.fetch_add(1, SeqCst) + 1;
+        } else if bypass {
+            let now = self.bypass.fetch_add(1, SeqCst) + 1;
             assert!(
-                now <= self.beside,
+                now <= self.bypass_slots,
                 "{now} passing holders, beside {}",
-                self.beside
+                self.bypass_slots
             );
         } else {
             let now = self.ordinary.fetch_add(1, SeqCst) + 1;
@@ -135,11 +135,11 @@ impl Occupancy {
         }
     }
 
-    fn leave(&self, slot: u16, exclusive: bool, passing: bool) {
+    fn leave(&self, slot: u16, exclusive: bool, bypass: bool) {
         if exclusive {
             self.exclusive.fetch_sub(1, SeqCst);
-        } else if passing {
-            self.passing.fetch_sub(1, SeqCst);
+        } else if bypass {
+            self.bypass.fetch_sub(1, SeqCst);
         } else {
             self.ordinary.fetch_sub(1, SeqCst);
         }
@@ -185,8 +185,8 @@ fn wait<T>(
     }
 }
 
-fn exclusive_profile(urgency: Priority) -> Profile {
-    Profile::new(Access::Exclusive, Hold::Brief, Sharing::Unshared, urgency)
+fn exclusive_profile(priority: Priority) -> Profile {
+    Profile::new(Access::Exclusive, Hold::Brief, Sharing::Unshared, priority)
 }
 
 struct Rng(u64);
@@ -209,9 +209,9 @@ impl Rng {
 fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
     let requests = 64;
     let policy = Policy::for_slots(slots);
-    let beside = policy.bypass_slots;
+    let bypass_slots = policy.bypass_slots;
     let (pool, scheduler) = Pool::<Req, Res>::new(slots, requests, policy);
-    let occupancy = Arc::new(Occupancy::new(slots, beside));
+    let occupancy = Arc::new(Occupancy::new(slots, bypass_slots));
     let stats = Arc::new(Stats::default());
     let handle = {
         let (runner, occupancy, stats) = (pool.clone(), Arc::clone(&occupancy), Arc::clone(&stats));
@@ -227,7 +227,7 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
             runner.complete(&dispatch);
         })
     };
-    let urgencies = [
+    let priorities = [
         Priority::BestEffort,
         Priority::Background,
         Priority::Interactive,
@@ -246,11 +246,11 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
                 let mut rng = Rng(seed ^ (caller as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                 for i in 0..iters {
                     let roll = rng.next() % 100;
-                    let urgency = urgencies[(rng.next() % 4) as usize];
+                    let priority = priorities[(rng.next() % 4) as usize];
                     let profile = if rng.next() % 100 < 4 {
-                        exclusive_profile(urgency.max(Priority::Background))
+                        exclusive_profile(priority.max(Priority::Background))
                     } else {
-                        Profile::write().with_priority(urgency)
+                        Profile::write().with_priority(priority)
                     };
                     if (75..85).contains(&roll) {
                         // Dispatched, the ordinary way.
@@ -264,68 +264,68 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
                             thread::yield_now();
                         };
                         match wait(&flag, &mut cx, stats, |cx| ticket.poll(cx)) {
-                            Outcome::Done(answer) => assert_eq!(*answer, payload + 1),
+                            Outcome::Done(response) => assert_eq!(*response, payload + 1),
                             Outcome::Rejected => {
-                                stats.refused.fetch_add(1, SeqCst);
+                                stats.rejected.fetch_add(1, SeqCst);
                             }
                             Outcome::NoResponse => panic!("every dispatched member is answered"),
                             Outcome::Full => panic!("the pool had room"),
                         }
                         continue;
                     }
-                    let mut leasing = loop {
-                        let leasing = pool.acquire(profile);
-                        if !leasing.is_full() {
-                            break leasing;
+                    let mut acquire = loop {
+                        let acquire = pool.acquire(profile);
+                        if !acquire.is_full() {
+                            break acquire;
                         }
                         stats.full.fetch_add(1, SeqCst);
                         thread::yield_now();
                     };
                     if (85..92).contains(&roll) {
                         // Given up before the first poll.
-                        drop(leasing);
+                        drop(acquire);
                         stats.dropped_waiting.fetch_add(1, SeqCst);
                         continue;
                     }
                     if (92..100).contains(&roll) {
                         // Polled once, then given up whatever it said.
-                        match leasing.poll(&mut cx) {
-                            Poll::Ready(Ok(lease)) => {
-                                occupancy.enter(lease.slot, lease.exclusive(), lease.bypass());
-                                occupancy.leave(lease.slot, lease.exclusive(), lease.bypass());
-                                drop(lease);
+                        match acquire.poll(&mut cx) {
+                            Poll::Ready(Ok(permit)) => {
+                                occupancy.enter(permit.slot, permit.exclusive(), permit.bypass());
+                                occupancy.leave(permit.slot, permit.exclusive(), permit.bypass());
+                                drop(permit);
                             }
                             Poll::Ready(Err(_)) => {}
                             Poll::Pending => {
                                 stats.dropped_waiting.fetch_add(1, SeqCst);
                             }
                         }
-                        drop(leasing);
+                        drop(acquire);
                         continue;
                     }
-                    let lease = wait(&flag, &mut cx, stats, |cx| leasing.poll(cx));
-                    drop(leasing);
-                    let Ok(lease) = lease else {
-                        stats.refused.fetch_add(1, SeqCst);
+                    let permit = wait(&flag, &mut cx, stats, |cx| acquire.poll(cx));
+                    drop(acquire);
+                    let Ok(permit) = permit else {
+                        stats.rejected.fetch_add(1, SeqCst);
                         continue;
                     };
-                    if !lease.queued() {
+                    if !permit.queued() {
                         stats.fast.fetch_add(1, SeqCst);
                     } else {
                         stats.granted.fetch_add(1, SeqCst);
                     }
-                    if lease.exclusive() {
+                    if permit.exclusive() {
                         stats.exclusive.fetch_add(1, SeqCst);
                     }
-                    if lease.bypass() {
-                        stats.passing.fetch_add(1, SeqCst);
+                    if permit.bypass() {
+                        stats.bypass.fetch_add(1, SeqCst);
                     }
-                    occupancy.enter(lease.slot, lease.exclusive(), lease.bypass());
+                    occupancy.enter(permit.slot, permit.exclusive(), permit.bypass());
                     if rng.next().is_multiple_of(4) {
                         thread::yield_now();
                     }
-                    occupancy.leave(lease.slot, lease.exclusive(), lease.bypass());
-                    drop(lease);
+                    occupancy.leave(permit.slot, permit.exclusive(), permit.bypass());
+                    drop(permit);
                 }
             });
         }
@@ -363,10 +363,10 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
          passing {} dispatched {} full {} lost {} peak {}",
         stats.fast.load(SeqCst),
         stats.granted.load(SeqCst),
-        stats.refused.load(SeqCst),
+        stats.rejected.load(SeqCst),
         stats.dropped_waiting.load(SeqCst),
         stats.exclusive.load(SeqCst),
-        stats.passing.load(SeqCst),
+        stats.bypass.load(SeqCst),
         stats.dispatched.load(SeqCst),
         stats.full.load(SeqCst),
         stats.lost_caller_wakes.load(SeqCst),
@@ -419,10 +419,10 @@ fn cx() -> Context<'static> {
 }
 
 fn fast<'a>(pool: &'a Pool<Req, Res>, profile: Profile) -> Permit<'a, Req, Res> {
-    let mut leasing = pool.acquire(profile);
-    assert_eq!(leasing.index(), 0, "the fast path took it");
-    match leasing.poll(&mut cx()) {
-        Poll::Ready(Ok(lease)) => lease,
+    let mut acquire = pool.acquire(profile);
+    assert_eq!(acquire.index(), 0, "the fast path took it");
+    match acquire.poll(&mut cx()) {
+        Poll::Ready(Ok(permit)) => permit,
         other => panic!("{other:?}"),
     }
 }
@@ -576,23 +576,23 @@ fn stress_leaves_no_index_claimed_but_by_a_late_complete() {
                 }
                 let waker = Waker::from(Arc::new(Unpark(thread::current())));
                 let mut cx = Context::from_waker(&waker);
-                let urgency = [
+                let priority = [
                     Priority::Background,
                     Priority::Interactive,
                     Priority::Critical,
                 ][caller % 3];
                 for i in 0..if cfg!(miri) { 20 } else { 2_000 } {
-                    let mut leasing = pool.acquire(Profile::write().with_priority(urgency));
-                    let lease = loop {
-                        if let Poll::Ready(lease) = leasing.poll(&mut cx) {
-                            break lease.expect("nothing here is refused");
+                    let mut acquire = pool.acquire(Profile::write().with_priority(priority));
+                    let permit = loop {
+                        if let Poll::Ready(permit) = acquire.poll(&mut cx) {
+                            break permit.expect("nothing here is refused");
                         }
                         thread::park_timeout(Duration::from_millis(1));
                     };
                     if i % 7 == 0 {
                         thread::yield_now();
                     }
-                    drop(lease);
+                    drop(permit);
                 }
             });
         }
@@ -654,10 +654,10 @@ fn driver_stop_strands_a_caller_completed_trip() {
                     let waker = Waker::from(Arc::new(Unpark(thread::current())));
                     let mut cx = Context::from_waker(&waker);
                     for _ in 0..20 {
-                        let mut leasing = pool.acquire(Profile::write());
-                        let lease = loop {
-                            if let Poll::Ready(lease) = leasing.poll(&mut cx) {
-                                break lease.unwrap();
+                        let mut acquire = pool.acquire(Profile::write());
+                        let permit = loop {
+                            if let Poll::Ready(permit) = acquire.poll(&mut cx) {
+                                break permit.unwrap();
                             }
                             thread::park_timeout(Duration::from_millis(1));
                         };
@@ -665,7 +665,7 @@ fn driver_stop_strands_a_caller_completed_trip() {
                         while Instant::now() < until {
                             core::hint::spin_loop();
                         }
-                        drop(lease);
+                        drop(permit);
                     }
                 });
             }
@@ -757,15 +757,15 @@ fn cost_while_a_lower_rank_waits(waiting: bool, n: u32) -> (Duration, usize, u32
             thread
         };
         let held: Vec<_> = (0..6).map(|_| fast(&pool, Profile::write())).collect();
-        let deferred = waiting.then(|| {
-            let mut leasing = pool.acquire(Profile::write().with_priority(Priority::Background));
-            assert!(leasing.poll(&mut cx()).is_pending());
+        let background = waiting.then(|| {
+            let mut acquire = pool.acquire(Profile::write().with_priority(Priority::Background));
+            assert!(acquire.poll(&mut cx()).is_pending());
             let deadline = Instant::now() + Duration::from_secs(5);
             while pool.status().queued() == 0 {
                 assert!(Instant::now() < deadline);
                 thread::yield_now();
             }
-            leasing
+            acquire
         });
         thread::sleep(Duration::from_millis(10));
         let before = passes.load(SeqCst);
@@ -775,7 +775,7 @@ fn cost_while_a_lower_rank_waits(waiting: bool, n: u32) -> (Duration, usize, u32
         }
         let per = start.elapsed() / n;
         let woke = passes.load(SeqCst) - before;
-        drop(deferred);
+        drop(background);
         drop(held);
         stop.store(true, SeqCst);
         driver.thread().unpark();

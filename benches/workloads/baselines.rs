@@ -1,5 +1,5 @@
 //! The crates a user would reach for in place of a way in, each used as its own documentation
-//! shows, in the loop every other row runs. Only in a build made with `--cfg rivals`, the one
+//! shows, in the loop every other row runs. Only in a build made with `--cfg gateline_baselines`, the one
 //! build that compiles them: see `Cargo.toml`.
 //!
 //! In place of `Pool::acquire`, a permit: `async-lock`, `asyncband` and `saa`, each a semaphore

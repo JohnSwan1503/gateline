@@ -475,8 +475,8 @@ tokio's semaphore:
 The crates are there for scale: none of them orders anything by urgency, and only
 `asyncband`'s group and `dataloader` share anything. They are tokio 1.54.1, async-lock 3.5.0,
 asyncband 0.7.4, saa 5.6.4, tower 0.5.3 and dataloader 0.18.0, and all but tokio are compiled
-only into a build made with `--cfg rivals`, which
-`benches/study/variants.py --runs 7 --features tokio,tower rivals=rivals` makes and runs; the
+only into a build made with `--cfg gateline_baselines`, which
+`benches/study/variants.py --runs 7 --features tokio,tower baselines=gateline_baselines` makes and runs; the
 table is from that build, in one sitting. Read small differences with care. The first two
 columns move from run to run: over those seven runs the loop with nothing in it read between
 240 and 284 ns with one task. And the semaphore's row, which has none of this crate's code

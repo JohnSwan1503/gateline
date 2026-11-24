@@ -56,11 +56,11 @@
 //! through `gateline::tower::Admit` and `gateline::tower::Share` around a service that yields
 //! once.
 //!
-//! In a build made with `--cfg rivals`, the crates a user would reach for, each in the same
+//! In a build made with `--cfg gateline_baselines`, the crates a user would reach for, each in the same
 //! loop: `crate: async-lock`, `crate: asyncband`, `crate: saa` and `crate: tower limit` in
 //! place of `lease`, and `crate: asyncband flight` in place of `enter`, with `crate: asyncband
 //! flight, pairs`, `fours` and `herd` for callers that share a key, and `crate: dataloader` in
-//! place of a batched `submit`. No other build compiles them; `workloads/rivals.rs` has the rows,
+//! place of a batched `submit`. No other build compiles them; `workloads/baselines.rs` has the rows,
 //! and what each crate does with a waiter.
 //!
 //! With one caller, where the scheduler sleeps between requests; with two callers for one slot;
@@ -77,7 +77,7 @@
 //! Built with `--cfg probe`, against a tokio that counts, a second line gives what happened per
 //! operation; see `probe`. `benches/study/counted.sh` makes that build, and
 //! `benches/study/README.md` says what the rows were made to find out. `benches/study/variants.py
-//! plain rivals=rivals` builds this file with and without the crates and runs the two in turn.
+//! plain baselines=gateline_baselines` builds this file with and without the crates and runs the two in turn.
 
 use std::{
     collections::HashMap,
@@ -1465,10 +1465,10 @@ fn layered_share(tasks: u64, slots: u16, combining: bool) -> Round {
     })
 }
 
-/// The crates a user would reach for, in a build made with `--cfg rivals`.
-#[cfg(rivals)]
-#[path = "workloads/rivals.rs"]
-mod rivals;
+/// The crates a user would reach for, in a build made with `--cfg gateline_baselines`.
+#[cfg(gateline_baselines)]
+#[path = "workloads/baselines.rs"]
+mod baselines;
 
 type Workload = fn(u64, u16, bool) -> Round;
 
@@ -1511,21 +1511,25 @@ const LAYERED: [(&str, bool, Workload); 4] = [
 #[cfg(not(feature = "tower"))]
 const LAYERED: [(&str, bool, Workload); 0] = [];
 
-/// More rows in a build made with `--cfg rivals`: a crate in place of a way in.
-#[cfg(rivals)]
+/// More rows in a build made with `--cfg gateline_baselines`: a crate in place of a way in.
+#[cfg(gateline_baselines)]
 const BASELINES: [(&str, bool, Workload); 6] = [
-    ("crate: async-lock", false, rivals::async_lock),
-    ("crate: asyncband", false, rivals::asyncband),
-    ("crate: saa", false, rivals::saa),
-    ("crate: tower limit", false, rivals::tower_limit),
-    ("crate: asyncband flight", false, rivals::asyncband_flight),
+    ("crate: async-lock", false, baselines::async_lock),
+    ("crate: asyncband", false, baselines::asyncband),
+    ("crate: saa", false, baselines::saa),
+    ("crate: tower limit", false, baselines::tower_limit),
+    (
+        "crate: asyncband flight",
+        false,
+        baselines::asyncband_flight,
+    ),
     (
         "crate: asyncband flight, pairs",
         false,
-        rivals::asyncband_flight_pairs,
+        baselines::asyncband_flight_pairs,
     ),
 ];
-#[cfg(not(rivals))]
+#[cfg(not(gateline_baselines))]
 const BASELINES: [(&str, bool, Workload); 0] = [];
 
 /// Rows whose callers share, two tasks to a key. After every other row, so that each of those
@@ -1570,23 +1574,23 @@ const SHARED: [(&str, bool, Workload); 16] = [
     ("batch, full, combining", true, batch_full),
 ];
 
-/// The crates in those shapes, in a build made with `--cfg rivals`.
-#[cfg(rivals)]
+/// The crates in those shapes, in a build made with `--cfg gateline_baselines`.
+#[cfg(gateline_baselines)]
 const BASELINES_SHARED: [(&str, bool, Workload); 4] = [
     (
         "crate: asyncband flight, fours",
         false,
-        rivals::asyncband_flight_fours,
+        baselines::asyncband_flight_fours,
     ),
     (
         "crate: asyncband flight, herd",
         false,
-        rivals::asyncband_flight_herd,
+        baselines::asyncband_flight_herd,
     ),
-    ("crate: dataloader", false, rivals::dataloader),
-    ("crate: dataloader, full", false, rivals::dataloader_full),
+    ("crate: dataloader", false, baselines::dataloader),
+    ("crate: dataloader, full", false, baselines::dataloader_full),
 ];
-#[cfg(not(rivals))]
+#[cfg(not(gateline_baselines))]
 const BASELINES_SHARED: [(&str, bool, Workload); 0] = [];
 
 /// `Pool::share`, the pool's own single-flight, in the loops of `enter` and `enter, pairs`.

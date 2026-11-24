@@ -728,7 +728,7 @@ fn a_give_back_that_cannot_serve_a_waiting_rank_wakes_nobody() {
 fn cost_while_a_lower_rank_waits(waiting: bool, n: u32) -> (Duration, usize, u32) {
     {
         let mut policy = Policy::for_slots(8);
-        policy.patience = Duration::from_secs(3600);
+        policy.starvation_timeout = Duration::from_secs(3600);
         let (pool, mut scheduler) = Pool::<P, A>::new(8, 64, policy);
         let passes = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));

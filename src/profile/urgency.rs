@@ -26,7 +26,7 @@ pub enum Priority {
     /// Nobody is waiting, but it must run eventually: compaction, garbage collection.
     ///
     /// It goes after interactive work until it has waited the policy's
-    /// [`patience`](crate::Policy::patience), and before it from then on.
+    /// [`starvation_timeout`](crate::Policy::starvation_timeout), and before it from then on.
     Background = 0b001,
     /// A caller is waiting on the answer. What most work is.
     Interactive = 0b011,

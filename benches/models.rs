@@ -1241,7 +1241,7 @@ fn batch_with(tasks: u64, slots: u16, combining: bool, full: bool) -> Round {
     runtime().block_on(async {
         let mut policy = Policy::for_slots(slots);
         if full {
-            policy.batch_hold = HOLD;
+            policy.batch_linger = HOLD;
         }
         let (pool, scheduler) = Pool::<u64, u64>::new(slots, 256, policy);
         let run = pool.clone();

@@ -60,7 +60,7 @@ fn serve(slots: u16) -> (Pool<u64, u64>, Handle) {
 
 /// The same, under `policy`, with as many slots as it has room for interactive work.
 fn serve_with(policy: Policy) -> (Pool<u64, u64>, Handle) {
-    let slots = policy.limits[Priority::Interactive.index()];
+    let slots = policy.slot_limits[Priority::Interactive.index()];
     let (pool, scheduler) = Pool::new(slots, 64, policy);
     let runner = pool.clone();
     let dispatch = move |departure| {
@@ -413,7 +413,7 @@ fn a_task_that_always_finds_work_still_leaves_the_runtime_to_its_other_tasks() {
 fn a_runtime_without_a_timer_drives_a_policy_that_times_nothing() {
     block_on_untimed(async {
         let mut policy = Policy::for_slots(2);
-        policy.patience = Duration::MAX;
+        policy.starvation_timeout = Duration::MAX;
         let (pool, handle) = serve_with(policy);
         for i in 0..20u64 {
             let urgency = if i % 2 == 0 {
@@ -442,7 +442,7 @@ fn a_held_batch_departs_when_the_timer_says_its_hold_is_up() {
     block_on(async {
         let hold = Duration::from_millis(20);
         let mut policy = Policy::for_slots(2);
-        policy.batch_hold = hold;
+        policy.batch_linger = hold;
         let (pool, handle) = serve_with(policy);
         // Twice, so the one timer is set, fires, and is set again.
         for round in 0..2u64 {

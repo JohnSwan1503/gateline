@@ -28,7 +28,7 @@ pub enum Hold {
     /// Callers may ride it or batch it.
     ///
     /// Keep these out of the general slots, as the default
-    /// [`Policy::may_take`](crate::Policy::may_take) does; a policy that replaces it must do
+    /// [`Policy::accepts`](crate::Policy::accepts) does; a policy that replaces it must do
     /// the same, or a few subscriptions hold the pool for good.
     OpenEnded = 0b100,
 }

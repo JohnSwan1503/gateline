@@ -37,7 +37,7 @@ pub enum Sharing {
     Coalesce = 0b01,
     /// Distinct requests (same key, same kind of work) share one trip, and each gets its own
     /// answer. A batch forms while waiting for a slot, never joins one in flight, may be held
-    /// back briefly to let it grow ([`Policy::batch_hold`](crate::Policy::batch_hold)), and
+    /// back briefly to let it grow ([`Policy::batch_linger`](crate::Policy::batch_linger)), and
     /// never holds more members, or more weight, than any member asked for
     /// ([`Submission::sharing_at_most`](crate::Submission::sharing_at_most),
     /// [`Submission::carrying_at_most`](crate::Submission::carrying_at_most)). A batchable

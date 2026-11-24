@@ -181,7 +181,7 @@ pub struct Shared<P, A> {
     pub(crate) retired: Arc<Pile>,
     pub(crate) bell: Line<AtomicBell>,
     pub(crate) epoch: Instant,
-    /// The scheduler's limits and `may_take`, for leases taken without it.
+    /// The scheduler's limits and `accepts`, for leases taken without it.
     pub(crate) terms: Terms,
     /// By trip index: the first member of the trip as it departed, whose cell its riders
     /// read; the last; and whether it went to a runner that finishes them itself
@@ -434,12 +434,12 @@ pub struct Pool<P = (), A = ()> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     /// No slot was free, and the pool had no room for another request to wait for one: the
-    /// moment to shed load, or to ask again later. [`Builder::room_for`](crate::Builder::room_for)
+    /// moment to shed load, or to ask again later. [`Builder::max_requests`](crate::Builder::max_requests)
     /// sets the room.
     Full,
     /// The pool will not give this work a slot: opportunistic work that found none free,
     /// which never waits, or work the policy does not take
-    /// ([`Policy::may_take`](crate::Policy::may_take)).
+    /// ([`Policy::accepts`](crate::Policy::accepts)).
     Rejected,
 }
 
@@ -622,7 +622,7 @@ impl<P, A> Pool<P, A> {
             retired,
             bell: Line(AtomicBell::new()),
             epoch: Instant::now(),
-            terms: Terms::new(policy.every_limit(), policy.may_take),
+            terms: Terms::new(policy.every_limit(), policy.accepts),
             heads: (0..=trips)
                 .map(|_| core::sync::atomic::AtomicU64::new(0))
                 .collect(),
@@ -636,7 +636,7 @@ impl<P, A> Pool<P, A> {
         shared.terms.publish_rides(policy.coalesce_windows());
         shared
             .terms
-            .publish_holds(policy.batch_hold != Duration::ZERO);
+            .publish_holds(policy.batch_linger != Duration::ZERO);
         let scheduler = Scheduler::new(Arc::clone(&shared), policy, consumer, retired_head);
         (Pool { shared }, scheduler)
     }
@@ -666,7 +666,7 @@ impl<P, A> Pool<P, A> {
     /// window of zero.
     ///
     /// A leader that goes away before finishing loses the trip, and the policy's
-    /// [`on_lost`](Policy::on_lost) says whether the next entered member leads it or it ends
+    /// [`on_leader_lost`](Policy::on_leader_lost) says whether the next entered member leads it or it ends
     /// unanswered.
     ///
     /// ```
@@ -970,7 +970,7 @@ impl<P, A> Pool<P, A> {
     ///
     /// // Four slots, and work goes while less than ten is in flight.
     /// let policy = Policy {
-    ///     weights: [10; 4],
+    ///     weight_limits: [10; 4],
     ///     ..Policy::for_slots(4)
     /// };
     /// let (pool, _scheduler) = Pool::<(), ()>::new(4, 8, policy);

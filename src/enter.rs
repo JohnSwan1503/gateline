@@ -24,7 +24,7 @@
 //! driver, a policy with a ride window of zero.
 //!
 //! A leader that goes away mid-flight, its future dropped or its task unwinding, loses the
-//! trip, and the policy's [`on_lost`](crate::Policy::on_lost) says what becomes of it: the next
+//! trip, and the policy's [`on_leader_lost`](crate::Policy::on_leader_lost) says what becomes of it: the next
 //! member whose caller still waits leads it, on the slot it holds, or it ends and its members
 //! read unanswered.
 //!
@@ -111,7 +111,7 @@ impl<P, A: fmt::Debug> fmt::Debug for Entered<'_, P, A> {
 /// the trip.
 ///
 /// Dropping it without finishing, as a cancelled or panicking leader does, loses the trip: the
-/// scheduler leads it again or ends it, by the policy's [`on_lost`](crate::Policy::on_lost).
+/// scheduler leads it again or ends it, by the policy's [`on_leader_lost`](crate::Policy::on_leader_lost).
 /// Forgetting it keeps the slot for ever, and its members waiting, as forgetting a
 /// [`Permit`](crate::Permit) keeps its slot.
 #[must_use = "dropping a lead without `finish` loses the trip"]
@@ -314,7 +314,7 @@ impl<P, A> Pool<P, A> {
     ///   than the question. A caller that asks later runs the work again.
     /// - If the caller running the work goes away before it is done, its future dropped or
     ///   `work` panicking, one of those waiting runs its own `work` in its place, or they all
-    ///   ask again, as the policy's [`on_lost`](crate::Policy::on_lost) says. Nobody is left
+    ///   ask again, as the policy's [`on_leader_lost`](crate::Policy::on_leader_lost) says. Nobody is left
     ///   waiting.
     /// - Nothing is kept once the work is done and its answer read: this shares work under
     ///   way, and is not a cache.
@@ -624,7 +624,7 @@ mod tests {
         Policy,
         Scheduler,
         Submission,
-        policy::Lost,
+        policy::LeaderLost,
         profile::{
             Access,
             Hold,
@@ -898,11 +898,11 @@ mod tests {
     fn a_write_whose_leader_goes_away_reads_unanswered_unless_the_policy_re_leads_it() {
         let write = || Submission::new(Profile::write_batched(), 1).keyed(5);
         for (on_lost, releads) in [
-            (Policy::for_slots(1).on_lost, false),
-            ((|_| Lost::Relead) as fn(Profile) -> Lost, true),
+            (Policy::for_slots(1).on_leader_lost, false),
+            ((|_| LeaderLost::Retry) as fn(Profile) -> LeaderLost, true),
         ] {
             let mut policy = Policy::for_slots(1);
-            policy.on_lost = on_lost;
+            policy.on_leader_lost = on_lost;
             let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, policy);
             let mut a = pool.enter(write());
             let mut b = pool.enter(write());
@@ -1121,7 +1121,7 @@ mod tests {
     #[test]
     fn a_batch_led_again_keeps_the_answers_and_the_payloads_it_had() {
         let mut policy = Policy::for_slots(1);
-        policy.on_lost = |_| Lost::Relead;
+        policy.on_leader_lost = |_| LeaderLost::Retry;
         let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, policy);
         let write = |payload| Submission::new(Profile::write_batched(), payload).keyed(5);
         let mut a = pool.enter(write(10));
@@ -1311,7 +1311,7 @@ mod tests {
                 slots,
                 REQUESTS,
                 Policy {
-                    batch_hold: hold,
+                    batch_linger: hold,
                     ..Policy::for_slots(slots)
                 },
             );
@@ -1580,7 +1580,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let (pool, scheduler) = Pool::<(), u64>::builder(3)
-                .room_for(256)
+                .max_requests(256)
                 .coalesce_window(Duration::from_secs(1))
                 .spawn_tokio();
             let (ran, answered) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
@@ -2304,7 +2304,7 @@ mod direct_tests {
     #[test]
     fn a_flight_moved_up_as_its_leader_waits_alone_goes_when_its_new_urgency_may() {
         let mut policy = Policy::for_slots(2);
-        policy.limits[Priority::Interactive.index()] = 1;
+        policy.slot_limits[Priority::Interactive.index()] = 1;
         let (pool, mut scheduler) = pool(2, policy);
         assert!(scheduler.park());
         let mut a = pool.enter(Submission::new(Profile::read(), 1).keyed(1));
@@ -2400,7 +2400,7 @@ mod direct_tests {
     #[test]
     fn a_promotion_aboard_a_flight_whose_leader_waits_alone_moves_it_up() {
         let mut policy = Policy::for_slots(2);
-        policy.limits[Priority::Interactive.index()] = 1;
+        policy.slot_limits[Priority::Interactive.index()] = 1;
         let (pool, mut scheduler) = pool(2, policy);
         assert!(scheduler.park());
         let mut cx = Context::from_waker(Waker::noop());
@@ -2567,7 +2567,7 @@ mod direct_tests {
     #[test]
     fn work_the_policy_will_not_take_is_refused_and_keeps_no_flight() {
         let mut policy = Policy::for_slots(2);
-        policy.may_take = |profile| profile.priority() != Priority::Critical;
+        policy.accepts = |profile| profile.priority() != Priority::Critical;
         let (pool, mut scheduler) = pool(2, policy);
         let unwanted = Profile::read().with_priority(Priority::Critical);
         // It claims its key's slot, as any leader does, and the take turns it away.

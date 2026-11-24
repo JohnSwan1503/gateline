@@ -194,7 +194,7 @@ pub use ledger::{
 };
 pub use node::Submission;
 pub use policy::{
-    Lost,
+    LeaderLost,
     Policy,
 };
 pub use pool::{

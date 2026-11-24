@@ -128,7 +128,7 @@ use crate::{
     queue::{
         Consumer,
         Entry,
-        Taker,
+        StackConsumer,
     },
     request::{
         Request,
@@ -361,7 +361,7 @@ pub struct Scheduler<Req, Res> {
     shared: Arc<Shared<Req, Res>>,
     policy: Policy,
     consumer: Consumer,
-    retired: Taker,
+    retired: StackConsumer,
     /// The open trip for each key, if any.
     open: Keys,
     /// By trip index.
@@ -414,7 +414,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         shared: Arc<Shared<Req, Res>>,
         policy: Policy,
         consumer: Consumer,
-        retired: Taker,
+        retired: StackConsumer,
     ) -> Scheduler<Req, Res> {
         let capacity = shared.trips.capacity();
         let trips = (0..=capacity).map(|_| None).collect();
@@ -638,7 +638,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// Take the pile and retire what is on it. Returns whether this ended a trip itself, and
     /// so put one there.
     fn retire_taken(&mut self) -> bool {
-        self.retired.take();
+        self.retired.take_all();
         let mut ended = false;
         // Bare trip indices, with no serial: a trip's index cannot be claimed again before it
         // is popped here, since only the scheduler frees trip indices, and only after this.

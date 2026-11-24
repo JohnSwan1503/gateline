@@ -318,7 +318,7 @@ one round of 300, each of the two times that was tried, and in one of nine besid
 threads. A dump of one showed 62 places of a table of sixty-four held by leases given back
 and not yet retired.
 
-Now whoever ends a trip puts it on a pile, `queue::Pile`: one read of the top, one
+Now whoever ends a trip puts it on a pile, `queue::Stack`: one read of the top, one
 compare-and-swap, and between them, when the pile is not empty, one store to a place of its
 own. The scheduler takes the pile whole by one swap. A thread caught before its
 compare-and-swap has put nothing yet, and holds up nobody. None in the same 300 rounds, run

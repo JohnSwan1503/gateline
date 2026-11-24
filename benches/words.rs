@@ -60,11 +60,11 @@ use gateline::{
         AtomicPoolStatus,
         AtomicRequest,
         AtomicTrip,
-        Pile,
         Request,
         Ring,
         Role,
         Slab,
+        Stack,
         Trip,
     },
     profile::{
@@ -257,7 +257,7 @@ fn measure_pile(threads: &[usize]) -> Vec<Row> {
     for &count in threads {
         let mut rounds = Vec::with_capacity(ROUNDS);
         for _ in 0..ROUNDS {
-            let (pile, mut taker) = Pile::new(count * ITERS);
+            let (pile, mut taker) = Stack::new(count * ITERS);
             let barrier = Barrier::new(count + 1);
             let (pile, barrier) = (&pile, &barrier);
             let (before, wall) = thread::scope(|scope| {
@@ -266,7 +266,7 @@ fn measure_pile(threads: &[usize]) -> Vec<Row> {
                         barrier.wait();
                         barrier.wait();
                         for i in 0..ITERS {
-                            pile.put(putter * ITERS + i, 1);
+                            pile.push(putter * ITERS + i, 1);
                         }
                     });
                 }
@@ -276,7 +276,7 @@ fn measure_pile(threads: &[usize]) -> Vec<Row> {
                 let start = Instant::now();
                 let mut received = 0;
                 while received < count * ITERS {
-                    taker.take();
+                    taker.take_all();
                     if taker.pop().is_some() {
                         received += 1;
                     } else {

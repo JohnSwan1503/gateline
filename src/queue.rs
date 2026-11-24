@@ -103,7 +103,7 @@ pub use ring::{
 use crate::profile::Priority;
 
 /// What a ring carries for a request: its index, and its
-/// [serial](crate::node::Node::serial), which says which claim of the index it is. Four bytes,
+/// [generation](crate::node::Node::generation), which says which claim of the index it is. Four bytes,
 /// the index in the low half, so a ring slot holds one as a `u32` and costs what it did when
 /// it held an index alone.
 ///

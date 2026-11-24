@@ -120,21 +120,21 @@ impl<Req> Submission<Req> {
         Submission { weight, ..self }
     }
 
-    /// Batched only into a trip of at most `batch_max` members, this request among them.
-    pub fn with_max_batch_size(self, batch_max: u16) -> Submission<Req> {
+    /// Batched only into a trip of at most `max_batch_size` members, this request among them.
+    pub fn with_max_batch_size(self, max_batch_size: u16) -> Submission<Req> {
         Submission {
-            max_batch_size: batch_max,
+            max_batch_size,
             ..self
         }
     }
 
-    /// Batched only into a trip that weighs at most `weight_max` with this request aboard: a
+    /// Batched only into a trip that weighs at most `max_batch_weight` with this request aboard: a
     /// cap on a batch by what it carries, as [`with_max_batch_size`](Submission::with_max_batch_size)
     /// is by how many. The request's own weight is not held to it: heavier than the cap, it
     /// leads a trip nothing else is batched into.
-    pub fn with_max_batch_weight(self, weight_max: u16) -> Submission<Req> {
+    pub fn with_max_batch_weight(self, max_batch_weight: u16) -> Submission<Req> {
         Submission {
-            max_batch_weight: weight_max,
+            max_batch_weight,
             ..self
         }
     }
@@ -168,8 +168,8 @@ pub struct Node {
     word: AtomicRequest,
     key: AtomicU64,
     weight: AtomicU16,
-    batch_max: AtomicU16,
-    weight_max: AtomicU16,
+    max_batch_size: AtomicU16,
+    max_batch_weight: AtomicU16,
     /// Whom to wake when the request is finished or refused. Kept across the polls of one
     /// claim, so a ticket polled again by the same task registers nothing, and woken in place;
     /// taken out by whoever frees the index. See [`Node::register`].
@@ -188,11 +188,11 @@ pub struct Node {
     next: sync::AtomicU16,
     /// Which claim of the index this is, moved on by one at each reset. Through `sync`, so
     /// loom checks it against the reader word.
-    serial: sync::AtomicU16,
+    generation: sync::AtomicU16,
     /// Whether the caller runs the request itself, and the departure the scheduler grants it
     /// if so; see [`lease`](crate::lease). Written by the claimer at reset, read by the
     /// scheduler as it seats the request, then the handshake between the two.
-    lease: AtomicLease,
+    grant: AtomicLease,
 }
 
 impl Node {
@@ -202,8 +202,8 @@ impl Node {
             word: AtomicRequest::new(Request::new(Profile::read())),
             key: AtomicU64::new(0),
             weight: AtomicU16::new(0),
-            batch_max: AtomicU16::new(0),
-            weight_max: AtomicU16::new(0),
+            max_batch_size: AtomicU16::new(0),
+            max_batch_weight: AtomicU16::new(0),
             waker: UniqueWaker::new(),
             readers: AtomicReaders::new(Readers {
                 count: 0,
@@ -211,8 +211,8 @@ impl Node {
             }),
             leader: sync::AtomicU16::new(0),
             next: sync::AtomicU16::new(0),
-            serial: sync::AtomicU16::new(0),
-            lease: AtomicLease::new(),
+            generation: sync::AtomicU16::new(0),
+            grant: AtomicLease::new(),
         }
     }
 
@@ -235,26 +235,31 @@ impl Node {
     /// [`reset`](Node::reset), for a request whose caller runs it, if `leased`: its departure
     /// is granted to the caller rather than handed to the dispatch closure.
     #[inline]
-    pub(crate) fn reset_as<Req>(&self, submission: &Submission<Req>, leader: u16, leased: bool) {
-        let serial = self.serial.load(Ordering::Relaxed).wrapping_add(1);
-        self.serial.store(serial, Ordering::Relaxed);
+    pub(crate) fn reset_as<Req>(
+        &self,
+        submission: &Submission<Req>,
+        leader: u16,
+        caller_runs: bool,
+    ) {
+        let generation = self.generation.load(Ordering::Relaxed).wrapping_add(1);
+        self.generation.store(generation, Ordering::Relaxed);
         self.word.reset(Request::new(submission.profile));
         self.key.store(submission.key, Ordering::Relaxed);
         self.weight.store(submission.weight, Ordering::Relaxed);
-        self.batch_max
+        self.max_batch_size
             .store(submission.max_batch_size, Ordering::Relaxed);
-        self.weight_max
+        self.max_batch_weight
             .store(submission.max_batch_weight, Ordering::Relaxed);
         self.leader.store(leader, Ordering::Relaxed);
         self.next.store(0, Ordering::Relaxed);
-        self.lease.reset(leased);
+        self.grant.reset(caller_runs);
         self.readers.reset(1);
     }
 
     /// The lease word: whether the caller runs the request, and its grant.
     #[inline]
-    pub(crate) fn lease(&self) -> &AtomicLease {
-        &self.lease
+    pub(crate) fn grant(&self) -> &AtomicLease {
+        &self.grant
     }
 
     #[inline]
@@ -267,8 +272,8 @@ impl Node {
     /// entry's push and pop order its serial as they order the rest of the reset, and
     /// [`Node::state_for`] leans on the reader word for what they do not.
     #[inline]
-    pub fn serial(&self) -> u16 {
-        self.serial.load(Ordering::Relaxed)
+    pub fn generation(&self) -> u16 {
+        self.generation.load(Ordering::Relaxed)
     }
 
     /// The word and the state of the request that `serial` names, or `None` if the node has
@@ -308,13 +313,13 @@ impl Node {
     /// the reader count moves only by a claim the request then holds, as for any seat, and
     /// is given back once.
     #[inline]
-    pub fn state_for(&self, serial: u16) -> Option<(Request, State)> {
-        if self.serial() != serial {
+    pub fn state_for(&self, generation: u16) -> Option<(Request, State)> {
+        if self.generation() != generation {
             return None;
         }
         let word = self.word.load();
         let state = self.state();
-        (self.serial() == serial).then_some((word, state))
+        (self.generation() == generation).then_some((word, state))
     }
 
     #[inline]
@@ -329,12 +334,12 @@ impl Node {
 
     #[inline]
     pub fn max_batch_size(&self) -> u16 {
-        self.batch_max.load(Ordering::Relaxed)
+        self.max_batch_size.load(Ordering::Relaxed)
     }
 
     #[inline]
     pub fn max_batch_weight(&self) -> u16 {
-        self.weight_max.load(Ordering::Relaxed)
+        self.max_batch_weight.load(Ordering::Relaxed)
     }
 
     /// Whom to wake. By the one poller; registering a waker of the task registered last is one
@@ -405,7 +410,7 @@ impl Node {
     /// finish that lands between the two loads reads as seated, the state before it, and the
     /// scheduler settles which it is by the departure's lease word; see `seat_ride`.
     #[inline]
-    pub(crate) fn seat_and_state(&self) -> (Request, State) {
+    pub(crate) fn word_and_state(&self) -> (Request, State) {
         let word = self.word.load();
         let state = match (word.role().in_group(), self.readers.load().finished) {
             (false, false) => State::Queued,
@@ -465,14 +470,14 @@ mod loom_tests {
         loom::model(|| {
             let node = Arc::new(Node::new());
             node.reset(&Submission::new(Profile::read(), ()), 0);
-            let serial = node.serial();
+            let generation = node.generation();
             node.readers().finish();
             assert!(node.readers().leave().last_out(), "the index is free");
             let claimer = {
                 let node = Arc::clone(&node);
                 thread::spawn(move || node.reset(&Submission::new(Profile::write(), ()), 0))
             };
-            if let Some((_, state)) = node.state_for(serial) {
+            if let Some((_, state)) = node.state_for(generation) {
                 assert_eq!(
                     state,
                     State::Rejected,
@@ -480,9 +485,9 @@ mod loom_tests {
                 );
             }
             claimer.join().unwrap();
-            assert_eq!(node.state_for(serial), None);
+            assert_eq!(node.state_for(generation), None);
             assert_eq!(
-                node.state_for(serial.wrapping_add(1)),
+                node.state_for(generation.wrapping_add(1)),
                 Some((Request::new(Profile::write()), State::Queued))
             );
         });
@@ -497,19 +502,20 @@ mod loom_tests {
             let node = Arc::new(Node::new());
             node.reset(&Submission::new(Profile::read(), ()), 7);
             node.set_next(9);
-            let serial = node.serial();
+            let generation = node.generation();
             node.readers().finish();
             assert!(node.readers().leave().last_out(), "the index is free");
-            node.serial.store(serial.wrapping_sub(1), Ordering::Relaxed);
+            node.generation
+                .store(generation.wrapping_sub(1), Ordering::Relaxed);
             let claimer = {
                 let node = Arc::clone(&node);
                 thread::spawn(move || node.reset(&Submission::new(Profile::write(), ()), 0))
             };
             // The late entry is popped once the claimer has moved the serial round.
-            while node.serial() != serial {
+            while node.generation() != generation {
                 thread::yield_now();
             }
-            if let Some((_, State::Queued)) = node.state_for(serial) {
+            if let Some((_, State::Queued)) = node.state_for(generation) {
                 assert_eq!((node.leader(), node.next()), (0, 0), "the claimer's");
             }
             claimer.join().unwrap();

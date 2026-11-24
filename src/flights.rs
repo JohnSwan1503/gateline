@@ -579,18 +579,18 @@ impl Flights {
 
     /// Take a seat in the batch that boards for `key`, for a request already pushed for
     /// the scheduler: one whose urgency has the place `rank`, and which will share with
-    /// `batch_max` at most. One compare-and-swap from the word it read, again while others
+    /// `max_batch_size` at most. One compare-and-swap from the word it read, again while others
     /// take theirs.
     ///
     /// Only a request the scheduler would simply seat on that batch: no more urgent than
     /// the batch waits at, which would move it up, and asking for no fewer aboard than the
     /// batch carries, which would change its seats.
     #[inline]
-    pub(crate) fn join_batch(&self, key: u64, rank: u8, batch_max: u16) -> BatchJoin {
+    pub(crate) fn join_batch(&self, key: u64, rank: u8, max_batch_size: u16) -> BatchJoin {
         let (slot, tag) = self.slot(key);
         let mut seen = self.look(key);
         for _ in 0..TRIES {
-            if !seen.batch_open() || rank > seen.waits() || batch_max < seen.batch_cap() {
+            if !seen.batch_open() || rank > seen.waits() || max_batch_size < seen.batch_cap() {
                 return BatchJoin::No;
             }
             let left = match seen.batch_room() {

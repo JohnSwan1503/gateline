@@ -260,7 +260,7 @@ fn a_waiter_that_gives_up_as_it_is_claimed_is_finished_by_the_hander() {
         "given up, and not its caller's to free"
     );
     assert!(
-        !shared.requests.get(index).lease().hand(held.slot()),
+        !shared.requests.get(index).grant().hand(held.slot()),
         "gone"
     );
     finish(shared, index);
@@ -486,7 +486,7 @@ fn room_that_came_as_a_flights_leader_wrote_itself_in_sends_the_flight_off() {
     let dispatch = shared
         .requests
         .get(index)
-        .lease()
+        .grant()
         .granted(index)
         .expect("it leads");
     end_direct(shared, &dispatch, false, false, Ringer::RunsOn);
@@ -921,7 +921,7 @@ fn a_word_read_before_a_waiter_left_claims_nobody_who_came_after() {
         Some((
             index,
             Priority::Interactive,
-            shared.requests.get(index).serial()
+            shared.requests.get(index).generation()
         ))
     );
     assert_eq!(adopt(&shared.alone), None, "once");
@@ -1106,7 +1106,7 @@ fn a_leader_that_comes_to_rest_under_a_flight_moved_up_rings_to_be_seated() {
         .reset_as(&Submission::new(profile, ()).with_key(7), 0, true);
     assert!(shared.flights.claim(7, index).is_ok());
     shared.flights.wait(7, profile.priority().index() as u8);
-    shared.requests.get(index).lease().wait_flight();
+    shared.requests.get(index).grant().wait_flight();
     // The scheduler, meanwhile.
     let seen = shared.flights.reserve(7);
     assert!(
@@ -1131,7 +1131,7 @@ fn a_leader_that_comes_to_rest_under_a_flight_moved_up_rings_to_be_seated() {
     let dispatch = shared
         .requests
         .get(index)
-        .lease()
+        .grant()
         .granted(index)
         .expect("it leads");
     end_direct(shared, &dispatch, false, false, Ringer::RunsOn);

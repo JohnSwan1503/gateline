@@ -449,7 +449,7 @@ fn a_leasing_dropped_after_its_grant_completes_it() {
         pool.shared()
             .requests
             .get(index)
-            .lease()
+            .grant()
             .granted(index)
             .is_some()
     );

@@ -395,7 +395,10 @@ fn an_entry_that_outlives_its_request_is_not_taken_for_the_next_claim_of_its_ind
     // A producer has taken the front ticket of the opportunistic ring and not yet published.
     let blocked = opportunistic.claim_position();
     let a = pool.submit(Submission::new(low, "a"));
-    let (index, serial) = (a.index(), pool.shared().requests.get(a.index()).serial());
+    let (index, serial) = (
+        a.index(),
+        pool.shared().requests.get(a.index()).generation(),
+    );
     a.promote(Priority::Interactive);
     let dispatches = tick(&mut scheduler, now);
     assert_eq!(dispatches.len(), 1, "seated from the interactive ring");
@@ -415,7 +418,7 @@ fn an_entry_that_outlives_its_request_is_not_taken_for_the_next_claim_of_its_ind
     let held = opportunistic.claim_position();
     let b = pool.submit(Submission::new(low, "b"));
     assert_eq!(b.index(), index, "one thread claims the same index again");
-    assert_ne!(pool.shared().requests.get(index).serial(), serial);
+    assert_ne!(pool.shared().requests.get(index).generation(), serial);
 
     // The front is published at last, as an entry of the index under the old serial.
     opportunistic.publish(
@@ -473,7 +476,7 @@ fn an_entry_whose_serial_is_not_the_nodes_is_skipped_without_touching_the_node()
     let blocked = interactive.claim_position();
     let ticket = pool.submit(Submission::new(Profile::write(), "work"));
     let node = pool.shared().requests.get(ticket.index());
-    let serial = node.serial();
+    let serial = node.generation();
     let wrong = Entry {
         index: ticket.index(),
         generation: serial.wrapping_add(1),
@@ -495,7 +498,7 @@ fn an_entry_whose_serial_is_not_the_nodes_is_skipped_without_touching_the_node()
         Request::new(Profile::write()),
         "the word as it was"
     );
-    assert_eq!(node.serial(), serial);
+    assert_eq!(node.generation(), serial);
 
     // Once its producer publishes and the slot is back, the request's own entry seats it.
     interactive.publish(blocked, wrong.to_bits());
@@ -3288,8 +3291,8 @@ fn a_submission_that_owes_a_ring_rings_though_it_finds_no_room() {
     let asked = Asked {
         profile: Profile::write(),
         key: 0,
-        batch_max: u16::MAX,
-        weight_max: u16::MAX,
+        max_batch_size: u16::MAX,
+        max_batch_weight: u16::MAX,
     };
     pool.shared().push_submitted(second.index(), &asked, true);
     assert!(scheduler.rung());

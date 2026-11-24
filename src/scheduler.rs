@@ -720,7 +720,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         let node = shared.requests.get(leader);
         // Every trip has a leader, and no request leads two, so there is one for this leader.
         let trip = shared.trips.claim().expect("a trip for every leader");
-        let (slot, runner) = node.lease().standing();
+        let (slot, runner) = node.grant().standing();
         let profile = reseat(node, trip);
         shared
             .trips
@@ -777,7 +777,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         let shared = &self.shared;
         let node = shared.requests.get(leader);
         let trip = shared.trips.claim().expect("a trip for every leader");
-        let (slot, passing) = node.lease().flown();
+        let (slot, passing) = node.grant().flown();
         let (key, weight) = (node.key(), node.weight());
         let profile = reseat(node, trip);
         shared
@@ -965,7 +965,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         self.shared
             .requests
             .get(owner)
-            .lease()
+            .grant()
             .adopt()
             .then(|| self.adopt(owner))
     }
@@ -1099,7 +1099,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// itself there.
     #[inline]
     fn sole(&self, urgency: Priority, entry: Entry) -> bool {
-        self.shared.requests.get(entry.index).lease().sole()
+        self.shared.requests.get(entry.index).grant().sole()
             && urgency >= Priority::Interactive
             && self.quiet()
             && self.shared.clock.get().is_some()
@@ -1159,7 +1159,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             || profile.priority() != urgency
             || matches!(profile.access(), Access::Exclusive)
             || !self.policy.accepts(profile)
-            || !node.lease().sole()
+            || !node.grant().sole()
             || self.moved_up(entry.index, urgency)
         {
             return false;
@@ -1208,7 +1208,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     #[inline(never)]
     fn moved_up(&self, index: u16, urgency: Priority) -> bool {
         let node = self.shared.requests.get(index);
-        node.lease().flies() && lease::moved_up(&self.shared.flights, node.key(), urgency)
+        node.grant().flies() && lease::moved_up(&self.shared.flights, node.key(), urgency)
     }
 
     /// Seat one popped entry, act on its promotion, or skip it as stale.
@@ -1293,19 +1293,19 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// reads the clock here.
     fn join_or_lead(&mut self, index: u16, word: Request, now: &mut Now<'_>) {
         let profile = word.profile();
-        let (key, weight, batch_max, weight_max, leased) = {
+        let (key, weight, max_batch_size, max_batch_weight, leased) = {
             let node = self.shared.requests.get(index);
             (
                 node.key(),
                 node.weight(),
                 node.max_batch_size(),
                 node.max_batch_weight(),
-                node.lease().leased(),
+                node.grant().leased(),
             )
         };
         // The leader of its key's flight, come for a slot of the pool; see `lead_flight`.
         // Only a request its caller runs leads one, so nothing more is read for the rest.
-        let flies = leased && self.shared.requests.get(index).lease().flies();
+        let flies = leased && self.shared.requests.get(index).grant().flies();
         if word.history().cancelled() || !self.policy.accepts(profile) {
             if flies {
                 self.abandon(index);
@@ -1342,7 +1342,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                     }
                 } else if seen.reserved() == 1
                     && leased
-                    && batch_max == u16::MAX
+                    && max_batch_size == u16::MAX
                     && self.leads_flights(profile)
                     && self
                         .shared
@@ -1378,8 +1378,8 @@ impl<Req, Res> Scheduler<Req, Res> {
             || (self.policy.batch_linger != Duration::ZERO && open.batches());
         self.trips[trip as usize] = Some(Standing {
             key,
-            cap: batch_max,
-            weight_cap: weight_max,
+            cap: max_batch_size,
+            weight_cap: max_batch_weight,
             leader: index,
             last: index,
             urgency: profile.priority(),
@@ -1623,7 +1623,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         reseat(node, 0);
         shared.flights.start(key, lease::stamp(now.nanos(shared)));
         if node
-            .lease()
+            .grant()
             .grant_flight(dispatch.slot, leader, dispatch.bypass)
         {
             probe!(WakeGrant);
@@ -2317,7 +2317,7 @@ fn hand_over<Req, Res>(
     // The leader is on the trip and not finished, so its index is claimed and its lease word
     // is this claim's.
     let node = shared.requests.get(work.leader);
-    if node.lease().grant(&work) {
+    if node.grant().grant(&work) {
         probe!(WakeGrant);
         node.wake();
     } else {
@@ -2409,7 +2409,7 @@ fn resolve_target<Req, Res>(
     refused: bool,
 ) -> (Request, State) {
     let node = shared.requests.get(target);
-    let (seat, state) = node.seat_and_state();
+    let (seat, state) = node.word_and_state();
     // Only the scheduler moves a request's claim, or a claimer once it is released, which
     // the ride's claim keeps it from: so this is what `target` reads, for as long as this runs.
     let leader = node.leader();
@@ -2427,7 +2427,7 @@ fn resolve_target<Req, Res>(
     unsafe { node.readers().add_unchecked() };
     shared.requests.get(index).set_leader(leader);
     leave(shared, target);
-    node.seat_and_state()
+    node.word_and_state()
 }
 
 /// The next entry callers have pushed, the most urgent ring first, while its ring has share

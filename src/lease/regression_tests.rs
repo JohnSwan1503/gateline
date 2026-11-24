@@ -607,7 +607,7 @@ fn stress_leaves_no_index_claimed_but_by_a_late_complete() {
                 index,
                 node.state(),
                 node.readers().load(),
-                node.lease().granted(index).is_some(),
+                node.grant().granted(index).is_some(),
             )
         })
         .collect();
@@ -683,7 +683,7 @@ fn driver_stop_strands_a_caller_completed_trip() {
                     "stranded {index}: {:?} {:?} granted {}",
                     node.state(),
                     node.readers().load(),
-                    node.lease().granted(index).is_some()
+                    node.grant().granted(index).is_some()
                 );
             }
         }

@@ -128,8 +128,8 @@ fn state_is_read_off_the_role_and_the_reader_word() {
     for node in [&refused, &done, &turned_away] {
         node.readers().finish();
     }
-    assert_eq!(waiting.state(), State::Waiting);
-    assert_eq!(seated.state(), State::Seated);
+    assert_eq!(waiting.state(), State::Queued);
+    assert_eq!(seated.state(), State::Scheduled);
     assert_eq!(refused.state(), State::Rejected);
     assert_eq!(done.state(), State::Done);
     assert_eq!(

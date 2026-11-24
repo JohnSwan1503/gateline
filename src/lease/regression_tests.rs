@@ -609,7 +609,7 @@ fn stress_leaves_no_index_claimed_but_by_a_late_complete() {
         .collect();
     for &(index, state, readers, granted) in &left {
         eprintln!("left claimed: {index} {state:?} {readers:?} granted {granted}");
-        assert_eq!(state, State::Seated, "on a trip");
+        assert_eq!(state, State::Scheduled, "on a trip");
         assert_eq!(readers.count, 0, "its caller left");
         assert!(
             !readers.finished,

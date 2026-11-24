@@ -88,15 +88,15 @@ fn solo_requests_each_take_a_slot_and_finish_as_their_runner_completes() {
     let a = pool.submit(Submission::new(Profile::write(), "work"));
     let b = pool.submit(Submission::new(Profile::write(), "work"));
     let c = pool.submit(Submission::new(Profile::write(), "work"));
-    assert_eq!(a.state(), State::Waiting);
+    assert_eq!(a.state(), State::Queued);
 
     let departures = pass(&mut scheduler, now);
     assert_eq!(departures.len(), 2, "two slots");
     assert_eq!(pool.ledger().busy(), 2);
-    assert_eq!(a.state(), State::Seated);
+    assert_eq!(a.state(), State::Scheduled);
     assert_eq!(
         c.state(),
-        State::Seated,
+        State::Scheduled,
         "leading a trip that waits for a slot"
     );
     assert_eq!(scheduler.waiting(), 1);
@@ -379,7 +379,7 @@ fn a_promotion_moves_a_waiting_trip_up() {
         "promoted past the interactive one"
     );
     assert_eq!(busy.state(), State::Done);
-    assert_eq!(interactive.state(), State::Seated);
+    assert_eq!(interactive.state(), State::Scheduled);
 }
 
 #[test]
@@ -419,7 +419,7 @@ fn an_entry_that_outlives_its_request_is_not_taken_for_the_next_claim_of_its_ind
         pass(&mut scheduler, now).is_empty(),
         "neither entry of the old request seats the new one"
     );
-    assert_eq!(b.state(), State::Waiting);
+    assert_eq!(b.state(), State::Queued);
     assert_eq!(scheduler.waiting(), 0);
     assert_eq!(
         opportunistic.len(),
@@ -433,7 +433,7 @@ fn an_entry_that_outlives_its_request_is_not_taken_for_the_next_claim_of_its_ind
     assert_eq!(departures.len(), 1, "seated once, from its own entry");
     assert_eq!(departures[0].leader, index);
     assert_eq!(pool.members(&departures[0]).collect::<Vec<_>>(), [index]);
-    assert_eq!(b.state(), State::Seated);
+    assert_eq!(b.state(), State::Scheduled);
     assert_eq!(b.request().trip(), departures[0].trip);
     assert_eq!(
         pool.trip(departures[0].trip).progress(),
@@ -471,7 +471,7 @@ fn an_entry_whose_serial_is_not_the_nodes_is_skipped_without_touching_the_node()
         0,
         "and nothing seated to wait for the slot"
     );
-    assert_eq!(ticket.state(), State::Waiting);
+    assert_eq!(ticket.state(), State::Queued);
     assert_eq!(
         ticket.request(),
         Request::new(Profile::write()),
@@ -509,7 +509,7 @@ fn deferred_goes_first_once_patience_runs_out() {
         "it has waited long enough"
     );
     assert_eq!(busy.state(), State::Done);
-    assert_eq!(interactive.state(), State::Seated);
+    assert_eq!(interactive.state(), State::Scheduled);
 }
 
 #[test]
@@ -526,7 +526,7 @@ fn an_exclusive_job_fences_drains_and_runs_alone() {
         "waiting for the drain"
     );
     assert_eq!(pool.ledger().fence(), Fence::Raised);
-    assert_eq!(exclusive.state(), State::Seated);
+    assert_eq!(exclusive.state(), State::Scheduled);
 
     let fenced_out = pool.submit(Submission::new(Profile::write(), "work"));
     assert!(
@@ -610,7 +610,11 @@ fn a_raised_floor_holds_work_below_it_until_it_is_lowered() {
     let departures = pass(&mut scheduler, now);
     assert_eq!(departures.len(), 1, "only what is at or above the floor");
     assert_eq!(departures[0].leader, interactive.index());
-    assert_eq!(deferred.state(), State::Seated, "below the floor: it waits");
+    assert_eq!(
+        deferred.state(),
+        State::Scheduled,
+        "below the floor: it waits"
+    );
     assert_eq!(
         prefetch.state(),
         State::Rejected,
@@ -660,7 +664,7 @@ fn a_held_back_batch_lets_the_queue_behind_it_go_and_departs_when_the_hold_is_up
         "the batch is held; the solo behind it is not"
     );
     assert_eq!(departures[0].leader, solo.index());
-    assert_eq!(batch.state(), State::Seated);
+    assert_eq!(batch.state(), State::Scheduled);
     assert_eq!(scheduler.waiting(), 1);
     assert_eq!(
         passed.next,
@@ -707,7 +711,7 @@ fn the_waiting_queues_allocate_nothing_once_warm() {
             warm = scheduler.waiting_capacity();
         }
     }
-    assert_eq!(batch.state(), State::Seated, "held throughout");
+    assert_eq!(batch.state(), State::Scheduled, "held throughout");
     assert_ne!(warm, 0);
     assert_eq!(
         scheduler.waiting_capacity(),
@@ -807,7 +811,7 @@ fn fence_patience_sends_the_exclusive_job_beside_a_straggler() {
     assert_eq!(pool.ledger().fence(), Fence::Held);
     assert_eq!(pool.ledger().busy(), 1, "beside the straggler");
     assert_eq!(passed.next, None);
-    assert_eq!(straggler.state(), State::Seated);
+    assert_eq!(straggler.state(), State::Scheduled);
 
     pool.complete(&running[0]);
     pool.complete(&departures[0]);
@@ -988,7 +992,7 @@ fn work_promoted_to_deferred_counts_its_patience_from_the_pass_that_moves_it() {
     let (passed, departures) = counted_timed(&mut scheduler, now);
     assert!(departures.is_empty());
     assert_eq!(pool.ledger().fence(), Fence::Raised);
-    assert_eq!(low.state(), State::Seated, "waiting behind the fence");
+    assert_eq!(low.state(), State::Scheduled, "waiting behind the fence");
     assert_eq!(passed.next, None, "nothing timed");
 
     low.promote(Priority::Background);
@@ -1255,7 +1259,7 @@ fn a_completion_caught_half_way_holds_up_no_other() {
         .begin_put(usize::from(departures[0].trip));
     assert!(pass(&mut scheduler, now).is_empty());
     assert_eq!(done.state(), State::Done, "retired past the one caught");
-    assert_eq!(caught.state(), State::Seated, "which is not over yet");
+    assert_eq!(caught.state(), State::Scheduled, "which is not over yet");
     // It runs again.
     pool.complete(&departures[0]);
     assert!(pass(&mut scheduler, now).is_empty());
@@ -1559,7 +1563,7 @@ fn a_caller_sees_the_finish_as_one_step_and_one_wake() {
         completed.store(true, Ordering::Release);
     });
     assert!(pass(&mut scheduler, now).is_empty());
-    assert_eq!(seen, [State::Seated, State::Done], "nothing between");
+    assert_eq!(seen, [State::Scheduled, State::Done], "nothing between");
     assert_eq!(counter.0.load(Ordering::Acquire), 1, "and one wake");
     assert_eq!(ticket.request(), word, "the request word never moved");
     assert_eq!(
@@ -2067,7 +2071,7 @@ fn a_ride_of_a_ticket_in_flight_resolves_with_its_answer() {
     assert!(pass(&mut scheduler, now).is_empty(), "no trip of its own");
     assert_eq!(e.request().role(), Role::Rider);
     assert_eq!(e.request().trip(), a.request().trip());
-    assert_eq!(e.state(), State::Seated);
+    assert_eq!(e.state(), State::Scheduled);
     assert_eq!(pool.respond(a.index(), 42), Ok(()));
     pool.complete(&departures[0]);
     pass(&mut scheduler, now);
@@ -2285,7 +2289,7 @@ fn a_ride_of_a_ride_dropped_before_it_is_seated_reads_the_answer() {
         !pool.shared().requests.is_claimed(index),
         "refused, and nobody reads through it"
     );
-    assert_eq!(second.state(), State::Seated, "on the leader's trip");
+    assert_eq!(second.state(), State::Scheduled, "on the leader's trip");
     assert_eq!(pool.respond(leader.index(), 42), Ok(()));
     pool.complete(&departures[0]);
     pass(&mut scheduler, now);
@@ -2332,7 +2336,7 @@ fn a_ride_promoted_past_its_target_is_seated_after_it() {
     pass(&mut scheduler, now);
     assert_eq!(answered(ride.poll(&mut cx)), Some(42));
     assert_eq!(busy.state(), State::Done);
-    assert_eq!(ahead.state(), State::Seated);
+    assert_eq!(ahead.state(), State::Scheduled);
 }
 
 /// The window [`Ticket::promote`] leaves open, by hand: the urgency is raised in the word, a
@@ -2362,7 +2366,7 @@ fn a_ride_taken_mid_promotion_of_its_target_is_seated_after_it() {
         "the target leads, at the urgency it has"
     );
     assert_eq!(departures[0].leader, target.index());
-    assert_eq!(ride.state(), State::Seated);
+    assert_eq!(ride.state(), State::Scheduled);
     // The promotion's push, late: the request it names is long seated.
     shared.push(target.index(), Priority::Critical);
     assert!(pass(&mut scheduler, now).is_empty());
@@ -2396,7 +2400,7 @@ fn a_ride_popped_mid_promotion_of_its_target_is_seated_after_it() {
     let departures = pass(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
     assert_eq!(departures[0].leader, target.index());
-    assert_eq!(ride.state(), State::Seated);
+    assert_eq!(ride.state(), State::Scheduled);
     shared.push(target.index(), Priority::Critical);
     assert!(pass(&mut scheduler, now).is_empty());
     assert_eq!(pool.respond(target.index(), 42), Ok(()));
@@ -2429,8 +2433,8 @@ fn a_ride_seated_above_its_trip_moves_the_trip_up() {
         .word()
         .promote(Priority::Critical);
     assert!(pass(&mut scheduler, now).is_empty(), "no slot");
-    assert_eq!(target.state(), State::Seated);
-    assert_eq!(ride.state(), State::Waiting, "left to the ring above");
+    assert_eq!(target.state(), State::Scheduled);
+    assert_eq!(ride.state(), State::Queued, "left to the ring above");
     shared.push(ride.index(), Priority::Critical);
     assert!(pass(&mut scheduler, now).is_empty(), "no slot");
     assert_eq!(ride.request().trip(), target.request().trip());
@@ -2447,7 +2451,7 @@ fn a_ride_seated_above_its_trip_moves_the_trip_up() {
     pass(&mut scheduler, now);
     assert_eq!(answered(ride.poll(&mut cx)), Some(42));
     assert_eq!(busy.state(), State::Done);
-    assert_eq!(ahead.state(), State::Seated);
+    assert_eq!(ahead.state(), State::Scheduled);
 }
 
 /// A ride of a ride of a ride, none seated, and the last promoted: it is popped first, and the
@@ -2467,7 +2471,7 @@ fn a_ride_promoted_past_a_chain_of_waiting_rides_is_seated_after_them_all() {
     assert_eq!(departures.len(), 1);
     let leader_of = |ticket: &Ticket<'_, P, A>| pool.shared().requests.get(ticket.index()).leader();
     for ride in [&first, &second, &third] {
-        assert_eq!(ride.state(), State::Seated);
+        assert_eq!(ride.state(), State::Scheduled);
         assert_eq!(leader_of(ride), target.index(), "followed to the target");
     }
     assert_eq!(
@@ -3349,7 +3353,7 @@ fn a_ride_seated_after_its_trip_left_is_rung_for_and_finished_by_the_scheduler()
     assert_eq!(sent.len(), 1);
     let mut ride = pool.ride(&ridden);
     assert!(pass(&mut scheduler, now).is_empty());
-    assert_eq!(ride.state(), State::Seated, "aboard the trip in flight");
+    assert_eq!(ride.state(), State::Scheduled, "aboard the trip in flight");
     assert!(scheduler.park());
     assert_eq!(pool.respond(ridden.index(), 7), Ok(()));
     pool.complete(&sent[0]);
@@ -3424,7 +3428,7 @@ fn a_runner_finishes_whom_its_trip_was_sent_with_not_whom_its_departure_names() 
         last: b.index(),
         ..of_a
     });
-    assert_eq!((a.state(), b.state()), (State::Done, State::Seated));
+    assert_eq!((a.state(), b.state()), (State::Done, State::Scheduled));
     pool.complete(&of_b);
     assert_eq!(b.state(), State::Done);
 }
@@ -3590,7 +3594,7 @@ fn a_request_for_a_batch_that_boards_takes_a_seat_and_rings_nobody() {
 
     let second = pool.submit(row());
     assert!(!scheduler.rung(), "a seat, and nothing to ring for");
-    assert_eq!(second.state(), State::Waiting, "in its ring, unseen");
+    assert_eq!(second.state(), State::Queued, "in its ring, unseen");
     let third = pool.submit(row());
     assert!(scheduler.rung(), "the last seat: a full batch leaves");
 
@@ -3631,7 +3635,7 @@ fn a_batch_that_boards_leaves_with_whoever_took_a_seat_when_its_hold_is_up() {
     let (passed, departures) = timed(&mut scheduler, now + hold / 2);
     assert!(departures.is_empty(), "still held");
     assert_eq!(passed.next, Some(now + hold));
-    assert!(rest.iter().all(|ticket| ticket.state() == State::Seated));
+    assert!(rest.iter().all(|ticket| ticket.state() == State::Scheduled));
     assert!(scheduler.park());
     let late = pool.submit(asked());
     assert!(!scheduler.rung());

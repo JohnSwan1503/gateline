@@ -29,8 +29,8 @@
 //!
 //! ```text
 //! role      finished    state
-//! None      no          Waiting    in the queue; the scheduler may seat or refuse it
-//! some      no          Seated     on a trip; the scheduler finishes it as it retires the trip
+//! None      no          Queued     in the queue; the scheduler may seat or refuse it
+//! some      no          Scheduled  on a trip; the scheduler finishes it as it retires the trip
 //! None      yes         Rejected   turned away before any trip
 //! some      yes         Done       the trip is over
 //! ```
@@ -61,7 +61,7 @@
 //!
 //! // The scheduler found a trip this request can ride.
 //! let seen = request.load();
-//! if node.state() == State::Waiting
+//! if node.state() == State::Queued
 //!     && !seen.history().cancelled()
 //!     && seen.profile().sharing().coalesces()
 //! {
@@ -70,7 +70,7 @@
 //!         Err(now) => { /* something moved it; decide again from `now` */ }
 //!     }
 //! }
-//! assert_eq!(node.state(), State::Seated);
+//! assert_eq!(node.state(), State::Scheduled);
 //! assert_eq!(request.load().role(), Role::Rider);
 //!
 //! // The scheduler, when the trip is over, finishes everyone on it: one `fetch_or` each, on

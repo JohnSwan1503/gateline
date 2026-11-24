@@ -1571,7 +1571,7 @@ impl<'a, P, A> Ticket<'a, P, A> {
                 self.seen = TicketPhase::Finished;
                 Poll::Ready(Outcome::Rejected)
             }
-            State::Waiting | State::Seated => Poll::Pending,
+            State::Queued | State::Scheduled => Poll::Pending,
         }
     }
 }

@@ -125,7 +125,7 @@ fn work_waits_while_the_weight_in_flight_is_at_its_mark_and_goes_when_it_is_unde
         queued_bit(Priority::Interactive),
         "the third waits, with two slots free, and its rank is marked"
     );
-    assert_eq!(c.state(), State::Seated);
+    assert_eq!(c.state(), State::Scheduled);
     assert!(scheduler.park());
 
     // The completion that brings the weight under the mark is the one the scheduler hears of.
@@ -155,7 +155,7 @@ fn each_urgency_goes_by_its_own_mark() {
         interactive.index(),
         "six in flight is under interactive work's mark, and over deferred work's"
     );
-    assert_eq!(deferred.state(), State::Seated, "deferred work waits");
+    assert_eq!(deferred.state(), State::Scheduled, "deferred work waits");
     assert!(
         matches!(shed.poll(&mut cx()), Poll::Ready(Outcome::Rejected)),
         "opportunistic work at its mark is turned away, as with no slot"
@@ -169,7 +169,7 @@ fn each_urgency_goes_by_its_own_mark() {
     let departures = pass(&mut scheduler);
     assert_eq!(departures.len(), 1);
     assert_eq!(departures[0].leader, critical.index());
-    assert_eq!(next.state(), State::Seated);
+    assert_eq!(next.state(), State::Scheduled);
     assert_eq!(pool.ledger().weight(), 36 + u32::from(u16::MAX));
     assert_eq!(
         pool.ledger().queued(),
@@ -376,7 +376,11 @@ fn a_batch_full_by_weight_is_not_held_back_to_grow() {
         "nothing more would fit: it goes at once"
     );
     assert_eq!(departures[0].leader, full.index());
-    assert_eq!(room.state(), State::Seated, "room for one more unit: held");
+    assert_eq!(
+        room.state(),
+        State::Scheduled,
+        "room for one more unit: held"
+    );
 }
 
 #[test]

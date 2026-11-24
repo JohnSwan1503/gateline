@@ -4,9 +4,9 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum State {
     /// In the queue. The scheduler may seat it or refuse it.
-    Waiting,
+    Queued,
     /// On a trip, which has not been retired: waiting for a slot, or running.
-    Seated,
+    Scheduled,
     /// Turned away before any trip.
     Rejected,
     /// The trip is over. Whether it was answered is the [`Outcome`](crate::Outcome)'s to say.

@@ -488,7 +488,7 @@ impl<'a, P, A> Entering<'a, P, A> {
         // that leader's line no reader in and none out.
         let shared = pool.shared();
         let turn = match node.state() {
-            State::Waiting | State::Seated => return Poll::Pending,
+            State::Queued | State::Scheduled => return Poll::Pending,
             State::Rejected => Turn::Rejected,
             State::Done => {
                 let leader = node.leader();

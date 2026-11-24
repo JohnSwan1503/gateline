@@ -819,7 +819,7 @@ mod loom_tests {
             Terms,
             wanted_under,
         },
-        queue::AtomicBell,
+        queue::AtomicParkState,
     };
 
     const I: Priority = Priority::Interactive;
@@ -827,19 +827,19 @@ mod loom_tests {
 
     /// A give-back, as a lease's: the release, then a ring only if the scheduler wants it,
     /// by the limits the terms hold when it looks. `true` if its ring woke the scheduler.
-    fn give_back(ledger: &AtomicPoolStatus, bell: &AtomicBell, terms: &Terms) -> bool {
+    fn give_back(ledger: &AtomicPoolStatus, bell: &AtomicParkState, terms: &Terms) -> bool {
         give_back_weighing(ledger, bell, terms, 1)
     }
 
     /// The same, for work that weighed `weight`.
     fn give_back_weighing(
         ledger: &AtomicPoolStatus,
-        bell: &AtomicBell,
+        bell: &AtomicParkState,
         terms: &Terms,
         weight: u16,
     ) -> bool {
         let prior = ledger.release(weight);
-        prior.awaited() && wanted_under(prior, weight, terms) && bell.ring()
+        prior.awaited() && wanted_under(prior, weight, terms) && bell.notify()
     }
 
     /// The scheduler, one pass at `urgency` under `limit`: look, try to take a slot, and if it
@@ -848,11 +848,11 @@ mod loom_tests {
     /// it took the slot, and whether it parked.
     fn scheduler(
         ledger: &AtomicPoolStatus,
-        bell: &AtomicBell,
+        bell: &AtomicParkState,
         urgency: Priority,
         limit: Limit,
     ) -> (bool, bool) {
-        bell.looking();
+        bell.begin_tick();
         if ledger.take(urgency, 1, limit).is_ok() {
             return (true, false);
         }
@@ -861,7 +861,7 @@ mod loom_tests {
             return (true, false);
         }
         if ledger.load().admits(urgency, limit) {
-            bell.ring();
+            bell.notify();
         }
         (false, bell.park())
     }
@@ -878,7 +878,7 @@ mod loom_tests {
     fn loom_a_release_the_scheduler_waits_for_is_taken_or_rung() {
         loom::model(|| {
             let ledger = Arc::new(AtomicPoolStatus::new(PoolStatus::new(1).taken(1)));
-            let bell = Arc::new(AtomicBell::new());
+            let bell = Arc::new(AtomicParkState::new());
             let terms = terms([1; 4]);
             let lessee = {
                 let (ledger, bell, terms) =
@@ -901,7 +901,7 @@ mod loom_tests {
     fn loom_a_lessee_racing_the_scheduler_neither_jumps_the_mark_nor_strands_it() {
         loom::model(|| {
             let ledger = Arc::new(AtomicPoolStatus::new(PoolStatus::new(1).taken(1)));
-            let bell = Arc::new(AtomicBell::new());
+            let bell = Arc::new(AtomicParkState::new());
             let terms = terms([1; 4]);
             let first = {
                 let (ledger, bell, terms) =
@@ -917,7 +917,7 @@ mod loom_tests {
                         give_back(&ledger, &bell, &terms)
                     }
                     Err(undone) => {
-                        undone.awaited() && wanted_under(undone, 1, &terms) && bell.ring()
+                        undone.awaited() && wanted_under(undone, 1, &terms) && bell.notify()
                     }
                 })
             };
@@ -938,7 +938,7 @@ mod loom_tests {
     fn loom_the_release_that_lets_the_waiting_rank_through_rings() {
         loom::model(|| {
             let ledger = Arc::new(AtomicPoolStatus::new(PoolStatus::new(2).taken(1).taken(1)));
-            let bell = Arc::new(AtomicBell::new());
+            let bell = Arc::new(AtomicParkState::new());
             let terms = terms([1, 1, 2, 2]);
             let holders: Vec<_> = (0..2)
                 .map(|_| {
@@ -966,7 +966,7 @@ mod loom_tests {
     fn loom_the_release_that_brings_the_weight_under_the_mark_rings() {
         loom::model(|| {
             let ledger = Arc::new(AtomicPoolStatus::new(PoolStatus::new(4).taken(2).taken(3)));
-            let bell = Arc::new(AtomicBell::new());
+            let bell = Arc::new(AtomicParkState::new());
             let marked = Limit::new(4, 3);
             let terms = Arc::new(Terms::new([marked; 4], |_| true));
             let holders: Vec<_> = [2, 3]
@@ -1003,19 +1003,19 @@ mod loom_tests {
                     .taken(1)
                     .with_queued(queued_bit(D)),
             ));
-            let bell = Arc::new(AtomicBell::new());
+            let bell = Arc::new(AtomicParkState::new());
             let terms = terms([1, 1, 3, 3]);
             let holder = {
                 let (ledger, bell, terms) =
                     (Arc::clone(&ledger), Arc::clone(&bell), Arc::clone(&terms));
                 thread::spawn(move || give_back(&ledger, &bell, &terms))
             };
-            bell.looking();
+            bell.begin_tick();
             terms.publish([1, 2, 3, 3].map(Limit::slots), |_| true);
             ledger.queue(queued_bit(D));
             let took = ledger.take(D, 1, Limit::slots(2)).is_ok();
             if !took && ledger.load().admits(D, Limit::slots(2)) {
-                bell.ring();
+                bell.notify();
             }
             let parked = !took && bell.park();
             let woke = holder.join().unwrap();

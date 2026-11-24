@@ -5,7 +5,7 @@
 //! Everything it shares it moves by the words' single-instruction operations, so nothing here
 //! takes a lock and nothing here loops on contention.
 //!
-//! A pass is: [`AtomicBell::looking`](crate::queue::AtomicBell::looking), then retire the trips runners
+//! A pass is: [`AtomicParkState::begin_tick`](crate::queue::AtomicParkState::begin_tick), then retire the trips runners
 //! have completed, then admit what callers have pushed, then send what can go.
 //!
 //! Retiring a trip finishes its members, in order, the leader first. A rider reads its
@@ -501,7 +501,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         };
         #[cfg(probe)]
         let before = did();
-        self.shared.bell.looking();
+        self.shared.bell.begin_tick();
         self.unboard();
         self.publish_terms();
         self.retire();
@@ -555,14 +555,14 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// without telling them it sleeps: a ring while it spins costs the producer no wake.
     #[inline]
     pub(crate) fn rung(&self) -> bool {
-        self.shared.bell.is_rung()
+        self.shared.bell.is_notified()
     }
 
     /// Ring the bell, as a producer does, with nobody to wake: for whoever passed in the
     /// driver's place and now wakes it, so that its park fails and it passes for itself.
     #[cfg(feature = "tokio")]
     pub(crate) fn ring(&self) {
-        self.shared.bell.ring();
+        self.shared.bell.notify();
     }
 
     /// Could a pass ever name a time to pass again? Only if the policy times something: a
@@ -1639,7 +1639,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         lease::land(shared, leader, key, riders);
         finish(shared, leader);
         // A slot is back that a trip passed over in this pass may want.
-        shared.bell.ring();
+        shared.bell.notify();
     }
 
     /// Join `index` to `trip` if the trip admits its kind of sharing. `true` if it did.
@@ -1959,7 +1959,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             if lease::unmark(&self.shared.ledger, stale, |urgency| {
                 self.consumer.peek_from(urgency).is_some()
             }) {
-                self.shared.bell.ring();
+                self.shared.bell.notify();
             }
         }
         // Deferred work still waiting after all that: when its patience runs out is timed.
@@ -2126,7 +2126,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                 .load()
                 .admits(urgency, self.policy.limit(urgency))
         {
-            self.shared.bell.ring();
+            self.shared.bell.notify();
         }
     }
 

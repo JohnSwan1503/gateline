@@ -1632,7 +1632,7 @@ pub(crate) fn wanted_under(prior: PoolStatus, weight: u16, terms: &Terms) -> boo
 #[derive(Clone, Copy)]
 pub(crate) struct Door<'a> {
     pub(crate) queue: &'a crate::queue::Queue,
-    pub(crate) bell: &'a crate::queue::AtomicBell,
+    pub(crate) bell: &'a crate::queue::AtomicParkState,
     pub(crate) ledger: &'a AtomicPoolStatus,
 }
 
@@ -2568,7 +2568,7 @@ mod loom_tests {
     struct Words {
         ledger: AtomicPoolStatus,
         alone: Alone,
-        bell: crate::queue::AtomicBell,
+        bell: crate::queue::AtomicParkState,
         terms: Terms,
         /// The waiter's lease word.
         lease: AtomicLease,
@@ -2610,7 +2610,7 @@ mod loom_tests {
             Arc::new(Words {
                 ledger: AtomicPoolStatus::new(PoolStatus::new(1).taken(1)),
                 alone: Alone::new(),
-                bell: crate::queue::AtomicBell::new(),
+                bell: crate::queue::AtomicParkState::new(),
                 terms: Terms::new([Limit::slots(1); 4], |_| true),
                 lease,
                 finished: AtomicUsize::new(0),
@@ -2630,7 +2630,7 @@ mod loom_tests {
             }
             let prior = self.ledger.release(1);
             Gave::Back {
-                woke: owed_by(&self.alone, &self.terms, prior, 1) && self.bell.ring(),
+                woke: owed_by(&self.alone, &self.terms, prior, 1) && self.bell.notify(),
             }
         }
 
@@ -2643,14 +2643,14 @@ mod loom_tests {
             };
             if owed_by(&self.alone, &self.terms, undone, 1) || self.ledger.load().awaited() {
                 return Leased::Queued {
-                    woke: self.bell.ring(),
+                    woke: self.bell.notify(),
                 };
             }
             match settle(&self.alone, &self.ledger, &self.terms, WAITER) {
                 Settled::Alone => Leased::Alone,
                 Settled::Room if self.ledger.lease(I, 1, limit).is_ok() => Leased::Took,
                 Settled::Room | Settled::Queue => Leased::Queued {
-                    woke: self.bell.ring(),
+                    woke: self.bell.notify(),
                 },
             }
         }
@@ -2691,13 +2691,13 @@ mod loom_tests {
                 (Gave::Back { .. }, Leased::Queued { .. }) => {
                     assert_eq!(busy, 0);
                     assert_eq!(words.alone.waiter(), 0, "taken back out, or never in");
-                    assert!(words.bell.is_rung(), "its push rang");
+                    assert!(words.bell.is_notified(), "its push rang");
                 }
                 (Gave::Back { .. }, Leased::Alone) => {
                     assert_eq!(busy, 0);
                     assert_eq!(words.alone.waiter(), WAITER);
                     assert!(
-                        words.bell.is_rung(),
+                        words.bell.is_notified(),
                         "it waits alone beside a free slot, and nobody told the scheduler"
                     );
                 }
@@ -2722,7 +2722,7 @@ mod loom_tests {
                 let words = Arc::clone(&words);
                 thread::spawn(move || {
                     let limit = Limit::slots(1);
-                    words.bell.looking();
+                    words.bell.begin_tick();
                     let waiter = words.alone.waiter();
                     if waiter == 0 || !words.alone.claim(waiter) {
                         return (false, words.bell.park());
@@ -2732,7 +2732,7 @@ mod loom_tests {
                         words.ledger.queue(queued_bit(I));
                         took = words.ledger.take(I, 1, limit).is_ok();
                         if !took && words.ledger.load().admits(I, limit) {
-                            words.bell.ring();
+                            words.bell.notify();
                         }
                     }
                     if took {
@@ -2782,14 +2782,14 @@ mod loom_tests {
                 let words = Arc::clone(&words);
                 thread::spawn(move || {
                     let prior = words.ledger.release(1);
-                    wanted(prior, 1, &words.terms) && words.bell.ring()
+                    wanted(prior, 1, &words.terms) && words.bell.notify()
                 })
             };
             let scheduler = {
                 let words = Arc::clone(&words);
                 thread::spawn(move || {
                     // A pass, in the order `Scheduler::tick` has: the rings, then the marks.
-                    words.bell.looking();
+                    words.bell.begin_tick();
                     let popped = consumer.pop_from(I).is_some();
                     let mut queued = words.ledger.load().queued();
                     let mut sent = false;
@@ -2809,7 +2809,7 @@ mod loom_tests {
                             consumer.peek_from(urgency).is_some()
                         })
                     {
-                        words.bell.ring();
+                        words.bell.notify();
                     }
                     (sent, words.bell.park())
                 })
@@ -2824,7 +2824,7 @@ mod loom_tests {
                 ledger: &words.ledger,
             };
             let quiet = push_quietly(door, I, entry, limit, |_| true, || false);
-            let mut woke = !quiet && words.bell.ring();
+            let mut woke = !quiet && words.bell.notify();
             woke |= holder.join().unwrap();
             let (sent, parked) = scheduler.join().unwrap();
             if !sent {
@@ -2858,7 +2858,7 @@ mod loom_tests {
                 let (words, flights) = (Arc::clone(&words), Arc::clone(&flights));
                 thread::spawn(move || {
                     // A pass, in the order `Scheduler::tick` has.
-                    words.bell.looking();
+                    words.bell.begin_tick();
                     flights.unboard(7);
                     let popped = consumer.pop_from(I).is_some();
                     (popped, words.bell.park())
@@ -2881,7 +2881,7 @@ mod loom_tests {
                 |_| false,
                 || flights.take_seat(7, I.index() as u8, 3) == Boarded::Seated,
             );
-            let woke = !quiet && words.bell.ring();
+            let woke = !quiet && words.bell.notify();
             let (popped, parked) = scheduler.join().unwrap();
             if quiet {
                 assert!(popped, "it took a seat, and the pass did not find it");
@@ -2977,7 +2977,7 @@ mod loom_tests {
                     };
                     // `Full`: no push, so the ring the undo owes is rung here.
                     if owed_by(&words.alone, &words.terms, undone, 1) {
-                        words.bell.ring();
+                        words.bell.notify();
                     }
                     false
                 })
@@ -2994,7 +2994,7 @@ mod loom_tests {
             assert!(busy <= 1, "the one slot, once");
             if leased == Leased::Alone && busy == 0 {
                 assert!(
-                    words.bell.is_rung(),
+                    words.bell.is_notified(),
                     "it waits alone beside a free slot, and nobody told the scheduler: {gave:?}"
                 );
             }
@@ -3057,7 +3057,7 @@ mod loom_tests {
         /// waits, and its rank is marked before the scheduler sleeps.
         fn tick(&mut self, words: &Words, ring: &Pushed) {
             for _ in 0..2 {
-                words.bell.looking();
+                words.bell.begin_tick();
                 while let Some(request) = ring.pop(&mut self.popped) {
                     self.order.push(request);
                 }
@@ -3090,7 +3090,7 @@ mod loom_tests {
             };
             if settled != Settled::Alone {
                 ring.push(LEASE);
-                self.bell.ring();
+                self.bell.notify();
             }
             settled
         }
@@ -3111,7 +3111,7 @@ mod loom_tests {
                     assert!(words.bell.park());
                 }
                 ring.push(OTHER);
-                words.bell.ring();
+                words.bell.notify();
                 let lease = {
                     let (words, ring) = (Arc::clone(&words), Arc::clone(&ring));
                     thread::spawn(move || words.wait(&ring))
@@ -3161,7 +3161,7 @@ mod loom_tests {
                     let after = came.load(Ordering::Acquire);
                     if after {
                         ring.push(OTHER);
-                        words.bell.ring();
+                        words.bell.notify();
                     }
                     after
                 })

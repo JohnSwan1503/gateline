@@ -186,53 +186,56 @@ fn the_consumer_is_one_handle_that_moves() {
 
 #[test]
 fn bell_is_closed_under_or() {
-    for state in Bell::ALL {
-        assert_eq!(Bell::from_bits(state.discriminant()), state);
+    for state in ParkState::ALL {
+        assert_eq!(ParkState::from_bits(state.discriminant()), state);
     }
-    for a in Bell::ALL {
-        for b in Bell::ALL {
+    for a in ParkState::ALL {
+        for b in ParkState::ALL {
             assert_eq!(a.record(b), b.record(a));
             assert_eq!(a.record(a), a);
             assert_eq!(
-                Bell::from_bits(a.discriminant() | b.discriminant()),
+                ParkState::from_bits(a.discriminant() | b.discriminant()),
                 a.record(b)
             );
         }
     }
-    assert!(Bell::Woken.parked() && Bell::Woken.rung());
-    assert!(!Bell::Quiet.parked() && !Bell::Quiet.rung());
-    assert_eq!(Bell::Parked.record(Bell::Rung), Bell::Woken);
+    assert!(ParkState::Woken.parked() && ParkState::Woken.notified());
+    assert!(!ParkState::Idle.parked() && !ParkState::Idle.notified());
+    assert_eq!(
+        ParkState::Parked.record(ParkState::Notified),
+        ParkState::Woken
+    );
 }
 
 #[test]
 fn bell_wakes_once_per_idle_period_and_never_loses_a_ring() {
-    let bell = AtomicBell::new();
-    assert_eq!(bell.load(), Bell::Quiet);
-    assert!(!bell.ring(), "nobody asleep");
-    assert_eq!(bell.load(), Bell::Rung);
+    let bell = AtomicParkState::new();
+    assert_eq!(bell.load(), ParkState::Idle);
+    assert!(!bell.notify(), "nobody asleep");
+    assert_eq!(bell.load(), ParkState::Notified);
     assert!(!bell.park(), "rung since the last look: do not sleep");
-    assert_eq!(bell.load(), Bell::Quiet, "and the bell is quiet again");
+    assert_eq!(bell.load(), ParkState::Idle, "and the bell is quiet again");
 
-    assert_eq!(bell.looking(), Bell::Quiet);
+    assert_eq!(bell.begin_tick(), ParkState::Idle);
     assert!(bell.park(), "quiet since the look: sleep");
-    assert_eq!(bell.load(), Bell::Parked);
+    assert_eq!(bell.load(), ParkState::Parked);
     assert!(bell.is_parked());
-    assert!(bell.ring(), "the first producer wakes it");
-    assert_eq!(bell.load(), Bell::Woken);
-    assert!(!bell.ring(), "the second does not");
-    assert!(!bell.ring());
-    assert!(bell.is_rung());
-    assert_eq!(bell.looking(), Bell::Woken, "returns what it found");
-    assert_eq!(bell.load(), Bell::Quiet);
+    assert!(bell.notify(), "the first producer wakes it");
+    assert_eq!(bell.load(), ParkState::Woken);
+    assert!(!bell.notify(), "the second does not");
+    assert!(!bell.notify());
+    assert!(bell.is_notified());
+    assert_eq!(bell.begin_tick(), ParkState::Woken, "returns what it found");
+    assert_eq!(bell.load(), ParkState::Idle);
     assert!(bell.park());
-    bell.looking();
-    assert!(!AtomicBell::default().is_parked());
+    bell.begin_tick();
+    assert!(!AtomicParkState::default().is_parked());
 }
 
 #[test]
 fn bell_hands_off_between_real_threads() {
     for _ in 0..if cfg!(miri) { 5 } else { 50 } {
-        let bell = Arc::new(AtomicBell::new());
+        let bell = Arc::new(AtomicParkState::new());
         let (queue, mut consumer) = Queue::new(64);
         let queue = Arc::new(queue);
         let scheduler = {
@@ -240,7 +243,7 @@ fn bell_hands_off_between_real_threads() {
             thread::spawn(move || {
                 let mut got = 0;
                 loop {
-                    bell.looking();
+                    bell.begin_tick();
                     while let Some((_, entry)) = consumer.pop() {
                         got += entry.index;
                     }
@@ -263,7 +266,7 @@ fn bell_hands_off_between_real_threads() {
                 );
                 thread::spawn(move || {
                     queue.push(Priority::Interactive, entry(trip));
-                    if bell.ring() {
+                    if bell.notify() {
                         scheduler.unpark();
                     }
                 })

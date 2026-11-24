@@ -39,7 +39,7 @@
 //!
 //! ## Waking the scheduler
 //!
-//! [`AtomicBell`]: parked, set by the scheduler before it sleeps; rung, set by a producer
+//! [`AtomicParkState`]: parked, set by the scheduler before it sleeps; rung, set by a producer
 //! after it pushes. The producer whose ring finds it parked and not yet rung wakes the
 //! scheduler, and a scheduler whose park finds it rung since its last look does not sleep. One
 //! wake per idle period, no lost wakeups, no lock.
@@ -47,7 +47,7 @@
 #![cfg_attr(not(feature = "internals"), doc = "```ignore")]
 //! use gateline::{
 //!     internals::{
-//!         AtomicBell,
+//!         AtomicParkState,
 //!         Entry,
 //!         Queue,
 //!     },
@@ -55,7 +55,7 @@
 //! };
 //!
 //! let (queue, mut consumer) = Queue::new(64);
-//! let bell = AtomicBell::new();
+//! let park_state = AtomicParkState::new();
 //! let entry = |index| Entry { index, serial: 1 };
 //!
 //! // Callers push their requests' entries and ring the bell.
@@ -63,18 +63,18 @@
 //! queue.push(Priority::Interactive, entry(9));
 //! queue.push(Priority::Background, entry(8));
 //! assert!(
-//!     !bell.ring(),
+//!     !park_state.notify(),
 //!     "the scheduler is awake: it will see these on its next look"
 //! );
 //!
 //! // The scheduler looks: the most urgent first, in order within an urgency.
-//! bell.looking();
+//! park_state.begin_tick();
 //! assert_eq!(consumer.pop(), Some((Priority::Interactive, entry(9))));
 //! assert_eq!(consumer.pop(), Some((Priority::Background, entry(7))));
 //! assert_eq!(consumer.pop(), Some((Priority::Background, entry(8))));
 //! assert_eq!(consumer.pop(), None);
 //! assert!(
-//!     bell.park(),
+//!     park_state.park(),
 //!     "nothing rang since it looked: sleep until a producer does"
 //! );
 //! ```
@@ -88,9 +88,9 @@ mod tests;
 
 use std::sync::Arc;
 
-pub use bell::AtomicBell;
+pub use bell::AtomicParkState;
 #[cfg(any(test, feature = "internals"))]
-pub use bell::Bell;
+pub use bell::ParkState;
 pub use pile::{
     Pile,
     Taker,

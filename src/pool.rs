@@ -147,7 +147,7 @@ use crate::{
         Sharing,
     },
     queue::{
-        AtomicBell,
+        AtomicParkState,
         Entry,
         Pile,
         Queue,
@@ -179,7 +179,7 @@ pub struct Shared<Req, Res> {
     pub(crate) queue: Queue,
     /// What has ended, for the scheduler to retire; see [`Shared::retire`].
     pub(crate) retired: Arc<Pile>,
-    pub(crate) bell: CachePadded<AtomicBell>,
+    pub(crate) bell: CachePadded<AtomicParkState>,
     pub(crate) epoch: Instant,
     /// The scheduler's limits and `accepts`, for leases taken without it.
     pub(crate) terms: Terms,
@@ -414,7 +414,7 @@ impl<Req, Res> Shared<Req, Res> {
     #[inline]
     pub(crate) fn ring_as(&self, ringer: Ringer) {
         probe!(Ring);
-        if self.bell.ring()
+        if self.bell.notify()
             && let Some(wake) = self.wake.get()
         {
             probe!(RingParked);
@@ -620,7 +620,7 @@ impl<Req, Res> Pool<Req, Res> {
             ledger: AtomicPoolStatus::new(PoolStatus::new(slots)),
             queue,
             retired,
-            bell: CachePadded(AtomicBell::new()),
+            bell: CachePadded(AtomicParkState::new()),
             epoch: Instant::now(),
             terms: Terms::new(policy.every_limit(), policy.accepts),
             heads: (0..=trips)
@@ -1179,7 +1179,7 @@ impl<Req, Res> Pool<Req, Res> {
     }
 
     #[cfg(test)]
-    pub(crate) fn bell(&self) -> &AtomicBell {
+    pub(crate) fn bell(&self) -> &AtomicParkState {
         &self.shared.bell
     }
 

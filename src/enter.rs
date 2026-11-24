@@ -15,7 +15,7 @@
 //! keeps its flight and waits for a slot with the scheduler, which hands it one as a grant,
 //! and whoever comes for the key meanwhile joins the flight all the same. Work that shares
 //! nothing leads the same way, with room and nothing waiting at its urgency or above, and
-//! has no flight; see `lease::depart_direct`.
+//! has no flight; see `lease::dispatch_direct`.
 //!
 //! Whoever joins a flight reads its leader's answer and is no [`Member`] of the lead: the
 //! leader is handed nobody's payload but its own. The scheduler seats a request on a trip

@@ -21,7 +21,7 @@ use std::{
 };
 
 use crate::{
-    lease::AtomicLease,
+    lease::AtomicGrant,
     profile::Profile,
     readers::{
         AtomicReaders,
@@ -192,7 +192,7 @@ pub struct Node {
     /// Whether the caller runs the request itself, and the departure the scheduler grants it
     /// if so; see [`lease`](crate::lease). Written by the claimer at reset, read by the
     /// scheduler as it seats the request, then the handshake between the two.
-    grant: AtomicLease,
+    grant: AtomicGrant,
 }
 
 impl Node {
@@ -212,7 +212,7 @@ impl Node {
             leader: sync::AtomicU16::new(0),
             next: sync::AtomicU16::new(0),
             generation: sync::AtomicU16::new(0),
-            grant: AtomicLease::new(),
+            grant: AtomicGrant::new(),
         }
     }
 
@@ -232,7 +232,7 @@ impl Node {
         self.reset_as(submission, leader, false);
     }
 
-    /// [`reset`](Node::reset), for a request whose caller runs it, if `leased`: its departure
+    /// [`reset`](Node::reset), for a request whose caller runs it, if `caller_runs`: its departure
     /// is granted to the caller rather than handed to the dispatch closure.
     #[inline]
     pub(crate) fn reset_as<Req>(
@@ -258,7 +258,7 @@ impl Node {
 
     /// The lease word: whether the caller runs the request, and its grant.
     #[inline]
-    pub(crate) fn grant(&self) -> &AtomicLease {
+    pub(crate) fn grant(&self) -> &AtomicGrant {
         &self.grant
     }
 
@@ -294,7 +294,7 @@ impl Node {
     /// leaves to wait alone: that one is its caller's to finish from that moment, and the
     /// scheduler has done with it by then, its one entry popped; see `lease::hand_slot`.
     /// One whose caller formed its departure itself was never pushed; see
-    /// `lease::depart_direct`. A promotion of it is, and that entry finds it on trip zero,
+    /// `lease::dispatch_direct`. A promotion of it is, and that entry finds it on trip zero,
     /// which is no trip, or on the trip the scheduler gave it, already departed, or finished:
     /// the scheduler does nothing to it in any of them.
     ///

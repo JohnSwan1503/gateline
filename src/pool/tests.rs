@@ -3585,14 +3585,14 @@ fn row() -> Submission<Req> {
 fn a_pass_says_when_it_leaves_a_batch_that_boards_and_when_it_leaves_none() {
     let (pool, mut scheduler) = holding();
     let now = Instant::now();
-    assert!(!pool.shared().terms.boards());
+    assert!(!pool.shared().terms.open_batches());
     let _first = pool.submit(row());
     assert!(tick(&mut scheduler, now).is_empty(), "held back to grow");
-    assert!(pool.shared().terms.boards());
+    assert!(pool.shared().terms.open_batches());
     let _second = pool.submit(row());
     let _third = pool.submit(row());
     assert_eq!(tick(&mut scheduler, now).len(), 1, "full, and sent off");
-    assert!(!pool.shared().terms.boards(), "and nothing boards");
+    assert!(!pool.shared().terms.open_batches(), "and nothing boards");
 }
 
 /// A batch with one seat left says nothing in its key's word: whoever takes the last seat

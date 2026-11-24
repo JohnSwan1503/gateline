@@ -1,5 +1,5 @@
 # aarch64 Linux defaults to outline atomics: every atomic read-modify-write is a call to a helper
 # that checks at run time for LSE. With LSE assumed (ARMv8.1: every Apple chip, Graviton 2
-# onwards) each lane operation is the one instruction it should be: ldadd, ldset, ldclr, swp, cas.
+# onwards) each field operation is the one instruction it should be: ldadd, ldset, ldclr, swp, cas.
 [target.aarch64-unknown-linux-gnu]
 rustflags = ["-C", "target-feature=+lse"]

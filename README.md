@@ -28,8 +28,8 @@ fn main() {
 
         // Wait for a slot, ahead of whatever is less urgent, and work while holding it.
         let health_check = Profile::read().with_priority(Priority::Critical);
-        let lease = pool.acquire(health_check).await.expect("a slot");
-        drop(lease);
+        let permit = pool.acquire(health_check).await.expect("a slot");
+        drop(permit);
 
         scheduler.stop();
         scheduler.join().await.unwrap();
@@ -45,7 +45,7 @@ fn main() {
 |---|---|
 | `priority_semaphore` | A semaphore that serves the most urgent caller first, and rejects nice-to-have work. |
 | `single_flight` | Three hundred callers, three cache misses, three fetches, two at a time. |
-| `dataloader` | Fifty `load(id)` calls answered by one or two queries. |
+| `dataloader` | Fifty `load(id)` calls responded to by one or two queries. |
 | `overload` | A tower service under overload: latency by class with and without priority, and shedding. |
 | `database` | Slots as connections: shared reads, a migration that runs alone, a health check let past it. |
 
@@ -57,14 +57,15 @@ fn main() {
   Best-effort work that finds no room is rejected, not queued. A request that waits can
   be promoted.
 - **Weight.** A request can weigh more than one. Each priority stops being admitted once the
-  weight in flight reaches its mark, so a few heavy jobs do not count the same as a few light
-  ones.
-- **Sharing.** Identical requests, by key, ride one group and read one response, in place and
-  uncopied. Distinct requests to the same key batch into one group with a response each, capped
-  by count and by weight. `Pool::follow` takes another ticket for a response already asked for.
-- **Exclusion.** An exclusive job fences the pool: admission stops for all but what the policy
-  lets past, the work in flight drains, the job runs, and the fence comes down. By default
-  brief critical work may pass, in one slot beside the job.
+  weight in flight reaches its weight limit, so a few heavy jobs do not count the same as a
+  few light ones.
+- **Sharing.** Identical requests, by key, coalesce into one group and read one response, in
+  place and uncopied. Distinct requests to the same key batch into one group with a response
+  each, capped by count and by weight. `Pool::follow` takes another ticket for a response
+  already asked for.
+- **Exclusion.** An exclusive job starts a drain: admission stops for all but what the policy lets
+  bypass it, the work in flight drains, the job runs, and the exclusive state ends. By default
+  brief critical work may bypass it, in one bypass slot.
 - **Shedding.** A floor holds back everything below a priority until it is lowered again.
 
 ## Three ways to run work
@@ -77,11 +78,11 @@ fn main() {
 
 Each is one call and one await. The call takes the place in line, and the await says what
 came of it: a slot or a response, or that the pool rejected the work, or had no room for it
-to wait. `Pool::enter` is `share` with the turns taken by hand: it returns an `Entered`, to lead
+to wait. `Pool::enter` is `share` with what it resolves to taken by hand: an `Entered`, to lead
 the work or to read the leader's response where it was put, uncopied.
 
-All of them wait in one order. A lease takes its turn by priority with everything submitted and
-entered, and stops at a fence like the rest. With room and nothing waiting, it is two atomic
+All of them wait in one order. An acquire takes its turn by priority with everything submitted and
+entered, and stops at a drain like the rest. With room and nothing waiting, it is two atomic
 instructions and never reaches the scheduler. An entry that finds room, nothing waiting and
 no group open for its key leads at once the same way, and an entry that finds its key in
 flight joins that flight by one compare-and-swap.
@@ -129,23 +130,23 @@ fn main() {
                         let _ = member.respond(name_len(user));
                     }
                 }
-                // As the job drops, whoever is aboard is told and the slot goes back.
+                // As the job drops, whoever has joined is told and the slot goes back.
             });
         });
 
         // submit: a runner does the work.
         let ticket = users.submit(Submission::new(Profile::write(), 7));
-        let Outcome::Done(answer) = ticket.await else {
-            panic!("answered")
+        let Outcome::Done(response) = ticket.await else {
+            panic!("responded to")
         };
-        assert_eq!(*answer, 6);
-        drop(answer);
+        assert_eq!(*response, 6);
+        drop(response);
 
-        // lease: the caller does the work, under a slot. Critical work goes first.
+        // acquire: the caller does the work, under a slot. Critical work goes first.
         let urgent = Profile::write().with_priority(Priority::Critical);
-        let lease = users.acquire(urgent).await.expect("a slot");
-        assert!((1..=8).contains(&lease.slot()));
-        drop(lease);
+        let permit = users.acquire(urgent).await.expect("a slot");
+        assert!((1..=8).contains(&permit.slot()));
+        drop(permit);
 
         // share: keyed work the callers run, once per key however many ask at once.
         let other = {
@@ -161,13 +162,13 @@ fn main() {
 }
 ```
 
-Without tokio, `Builder::spawn_with` runs the same scheduler on a thread, and tickets, leases
+Without tokio, `Builder::spawn_with` runs the same scheduler on a thread, and tickets, acquires
 and entries are plain futures for whatever executor the caller has. The crate's front page has
 that version.
 
 ## Describing work
 
-A `Profile` is four responses about a piece of work, and a `Submission` adds what it carries
+A `Profile` is four answers about a piece of work, and a `Submission` adds what it carries
 and what it may share with:
 
 ```rust
@@ -177,13 +178,13 @@ use gateline::{
 };
 
 // Four ready-made profiles.
-let read = Profile::read(); // read-only, brief, rideable, interactive
+let read = Profile::read(); // a read, brief, coalescing, interactive
 let lookups = Profile::read_batched(); // a read that may share a group with other reads
-let write = Profile::write(); // a write, brief, singular, interactive
+let write = Profile::write(); // a write, brief, unshared, interactive
 let batched = Profile::write_batched(); // a write that may share a group with others
 
 // Or all four, checked as it is built. In a `const`, a profile whose sharing asks for more
-// than its effect and hold allow does not compile.
+// than its access and hold allow does not compile.
 const REPORT: Profile = Profile::new(
     Access::Read,
     Hold::Long,
@@ -193,7 +194,7 @@ const REPORT: Profile = Profile::new(
 
 let submission = Submission::new(batched, "row")
     .with_key(42) // the same key is the same group
-    .with_weight(3) // counts three against the weight marks
+    .with_weight(3) // counts three against the weight limits
     .with_max_batch_size(16) // in a batch of at most sixteen
     .with_max_batch_weight(64); // that weighs at most sixty-four
 
@@ -215,9 +216,10 @@ process draws at random: nobody outside can choose keys that collide, and two di
 in flight together share a response once in 2^64.
 
 The scheduler decides by a `Policy`: plain data, with a default for every field. `Pool::builder`
-sets the common ones by name, and `Builder::policy` reaches the rest. It holds each priority's share of the slots and its weight mark, the starvation timeout
-background work is owed, how long after a group departs an identical request may still ride it,
-how long a batch is held to grow, and what may pass a fence.
+sets the common ones by name, and `Builder::policy` reaches the rest. It holds each
+priority's share of the slots and its weight limit, the starvation timeout background work
+is owed, how long after a group starts an identical request may still follow it, how long a
+batch lingers to grow, and what may bypass the exclusive state.
 
 ## Behind a tower service
 
@@ -242,7 +244,7 @@ fn main() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        // Eight requests at once. A layer leases, so the pool needs no runner.
+        // Eight requests at once. A layer acquires, so the pool needs no runner.
         let (pool, scheduler) = Pool::<(), ()>::builder(8).spawn_tokio();
 
         // A health check goes ahead of whatever is waiting, and an upload counts for four.
@@ -267,7 +269,7 @@ fn main() {
 ```
 
 It is `Pool::acquire` and no more, so it is not a fourth way in: a request waits in the one order
-everything leased, entered and submitted waits in, and the same pool can stand behind a
+everything acquired, entered and submitted waits in, and the same pool can stand behind a
 service and be used by hand. A response is the service's own, or `Error::Full` if the pool
 had no room for the request to wait, `Error::Rejected` if the pool rejected it, or
 `Error::Service` with the service's error. The service must be `Clone`: its slot is asked for
@@ -311,7 +313,7 @@ fn main() {
 ```
 
 If the first request's call fails, the error is its own and the rest ask again; if it goes
-away part way, the next request aboard calls, for a read.
+away part way, the next request that joined calls, for a read.
 
 ## How it is built
 
@@ -320,11 +322,11 @@ away part way, the next request aboard calls, for a read.
   to do. A driver is the loop around it: `driver::spawn` on a thread, `driver::tokio::spawn`
   on a task. A test can call `tick` by hand, with a clock of its own. A driver hands the pool
   its clock too, and a caller that leads keyed work without the scheduler reads it once, to
-  say when the work left for whoever may still ride it.
+  say when the work left for whoever may still follow it.
 - **Lock-free words.** The pool's state is a handful of packed atomic words, each moved by one
   instruction: an add, an or, a swap, a compare-and-swap. The pool and the scheduler take no
   lock. One driver does: `driver::tokio::spawn_combining` keeps the scheduler behind a mutex,
-  so that a caller who finds it asleep can pass in its place, and callers only ever
+  so that a caller who finds it asleep can tick in its place, and callers only ever
   `try_lock` it. Under that driver a caller also dispatches its own submission when nothing
   is left to decide, behind no lock, and its runner finishes it.
 - **No allocation after `Pool::new`.** Every table is sized when the pool is made. The
@@ -332,29 +334,29 @@ away part way, the next request aboard calls, for a read.
 - **One scheduler.** One thread or task forms every group and orders whatever waits. Callers
   hand it work through lock-free rings, whoever ends a group puts it on a stack the scheduler
   takes whole, and each is woken through its own waker. A runner that ends a group nothing can
-  still board finishes and wakes whoever it was sent with itself, and rings only if a slot is
-  wanted, so a submission costs one tick and not two. A caller that leaves it nothing to
-  decide, with room, nothing waiting at its priority or above and no group open for its key,
-  takes its own slot, as a lease always has, and writes its request into its key's word. A
-  caller that finds its key in flight there, and may ride it by the policy, puts itself on
-  the flight's list by one compare-and-swap, and the leader responds to it and wakes it as the
-  work ends: no ring and no tick for either. A leader that finds no room keeps its flight
-  and waits for a slot, and whoever comes meanwhile joins it by the word just the same.
-  And one lease, or one such leader, that waits with nothing else
-  waiting leaves it nothing to order: whoever gives a slot back hands it that slot, if the
-  scheduler would have, and a second waiter puts both in the scheduler's hands, in the order
-  they came. A submission that finds no room while the scheduler sleeps rings nobody: it
-  marks its rank in the pool status, as the scheduler marks the rank of a group it leaves
-  waiting, and whoever gives back a slot that rank may take rings for it. And a batch the
-  scheduler holds back to grow says so in its key's word, with the attaches it has left: a
-  request for it takes a seat there and rings nobody, and the tick that ends the hold
-  attaches everyone who did.
-- **Answers read in place.** A runner puts a response once, and every reader holds a reference
+  still join finishes and wakes whoever it was sent with itself, and notifies the scheduler
+  only if a slot is wanted, so a submission costs one tick and not two. A caller that leaves
+  it nothing to decide, with room, nothing waiting at its priority or above and no group
+  open for its key, takes its own slot, as an acquire always has, and writes its request
+  into its key's word. A caller that finds its key in flight there, and may follow it by the
+  policy, puts itself on the flight's list by one compare-and-swap, and the leader responds
+  to it and wakes it as the work ends: no notification and no tick for either. A leader that
+  finds no room keeps its flight and waits for a slot, and whoever comes meanwhile joins it
+  by the word just the same. And one acquire, or one such leader, that waits with nothing
+  else waiting leaves it nothing to order: whoever gives a slot back hands it that slot, if
+  the scheduler would have, and a second waiter puts both in the scheduler's hands, in the
+  order they came. A submission that finds no room while the scheduler sleeps notifies
+  nobody: it marks its rank in the pool status, as the scheduler marks the rank of a group
+  it leaves waiting, and whoever gives back a slot that rank may take notifies the scheduler
+  for it. And a batch the scheduler lets linger to grow says so in its key's word, with the
+  places it has left: a request for it takes a place there and notifies nobody, and the tick
+  that ends the linger attaches everyone who did.
+- **Responses read in place.** A runner puts a response once, and every reader holds a reference
   into that one cell. The response type need not be `Clone`.
 - **No dependencies** unless a feature asks: `tokio` for tokio, and `tower` for
   `tower-layer`, `tower-service` and `pin-project-lite`.
 
-It uses `unsafe`, for the cells that hold payloads and responds and for the waker slots. Each
+It uses `unsafe`, for the cells that hold payloads and responses and for the waker slots. Each
 block says what it relies on. The words are checked under [loom](https://github.com/tokio-rs/loom),
 64 models of their interleavings; the pool and scheduler are tested tick by tick; and the
 drivers are tested on real threads and on a multi-thread tokio runtime.
@@ -407,7 +409,7 @@ tokio's semaphore:
 | `dataloader`'s `Loader` | 3,379 | 1,918 | 1,017 | 1,011 |
 | `Pool::submit` | 569 | 492 | 525 | 388 |
 | `Pool::submit`, combining driver | 530 | 535 | 526 | 385 |
-| **The same, each batch held until every task is aboard, or a millisecond** | | | | |
+| **The same, each batch lingering until every task has joined, or a millisecond** | | | | |
 | the channel and its task, waiting for every task | 514 | 398 | 212 | 221 |
 | `dataloader`'s `Loader`, its batch as large as the tasks | 576 | 1,061 | 1,041 | 1,038 |
 | `Pool::submit`, `Policy::batch_linger` a millisecond | 582 | 459 | 230 | 234 |
@@ -415,26 +417,26 @@ tokio's semaphore:
 
 - With one task, every row is mostly the task's own yield: the loop with nothing in it
   reads 263 ns.
-- With a slot for every task, a lease and an entry never meet the scheduler. A lease is 67
+- With a slot for every task, an acquire and an entry never meet the scheduler. An acquire is 67
   ns; `saa`'s semaphore, which is one word too, is 97, and the others 185 to 219. An entry
   is 109 against 207 to 454.
 - With a slot for every task, a submission under the combining driver never meets it
   either: its caller takes the slot and calls the dispatch closure itself, and its runner is
   spawned on the caller's own worker. 263 ns, where a permit and a spawned task cost 266 to
   283. Under the task driver, whose dispatch runs in the task alone, it is 784.
-- With four slots for sixteen tasks, most requests queue. A lease is 348 to 359 ns against 528
+- With four slots for sixteen tasks, most requests queue. An acquire is 348 to 359 ns against 528
   for tokio's semaphore and 626 for `asyncband`'s, which hand a permit to whoever has waited
   longest as the pool does; an entry 402 to 427 against 667 to 866; and a submission 580 to
   630 against 587 to 800. A submission that finds no room while the scheduler sleeps
-  rings nobody, and its runner finishes and wakes it, so it costs one tick, not three.
-- With two tasks for one slot, the lease that waits is all that waits, and whoever gives the
+  notifies nobody, and its runner finishes and wakes it, so it costs one tick, not three.
+- With two tasks for one slot, the acquire that waits is all that waits, and whoever gives the
   slot back hands it on with no tick of the scheduler: 347 to 349 ns, where the semaphores
-  read 318 to 328. So does the scheduler, of a lease it finds alone, so a pool with one
-  waiter at a time comes to rest there. An entry for a key is handed its slot the same
-  way, as the leader of its key's flight: 418 to 422 ns, where what is built on a
-  semaphore for a key reads 405 to 424. Every row of this column is one of two numbers,
-  35 to 70 ns apart, by a state of the runtime's that a run is in or is not, and its median
-  is the one more of the seven runs were in: `benches/study/` has it.
+  read 318 to 328. So does the scheduler, of an acquire it finds to be the sole waiter, so a
+  pool with one waiter at a time comes to rest there. An entry for a key is handed its slot
+  the same way, as the leader of its key's flight: 418 to 422 ns, where what is built on a
+  semaphore for a key reads 405 to 424. Every row of this column is one of two numbers, 35
+  to 70 ns apart, by a state of the runtime's that a run is in or is not, and its median is
+  the one more of the seven runs were in: `benches/study/` has it.
 - With two tasks to each key, a caller that finds its key in flight joins it in the key's
   own word and waits for the response, with no tick of the scheduler. With a slot for every
   task the pool reads 76 to 77 ns where the others read 102 to 350; with one task or two for
@@ -448,20 +450,20 @@ tokio's semaphore:
   task, and it is ahead of `dataloader`'s loader in every column; that loader runs one
   batch at a time behind a lock, and yields ten times before each. With one task or two, a
   batch of one or two is a group sent by a tick: 530 to 569 and 492 to 535 against 522 and
-  461. Held until full, with sixteen tasks the pool reads 230 to 240 against 212 to 221 for
+  461. Lingering until full, with sixteen tasks the pool reads 230 to 240 against 212 to 221 for
   the channel, and with one task or two 538 to 582 and 459 to 493 against 514 and 398: a
-  member takes a seat in a held batch with one compare-and-swap and rings nobody, and is
+  member takes a place in a lingering batch with one compare-and-swap and notifies nobody, and is
   still pushed, and attached by the tick that sends the batch off. Against the loader told to
   run a batch as large as the tasks it is ahead in every column but one task, where the two
   are level, 582 against 576.
-- As a tower layer the pool costs a lease and one count on its handle: 85 ns with a slot for
+- As a tower layer the pool costs an acquire and one count on its handle: 85 ns with a slot for
   every task against 212 for tower's own limit, 368 to 374 against 355 with two tasks for one
   slot, and 375 to 383 against 585 with four slots for sixteen. A call shared by key costs an
   entry and a clone of the response: 123, and 437 to 462.
-- `Pool::share` is an entry with its turns taken for the caller and the response cloned out,
-  and is not in the table. In a later sitting of seven runs, with sixteen tasks, it read 119
-  ns where `Pool::enter` read 111 with a slot for every task, and 429 where it read 403
-  with four slots; with two tasks to each key, 84 against 82 and 351 against 324.
+- `Pool::share` is an entry with what it resolves to taken for the caller and the response
+  cloned out, and is not in the table. In a later sitting of seven runs, with sixteen tasks,
+  it read 119 ns where `Pool::enter` read 111 with a slot for every task, and 429 where it
+  read 403 with four slots; with two tasks to each key, 84 against 82 and 351 against 324.
 - `async_lock::Semaphore` reads 214 ns with four slots for sixteen tasks because it hands
   nothing over: a permit given back goes to whoever asks next, and 95 acquires in 100 find one
   free at once, with twelve tasks waiting. With two tasks for one slot, one task takes the
@@ -476,13 +478,13 @@ The crates are there for scale: none of them orders anything by priority, and on
 `asyncband`'s group and `dataloader` share anything. They are tokio 1.54.1, async-lock 3.5.0,
 asyncband 0.7.4, saa 5.6.4, tower 0.5.3 and dataloader 0.18.0, and all but tokio are compiled
 only into a build made with `--cfg gateline_baselines`, which
-`benches/study/variants.py --runs 7 --features tokio,tower baselines=gateline_baselines` makes and runs; the
-table is from that build, in one sitting. Read small differences with care. The first two
-columns move from run to run: over those seven runs the loop with nothing in it read between
-240 and 284 ns with one task. And the semaphore's row, which has none of this crate's code
-in it, read 185 ns at sixteen tasks and, as the same row later in the same runs, 217.
-`benches/study/` has where the time goes, cell by cell, and the scripts that compare two
-trees.
+`benches/study/variants.py --runs 7 --features tokio,tower baselines=gateline_baselines`
+makes and runs; the table is from that build, in one sitting. Read small differences with
+care. The first two columns move from run to run: over those seven runs the loop with
+nothing in it read between 240 and 284 ns with one task. And the semaphore's row, which has
+none of this crate's code in it, read 185 ns at sixteen tasks and, as the same row later in
+the same runs, 217. `benches/study/` has where the time goes, cell by cell, and the scripts
+that compare two trees.
 
 The parts, on their own (`cargo bench --bench primitives --features internals`):
 
@@ -492,10 +494,10 @@ The parts, on their own (`cargo bench --bench primitives --features internals`):
 | take a slot from the pool status and give it back | 3.2 |
 | claim an index and release it | 3.4 |
 | push to a ring and pop it | 3.7 |
-| take a lease with room and give it back | 9.8 |
-| ride a request already in flight, on one thread that also schedules | 21 |
+| take a permit with room and give it back | 9.8 |
+| follow a request already in flight, on one thread that also schedules | 21 |
 | submit a request, schedule it, complete it, on one thread | 48 |
-| queue for a lease, be granted the slot by a tick, give it back, on one thread | 84 |
+| queue for a permit, be granted the slot by a tick, give it back, on one thread | 84 |
 | submit, schedule, complete, from one caller's thread to a scheduler thread and back | 370 |
 | the same with four callers, per request | 170 |
 

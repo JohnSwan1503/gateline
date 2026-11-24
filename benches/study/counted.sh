@@ -1,7 +1,8 @@
 #!/bin/bash
-# The workloads bench as a counting build: `--cfg gateline_probe`, against a copy of tokio patched to count
-# what its workers do. Under each row comes a second line: wakes and the ones that crossed
-# workers, polls, ticks and who made them, steals, parks, each per operation.
+# The workloads bench as a counting build: `--cfg gateline_probe`, against a copy of tokio
+# patched to count what its workers do. Under each row comes a second line: wakes and the
+# ones that crossed workers, polls, ticks and who made them, steals, parks, each per
+# operation.
 #
 #   benches/study/counted.sh [words that pick rows and columns, as the bench takes them]
 #   WORKERS=1 benches/study/counted.sh "=enter" 16/16

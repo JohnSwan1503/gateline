@@ -258,7 +258,7 @@ fn a_void_ticket_costs_nothing_but_closes_a_full_group() {
 }
 
 #[test]
-fn departure_ends_batching_not_riding() {
+fn dispatch_ends_batching_not_riding() {
     let group = AtomicGroup::new(Group::new(Sharing::Any, 2));
     assert_eq!(group.join(Sharing::Batch, CAP, 3, u16::MAX), Ok(1));
     let before = group.start(7);

@@ -13,7 +13,7 @@
 //! and yields to the runtime by its cooperative budget.
 //!
 //! The dispatch closure runs on the scheduler thread, inside `tick`. It must be cheap: hand
-//! the departure to a runner (a channel send, a task spawn) and return. A group performed
+//! the dispatch to a runner (a channel send, a task spawn) and return. A group performed
 //! there would stall every other caller's admission. The runner performs it, answers its
 //! members, and calls [`Pool::complete`].
 

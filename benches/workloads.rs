@@ -6,7 +6,7 @@
 //!
 //! - `lease`: `Pool::acquire`; the caller runs under the slot.
 //! - `enter`: `Pool::enter` with a key of the caller's own, so every caller leads.
-//! - `dispatch`: `Pool::submit`, and a runner task the dispatch closure spawns per departure.
+//! - `dispatch`: `Pool::submit`, and a runner task the dispatch closure spawns per dispatch.
 //!
 //! What each is read against:
 //!
@@ -46,7 +46,7 @@
 //!
 //! And rows that switch a part of a pool row off: `enter, unkeyed` shares nothing, `dispatch,
 //! inline` completes each group inside the dispatch closure with no runner, and `dispatch,
-//! runners` hands departures to tasks that live as long as the pool. `dispatch, shared` is the
+//! runners` hands dispatches to tasks that live as long as the pool. `dispatch, shared` is the
 //! combining driver with a dispatch closure any number of callers may call at once.
 //!
 //! `share` and `share, pairs` are `enter` and `enter, pairs` through `Pool::share`, which takes
@@ -950,11 +950,11 @@ fn stack_join(tasks: u64, slots: u16, _: bool) -> Round {
 /// How a `dispatch` row runs its groups.
 #[derive(Clone, Copy)]
 enum Runner {
-    /// A task spawned per departure, which yields under the slot.
+    /// A task spawned per dispatch, which yields under the slot.
     Spawned,
     /// No runner: the dispatch closure answers and completes, with no yield.
     Inline,
-    /// Tasks that live as long as the pool, a departure sent to each in turn.
+    /// Tasks that live as long as the pool, a dispatch sent to each in turn.
     Kept,
 }
 

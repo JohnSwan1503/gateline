@@ -189,7 +189,7 @@ pub struct Node {
     /// Which claim of the index this is, moved on by one at each reset. Through `sync`, so
     /// loom checks it against the reader word.
     generation: sync::AtomicU16,
-    /// Whether the caller runs the request itself, and the departure the scheduler grants it
+    /// Whether the caller runs the request itself, and the dispatch the scheduler grants it
     /// if so; see [`acquire`](crate::acquire). Written by the claimer at reset, read by the
     /// scheduler as it attaches the request, then the handshake between the two.
     grant: AtomicGrant,
@@ -232,7 +232,7 @@ impl Node {
         self.reset_as(submission, leader, false);
     }
 
-    /// [`reset`](Node::reset), for a request whose caller runs it, if `caller_runs`: its departure
+    /// [`reset`](Node::reset), for a request whose caller runs it, if `caller_runs`: its dispatch
     /// is granted to the caller rather than handed to the dispatch closure.
     #[inline]
     pub(crate) fn reset_as<Req>(
@@ -293,7 +293,7 @@ impl Node {
     /// pushed to it. But for a lease it does not attach, which it hands a slot with no group or
     /// leaves to wait alone: that one is its caller's to finish from that moment, and the
     /// scheduler has done with it by then, its one entry popped; see `acquire::hand_slot`.
-    /// One whose caller formed its departure itself was never pushed; see
+    /// One whose caller formed its dispatch itself was never pushed; see
     /// `acquire::dispatch_direct`. A promotion of it is, and that entry finds it in group zero,
     /// which is no group, or in the group the scheduler gave it, already departed, or finished:
     /// the scheduler does nothing to it in any of them.
@@ -405,10 +405,10 @@ impl Node {
     /// knows is claimed. Two loads, where the word and then [`state`](Node::state) are three.
     /// Of a request that was pushed to it, the scheduler alone attaches, detaches and finishes, so
     /// for it the role in the word and the finished bit are of one moment in whichever order
-    /// they are read; a caller's promotion or cancel moves neither. A departure its caller
+    /// they are read; a caller's promotion or cancel moves neither. A dispatch its caller
     /// formed is attached before anything can name it, and finished once, by whoever ran it: a
     /// finish that lands between the two loads reads as attached, the state before it, and the
-    /// scheduler settles which it is by the departure's lease word; see `attach_follower`.
+    /// scheduler settles which it is by the dispatch's lease word; see `attach_follower`.
     #[inline]
     pub(crate) fn word_and_state(&self) -> (Request, State) {
         let word = self.word.load();

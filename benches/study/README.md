@@ -212,7 +212,7 @@ stacks 103 to 350.
    scheduler's until that group is retired.
 4. **Callers that share a key all go through the scheduler, and a stack built on a
    semaphore is ahead of them.** No bench row had callers sharing a key, so what a join of
-   a direct departure costs had tests and no number. The `pairs` rows have two tasks to a
+   a direct dispatch costs had tests and no number. The `pairs` rows have two tasks to a
    key: see [two tasks to a key](#two-tasks-to-a-key). With a slot for every task `enter`
    reads 532 ns an operation where it reads 112 with a key for each task, and the stacks
    107 to 350. Built, on 2026-11-13: a caller that finds its key in flight joins the
@@ -475,7 +475,7 @@ What the pool decides is what it decided, with these exceptions:
   a flight in the word, which keeps no count. The scheduler attaches it as before, and if it
   meets such a flight it leads a group of its own beside it, where before it rode.
 - Whoever joins a flight is not among its leader's `Leader::members()`, also when it joined
-  while the leader waited for a slot. Before, requests attached ahead of the departure were.
+  while the leader waited for a slot. Before, requests attached ahead of the dispatch were.
 - A request too late for a flight makes its key the scheduler's until the group it then
   leads is retired.
 - Two keys whose hashes share a slot and fourteen more bits: the second caller joins the
@@ -488,7 +488,7 @@ What the pool decides is what it decided, with these exceptions:
 
 Thirty-three mutants of the protocol are each caught, by a loom model or a test: the list
 is not in the tree. Two survived at first and were real. An end that left the moment of
-departure standing let a caller join the next flight in the slot by the last one's moment,
+dispatch standing let a caller join the next flight in the slot by the last one's moment,
 which is why a waiting flight says so in the word. And a rider finished before its claim
 on the leader's cell was counted, which no caller could reach and the model now asserts.
 
@@ -766,7 +766,7 @@ Estimates, each with what it rests on.
   before the scheduler kept that rule too, 33 to 146 were, since a slot held in a group is
   the scheduler's to take back. Built for an entry that leads its key's flight on
   2026-11-13: [a leader that waits alone](#a-leader-that-waits-alone). An entry with no
-  key would need whoever hands it the slot to make it the leader of a departure, as that
+  key would need whoever hands it the slot to make it the leader of a dispatch, as that
   one is made the leader of a flight that leaves. A submission would need a dispatch any
   thread may call, which the combining driver has and the others do not.
 

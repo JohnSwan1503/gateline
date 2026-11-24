@@ -223,7 +223,7 @@ where
     /// `dispatch` is called on that thread with each [`Dispatch`]: one piece of work, or one
     /// batch, that now holds a slot. It is handed the pool as well, so it need own nothing.
     /// It must not do the work itself, which would hold up everyone else's turn: it passes
-    /// the departure to whatever does, a channel or a thread pool, and returns. That runner
+    /// the dispatch to whatever does, a channel or a thread pool, and returns. That runner
     /// makes a [`Job`](crate::Job) of it with [`Pool::job`], which has what each request
     /// aboard asked for and takes its answer, and gives the slot back as it is dropped.
     pub fn spawn_with(
@@ -254,7 +254,7 @@ where
 
     /// As [`spawn_with`](Builder::spawn_with), with the scheduler as a task on the tokio
     /// runtime this is called from. `dispatch` runs in that task, and usually hands the
-    /// departure to a task of its own:
+    /// dispatch to a task of its own:
     ///
     /// ```
     /// use gateline::{

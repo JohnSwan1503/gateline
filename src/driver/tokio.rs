@@ -6,7 +6,7 @@
 //! `fetch_and` and the waker's wake, from any thread, so callers on plain threads and runners
 //! on other runtimes wake it just the same. When the scheduler has something timed to do it
 //! waits on one reusable [`Sleep`] as well. The task never blocks and never performs a group:
-//! the dispatch closure runs inside it, and should hand the departure on (a channel send,
+//! the dispatch closure runs inside it, and should hand the dispatch on (a channel send,
 //! `tokio::spawn`) and return.
 //!
 //! It is a good citizen of the runtime. Each pass spends a unit of the task's cooperative
@@ -168,7 +168,7 @@ where
 /// caller names no group. If the closure needs the runtime, to spawn a runner say, every
 /// thread that submits must be inside it; and whatever it does, a caller waits for. If it
 /// panics on a caller's thread, the panic unwinds through that caller's [`Pool::submit`] and
-/// leaves the scheduler as it was, but the departure is not taken back: unless the closure
+/// leaves the scheduler as it was, but the dispatch is not taken back: unless the closure
 /// passed it on first, its slot stays taken.
 ///
 /// With callers that run their own work, [`Pool::acquire`] and [`Pool::enter`], it is never
@@ -179,7 +179,7 @@ where
 /// there and then does, keeps the pool that keeps it: neither is freed when the last handle
 /// outside it goes, nor anything a request still held. A pool that lasts as long as its
 /// process loses nothing by that. For one that is made and dropped again, have `dispatch` send
-/// each departure to a runner that owns the handle, over a channel say, and end the runner
+/// each dispatch to a runner that owns the handle, over a channel say, and end the runner
 /// with the pool; or use [`spawn`], whose task owns its dispatch and drops it as it ends.
 ///
 /// A pass a caller runs spends none of the task's cooperative budget, and the task may wait
@@ -212,7 +212,7 @@ where
         // It has work of its own to get on with: the task's wake is cheaper to it than a pass.
         Notifier::RunsOn => wake_driver(&for_notify.waker),
     });
-    // A caller that forms its own departure dispatches it too, with no lock: the scheduler
+    // A caller that forms its own dispatch dispatches it too, with no lock: the scheduler
     // has no part in it.
     pool.on_direct(move |work| dispatch(work));
     let task = tokio::spawn(serve(Shared(access), Arc::clone(&wake), timer));

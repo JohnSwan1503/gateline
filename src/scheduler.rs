@@ -41,7 +41,7 @@
 //! its group is abandoned and every request on it is detached and refused, so each reads as
 //! refused, never as done.
 //!
-//! A caller under a driver may form a departure of its own, with no group. Work that shares
+//! A caller under a driver may form a dispatch of its own, with no group. Work that shares
 //! nothing does when nothing is left to decide: room, and nothing waiting at its urgency or
 //! above; see `acquire::dispatch_direct`. The scheduler hears of it only if a request rides it by
 //! name, and then gives it a group as it stands, whose end is retired as any group's is; see
@@ -285,9 +285,9 @@ struct GroupInfo {
     since: Option<u64>,
     started_at: Option<Instant>,
     exclusive: bool,
-    /// The leader's caller runs the group: its departure is granted to it, not dispatched.
+    /// The leader's caller runs the group: its dispatch is granted to it, not dispatched.
     caller_runs: bool,
-    /// The departure as it was sent, for a group that is re-led or ended after its leader went
+    /// The dispatch as it was sent, for a group that is re-led or ended after its leader went
     /// away.
     sent: Option<Dispatch>,
     /// The group is only its leader's place in the queue: the request leads the flight in its
@@ -397,8 +397,8 @@ pub struct Scheduler<Req, Res> {
     open_batches: Vec<u64>,
     /// What this scheduler last said in `PublishedPolicy::open_batches`, which it alone stores.
     had_open_batches: bool,
-    /// By request index: the group the scheduler gave the direct departure that request leads,
-    /// when it adopted it, or zero; see `adopt`. Whoever ends the departure names the request.
+    /// By request index: the group the scheduler gave the direct dispatch that request leads,
+    /// when it adopted it, or zero; see `adopt`. Whoever ends the dispatch names the request.
     adopted: Vec<u16>,
     /// By request index: the group on which the leader of a flight waits for its slot, or
     /// zero; see `lead_flight`.
@@ -480,7 +480,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// entries included, and only entries pushed while it runs can reach the bound: a flood
     /// of requests submitted and dropped as fast as the pass frees their indices. Then it
     /// leaves the rest for the next pass and rings the bell, so [`try_park`](Scheduler::try_park) says
-    /// to pass again, and departures and the driver's turn to yield are not held up. And it
+    /// to pass again, and dispatches and the driver's turn to yield are not held up. And it
     /// retires what had ended when it came to that: a group that ends later in the pass is the
     /// next pass's, which whoever ended it rings for.
     ///
@@ -621,7 +621,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     ///
     /// A group is retired on its own side's word only: one a caller leads when the entry is
     /// marked [`LED`], as its leader's completion is, and one a runner was handed when it is
-    /// not. An entry from the other side is a runner's `complete` of a departure it was never
+    /// not. An entry from the other side is a runner's `complete` of a dispatch it was never
     /// handed: a bug, but one safe code can write, and acting on it would finish members whose
     /// payloads their leader may hold lent, and free them under it. It is dropped.
     ///
@@ -643,7 +643,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         // Bare group indices, with no serial: a group's index cannot be claimed again before it
         // is popped here, since only the scheduler frees group indices, and only after this.
         while let Some(entry) = self.retired.pop() {
-            // A direct departure the scheduler adopted is named by its leader, since whoever
+            // A direct dispatch the scheduler adopted is named by its leader, since whoever
             // ends it was never told its group.
             let direct = entry & DIRECT != 0;
             let mut group = if direct {
@@ -703,13 +703,13 @@ impl<Req, Res> Scheduler<Req, Res> {
         ended
     }
 
-    /// Give the direct departure the request at `leader` leads a group of the scheduler's own,
+    /// Give the direct dispatch the request at `leader` leads a group of the scheduler's own,
     /// as it stands, departed on its slot with its leader aboard, so that an explicit ride of
     /// it has a group to be attached to, and so that it is retired as any group is. Returns the
     /// group.
     ///
     /// For work that shares nothing, whose lease word the scheduler has just marked adopted:
-    /// the departure stands until the scheduler ends it, since whoever runs it can no longer
+    /// the dispatch stands until the scheduler ends it, since whoever runs it can no longer
     /// end it alone, and puts its end where the scheduler finds it; so the request's fields
     /// are its own, and its lease word keeps its slot. Nothing joins such a group by key.
     #[cold]
@@ -956,7 +956,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     }
 
     /// For a ride of the request at `owner`, which is attached to no group: the group of the
-    /// direct departure it leads, adopted here if it still flies, or `None` if its end came
+    /// direct dispatch it leads, adopted here if it still flies, or `None` if its end came
     /// first. Work that shares nothing, so its lease word arbitrates; a ticket holds the
     /// request, so the index is still its own.
     #[cold]
@@ -1437,7 +1437,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// slot of the pool: in a group of its own, which is only its place in the queue. The
     /// group names no key and nothing joins it: whoever comes for the key joins the flight,
     /// in its slot, with no pass, or is joined to it by the scheduler ([`follow_flight`]).
-    /// When the group departs the slot it took is handed to the leader, whose departure is
+    /// When the group departs the slot it took is handed to the leader, whose dispatch is
     /// then as one it formed itself, and the group is forgotten ([`hand_flight`]).
     ///
     /// Queued at the urgency the flight's word says it waits at: the leader's, or that of
@@ -1616,7 +1616,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     }
 
     /// The group a flight's leader waited on has departed: the slot it took is handed to the
-    /// leader, as the grant of a departure with no group, which the leader ends itself as it
+    /// leader, as the grant of a dispatch with no group, which the leader ends itself as it
     /// ends one it formed, answering whoever joined the flight; and the group is forgotten.
     /// The moment the flight left is stamped in its key's slot first, for the ride window
     /// of whoever comes from here.
@@ -1673,7 +1673,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         for kind in [Sharing::Coalesce, Sharing::Batch] {
             // A rider adds no weight: no work is done for it. So a group weighs what its
             // leader and its batch do, which is settled when it departs, and the weight its
-            // completion gives back is the weight its departure took.
+            // completion gives back is the weight its dispatch took.
             let (weight, most) = if kind == Sharing::Batch {
                 (node.weight(), weight_cap)
             } else {
@@ -1799,7 +1799,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         } else if state == State::Done {
             finish(shared, index);
         } else {
-            // Attached to group zero is a direct departure, which has no group until something
+            // Attached to group zero is a direct dispatch, which has no group until something
             // comes to ride it: this does. If its end came first, its answer is in its cell
             // already, put before the completion that ended it, and the ride reads it as the
             // ride of a finished request does.
@@ -2361,7 +2361,7 @@ fn nanos(duration: Duration) -> u64 {
 }
 
 /// The attached request at `node` sits on `group` from here, in the role it has: for a request
-/// whose departure the scheduler gives a group, or takes one from. A promotion or a cancel
+/// whose dispatch the scheduler gives a group, or takes one from. A promotion or a cancel
 /// may move the word meanwhile, each once. Returns its profile as the swap found it.
 fn reattach(node: &crate::node::Node, group: u16) -> crate::profile::Profile {
     let mut word = node.word().load();

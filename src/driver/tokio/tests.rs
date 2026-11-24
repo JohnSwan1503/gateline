@@ -543,7 +543,7 @@ fn two_callers_are_inside_the_dispatch_at_once() {
     });
 }
 
-/// A ride of a submission its caller dispatched itself: the scheduler adopts the departure, if
+/// A ride of a submission its caller dispatched itself: the scheduler adopts the dispatch, if
 /// it still flies, and the ride reads its answer either way.
 #[test]
 fn a_ride_of_a_submission_its_caller_dispatched_reads_its_answer() {
@@ -554,7 +554,7 @@ fn a_ride_of_a_submission_its_caller_dispatched_reads_its_answer() {
             Arc::new(std::sync::Mutex::new(VecDeque::new())),
         );
         let kept = Arc::clone(&dispatched);
-        // The dispatch keeps each departure for the test to complete when it likes.
+        // The dispatch keeps each dispatch for the test to complete when it likes.
         let handle = spawn_combining(pool.clone(), scheduler, move |dispatch| {
             kept.lock().unwrap().push_back(dispatch);
         });
@@ -768,9 +768,9 @@ fn nothing_claimed(pool: &Pool<u64, u64>, requests: u16) -> bool {
 }
 
 /// What a ticket, a ride of it and a promotion of it come to, in the order a caller made
-/// them, with the dispatch keeping each departure until the script completes it: under the
+/// them, with the dispatch keeping each dispatch until the script completes it: under the
 /// driver whose callers dispatch for themselves, if `direct`, and under the task driver, which
-/// dispatches every departure from a pass, if not.
+/// dispatches every dispatch from a pass, if not.
 fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
     block_on(async move {
         let (pool, scheduler) = Pool::<u64, u64>::new(2, 8, Policy::for_slots(2));
@@ -840,7 +840,7 @@ fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
         perform(10);
         read.push(format!("ride dropped: {:?}", ticket.await));
 
-        // A ride of a ride, the first made before the departure ends and the second after.
+        // A ride of a ride, the first made before the dispatch ends and the second after.
         let ticket = pool.submit(Submission::new(Profile::write(), 5));
         tick().await;
         let follower = pool.follow(&ticket);
@@ -876,7 +876,7 @@ fn a_submission_its_caller_dispatched_reads_as_one_the_scheduler_sent() {
 }
 
 /// Callers on every worker submit, ride, promote and drop at once, under the driver whose
-/// callers dispatch for themselves, with a runner spawned for each departure and with a
+/// callers dispatch for themselves, with a runner spawned for each dispatch and with a
 /// dispatch that performs it there and then, on whichever thread called: every ticket still
 /// held reads its own answer, nobody is left waiting, and every slot and request index comes
 /// back.

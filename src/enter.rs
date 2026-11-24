@@ -1,6 +1,6 @@
 //! Keyed work the callers run; see [`Pool::enter`](crate::Pool::enter).
 //!
-//! The first caller to enter for a key leads its group: the scheduler grants it the departure,
+//! The first caller to enter for a key leads its group: the scheduler grants it the dispatch,
 //! slot and all, as it grants a [`Permit`](crate::Permit), and its [`Enter`] resolves to a
 //! [`Leader`]. It runs the work for everyone aboard, with their payloads lent to it where they
 //! lie, puts their answers, and finishes. The rest resolve to their answers, read in place.
@@ -37,7 +37,7 @@
 //!   ([`Pool::payload`](crate::Pool::payload)). So lending marks the cell lent, and a take
 //!   of a lent cell finds nothing; see [`Handoff::lend`](crate::handoff::Handoff::lend).
 //! - the release of the member's request, which comes after it is finished: by the scheduler,
-//!   only as it retires the group, or by the leader of a departure with no group, of its own
+//!   only as it retires the group, or by the leader of a dispatch with no group, of its own
 //!   request, as it ends it. A group a caller leads is retired on its leader's word alone,
 //!   [`Leader::finish`] or the loss of the lead, never on a runner's
 //!   [`Pool::complete`](crate::Pool::complete), which a leader does not control; see
@@ -471,7 +471,7 @@ impl<'a, Req, Res> Enter<'a, Req, Res> {
         if let Some(dispatch) = granted {
             // The lead holds the request's claim from here.
             mem::forget(self.ticket.take());
-            // A departure the caller formed itself has no group, and nobody led it before.
+            // A dispatch the caller formed itself has no group, and nobody led it before.
             let head = match dispatch.group {
                 0 => index,
                 group => pool.shared().heads[usize::from(group)]
@@ -1657,7 +1657,7 @@ mod tests {
     }
 }
 
-/// Departures a caller forms itself, on a pool whose driver has handed over its clock: here
+/// Dispatches a caller forms itself, on a pool whose driver has handed over its clock: here
 /// the tests hand it over, and pass by hand to see exactly which passes are needed.
 #[cfg(all(test, not(loom)))]
 mod direct_tests {
@@ -1926,7 +1926,7 @@ mod direct_tests {
     }
 
     #[test]
-    fn a_departure_nobody_joined_is_over_when_its_leader_goes() {
+    fn a_dispatch_nobody_joined_is_over_when_its_leader_goes() {
         let (pool, mut scheduler) = pool(1, Policy::for_slots(1));
         let mut a = pool.enter(read());
         drop(lead(&mut a));

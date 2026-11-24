@@ -471,7 +471,7 @@ slot for every task on four workers nothing shows: `enter` 113 to 111.
 
 What the pool decides is what it decided, with these exceptions:
 
-- A request capped in how many it shares with (`sharing_at_most`) neither leads nor joins
+- A request capped in how many it shares with (`with_max_batch_size`) neither leads nor joins
   a flight in the word, which keeps no count. The scheduler attaches it as before, and if it
   meets such a flight it leads a group of its own beside it, where before it rode.
 - Whoever joins a flight is not among its leader's `Leader::members()`, also when it joined

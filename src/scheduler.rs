@@ -49,7 +49,7 @@
 //!
 //! Work that rides by its key leads or joins its key's *flight*, in the key's slot of the
 //! pool's [`flights`](crate::flights), and a flight's leader responds and wakes whoever
-//! joined it, with no tick; see `acquire::fly`. The scheduler hears of a flight three ways:
+//! joined it, with no tick; see `acquire::enter_flight`. The scheduler hears of a flight three ways:
 //!
 //! - Its leader found no room and comes for a slot. It is queued in a group that is only its
 //!   place in line, and when that group would depart, the slot is handed to the leader as a
@@ -905,7 +905,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// ends the flight to answer and wake; with no window, as a ride of a request in a group
     /// has none, and moving a flight that waits up to its own priority. It keeps its claim
     /// on `target`, and the word of it, until whoever ends the flight moves it to the
-    /// leader's cell (`acquire::land`); so a ride that is sent back with a flight that will
+    /// leader's cell (`acquire::finish_flight`); so a ride that is sent back with a flight that will
     /// not carry it is a ride of `target` still.
     ///
     /// Which flight that is, the scheduler noted as it joined `target`: by its leader, whose
@@ -1423,7 +1423,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// for a slot of the pool? Work that rides and does not batch, that the scheduler would
     /// simply hold until a slot came: interactive or critical, not exclusive. Under a
     /// driver, whose clock the callers that join a flight read, and a policy that lets a
-    /// follower of every priority join a group in flight. What `acquire::fly` asks of a caller.
+    /// follower of every priority join a group in flight. What `acquire::enter_flight` asks of a caller.
     fn leads_flights(&self, profile: crate::profile::Profile) -> bool {
         // The clock first: a scheduler passed by hand has none, and asks nothing more.
         self.shared.clock.get().is_some()
@@ -2499,7 +2499,7 @@ fn listed<Req, Res>(shared: &Shared<Req, Res>, top: u16, request: u16) -> bool {
     false
 }
 
-/// Link `index` on as the latest aboard `standing`'s group. After the one before it, by that
+/// Link `index` on as the latest aboard `info`'s group. After the one before it, by that
 /// one's link: but the first to board a group that has left for a runner that finishes whom it
 /// was sent with heads a list of its own, since the one before it is that runner's to finish,
 /// and its index may be another request's by now.

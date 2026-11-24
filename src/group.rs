@@ -347,7 +347,7 @@ const fn progress_field(progress: Progress) -> u64 {
     u64::from_ne_bytes([0, progress.discriminant(), 0, 0, 0, 0, 0, 0])
 }
 
-/// The word with only `tickets` in the tickets field, to add to a packed group.
+/// The word with only `members` in the members field, to add to a packed group.
 const fn members_field(members: u16) -> u64 {
     let [t0, t1] = members.to_ne_bytes();
     u64::from_ne_bytes([0, 0, t0, t1, 0, 0, 0, 0])

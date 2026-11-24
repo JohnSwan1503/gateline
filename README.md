@@ -209,7 +209,7 @@ assert_eq!(by_path("users/7").key, by_path("users/7").key);
 
 A key is all the pool knows of what the work is. Requests with equal keys are the same work to
 it, and one may read another's response; keys are compared whole, so two that differ never
-share. `keyed` takes a number that names the work already, a row's id. `keyed_by` takes
+share. `with_key` takes a number that names the work already, a row's id. `with_hashed_key` takes
 anything that hashes, a path or a tenant and a row, and keys by its hash under a key the
 process draws at random: nobody outside can choose keys that collide, and two different keys
 in flight together share a response once in 2^64.

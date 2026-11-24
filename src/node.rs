@@ -159,7 +159,7 @@ fn hashed<K: Hash + ?Sized>(key: &K) -> u64 {
 /// The submission fields are written by the claimer before the index is pushed and read by
 /// the scheduler after it is popped, and the push and pop order them, so the fields are plain
 /// relaxed atomics rather than anything cleverer. An entry can outlive its request, though,
-/// and be popped while the index's next claimer is writing them: the serial says whose they
+/// and be popped while the index's next claimer is writing them: the generation says whose they
 /// are; see [`Node::state_for`]. The leader is written by the scheduler before it finishes
 /// the request and read by the ticket after it sees the finish, which the reader word orders
 /// the same way. The link to the next member is the scheduler's to write, as members join;
@@ -223,10 +223,10 @@ impl Node {
     /// out, unless a finish's wake still held the slot then, and the claimer's first
     /// registration replaces what was left, or keeps it if it wakes the same task.
     ///
-    /// The serial moves on first, and the reader word is stored last, with `Release`: the
+    /// The generation moves on first, and the reader word is stored last, with `Release`: the
     /// scheduler may pop an entry of the request before while this runs, and that order is how
     /// [`Node::state_for`] tells whose node it reads. One load and one store more than the
-    /// fields themselves, and no read-modify-write, since nobody else writes the serial.
+    /// fields themselves, and no read-modify-write, since nobody else writes the generation.
     #[inline]
     pub fn reset<Req>(&self, submission: &Submission<Req>, leader: u16) {
         self.reset_as(submission, leader, false);
@@ -268,26 +268,26 @@ impl Node {
     }
 
     /// Which claim of the index this is. Each [`reset`](Node::reset) moves it on by one, so a
-    /// queue entry that carries another serial outlived its request. One relaxed load: an
-    /// entry's push and pop order its serial as they order the rest of the reset, and
+    /// queue entry that carries another generation outlived its request. One relaxed load: an
+    /// entry's push and pop order its generation as they order the rest of the reset, and
     /// [`Node::state_for`] leans on the reader word for what they do not.
     #[inline]
     pub fn generation(&self) -> u16 {
         self.generation.load(Ordering::Relaxed)
     }
 
-    /// The word and the state of the request that `serial` names, or `None` if the node has
-    /// moved on from it: for the scheduler, as it pops an entry. Five loads: the serial, the
-    /// word, the two of [`Node::state`], and the serial again.
+    /// The word and the state of the request that `generation` names, or `None` if the node has
+    /// moved on from it: for the scheduler, as it pops an entry. Five loads: the generation, the
+    /// word, the two of [`Node::state`], and the generation again.
     ///
     /// An entry can outlive its request. One stuck behind a ring slot whose producer had not
     /// published is popped a pass late, by when its request may be finished, its index freed
     /// and claimed again, and the claimer part way through [`Node::reset`]. The first look at
-    /// the serial turns away an entry whose request is long gone, before anything else is
+    /// the generation turns away an entry whose request is long gone, before anything else is
     /// read; the second, one whose index was claimed again while this read. A claimer moves
-    /// the serial on before it stores the reader word, and stores that with `Release`, so a
+    /// the generation on before it stores the reader word, and stores that with `Release`, so a
     /// state read from a claimer's reader word is followed by a load that finds the claimer's
-    /// serial. A state read from the request's own reader word stays the request's: if it says
+    /// generation. A state read from the request's own reader word stays the request's: if it says
     /// finished, the scheduler leaves the request be, and if not, nothing can free the index
     /// while the scheduler acts on it, since only the scheduler finishes a request that was
     /// pushed to it. But for a lease it does not attach, which it hands a slot with no group or
@@ -298,7 +298,7 @@ impl Node {
     /// which is no group, or in the group the scheduler gave it, already departed, or finished:
     /// the scheduler does nothing to it in any of them.
     ///
-    /// The serial is sixteen bits, so an entry that outlives 65,536 claims of its index passes
+    /// The generation is sixteen bits, so an entry that outlives 65,536 claims of its index passes
     /// both looks and reads the claimer's request as its own. The claimer stores the reader
     /// word last, so a state read from it is the claimer's, waiting, and what is read after
     /// it, the leader and the link, is the claimer's too, never the claim before's. The word
@@ -493,11 +493,11 @@ mod loom_tests {
         });
     }
 
-    /// The same, 65,535 claims later, so the claimer's serial is the late entry's again: a
+    /// The same, 65,535 claims later, so the claimer's generation is the late entry's again: a
     /// waiting request read through it is the claimer's, leader and link too, never the old
     /// claim's ride and group.
     #[test]
-    fn loom_a_serial_come_round_reads_the_claimer_whole() {
+    fn loom_a_generation_come_round_reads_the_claimer_whole() {
         loom::model(|| {
             let node = Arc::new(Node::new());
             node.reset(&Submission::new(Profile::read(), ()), 7);
@@ -511,7 +511,7 @@ mod loom_tests {
                 let node = Arc::clone(&node);
                 thread::spawn(move || node.reset(&Submission::new(Profile::write(), ()), 0))
             };
-            // The late entry is popped once the claimer has moved the serial round.
+            // The late entry is popped once the claimer has moved the generation round.
             while node.generation() != generation {
                 thread::yield_now();
             }

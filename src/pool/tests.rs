@@ -426,7 +426,7 @@ fn an_entry_that_outlives_its_request_is_not_taken_for_the_next_claim_of_its_ind
     assert_eq!(b.index(), index, "one thread claims the same index again");
     assert_ne!(pool.shared().requests.get(index).generation(), generation);
 
-    // The front is published at last, as an entry of the index under the old serial.
+    // The front is published at last, as an entry of the index under the old generation.
     best_effort.publish(blocked, Entry { index, generation }.to_bits());
     assert!(
         tick(&mut scheduler, now).is_empty(),
@@ -457,7 +457,7 @@ fn an_entry_that_outlives_its_request_is_not_taken_for_the_next_claim_of_its_ind
 }
 
 #[test]
-fn an_entry_whose_serial_is_not_the_nodes_is_skipped_without_touching_the_node() {
+fn an_entry_whose_generation_is_not_the_nodes_is_skipped_without_touching_the_node() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let busy = pool.submit(Submission::new(Profile::write(), "busy"));
@@ -1087,7 +1087,7 @@ fn a_pass_takes_at_most_a_ring_from_each_ring_and_rings_for_the_rest() {
     let queue = &pool.shared().queue;
     let ring = queue.ring(Priority::Background);
     let capacity = ring.capacity();
-    // A ring full of entries that outlived their requests: the first index, at a serial it
+    // A ring full of entries that outlived their requests: the first index, at a generation it
     // never had.
     let stale = Entry {
         index: 1,

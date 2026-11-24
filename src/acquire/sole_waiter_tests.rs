@@ -905,7 +905,7 @@ fn a_waiter_adopted_beside_more_urgent_work_waits_its_turn_by_priority() {
 
 /// A word read from the place claims the waiter that was read, and not one that came since
 /// for the same request, of the same priority and weight: its index was claimed again, and
-/// the serial in the word moved on. So a look at the pool taken for one waiter is never
+/// the generation in the word moved on. So a look at the pool taken for one waiter is never
 /// spent on another.
 #[test]
 fn a_word_read_before_a_waiter_left_claims_nobody_who_came_after() {

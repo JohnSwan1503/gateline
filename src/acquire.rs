@@ -526,17 +526,17 @@ pub(crate) struct Concluded {
 ///  0..16  request   the waiter's request
 /// 16..32  weight    what its work weighs
 /// 32..34  priority   its priority's index
-/// 48..64  serial    which claim of the request's index this is
+/// 48..64  generation    which claim of the request's index this is
 /// ```
 ///
-/// Everything a give-back decides by is in the word, and the serial makes the word one
+/// Everything a give-back decides by is in the word, and the generation makes the word one
 /// waiter's: a compare-and-swap from a word read claims the waiter that was read, in the
 /// place the whole time between, and not another that came since for the same index, of the
 /// same priority and weight. A give-back decides by a look at the pool it takes between its
 /// read and its compare-and-swap, and that look is good for the waiter that was waiting when
 /// it was taken, not for one that came after.
 ///
-/// The serial is the node's, sixteen bits, as a queue entry carries it
+/// The generation is the node's, sixteen bits, as a queue entry carries it
 /// ([`Node::state_for`]). So a give-back that stood between its read and its
 /// compare-and-swap while the index was claimed 65,536 times, and then found it waiting
 /// alone again with the same priority and weight, would hand that waiter a slot by a look
@@ -554,7 +554,7 @@ impl SoleWaiter {
         SoleWaiter(AtomicU64::new(0))
     }
 
-    /// The word for the lease whose request is `index`, on the claim of it that `serial`
+    /// The word for the lease whose request is `index`, on the claim of it that `generation`
     /// names.
     #[inline]
     fn word(index: u16, priority: Priority, weight: u16, generation: u16) -> u64 {
@@ -785,7 +785,7 @@ fn hand_back<Req, Res>(shared: &Shared<Req, Res>, slot: u16, weight: u16) -> Opt
 /// was taken with, so only to work that weighs the same. The pool is read once, with a load:
 /// if the answer is yes then, the handover is a release and a take at that instant, which no
 /// taker in between can tell from the two, since the count never moved. And the waiter it is
-/// for was waiting at that instant: the word carries its request's serial, so the
+/// for was waiting at that instant: the word carries its request's generation, so the
 /// compare-and-swap takes the waiter that was read before the look, and not one that came
 /// after it for the same index.
 ///
@@ -1036,7 +1036,7 @@ fn settle(
     }
 }
 
-/// The scheduler takes whoever waits alone: its request, its priority and its serial, as an
+/// The scheduler takes whoever waits alone: its request, its priority and its generation, as an
 /// entry of its rank's ring would carry them, or `None` if nobody waits, or if somebody else
 /// took the waiter first. One load, and one compare-and-swap if somebody waits. The request
 /// is the scheduler's from here, to attach as one popped from its ring, and its caller cannot

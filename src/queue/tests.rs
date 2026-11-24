@@ -6,7 +6,7 @@ use std::{
 
 use super::*;
 
-/// An entry for `index`, with a serial that differs from it in every bit, so a half that went
+/// An entry for `index`, with a generation that differs from it in every bit, so a half that went
 /// astray shows.
 fn entry(index: u16) -> Entry {
     Entry {

@@ -1,5 +1,5 @@
 //! What callers have submitted and the scheduler has not yet seen: an [`Entry`] per request,
-//! its index and serial, by priority, in the order they came. One bounded [`Ring`] per priority,
+//! its index and generation, by priority, in the order they came. One bounded [`Ring`] per priority,
 //! with any number of producers and exactly one consumer, the scheduler.
 //!
 //! ## Why one consumer
@@ -24,8 +24,8 @@
 //!
 //! A stale entry can outlive its request, too. A pop stops at a slot whose producer has not
 //! published yet, and what is behind it waits for a later pass, by when the request may be
-//! finished, its index freed and claimed again. So an entry carries the request's serial
-//! beside its index, and the scheduler skips one whose serial is not the node's.
+//! finished, its index freed and claimed again. So an entry carries the request's generation
+//! beside its index, and the scheduler skips one whose generation is not the node's.
 //!
 //! ## What has ended
 //!
@@ -107,7 +107,7 @@ use crate::profile::Priority;
 /// the index in the low half, so a ring slot holds one as a `u32` and costs what it did when
 /// it held an index alone.
 ///
-/// The serial is how the scheduler tells an entry that outlived its request, its index since
+/// The generation is how the scheduler tells an entry that outlived its request, its index since
 /// freed and claimed again, from one of the request that holds the index now. Every claim
 /// moves it on by one, so a stale entry passes for a live one only if its index is claimed
 /// 65536 times, or a multiple of that, between the entry's push and its pop.

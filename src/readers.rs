@@ -134,7 +134,7 @@ impl AtomicReaders {
 
     /// Start over with `count` readers and the scheduler not done. For the arena's claimer
     /// only, before the index is published. One store, with `Release`: the scheduler may read
-    /// it through a late entry of the request before, and must then see the serial the
+    /// it through a late entry of the request before, and must then see the generation the
     /// claimer moved on first; see [`Node::state_for`](crate::node::Node::state_for).
     #[inline]
     pub fn reset(&self, count: u32) {

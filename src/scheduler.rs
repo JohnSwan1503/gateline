@@ -640,7 +640,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     fn retire_taken(&mut self) -> bool {
         self.retired.take_all();
         let mut ended = false;
-        // Bare group indices, with no serial: a group's index cannot be claimed again before it
+        // Bare group indices, with no generation: a group's index cannot be claimed again before it
         // is popped here, since only the scheduler frees group indices, and only after this.
         while let Some(entry) = self.retired.pop() {
             // A direct dispatch the scheduler adopted is named by its leader, since whoever

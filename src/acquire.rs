@@ -12,7 +12,7 @@
 //! Otherwise the request goes through the scheduler as whatever waits does: it queues at its
 //! priority, is attached to a group of its own, and departs when the scheduler finds it a slot, in
 //! priority order with everything else that waits. The dispatch is handed to the caller rather
-//! than to the dispatch closure: the scheduler writes it into the request's lease word and
+//! than to the dispatch closure: the scheduler writes it into the request's grant word and
 //! wakes the caller, whose [`Acquire`] future resolves to a [`Permit`] that completes the group
 //! when it drops.
 //!
@@ -24,7 +24,7 @@
 //! have to be ordered against, and nothing has been pushed that it has yet to see; and the
 //! request is not pushed. It writes itself into the pool's one place for such a waiter, a
 //! word of its own ([`SoleWaiter`]), and whoever next gives a slot back hands that slot straight on
-//! ([`hand_on`]): the count and the slot's index stay taken, the waiter's lease word is
+//! ([`hand_on`]): the count and the slot's index stay taken, the waiter's grant word is
 //! swapped to say which slot, and its caller is woken. One load, one compare-and-swap and one
 //! swap for the give-back; no push, no ring and no tick; and no moment between the release
 //! and the grant in which a newcomer could take the slot. The lease that comes of it is as
@@ -70,7 +70,7 @@
 //!
 //! A caller that gives up takes itself back out by the compare-and-swap whoever serves it
 //! would make, so exactly one of them has the request. The caller: it is over. A give-back,
-//! which hands it the slot, or finds in its lease word that it has gone and finishes it. Or
+//! which hands it the slot, or finds in its grant word that it has gone and finishes it. Or
 //! the scheduler, to which it is a lease given up like any other.
 //!
 //! The scheduler keeps the same rule from its side. A lease it pops, or takes from that
@@ -88,7 +88,7 @@
 //! Only once a driver drives the pool, as for every dispatch made without the scheduler: one
 //! passed by hand decides everything itself, tick by tick.
 //!
-//! ## The lease word
+//! ## The grant word
 //!
 //! One word per request, beside its node: zero for a request whose dispatch goes to the
 //! dispatch closure, `WANTED` for one whose caller runs it, or `BARE` if that caller wants a
@@ -249,7 +249,7 @@ fn decode(word: u64, leader: u16) -> Option<Dispatch> {
     })
 }
 
-/// A request's lease word; see the module docs. Every move is one store, one load or one swap.
+/// A request's grant word; see the module docs. Every move is one store, one load or one swap.
 pub(crate) struct AtomicGrant(AtomicU64);
 
 impl AtomicGrant {
@@ -508,7 +508,7 @@ impl Default for AtomicGrant {
     }
 }
 
-/// What the end of a direct dispatch found in its lease word; see
+/// What the end of a direct dispatch found in its grant word; see
 /// [`AtomicGrant::conclude`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Concluded {
@@ -790,7 +790,7 @@ fn hand_back<Req, Res>(shared: &Shared<Req, Res>, slot: u16, weight: u16) -> Opt
 /// after it for the same index.
 ///
 /// The compare-and-swap is the claim: from then on nobody else grants the waiter anything,
-/// and the grant is one swap on its lease word, which finds either the caller, who is woken,
+/// and the grant is one swap on its grant word, which finds either the caller, who is woken,
 /// or word that it gave up. Then its request is finished here, as the scheduler finishes a
 /// lease it finds given up, and the slot goes back the ordinary way.
 #[inline(never)]
@@ -811,7 +811,7 @@ fn hand_on<Req, Res>(shared: &Shared<Req, Res>, slot: u16, weight: u16, waiter: 
 /// Hand `slot`, taken and counted, to the lease whose request is `index`, with no group. By
 /// whoever has that request to itself: a give-back that claimed it from the place it waited
 /// alone in, or the scheduler, of one it has popped or adopted and not attached. One swap on
-/// its lease word. `true` if its caller is there, and is woken: the slot is the caller's, as
+/// its grant word. `true` if its caller is there, and is woken: the slot is the caller's, as
 /// one the fast path took, and so is the request, to finish as it takes the slot. `false`
 /// if the caller gave up first: the request is finished here, as the scheduler finishes a
 /// lease it finds given up, and the slot is still the hander's, to give back.
@@ -1040,7 +1040,7 @@ fn settle(
 /// entry of its rank's ring would carry them, or `None` if nobody waits, or if somebody else
 /// took the waiter first. One load, and one compare-and-swap if somebody waits. The request
 /// is the scheduler's from here, to attach as one popped from its ring, and its caller cannot
-/// free it: one that gives up now leaves word in the lease word and cancels, as the caller
+/// free it: one that gives up now leaves word in the grant word and cancels, as the caller
 /// of any lease the scheduler holds does.
 #[inline]
 pub(crate) fn adopt(sole_waiter: &SoleWaiter) -> Option<(u16, Priority, u16)> {
@@ -1073,7 +1073,7 @@ pub(crate) fn shares(profile: Profile, key: u64) -> bool {
 /// passed by hand decides everything itself, tick by tick, by whatever clock it is given.
 ///
 /// The request is attached as it stands, the leader of group zero: no group. The scheduler gives
-/// it one only for an explicit [ride](Pool::follow) of it, by its lease word; see
+/// it one only for an explicit [ride](Pool::follow) of it, by its grant word; see
 /// [`end_direct`]. Work that may share a group by its key departs by [`enter_flight`] instead.
 #[inline]
 pub(crate) fn dispatch_direct<Req, Res>(
@@ -1133,7 +1133,7 @@ const TRIES: usize = 16;
 /// flight, if none is in the key's [slot](crate::flights), or joins the one that is.
 /// `Ok` if it leads with its slot taken, or has joined: its caller has nothing more to do
 /// but poll. `Err` sends the request to the scheduler: as it stands, or as the leader of
-/// the flight, waiting for a slot of the pool, which its lease word then says.
+/// the flight, waiting for a slot of the pool, which its grant word then says.
 ///
 /// What the scheduler would have decided, each from words published for it:
 ///
@@ -1274,7 +1274,7 @@ fn enter_flight_by<Req, Res>(
 /// takes its slot of the pool as a lease does, stamps when it left, and is granted its
 /// own dispatch: `Ok`. With no room, work the scheduler would simply hold until a slot
 /// came, interactive or critical, stays the flight's leader and waits its turn with the
-/// scheduler, and its lease word says so; anything else ends the flight it began, sends
+/// scheduler, and its grant word says so; anything else ends the flight it began, sends
 /// on whoever joined in that moment, and goes to the scheduler as any request does. Both
 /// are `Err`: the caller pushes the request.
 #[inline]
@@ -1504,7 +1504,7 @@ pub(crate) fn share_response(cell: &Node, follower: &Node, leader: u16) -> crate
 /// as it retires it.
 ///
 /// Work that shares nothing has no flight. The scheduler gives its dispatch a group only
-/// for an explicit ride of it, by its lease word, and then ends it, on a word put here.
+/// for an explicit ride of it, by its grant word, and then ends it, on a word put here.
 pub(crate) fn end_direct<Req, Res>(
     shared: &Shared<Req, Res>,
     dispatch: &Dispatch,
@@ -1518,7 +1518,7 @@ pub(crate) fn end_direct<Req, Res>(
     }
 }
 
-/// [`end_direct`], once the lease word says the dispatch is this party's to end: by its
+/// [`end_direct`], once the grant word says the dispatch is this party's to end: by its
 /// conclusion, or for a caller that gave up as it was granted, by the swap that took the
 /// grant.
 pub(crate) fn end_concluded<Req, Res>(
@@ -1733,7 +1733,7 @@ pub(crate) fn unmark(
 }
 
 /// Offer `dispatch`, a group whose leader went away, to the member at `node`: if its caller
-/// runs its own work and has not gone, the group is its to lead, by one swap on its lease word.
+/// runs its own work and has not gone, the group is its to lead, by one swap on its grant word.
 /// `true` if it has it, and the scheduler wakes it; `false` for a member no caller will run
 /// the group for, and the scheduler offers it to the next.
 ///
@@ -1748,7 +1748,7 @@ pub(crate) fn offer(node: &Node, dispatch: &Dispatch) -> bool {
 }
 
 /// The caller of the leased request at `index` gives it up before taking a grant: cancel it, so
-/// the scheduler rejects it if it still waits; swap `GONE` into its lease word; then leave, as a
+/// the scheduler rejects it if it still waits; swap `GONE` into its grant word; then leave, as a
 /// ticket does. Returns the dispatch the scheduler granted meanwhile, if it had: nobody else
 /// will run that group, so it is the caller's to complete, or to report lost.
 pub(crate) fn give_up<Req, Res>(shared: &Shared<Req, Res>, index: u16) -> Option<Dispatch> {
@@ -2601,7 +2601,7 @@ mod loom_tests {
         sole_waiter: SoleWaiter,
         park_state: crate::queue::AtomicParkState,
         published: PublishedPolicy,
-        /// The waiter's lease word.
+        /// The waiter's grant word.
         grant: AtomicGrant,
         /// How often the waiter's request was finished.
         finished: AtomicUsize,

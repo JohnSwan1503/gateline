@@ -259,7 +259,7 @@ impl<Req, Res> Shared<Req, Res> {
     /// scheduler has popped it before the index names another group. The second is a leader's,
     /// by the group it ends or leaves, [`LED`] or [`LEADER_LOST`]: a group has one leader at a time,
     /// and the next is given the lead by the tick that popped the last one's entry. The third
-    /// is for a dispatch its caller formed, by its leader: its lease word lets one side end
+    /// is for a dispatch its caller formed, by its leader: its grant word lets one side end
     /// it, once. So a runner's `complete` of a dispatch it was never handed, which safe code
     /// can write, lands in the first row whatever group it names, and never under a leader's
     /// own entry for that group.
@@ -1245,7 +1245,7 @@ fn conclude<Req, Res>(
     notifier: Notifier,
 ) {
     if dispatch.group == 0 {
-        // A dispatch its caller formed, with no group: its lease word says who ends it.
+        // A dispatch its caller formed, with no group: its grant word says who ends it.
         acquire::end_direct(shared, dispatch, side != LED, false, notifier);
         return;
     }

@@ -256,7 +256,7 @@ impl Node {
         self.readers.reset(1);
     }
 
-    /// The lease word: whether the caller runs the request, and its grant.
+    /// The grant word: whether the caller runs the request, and its grant.
     #[inline]
     pub(crate) fn grant(&self) -> &AtomicGrant {
         &self.grant
@@ -408,7 +408,7 @@ impl Node {
     /// they are read; a caller's promotion or cancel moves neither. A dispatch its caller
     /// formed is attached before anything can name it, and finished once, by whoever ran it: a
     /// finish that lands between the two loads reads as attached, the state before it, and the
-    /// scheduler settles which it is by the dispatch's lease word; see `attach_follower`.
+    /// scheduler settles which it is by the dispatch's grant word; see `attach_follower`.
     #[inline]
     pub(crate) fn word_and_state(&self) -> (Request, State) {
         let word = self.word.load();

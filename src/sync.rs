@@ -1,7 +1,7 @@
 //! Atomics and cells from `core`, or from `loom` under `--cfg loom`, so the lock-free parts
 //! can be model-checked as the code they ship as. Only the primitives loom checks go through
 //! here: the bell, the ring, the stack, the waker, the handoff, the readers, the node's generation,
-//! leader and link, which loom checks against the reader word, the node's lease word, the
+//! leader and link, which loom checks against the reader word, the node's grant word, the
 //! pool status, which loom checks against the bell for leases, the limits leases go by, which loom
 //! checks against the pool status, and the group word, which loom checks for a follower that boards as
 //! its runner ends the group. The other words use `core` directly.

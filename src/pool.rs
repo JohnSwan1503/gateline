@@ -124,7 +124,6 @@ use std::{
 };
 
 use crate::{
-    arena::Slab,
     cache_padded::CachePadded,
     enter::Enter,
     flights::Flights,
@@ -158,6 +157,7 @@ use crate::{
         Dispatch,
         Scheduler,
     },
+    slab::Slab,
     trip::{
         AtomicGroup,
         Group,

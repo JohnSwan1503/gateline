@@ -4,7 +4,7 @@
 //! slot it holds.
 //!
 //! A request that joins no open trip leads a fresh one, so every seated request is on exactly
-//! one trip and a solo request is a trip of one. Trips live in a [`Slab`](crate::arena::Slab),
+//! one trip and a solo request is a trip of one. Trips live in a [`Slab`](crate::slab::Slab),
 //! indexed by the `u16` in the request word's trip lane, with zero reserved to mean none.
 //!
 //! ## The word

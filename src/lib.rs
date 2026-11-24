@@ -142,7 +142,6 @@ macro_rules! probe {
     };
 }
 
-mod arena;
 mod bitfield;
 mod builder;
 mod cache_padded;
@@ -165,6 +164,7 @@ mod readers;
 mod record;
 mod request;
 mod scheduler;
+mod slab;
 mod sync;
 #[cfg(feature = "tower")]
 pub mod tower;
@@ -223,7 +223,6 @@ struct Readme;
 #[doc(hidden)]
 pub mod internals {
     pub use crate::{
-        arena::*,
         handoff::*,
         ledger::*,
         node::*,
@@ -231,6 +230,7 @@ pub mod internals {
         queue::*,
         readers::*,
         request::*,
+        slab::*,
         trip::*,
         waker::*,
     };

@@ -35,10 +35,10 @@
 //! `u64` answer make a record of 136 bytes, which costs 256.
 
 use crate::{
-    arena::Slab,
     cache_padded::CachePadded,
     handoff::Handoff,
     node::Node,
+    slab::Slab,
 };
 
 /// One request index: its node, its answer cell, its payload cell, in that order.

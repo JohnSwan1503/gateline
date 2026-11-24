@@ -198,7 +198,7 @@ stacks 103 to 350.
    that keys anything by the group sees it. `slot` and `leader` are as before.
 2. **The scheduler's side is not under loom.** The three new words are: a key's slot in
    `flights` (six models, and one in `acquire.rs` for what a leader does with its list), the
-   lease word's direct states (two), and the waker. What the scheduler does with a key's
+   grant word's direct states (two), and the waker. What the scheduler does with a key's
    slot is not modelled: a hold, a request joined to a flight on its caller's behalf, a
    held slot given to the request being attached, a ride put beside the request it rides, a
    lost flight led again. It is tested tick by tick in `enter.rs`, by a script that rides,
@@ -249,7 +249,7 @@ stacks 103 to 350.
     The tokio drivers do not spin.
 11. **What the place costs everything else, alone on a thread.** A give-back loads the
     waiter's word before the slot goes back and after: 9.0 ns to 9.8 for a lease with room and
-    its give-back. A tick loads it once, and each entry's lease word once: 45.9 to 47.6 for a
+    its give-back. A tick loads it once, and each entry's grant word once: 45.9 to 47.6 for a
     submission scheduled and completed, 20.3 to 21.4 for a ride of a request in flight. A lease
     through the scheduler in a pool with no driver, which can use none of it,
     77.3 to 84.1; an entry that leads at once, 80.5 to 84.7 keyed and 61.7 to 65.2 with no

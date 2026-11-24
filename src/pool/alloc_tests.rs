@@ -199,7 +199,7 @@ fn granted_permit(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, no
 }
 
 /// A lease costs nothing on the heap either way: the fast path touches two words and a slot,
-/// and the scheduler's grant travels in the request's lease word.
+/// and the scheduler's grant travels in the request's grant word.
 #[test]
 fn a_warm_pool_allocates_nothing_per_lease_taken_at_once_or_granted() {
     let (pool, mut scheduler) = Pool::<Req, Res>::new(4, 64, Policy::for_slots(4));

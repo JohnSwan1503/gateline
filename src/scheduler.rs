@@ -310,7 +310,7 @@ struct GroupInfo {
 enum RunBy {
     /// The dispatch closure's runner.
     Runner,
-    /// The leader's own caller, through its lease word.
+    /// The leader's own caller, through its grant word.
     Caller,
     /// The leader's own caller, as the leader of its key's flight: the slot alone, with the
     /// group forgotten.
@@ -708,10 +708,10 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// it has a group to be attached to, and so that it is retired as any group is. Returns the
     /// group.
     ///
-    /// For work that shares nothing, whose lease word the scheduler has just marked adopted:
+    /// For work that shares nothing, whose grant word the scheduler has just marked adopted:
     /// the dispatch stands until the scheduler ends it, since whoever runs it can no longer
     /// end it alone, and puts its end where the scheduler finds it; so the request's fields
-    /// are its own, and its lease word keeps its slot. Nothing joins such a group by key.
+    /// are its own, and its grant word keeps its slot. Nothing joins such a group by key.
     #[cold]
     #[inline(never)]
     fn adopt(&mut self, leader: u16) -> u16 {
@@ -957,7 +957,7 @@ impl<Req, Res> Scheduler<Req, Res> {
 
     /// For a ride of the request at `owner`, which is attached to no group: the group of the
     /// direct dispatch it leads, adopted here if it still flies, or `None` if its end came
-    /// first. Work that shares nothing, so its lease word arbitrates; a ticket holds the
+    /// first. Work that shares nothing, so its grant word arbitrates; a ticket holds the
     /// request, so the index is still its own.
     #[cold]
     #[inline(never)]
@@ -972,7 +972,7 @@ impl<Req, Res> Scheduler<Req, Res> {
 
     /// The caller leading `group` went away before finishing it. If the policy re-leads the
     /// leader's profile, grant the group, slot and all, to the next member aboard whose caller
-    /// runs its own work and has not gone: one swap on its lease word, which a member giving up
+    /// runs its own work and has not gone: one swap on its grant word, which a member giving up
     /// at that instant finds, and loses the group again. Otherwise, or with nobody to lead it,
     /// complete it, so its members read what the leader left them, and the slot comes back.
     /// Returns whether it completed it.
@@ -2323,7 +2323,7 @@ impl<Req, Res> Scheduler<Req, Res> {
 }
 
 /// Hand a departed group to its runner: the dispatch closure, or the leader's caller, whose
-/// lease word takes the grant and who is woken to run it. A caller that gave up before the
+/// grant word takes the grant and who is woken to run it. A caller that gave up before the
 /// grant left `GONE` there, and nobody will run the group, so the scheduler completes it here,
 /// as a runner with nothing to do: the slot goes straight back.
 fn hand_over<Req, Res>(
@@ -2337,7 +2337,7 @@ fn hand_over<Req, Res>(
         dispatch(work);
         return;
     }
-    // The leader is in the group and not finished, so its index is claimed and its lease word
+    // The leader is in the group and not finished, so its index is claimed and its grant word
     // is this claim's.
     let node = shared.requests.get(work.leader);
     if node.grant().grant(&work) {
@@ -2424,7 +2424,7 @@ fn attach_word<Req, Res>(
 /// not. The leave comes last, and may be the last out of a finished `target`, which this then
 /// releases. The leader's word and state are the scheduler's to move, so they stay as read;
 /// but for a leader whose caller dispatched it, which its runner may finish meanwhile, and
-/// `attach_follower` asks its lease word which came first.
+/// `attach_follower` asks its grant word which came first.
 fn resolve_target<Req, Res>(
     shared: &Shared<Req, Res>,
     index: u16,

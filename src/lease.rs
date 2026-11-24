@@ -848,7 +848,7 @@ fn hand_flight<Req, Res>(shared: &Shared<Req, Res>, leader: u16, slot: u16) -> b
         .clock
         .get()
         .expect("nobody waits alone with no driver");
-    shared.flights.depart(key, stamp(shared.nanos(clock())));
+    shared.flights.start(key, stamp(shared.nanos(clock())));
     if node.lease().grant_flight(slot, leader, false) {
         probe!(WakeGrant);
         node.wake();
@@ -1335,7 +1335,7 @@ fn rest_or_land<Req, Res>(
             // Nobody ever saw the request wait: it leaves now, as one that found room.
             node.word()
                 .reset(Request::new(profile).attached(Role::Leader, 0));
-            shared.flights.depart(key, stamp(shared.nanos(clock())));
+            shared.flights.start(key, stamp(shared.nanos(clock())));
             node.lease().reset_flight(slot, index);
             Ok(())
         }
@@ -1516,7 +1516,7 @@ pub(crate) fn end_concluded<Req, Res>(
                 if riders == 0 {
                     // Nobody aboard: over, as a flight that ends is.
                     shared.flights.stamp(key, crate::flights::CLOSED);
-                    shared.flights.unhold(key);
+                    shared.flights.unreserve(key);
                 }
             } else {
                 riders = shared.flights.end(key);
@@ -1641,7 +1641,7 @@ pub(crate) struct Door<'a> {
 /// one that may wait unseen, in the pool as this found it, the request marks its rank and
 /// waits ([`waits_marked`]). And with room or without, a request that `boards` a batch the
 /// scheduler holds back to grow, by a seat in its key's word that is not the last
-/// ([`Flights::take_seat`](crate::flights::Flights::take_seat)), waits for the pass that
+/// ([`Flights::join_batch`](crate::flights::Flights::join_batch)), waits for the pass that
 /// sends the batch off.
 ///
 /// The push comes first. The scheduler clears a rank's mark when it holds nothing at that
@@ -2843,7 +2843,7 @@ mod loom_tests {
     #[test]
     fn loom_a_request_that_takes_a_seat_and_does_not_ring_is_found_by_the_pass() {
         use crate::flights::{
-            Boarded,
+            BatchJoin,
             Flights,
         };
         loom::model(|| {
@@ -2852,14 +2852,14 @@ mod loom_tests {
             let (queue, mut consumer) = crate::queue::Queue::new(2);
             let limit = Limit::slots(1);
             assert!(words.bell.park());
-            flights.hold(7);
-            assert!(flights.board(7, I.index() as u8, 3, 2));
+            flights.reserve(7);
+            assert!(flights.open_batch(7, I.index() as u8, 3, 2));
             let scheduler = {
                 let (words, flights) = (Arc::clone(&words), Arc::clone(&flights));
                 thread::spawn(move || {
                     // A pass, in the order `Scheduler::tick` has.
                     words.bell.begin_tick();
-                    flights.unboard(7);
+                    flights.close_batch(7);
                     let popped = consumer.pop_from(I).is_some();
                     (popped, words.bell.park())
                 })
@@ -2879,7 +2879,7 @@ mod loom_tests {
                 entry,
                 limit,
                 |_| false,
-                || flights.take_seat(7, I.index() as u8, 3) == Boarded::Seated,
+                || flights.join_batch(7, I.index() as u8, 3) == BatchJoin::Joined,
             );
             let woke = !quiet && words.bell.notify();
             let (popped, parked) = scheduler.join().unwrap();
@@ -2906,9 +2906,9 @@ mod loom_tests {
             let scheduler = {
                 let (words, flights) = (Arc::clone(&words), Arc::clone(&flights));
                 thread::spawn(move || {
-                    let seen = flights.hold(7);
+                    let seen = flights.reserve(7);
                     let raised = flights.raise(7, seen, Priority::Critical.index() as u8);
-                    flights.unhold(7);
+                    flights.unreserve(7);
                     let waiter = words.alone.waiter();
                     (raised, waiter != 0 && words.alone.claim(waiter))
                 })

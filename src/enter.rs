@@ -2452,12 +2452,12 @@ mod direct_tests {
         assert!(waits_alone(&pool));
         let mut submitted = pool.submit(read());
         // The scheduler's hold, and the word it shows: a flight that waits.
-        let seen = pool.shared().flights.hold(7);
+        let seen = pool.shared().flights.reserve(7);
         assert_ne!(seen.waits(), 0);
         first.finish();
         assert_eq!(pool.shared().flights.look(7).waits(), 0, "handed its slot");
         assert!(scheduler.ride_under(seen, 7, submitted.index(), still()));
-        pool.shared().flights.unhold(7);
+        pool.shared().flights.unreserve(7);
         assert_eq!(slot(&pool, 7), (true, true, 0), "aboard");
         let second = lead(&mut b);
         assert_eq!(second.respond(6), Ok(()));

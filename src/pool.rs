@@ -358,7 +358,7 @@ impl<Req, Res> Shared<Req, Res> {
     /// Only work the scheduler would simply seat: work the policy takes, that is not
     /// exclusive, and that caps the batch's weight no further than the batch is capped,
     /// which the word does not say. The word says the rest
-    /// ([`Flights::take_seat`](crate::flights::Flights::take_seat)). And only under a
+    /// ([`Flights::join_batch`](crate::flights::Flights::join_batch)). And only under a
     /// driver, whose pass comes when the batch's hold is up.
     #[cold]
     #[inline(never)]
@@ -371,8 +371,8 @@ impl<Req, Res> Shared<Req, Res> {
             && self.terms.may_take(profile)
             && self
                 .flights
-                .take_seat(asked.key, profile.priority().index() as u8, asked.batch_max)
-                == crate::flights::Boarded::Seated
+                .join_batch(asked.key, profile.priority().index() as u8, asked.batch_max)
+                == crate::flights::BatchJoin::Joined
     }
 
     /// May a submission of `profile` and `key` that found no room, in the pool `seen`, wait

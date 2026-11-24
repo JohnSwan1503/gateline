@@ -61,7 +61,7 @@
 //!   shows is joined on the request's behalf, as its caller would have joined it, if the
 //!   policy lets it ride; see `ride_flight`. A slot the hold shows empty is given back to
 //!   the callers, with the request as the next flight's leader, if it is one that may lead;
-//!   see `Flights::cede`. Otherwise the request leads a trip here, and the key is the
+//!   see `Flights::yield_to`. Otherwise the request leads a trip here, and the key is the
 //!   scheduler's until that trip is retired.
 //! - Its leader went away with requests aboard. The flight is handed over whole, under a
 //!   hold, and given a trip, to be led again or ended as the policy says; see `adopt_lost`.
@@ -696,7 +696,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                 self.exclusive = None;
             }
             if done.key != 0 && self.open.remove(done.key, trip) {
-                self.shared.flights.unhold(done.key);
+                self.shared.flights.unreserve(done.key);
             }
             self.shared.trips.release(trip);
         }
@@ -840,7 +840,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         // One hold for each key named in the table: the leader's, unless a trip the
         // scheduler leads for the key holds it already.
         if self.open.get(key).is_some() {
-            shared.flights.unhold(key);
+            shared.flights.unreserve(key);
         } else {
             let named = self.open.insert(key, trip);
             debug_assert!(named, "a slot for every trip");
@@ -887,15 +887,15 @@ impl<Req, Res> Scheduler<Req, Res> {
     fn raise_aboard(&mut self, index: u16, urgency: Priority, now: &mut Now<'_>) {
         let leader = self.riding[usize::from(index)];
         let key = self.shared.requests.get(leader).key();
-        let seen = self.shared.flights.hold(key);
-        if seen.flies()
+        let seen = self.shared.flights.reserve(key);
+        if seen.has_flight()
             && seen.leader() == leader
             && seen.waits() != 0
             && listed(&self.shared, seen.top(), index)
         {
             self.raise_flight(key, seen, urgency, now);
         }
-        self.shared.flights.unhold(key);
+        self.shared.flights.unreserve(key);
     }
 
     /// `index` is an explicit ride of `target`, a request the scheduler joined to the flight
@@ -930,17 +930,17 @@ impl<Req, Res> Scheduler<Req, Res> {
         let node = shared.requests.get(index);
         let leader = self.riding[usize::from(target)];
         let key = shared.requests.get(leader).key();
-        let seen = shared.flights.hold(key);
-        if seen.flies() && seen.leader() == leader && listed(shared, seen.top(), target) {
+        let seen = shared.flights.reserve(key);
+        if seen.has_flight() && seen.leader() == leader && listed(shared, seen.top(), target) {
             if !seat_word(shared, index, word, Role::Follower, 0) {
                 // Cancelled at this instant.
-                shared.flights.unhold(key);
+                shared.flights.unreserve(key);
                 refuse(shared, index);
                 return;
             }
             node.set_next(seen.top());
             if shared.flights.join(key, seen, index).is_ok() {
-                shared.flights.unhold(key);
+                shared.flights.unreserve(key);
                 self.refused[usize::from(index)] = false;
                 self.riding[usize::from(index)] = leader;
                 if seen.waits() != 0 {
@@ -951,7 +951,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             node.word().detach();
             node.set_next(0);
         }
-        shared.flights.unhold(key);
+        shared.flights.unreserve(key);
         shared.push(index, word.profile().priority());
     }
 
@@ -1334,20 +1334,20 @@ impl<Req, Res> Scheduler<Req, Res> {
                 // leads or joins a flight there from here, and the word that comes back
                 // shows the one in the air, if any, for this request to join.
                 held = true;
-                let seen = self.shared.flights.hold(key);
+                let seen = self.shared.flights.reserve(key);
                 if seen.leader() != 0 {
                     if self.ride_flight(seen, key, index, word, now) {
-                        self.shared.flights.unhold(key);
+                        self.shared.flights.unreserve(key);
                         return;
                     }
-                } else if seen.held() == 1
+                } else if seen.reserved() == 1
                     && leased
                     && batch_max == u16::MAX
                     && self.leads_flights(profile)
                     && self
                         .shared
                         .flights
-                        .cede(key, index, profile.priority().index() as u8)
+                        .yield_to(key, index, profile.priority().index() as u8)
                 {
                     // Nothing in the slot but this hold: the key goes back to its callers.
                     // This request leads the flight kept there, and waits for its slot of
@@ -1360,7 +1360,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
         let Some(trip) = self.shared.trips.claim() else {
             if held {
-                self.shared.flights.unhold(key);
+                self.shared.flights.unreserve(key);
             }
             refuse(&self.shared, index);
             return;
@@ -1368,7 +1368,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         self.shared.trips.get(trip).reset(Group::new(open, weight));
         if !seat_word(&self.shared, index, word, Role::Leader, trip) {
             if held {
-                self.shared.flights.unhold(key);
+                self.shared.flights.unreserve(key);
             }
             self.shared.trips.release(trip);
             refuse(&self.shared, index);
@@ -1517,7 +1517,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         let node = shared.requests.get(index);
         let profile = word.profile();
         let leader = seen.leader();
-        if !seen.flies()
+        if !seen.has_flight()
             || !profile.sharing().coalesces()
             || node.max_batch_size() != u16::MAX
             || shared.requests.get(leader).key() != key
@@ -1539,7 +1539,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                     }
                     core::hint::spin_loop();
                     seen = shared.flights.look(key);
-                    if !seen.flies() {
+                    if !seen.has_flight() {
                         // Over, in that instant.
                         return false;
                     }
@@ -1569,7 +1569,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                     // On no list, and waiting again.
                     node.word().detach();
                     node.set_next(0);
-                    if !moved.flies() {
+                    if !moved.has_flight() {
                         // The flight ended first.
                         return false;
                     }
@@ -1621,7 +1621,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         let key = node.key();
         // The leader of no trip again, as a caller that leads at once is.
         reseat(node, 0);
-        shared.flights.depart(key, lease::stamp(now.nanos(shared)));
+        shared.flights.start(key, lease::stamp(now.nanos(shared)));
         if node
             .lease()
             .grant_flight(dispatch.slot, leader, dispatch.bypass)
@@ -2011,7 +2011,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         if self
             .shared
             .flights
-            .board(standing.key, rank, standing.cap, seats)
+            .open_batch(standing.key, rank, standing.cap, seats)
         {
             self.boarding.push(standing.key);
         }
@@ -2023,7 +2023,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// says again which batches board.
     fn unboard(&mut self) {
         for key in self.boarding.drain(..) {
-            self.shared.flights.unboard(key);
+            self.shared.flights.close_batch(key);
         }
     }
 
@@ -2293,7 +2293,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             refuse(&self.shared, member);
         });
         if gone.key != 0 && self.open.remove(gone.key, trip) {
-            self.shared.flights.unhold(gone.key);
+            self.shared.flights.unreserve(gone.key);
         }
         self.shared.trips.release(trip);
     }

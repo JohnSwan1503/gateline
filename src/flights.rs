@@ -102,10 +102,10 @@ const LEADER: u64 = 0xFFFF;
 const TOP_SHIFT: u32 = 16;
 const TOP: u64 = 0xFFFF << TOP_SHIFT;
 /// Where the scheduler's count of keys held begins.
-const HELD_SHIFT: u32 = 32;
+const RESERVED_SHIFT: u32 = 32;
 /// One key held by the scheduler.
-const HELD: u64 = 1 << HELD_SHIFT;
-const HELD_LANE: u64 = 0xFFFF << HELD_SHIFT;
+const RESERVED: u64 = 1 << RESERVED_SHIFT;
+const RESERVED_FIELD: u64 = 0xFFFF << RESERVED_SHIFT;
 /// Where the urgency a waiting leader waits at begins.
 const WAITS_SHIFT: u32 = 48;
 const WAITS: u64 = 0b11 << WAITS_SHIFT;
@@ -148,8 +148,8 @@ impl FlightView {
 
     /// How many keys the scheduler holds there.
     #[inline]
-    pub(crate) fn held(self) -> u16 {
-        ((self.word & HELD_LANE) >> HELD_SHIFT) as u16
+    pub(crate) fn reserved(self) -> u16 {
+        ((self.word & RESERVED_FIELD) >> RESERVED_SHIFT) as u16
     }
 
     /// The urgency the flight's leader waits for a slot of the pool at, as its place in
@@ -162,32 +162,32 @@ impl FlightView {
 
     /// Is a flight there whose key has this key's tag?
     #[inline]
-    pub(crate) fn flies(self) -> bool {
+    pub(crate) fn has_flight(self) -> bool {
         self.word & LEADER != 0 && self.word >> TAG_SHIFT == self.tag
     }
 
     /// May a caller join the flight there: one with this key's tag, and nothing held?
     #[inline]
     pub(crate) fn open(self) -> bool {
-        self.flies() && self.word & HELD_LANE == 0
+        self.has_flight() && self.word & RESERVED_FIELD == 0
     }
 
     /// Does a batch for this key board there, with a seat left?
     #[inline]
-    pub(crate) fn boards(self) -> bool {
-        self.word & LEADER == 0 && self.seats() != 0 && self.word >> TAG_SHIFT == self.tag
+    pub(crate) fn batch_open(self) -> bool {
+        self.word & LEADER == 0 && self.batch_room() != 0 && self.word >> TAG_SHIFT == self.tag
     }
 
     /// The seats a boarding batch has left, or [`PLENTY`] for one that takes whoever comes.
     #[inline]
-    fn seats(self) -> u8 {
+    fn batch_room(self) -> u8 {
         (self.word >> TOP_SHIFT) as u8
     }
 
     /// The most a boarding batch carries: no request that asks for fewer may board it by
     /// the word, since the scheduler would have to say the seats again.
     #[inline]
-    fn cap(self) -> u16 {
+    fn batch_cap(self) -> u16 {
         match (self.word >> CAP_SHIFT) as u8 {
             PLENTY => u16::MAX,
             cap => u16::from(cap),
@@ -214,9 +214,9 @@ const TRIES: usize = 4;
 
 /// How a request fared at the batch that boards for its key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Boarded {
+pub(crate) enum BatchJoin {
     /// It has a seat, and others are left: nobody need ring for it.
-    Seated,
+    Joined,
     /// It has the last seat: the batch is full, and leaves when the scheduler hears.
     Last,
     /// No batch boards for its key, or not one it may board by the word.
@@ -416,7 +416,7 @@ impl Flights {
     pub(crate) fn end(&self, key: u64) -> u16 {
         let (slot, _) = self.slot(key);
         slot.since.store(CLOSED, Ordering::Release);
-        let prior = slot.word.fetch_and(HELD_LANE, Ordering::AcqRel);
+        let prior = slot.word.fetch_and(RESERVED_FIELD, Ordering::AcqRel);
         debug_assert!(prior & LEADER != 0, "ended a flight nobody led");
         ((prior & TOP) >> TOP_SHIFT) as u16
     }
@@ -427,13 +427,13 @@ impl Flights {
     /// slot of the flight, in that order, so that no caller leads a flight there in between.
     /// Returns the head of the list, or zero. The moment the flight left stays in the slot,
     /// for the scheduler to read, and the hold stays too: whoever called gives both up
-    /// ([`stamp`](Flights::stamp) with [`CLOSED`], and [`unhold`](Flights::unhold)) if
+    /// ([`stamp`](Flights::stamp) with [`CLOSED`], and [`unreserve`](Flights::unreserve)) if
     /// nobody was aboard, and otherwise the scheduler does as it takes the flight on.
     #[inline]
     pub(crate) fn lose(&self, key: u64) -> u16 {
         let (slot, _) = self.slot(key);
-        slot.word.fetch_add(HELD, Ordering::AcqRel);
-        let prior = slot.word.fetch_and(HELD_LANE, Ordering::AcqRel);
+        slot.word.fetch_add(RESERVED, Ordering::AcqRel);
+        let prior = slot.word.fetch_and(RESERVED_FIELD, Ordering::AcqRel);
         debug_assert!(prior & LEADER != 0, "lost a flight nobody led");
         ((prior & TOP) >> TOP_SHIFT) as u16
     }
@@ -481,7 +481,7 @@ impl Flights {
     /// store, then one `fetch_and` that takes the wait out of the word: a caller that finds
     /// the flight no longer waits finds its moment there.
     #[inline]
-    pub(crate) fn depart(&self, key: u64, nanos: u64) {
+    pub(crate) fn start(&self, key: u64, nanos: u64) {
         let (slot, _) = self.slot(key);
         slot.since.store(nanos, Ordering::Release);
         let prior = slot.word.fetch_and(!WAITS, Ordering::AcqRel);
@@ -495,17 +495,17 @@ impl Flights {
     /// it. One `fetch_add`. Returns the word as the hold left it: its flight, if one is
     /// there, stands until its end, and no caller joins it or leads there from here.
     #[inline]
-    pub(crate) fn hold(&self, key: u64) -> FlightView {
+    pub(crate) fn reserve(&self, key: u64) -> FlightView {
         let (slot, tag) = self.slot(key);
-        let word = slot.word.fetch_add(HELD, Ordering::AcqRel) + HELD;
+        let word = slot.word.fetch_add(RESERVED, Ordering::AcqRel) + RESERVED;
         FlightView { word, tag }
     }
 
     /// The scheduler holds `key` no longer. One `fetch_sub`.
     #[inline]
-    pub(crate) fn unhold(&self, key: u64) {
-        let prior = self.slot(key).0.word.fetch_sub(HELD, Ordering::AcqRel);
-        debug_assert!(prior & HELD_LANE != 0, "let go of a key nobody held");
+    pub(crate) fn unreserve(&self, key: u64) {
+        let prior = self.slot(key).0.word.fetch_sub(RESERVED, Ordering::AcqRel);
+        debug_assert!(prior & RESERVED_FIELD != 0, "let go of a key nobody held");
     }
 
     /// The scheduler, whose one hold is all `key`'s slot has, gives the slot to `leader`, a
@@ -513,7 +513,7 @@ impl Flights {
     /// urgency whose place is `rank` ([`wait`](Flights::wait)), and the hold is gone, in one
     /// compare-and-swap. `false` if anything else is there, with nothing changed.
     #[inline]
-    pub(crate) fn cede(&self, key: u64, leader: u16, rank: u8) -> bool {
+    pub(crate) fn yield_to(&self, key: u64, leader: u16, rank: u8) -> bool {
         debug_assert!(
             (1..=3).contains(&rank),
             "a rank a waiting flight's word can say"
@@ -521,7 +521,7 @@ impl Flights {
         let (slot, tag) = self.slot(key);
         slot.word
             .compare_exchange(
-                HELD,
+                RESERVED,
                 u64::from(leader) | u64::from(rank) << WAITS_SHIFT | tag << TAG_SHIFT,
                 Ordering::AcqRel,
                 Ordering::Acquire,
@@ -535,29 +535,29 @@ impl Flights {
     /// nothing in it but holds. `false`, with nothing changed, if a flight for another key
     /// is in the slot, or the batch is one the word cannot say: capped past a byte.
     #[inline]
-    pub(crate) fn board(&self, key: u64, rank: u8, cap: u16, seats: u16) -> bool {
+    pub(crate) fn open_batch(&self, key: u64, rank: u8, cap: u16, room: u16) -> bool {
         let said = match cap {
             u16::MAX => Some((PLENTY, PLENTY)),
-            cap if cap < u16::from(PLENTY) && (1..=cap).contains(&seats) => {
-                Some((cap as u8, seats as u8))
+            cap if cap < u16::from(PLENTY) && (1..=cap).contains(&room) => {
+                Some((cap as u8, room as u8))
             }
             _ => None,
         };
-        let Some((cap, seats)) = said else {
+        let Some((cap, room)) = said else {
             return false;
         };
         let (slot, tag) = self.slot(key);
         let seen = self.look(key);
-        if seen.word & !HELD_LANE != 0 || seen.held() == 0 {
+        if seen.word & !RESERVED_FIELD != 0 || seen.reserved() == 0 {
             return false;
         }
-        let boarding = seen.word
-            | u64::from(seats) << TOP_SHIFT
+        let opened = seen.word
+            | u64::from(room) << TOP_SHIFT
             | u64::from(cap) << CAP_SHIFT
             | u64::from(rank) << WAITS_SHIFT
             | tag << TAG_SHIFT;
         slot.word
-            .compare_exchange(seen.word, boarding, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(seen.word, opened, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
 
@@ -565,10 +565,14 @@ impl Flights {
     /// `fetch_and`, which leaves the holds. Whoever took a seat before it pushed its
     /// request before that, and whoever comes after it finds no seat.
     #[inline]
-    pub(crate) fn unboard(&self, key: u64) {
-        let prior = self.slot(key).0.word.fetch_and(HELD_LANE, Ordering::AcqRel);
+    pub(crate) fn close_batch(&self, key: u64) {
+        let prior = self
+            .slot(key)
+            .0
+            .word
+            .fetch_and(RESERVED_FIELD, Ordering::AcqRel);
         debug_assert!(
-            prior & LEADER == 0 && prior & HELD_LANE != 0,
+            prior & LEADER == 0 && prior & RESERVED_FIELD != 0,
             "a batch boards in a slot the scheduler holds, with no flight"
         );
     }
@@ -582,28 +586,28 @@ impl Flights {
     /// the batch waits at, which would move it up, and asking for no fewer aboard than the
     /// batch carries, which would change its seats.
     #[inline]
-    pub(crate) fn take_seat(&self, key: u64, rank: u8, batch_max: u16) -> Boarded {
+    pub(crate) fn join_batch(&self, key: u64, rank: u8, batch_max: u16) -> BatchJoin {
         let (slot, tag) = self.slot(key);
         let mut seen = self.look(key);
         for _ in 0..TRIES {
-            if !seen.boards() || rank > seen.waits() || batch_max < seen.cap() {
-                return Boarded::No;
+            if !seen.batch_open() || rank > seen.waits() || batch_max < seen.batch_cap() {
+                return BatchJoin::No;
             }
-            let left = match seen.seats() {
+            let left = match seen.batch_room() {
                 PLENTY => PLENTY,
-                seats => seats - 1,
+                room => room - 1,
             };
             let taken = (seen.word & !(0xFF << TOP_SHIFT)) | u64::from(left) << TOP_SHIFT;
             match slot
                 .word
                 .compare_exchange(seen.word, taken, Ordering::AcqRel, Ordering::Acquire)
             {
-                Ok(_) if left == 0 => return Boarded::Last,
-                Ok(_) => return Boarded::Seated,
+                Ok(_) if left == 0 => return BatchJoin::Last,
+                Ok(_) => return BatchJoin::Joined,
                 Err(word) => seen = FlightView { word, tag },
             }
         }
-        Boarded::No
+        BatchJoin::No
     }
 
     /// The word for `key`, for tests: its leader, the latest to join, and the holds.
@@ -614,7 +618,7 @@ impl Flights {
             word: slot.word.load(Ordering::Acquire),
             tag,
         };
-        (seen.leader(), seen.top(), seen.held())
+        (seen.leader(), seen.top(), seen.reserved())
     }
 }
 
@@ -625,48 +629,55 @@ mod tests {
     #[test]
     fn a_batch_boards_in_a_held_slot_until_its_seats_are_taken_or_it_is_taken_back() {
         let flights = Flights::for_requests(8);
-        assert!(!flights.board(7, 2, 3, 2), "not in a slot nobody holds");
-        flights.hold(7);
+        assert!(
+            !flights.open_batch(7, 2, 3, 2),
+            "not in a slot nobody holds"
+        );
+        flights.reserve(7);
         assert_eq!(
-            flights.take_seat(7, 2, u16::MAX),
-            Boarded::No,
+            flights.join_batch(7, 2, u16::MAX),
+            BatchJoin::No,
             "nothing boards"
         );
-        assert!(flights.board(7, 2, 3, 2));
+        assert!(flights.open_batch(7, 2, 3, 2));
         assert!(flights.claim(7, 5).is_err(), "no flight begins there");
-        assert!(!flights.cede(7, 5, 2), "nor is the slot given away");
+        assert!(!flights.yield_to(7, 5, 2), "nor is the slot given away");
         let seen = flights.look(7);
-        assert!(seen.boards() && !seen.flies() && !seen.open() && !seen.free());
+        assert!(seen.batch_open() && !seen.has_flight() && !seen.open() && !seen.free());
         assert_eq!(
-            flights.take_seat(7, 3, u16::MAX),
-            Boarded::No,
+            flights.join_batch(7, 3, u16::MAX),
+            BatchJoin::No,
             "more urgent"
         );
         assert_eq!(
-            flights.take_seat(7, 2, 2),
-            Boarded::No,
+            flights.join_batch(7, 2, 2),
+            BatchJoin::No,
             "asks for fewer aboard"
         );
-        assert_eq!(flights.take_seat(7, 1, 3), Boarded::Seated);
-        assert_eq!(flights.take_seat(7, 2, u16::MAX), Boarded::Last);
-        assert_eq!(flights.take_seat(7, 2, u16::MAX), Boarded::No, "full");
-        flights.unboard(7);
+        assert_eq!(flights.join_batch(7, 1, 3), BatchJoin::Joined);
+        assert_eq!(flights.join_batch(7, 2, u16::MAX), BatchJoin::Last);
+        assert_eq!(flights.join_batch(7, 2, u16::MAX), BatchJoin::No, "full");
+        flights.close_batch(7);
         assert_eq!(flights.load(7), (0, 0, 1), "the hold, and nothing else");
         // A batch with no cap takes whoever comes, if they ask for no cap either.
-        assert!(flights.board(7, 2, u16::MAX, 0));
+        assert!(flights.open_batch(7, 2, u16::MAX, 0));
         for _ in 0..600 {
-            assert_eq!(flights.take_seat(7, 2, u16::MAX), Boarded::Seated);
+            assert_eq!(flights.join_batch(7, 2, u16::MAX), BatchJoin::Joined);
         }
-        assert_eq!(flights.take_seat(7, 2, 600), Boarded::No, "asks for a cap");
-        flights.unboard(7);
-        flights.unhold(7);
+        assert_eq!(
+            flights.join_batch(7, 2, 600),
+            BatchJoin::No,
+            "asks for a cap"
+        );
+        flights.close_batch(7);
+        flights.unreserve(7);
         assert!(flights.look(7).free());
         // Nor beside a flight: another key's, in the slot when this key was held.
         assert!(flights.claim(7, 5).is_ok());
-        flights.hold(7);
-        assert!(!flights.board(7, 2, 3, 2));
-        assert!(!flights.board(7, 2, 300, 2), "nor a cap past a byte");
-        flights.unhold(7);
+        flights.reserve(7);
+        assert!(!flights.open_batch(7, 2, 3, 2));
+        assert!(!flights.open_batch(7, 2, 300, 2), "nor a cap past a byte");
+        flights.unreserve(7);
         assert_eq!(flights.end(7), 0);
     }
 
@@ -675,12 +686,12 @@ mod tests {
         let flights = Flights::for_requests(8);
         assert!(flights.claim(7, 3).is_ok());
         flights.wait(7, 2);
-        let held = flights.hold(7);
-        assert!(flights.join(7, held, 4).is_ok());
-        let joined = held.joined(4);
+        let reserved = flights.reserve(7);
+        assert!(flights.join(7, reserved, 4).is_ok());
+        let joined = reserved.joined(4);
         assert_eq!(joined, flights.look(7), "the word a join leaves");
         assert!(flights.raise(7, joined, 3));
-        flights.unhold(7);
+        flights.unreserve(7);
         let seen = flights.look(7);
         assert_eq!((seen.leader(), seen.top(), seen.waits()), (3, 4, 3));
         assert_eq!(
@@ -689,20 +700,20 @@ mod tests {
             "whoever is no more urgent than it waits at now joins by the word"
         );
         // It leaves, and the word a hold read while it waited moves it nowhere.
-        let held = flights.hold(7);
-        flights.depart(7, 9);
-        assert!(flights.join(7, held, 5).is_err(), "the word moved on");
-        flights.unhold(7);
+        let reserved = flights.reserve(7);
+        flights.start(7, 9);
+        assert!(flights.join(7, reserved, 5).is_err(), "the word moved on");
+        flights.unreserve(7);
         assert_eq!(flights.look(7).waits(), 0);
         assert_eq!(flights.end(7), 4);
 
         // And one that left before it was moved up stays as it left.
         assert!(flights.claim(7, 3).is_ok());
         flights.wait(7, 2);
-        let held = flights.hold(7);
-        flights.depart(7, 11);
-        assert!(!flights.raise(7, held, 3), "it left first");
-        flights.unhold(7);
+        let reserved = flights.reserve(7);
+        flights.start(7, 11);
+        assert!(!flights.raise(7, reserved, 3), "it left first");
+        flights.unreserve(7);
         assert_eq!(flights.look(7).waits(), 0, "and does not wait again");
         assert_eq!(flights.end(7), 0);
     }
@@ -734,26 +745,26 @@ mod tests {
         let flights = Flights::for_requests(8);
         assert!(flights.claim(7, 3).is_ok());
         let seen = flights.look(7);
-        let held = flights.hold(7);
-        assert_eq!((held.leader(), held.held()), (3, 1));
-        assert!(held.flies() && !held.open());
+        let reserved = flights.reserve(7);
+        assert_eq!((reserved.leader(), reserved.reserved()), (3, 1));
+        assert!(reserved.has_flight() && !reserved.open());
         assert!(flights.join(7, seen, 4).is_err(), "held: no caller joins");
-        assert!(flights.join(7, held, 4).is_ok(), "the scheduler may");
+        assert!(flights.join(7, reserved, 4).is_ok(), "the scheduler may");
         assert_eq!(flights.end(7), 4, "and the leader ends it all the same");
         assert_eq!(flights.load(7), (0, 0, 1));
         assert!(flights.claim(7, 5).is_err(), "held: no caller leads");
         assert!(
-            flights.cede(7, 5, 2),
+            flights.yield_to(7, 5, 2),
             "but the scheduler may give the slot away"
         );
         assert_eq!(flights.load(7), (5, 0, 0));
         assert_eq!(flights.look(7).waits(), 2, "to a leader that waits");
         assert_eq!(flights.end(7), 0);
-        flights.hold(7);
-        flights.hold(7);
-        assert!(!flights.cede(7, 6, 2), "two keys held: not its to give");
-        flights.unhold(7);
-        flights.unhold(7);
+        flights.reserve(7);
+        flights.reserve(7);
+        assert!(!flights.yield_to(7, 6, 2), "two keys held: not its to give");
+        flights.unreserve(7);
+        flights.unreserve(7);
         assert!(flights.look(7).free());
     }
 
@@ -788,7 +799,7 @@ mod tests {
             "more urgent"
         );
         assert!(flights.join(7, waiting, 4).is_ok());
-        flights.depart(7, 50);
+        flights.start(7, 50);
         let left = flights.look(7);
         assert_eq!((left.waits(), left.leader(), left.top()), (0, 3, 4));
         assert_eq!(flights.admits(7, left, 3, |left| left == 50), Admits::Join);
@@ -817,7 +828,7 @@ mod tests {
             .unwrap();
         assert!(flights.claim(7, 3).is_ok());
         let seen = flights.claim(other, 4).expect_err("the slot is taken");
-        assert!(!seen.flies() && !seen.open() && !seen.free());
+        assert!(!seen.has_flight() && !seen.open() && !seen.free());
     }
 }
 
@@ -944,8 +955,8 @@ mod loom_tests {
                 .map(|caller| caller.join().unwrap())
                 .collect();
             // Whoever leads now ends its own flight, and serves whoever joined it.
-            let (leader, _, held) = flights.load(7);
-            assert_eq!(held, 0);
+            let (leader, _, reserved) = flights.load(7);
+            assert_eq!(reserved, 0);
             let after = match leader {
                 0 => Vec::new(),
                 _ => listed(flights.end(7), &links),
@@ -985,8 +996,8 @@ mod loom_tests {
             let scheduler = {
                 let (flights, links) = (Arc::clone(&flights), Arc::clone(&links));
                 thread::spawn(move || {
-                    let seen = flights.hold(7);
-                    let joined = seen.flies() && {
+                    let seen = flights.reserve(7);
+                    let joined = seen.has_flight() && {
                         links[5].store(u64::from(seen.top()), Ordering::Release);
                         flights.join(7, seen, 5).is_ok()
                     };
@@ -1035,15 +1046,15 @@ mod loom_tests {
                 let (flights, links) = (Arc::clone(&flights), Arc::clone(&links));
                 thread::spawn(move || enter(&flights, 4, &links[4]))
             };
-            let seen = flights.hold(7);
+            let seen = flights.reserve(7);
             // To a leader that waits where the caller's urgency may join it.
-            let ceded = seen.leader() == 0 && flights.cede(7, 3, 2);
+            let ceded = seen.leader() == 0 && flights.yield_to(7, 3, 2);
             if !ceded {
-                flights.unhold(7);
+                flights.unreserve(7);
             }
             let fared = caller.join().unwrap();
-            let (leader, top, held) = flights.load(7);
-            assert_eq!(held, 0);
+            let (leader, top, reserved) = flights.load(7);
+            assert_eq!(reserved, 0);
             match fared {
                 // It led before the hold, or after the scheduler let go.
                 Some(true) => assert!(!ceded && (leader, top) == (4, 0)),
@@ -1106,7 +1117,7 @@ mod loom_tests {
             // the scheduler hands it a slot.
             assert!(flights.claim(7, 4).is_ok());
             flights.wait(7, 2);
-            flights.depart(7, 9);
+            flights.start(7, 9);
             let second = listed(flights.end(7), &links);
             match caller.join().unwrap() {
                 Came::Led => unreachable!("it may not lead"),
@@ -1138,7 +1149,7 @@ mod loom_tests {
                 thread::spawn(move || come(&flights, 5, 2, &links[5], false, 3))
             };
             flights.wait(7, 2);
-            flights.depart(7, 9);
+            flights.start(7, 9);
             let served = listed(flights.end(7), &links);
             match caller.join().unwrap() {
                 Came::Led => unreachable!("it may not lead"),
@@ -1170,9 +1181,9 @@ mod loom_tests {
             let scheduler = {
                 let flights = Arc::clone(&flights);
                 thread::spawn(move || {
-                    let seen = flights.hold(7);
+                    let seen = flights.reserve(7);
                     let raised = seen.waits() != 0 && flights.raise(7, seen, 3);
-                    flights.unhold(7);
+                    flights.unreserve(7);
                     raised
                 })
             };
@@ -1180,7 +1191,7 @@ mod loom_tests {
                 let (flights, links) = (Arc::clone(&flights), Arc::clone(&links));
                 thread::spawn(move || come(&flights, 5, 3, &links[5], false, 2))
             };
-            flights.depart(7, 9);
+            flights.start(7, 9);
             let raised = scheduler.join().unwrap();
             let came = caller.join().unwrap();
             let seen = flights.look(7);

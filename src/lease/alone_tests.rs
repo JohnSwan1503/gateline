@@ -1108,13 +1108,13 @@ fn a_leader_that_comes_to_rest_under_a_flight_moved_up_rings_to_be_seated() {
     shared.flights.wait(7, profile.priority().index() as u8);
     shared.requests.get(index).lease().wait_flight();
     // The scheduler, meanwhile.
-    let seen = shared.flights.hold(7);
+    let seen = shared.flights.reserve(7);
     assert!(
         shared
             .flights
             .raise(7, seen, Priority::Critical.index() as u8)
     );
-    shared.flights.unhold(7);
+    shared.flights.unreserve(7);
 
     assert_eq!(
         rest_or_land(shared, index, profile, 7, 1, false, Instant::now),

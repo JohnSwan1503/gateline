@@ -1,4 +1,4 @@
-//! Every payload and answer the pool is handed is dropped exactly once: across solo requests,
+//! Every payload and answer the pool is handed is dropped exactly once: across unshared requests,
 //! unanswered ones, keyed followers, an explicit ride, a cancellation, and a ticket that is
 //! forgotten (its cells must go with the pool), for a plain answer, an over-aligned answer, and
 //! ZSTs. Meant for Miri, which also checks alignment of the in-place references and leaks.

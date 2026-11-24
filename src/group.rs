@@ -4,7 +4,7 @@
 //! slot it holds.
 //!
 //! A request that joins no open group leads a fresh one, so every attached request is on exactly
-//! one group and a solo request is a group of one. Groups live in a [`Slab`](crate::slab::Slab),
+//! one group and an unshared request is a group of one. Groups live in a [`Slab`](crate::slab::Slab),
 //! indexed by the `u16` in the request word's group field, with zero reserved to mean none.
 //!
 //! ## The word

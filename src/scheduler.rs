@@ -11,7 +11,7 @@
 //! Retiring a group finishes its members, in order, the leader first. A follower reads its
 //! leader's answer in place, as one more reader of the leader's cell, counted on the leader
 //! when the follower joined; the cell lives while any reader count holds it, whatever the order
-//! of finishing, so the plain order asks nothing special of the common solo group.
+//! of finishing, so the plain order asks nothing special of the common unshared group.
 //!
 //! Admitting a request means attaching it to a group, but for a lease that is all that waits,
 //! which gets a slot with no group or waits where a give-back finds it; see `settle_sole`. If

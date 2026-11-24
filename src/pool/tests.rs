@@ -82,7 +82,7 @@ const EXCLUSIVE: Profile = Profile::new(
 );
 
 #[test]
-fn solo_requests_each_take_a_slot_and_finish_as_their_runner_completes() {
+fn unshared_requests_each_take_a_slot_and_finish_as_their_runner_completes() {
     let (pool, mut scheduler) = pool(2);
     let now = Instant::now();
     let a = pool.submit(Submission::new(Profile::write(), "work"));
@@ -670,13 +670,13 @@ fn a_held_back_batch_lets_the_queue_behind_it_go_and_departs_when_the_hold_is_up
             .with_key(9)
             .with_max_batch_size(3),
     );
-    let unshared = pool.submit(Submission::new(Profile::write(), "solo"));
+    let unshared = pool.submit(Submission::new(Profile::write(), "unshared"));
 
     let (ticked, dispatches) = timed(&mut scheduler, now);
     assert_eq!(
         dispatches.len(),
         1,
-        "the batch is held; the solo behind it is not"
+        "the batch is held; the unshared behind it is not"
     );
     assert_eq!(dispatches[0].leader, unshared.index());
     assert_eq!(batch.state(), State::Scheduled);
@@ -714,7 +714,7 @@ fn the_waiting_queues_allocate_nothing_once_warm() {
     for round in 1..=20 {
         // Three come on odd rounds and one on even, so one is left behind every other pass.
         let fresh: Vec<Ticket<'_, Req, Res>> = (0..if round % 2 == 1 { 3 } else { 1 })
-            .map(|_| pool.submit(Submission::new(Profile::write(), "solo")))
+            .map(|_| pool.submit(Submission::new(Profile::write(), "unshared")))
             .collect();
         let dispatches = tick(&mut scheduler, now);
         assert_eq!(dispatches.len(), 2, "the batch is held; two behind it go");

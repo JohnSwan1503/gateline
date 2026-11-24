@@ -682,7 +682,7 @@ mod tests {
         assert_eq!(second.as_mut().poll(&mut cx()), Poll::Ready(Ok(42)));
         assert_eq!(runs.get(), 1, "run by the first, read by the second");
         tick(&mut scheduler);
-        assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+        assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
     }
 
     #[test]
@@ -719,7 +719,7 @@ mod tests {
         // Led again, on the slot the work holds: the second caller runs its own.
         assert_eq!(second.as_mut().poll(&mut cx()), Poll::Ready(Ok(9)));
         tick(&mut scheduler);
-        assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+        assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
     }
 
     #[test]
@@ -746,7 +746,7 @@ mod tests {
         tick(&mut scheduler);
         assert_eq!(second.as_mut().poll(&mut cx()), Poll::Ready(Ok(9)));
         tick(&mut scheduler);
-        assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+        assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
     }
 
     #[test]
@@ -798,7 +798,7 @@ mod tests {
         };
         leader.finish();
         tick(&mut scheduler);
-        assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+        assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
         // And there is room again.
         assert!(!pool.enter(Submission::new(Profile::write(), 4)).is_full());
     }

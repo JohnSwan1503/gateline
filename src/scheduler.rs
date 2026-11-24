@@ -103,11 +103,6 @@ use crate::{
         leave_sole_waiter,
         offer,
     },
-    ledger::{
-        ExclusiveState,
-        Limit,
-        queued_bit,
-    },
     policy::Policy,
     pool::{
         DIRECT,
@@ -135,6 +130,11 @@ use crate::{
         Request,
         Role,
         State,
+    },
+    status::{
+        ExclusiveState,
+        Limit,
+        queued_bit,
     },
 };
 

@@ -152,7 +152,6 @@ mod group;
 mod handoff;
 mod job;
 mod lease;
-mod ledger;
 mod node;
 mod policy;
 mod pool;
@@ -166,6 +165,7 @@ mod record;
 mod request;
 mod scheduler;
 mod slab;
+mod status;
 mod sync;
 #[cfg(feature = "tower")]
 pub mod tower;
@@ -186,11 +186,6 @@ pub use lease::{
     Acquire,
     Permit,
 };
-pub use ledger::{
-    ExclusiveState,
-    Limit,
-    PoolStatus,
-};
 pub use node::Submission;
 pub use policy::{
     LeaderLost,
@@ -210,6 +205,11 @@ pub use scheduler::{
     Scheduler,
     Tick,
 };
+pub use status::{
+    ExclusiveState,
+    Limit,
+    PoolStatus,
+};
 
 /// The README's examples, compiled and run with the doctests. The tour needs the tokio driver,
 /// and the layer's example the `tower` feature.
@@ -225,13 +225,13 @@ pub mod internals {
     pub use crate::{
         group::*,
         handoff::*,
-        ledger::*,
         node::*,
         pool::Shared,
         queue::*,
         readers::*,
         request::*,
         slab::*,
+        status::*,
         waker::*,
     };
 }

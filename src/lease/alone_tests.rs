@@ -26,12 +26,12 @@ use crate::{
     Policy,
     Submission,
     enter::Entered,
-    ledger::queued_bit,
     profile::{
         Hold,
         Sharing,
     },
     scheduler::Scheduler,
+    status::queued_bit,
 };
 
 type Req = &'static str;
@@ -137,7 +137,7 @@ fn a_lease_that_waits_alone_is_handed_the_slot_with_no_pass() {
         panic!("handed the slot")
     };
     drop(permit);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
     assert!(!pool.park_state().is_notified());
     assert!(scheduler.try_park(), "nothing ever rang");
 }
@@ -174,7 +174,7 @@ fn a_second_waiter_puts_both_in_the_schedulers_hands_in_the_order_they_came() {
     };
     drop(permit);
     tick(&mut scheduler);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
     assert!(nothing_claimed(&pool));
 }
 
@@ -195,7 +195,7 @@ fn nothing_waits_alone_beside_what_the_scheduler_holds() {
     drop(held);
     tick(&mut scheduler);
     tick(&mut scheduler);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
     assert!(nothing_claimed(&pool));
 }
 
@@ -211,7 +211,7 @@ fn a_waiter_alone_that_gives_up_leaves_nothing_behind() {
     assert!(nothing_claimed(&pool));
     assert!(!pool.park_state().is_notified());
     drop(held);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
     assert!(scheduler.try_park());
 }
 
@@ -225,7 +225,7 @@ fn a_slot_handed_on_and_never_taken_goes_back_or_on() {
     drop(held);
     assert_eq!(pool.status().busy(), 1, "handed");
     drop(acquire);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1), "and back");
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1), "and back");
     assert!(nothing_claimed(&pool));
 
     let held = fast(&pool, Profile::write());
@@ -239,7 +239,7 @@ fn a_slot_handed_on_and_never_taken_goes_back_or_on() {
     };
     assert_eq!(pool.status().busy(), 1);
     drop(permit);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
     assert!(nothing_claimed(&pool));
     assert!(scheduler.try_park(), "nothing ever rang");
 }
@@ -269,7 +269,7 @@ fn a_waiter_that_gives_up_as_it_is_claimed_is_finished_by_the_hander() {
     finish(shared, index);
     assert!(!shared.requests.is_claimed(index));
     drop(held);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
 }
 
 /// A slot goes on with the weight it was taken with. A waiter that asks another weight is
@@ -295,7 +295,7 @@ fn a_waiter_of_another_weight_is_handed_the_slot_by_the_pass_the_give_back_bring
     assert!(!permit.queued(), "by the scheduler, and with no trip");
     assert_eq!(pool.status().weight(), 3);
     drop(permit);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
     assert!(nothing_claimed(&pool), "with nothing left to retire");
 }
 
@@ -348,7 +348,7 @@ fn a_waiter_the_slot_would_not_let_through_is_not_handed_it() {
     };
     assert!(!permit.queued(), "handed the slot by the pass");
     drop(permit);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(3));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(3));
     assert!(nothing_claimed(&pool));
 }
 
@@ -402,7 +402,7 @@ fn only_work_the_scheduler_would_simply_hold_waits_alone() {
         tick(&mut scheduler);
         assert_eq!(
             pool.status(),
-            crate::ledger::PoolStatus::new(1),
+            crate::status::PoolStatus::new(1),
             "{profile:?}"
         );
         assert!(nothing_claimed(&pool), "{profile:?}");
@@ -451,7 +451,7 @@ fn room_that_came_as_it_wrote_itself_in_is_taken_by_the_waiter() {
     leave(shared, index);
     assert!(nothing_claimed(&pool));
     drop(Permit::fast(shared, slot, 1));
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
     assert!(scheduler.try_park());
 }
 
@@ -495,7 +495,7 @@ fn room_that_came_as_a_flights_leader_wrote_itself_in_sends_the_flight_off() {
     end_direct(shared, &dispatch, false, false, Notifier::RunsOn);
     assert!(shared.flights.look(7).free());
     assert!(nothing_claimed(&pool));
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
     assert!(scheduler.try_park());
 }
 
@@ -544,7 +544,7 @@ fn a_give_back_hands_nothing_on_past_a_marked_rank() {
         panic!("adopted, and handed the slot that was back")
     };
     drop(permit);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
 }
 
 /// A caller that finds no room, and no room in the request table either, cannot queue: but
@@ -600,7 +600,7 @@ fn a_lead_that_finishes_hands_its_slot_to_a_lease_that_waits_alone() {
         panic!("handed the slot")
     };
     drop(permit);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
     assert!(scheduler.try_park());
 }
 
@@ -625,7 +625,7 @@ fn a_lease_that_is_all_that_waits_is_handed_a_slot_with_no_trip() {
     assert!(!permit.queued(), "its own, as one the fast path took");
     assert!(nothing_claimed(&pool), "over as it resolved");
     drop(permit);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
     assert!(
         !pool.park_state().is_notified(),
         "and nothing for the scheduler to do"
@@ -656,7 +656,7 @@ fn a_lease_that_is_all_that_waits_and_has_no_slot_is_left_in_the_place_for_one()
         panic!("handed the slot")
     };
     drop(permit);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
     assert!(nothing_claimed(&pool));
 
     // And one that gives up there is out of it, whoever put it in.
@@ -669,7 +669,7 @@ fn a_lease_that_is_all_that_waits_and_has_no_slot_is_left_in_the_place_for_one()
     assert_eq!(sole_waiter(&pool), 0);
     assert!(nothing_claimed(&pool));
     drop(held);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
 }
 
 /// A lease pushed behind one that waits alone is not all that waits, and the scheduler does
@@ -699,7 +699,7 @@ fn a_lease_pushed_behind_a_waiter_alone_does_not_pass_it() {
     };
     drop(permit);
     tick(&mut scheduler);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
     assert!(nothing_claimed(&pool));
 }
 
@@ -735,7 +735,7 @@ fn a_lease_that_is_all_that_waits_under_a_raised_floor_is_seated() {
     assert!(permit.queued(), "a trip, as it was seated");
     drop(permit);
     tick(&mut scheduler);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(2));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(2));
     assert!(nothing_claimed(&pool));
 }
 
@@ -796,7 +796,7 @@ fn one_waiter_at_a_time_comes_to_rest_on_slots_handed_on() {
         permit = handed;
     }
     drop(permit);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
     assert!(nothing_claimed(&pool));
     assert!(scheduler.try_park(), "nothing rang");
 }
@@ -833,7 +833,7 @@ fn a_waiter_comes_to_the_place_only_while_the_scheduler_sleeps() {
     assert_eq!(pool.shared().queue.len(), 0);
     drop(asleep);
     drop(held);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
     assert!(nothing_claimed(&pool));
 }
 
@@ -867,7 +867,7 @@ fn what_was_pushed_before_a_lease_came_stays_ahead_of_it() {
     };
     drop(permit);
     tick(&mut scheduler);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
     assert!(nothing_claimed(&pool));
 }
 
@@ -899,7 +899,7 @@ fn a_waiter_adopted_beside_more_urgent_work_waits_its_turn_by_urgency() {
     };
     drop(permit);
     tick(&mut scheduler);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
     assert!(nothing_claimed(&pool));
 }
 
@@ -1057,7 +1057,7 @@ fn callers_that_wait_alone_and_give_up(slots: u16, callers: usize, spin: Option<
     // Quiet first, as the other stress test waits: a caller completes a granted lease after
     // its last poll, and the driver retires it on a pass after that.
     let deadline = Instant::now() + Duration::from_secs(if cfg!(miri) { 600 } else { 30 });
-    while pool.status() != crate::ledger::PoolStatus::new(slots)
+    while pool.status() != crate::status::PoolStatus::new(slots)
         || (1..=64).any(|index| pool.shared().requests.is_claimed(index))
     {
         assert!(
@@ -1163,5 +1163,5 @@ fn a_leader_that_comes_to_rest_under_a_flight_moved_up_rings_to_be_seated() {
     assert!(shared.flights.look(7).free());
     tick(&mut scheduler);
     assert!(nothing_claimed(&pool));
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
 }

@@ -13,10 +13,6 @@ use crate::{
         Entered,
     },
     lease::Permit,
-    ledger::{
-        Limit,
-        queued_bit,
-    },
     profile::{
         Access,
         Hold,
@@ -26,6 +22,10 @@ use crate::{
     },
     request::Role,
     scheduler::still,
+    status::{
+        Limit,
+        queued_bit,
+    },
 };
 
 type Req = &'static str;

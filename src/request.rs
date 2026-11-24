@@ -21,7 +21,7 @@
 //! cleared. Any compare-and-swap loop on the word therefore retries at most eight times: it is
 //! wait-free with a constant bound, not merely lock-free. That is the property a counter cannot
 //! have, since counts go both ways, which is why the pool word, the
-//! [ledger](crate::ledger), moves by `fetch_add` with an undo rather than by loops.
+//! [pool status](crate::status), moves by `fetch_add` with an undo rather than by loops.
 //!
 //! State is not stored; it is read off the role and the [reader word](crate::readers)'s
 //! finished bit, which the scheduler sets with one `fetch_or` as its last move on the request.

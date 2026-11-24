@@ -4,13 +4,13 @@
 use core::time::Duration;
 
 use crate::{
-    ledger::Limit,
     profile::{
         Access,
         Hold,
         Priority,
         Profile,
     },
+    status::Limit,
 };
 
 /// What becomes of a trip whose leader, a caller running it under

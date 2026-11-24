@@ -20,10 +20,6 @@ use std::{
 use super::*;
 use crate::{
     group::Progress,
-    ledger::{
-        ExclusiveState,
-        queued_bit,
-    },
     profile::{
         Access,
         Hold,
@@ -40,6 +36,10 @@ use crate::{
         Role,
     },
     scheduler::Tick,
+    status::{
+        ExclusiveState,
+        queued_bit,
+    },
 };
 
 /// Callers hand over a name and get a number back.

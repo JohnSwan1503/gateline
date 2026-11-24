@@ -23,10 +23,6 @@ use crate::{
     Outcome,
     Policy,
     Submission,
-    ledger::{
-        ExclusiveState,
-        queued_bit,
-    },
     profile::{
         Hold,
         Sharing,
@@ -34,6 +30,10 @@ use crate::{
     scheduler::{
         Scheduler,
         still,
+    },
+    status::{
+        ExclusiveState,
+        queued_bit,
     },
 };
 
@@ -121,7 +121,7 @@ fn a_lease_takes_a_slot_at_once_and_gives_it_back() {
     assert!(!pool.shared().slots.is_claimed(slot));
     assert_eq!(pool.status().busy(), 1);
     drop(other);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(2), "all back");
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(2), "all back");
     assert!(
         !pool.park_state().is_notified(),
         "nobody waited, so nobody was rung"
@@ -172,7 +172,7 @@ fn a_lease_with_no_room_is_granted_by_the_scheduler_when_a_slot_comes_back() {
     drop(permit);
     drop(second);
     assert!(tick(&mut scheduler).is_empty(), "retires the granted trip");
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(2));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(2));
     assert_eq!(
         counter.0.load(Ordering::Acquire),
         1,
@@ -217,7 +217,7 @@ fn a_lease_does_not_jump_a_trip_waiting_at_its_rank_or_above() {
     assert_eq!(pool.status().queued(), 0);
     drop((permit, interactive, background, ticket, held));
     tick(&mut scheduler);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(8));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(8));
 }
 
 #[test]
@@ -259,7 +259,7 @@ fn urgency_order_holds_under_contention() {
     drop(permit);
     tick(&mut scheduler);
     drop((critical, interactive, late, background));
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
 }
 
 #[test]
@@ -315,7 +315,7 @@ fn a_lease_the_pool_has_no_room_for_says_so_at_its_first_poll_and_holds_nothing(
     drop(granted(&mut waiting));
     drop(waiting);
     tick(&mut scheduler);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
     assert_eq!(
         Error::Full.to_string(),
         "no slot free, and no room to wait for one"
@@ -381,7 +381,7 @@ fn a_fence_stops_leases_and_waits_for_the_ones_out_to_drain() {
     let permit = granted(&mut blocked);
     drop((permit, blocked, job));
     tick(&mut scheduler);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(2));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(2));
 }
 
 #[test]
@@ -490,7 +490,7 @@ fn a_refused_lease_resolves_to_none() {
         Poll::Ready(Err(crate::Error::Rejected))
     ));
     drop(acquire);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
     assert!((1..=32).all(|index| !pool.shared().requests.is_claimed(index)));
 }
 
@@ -635,7 +635,7 @@ fn leases_from_many_threads_never_hold_more_than_the_slots() {
     // retires it on a pass after that. A stop asked before then ends the driver with the trip
     // unretired and its request claimed, which is the driver's missing drain, not a lease's.
     let deadline = Instant::now() + Duration::from_secs(if cfg!(miri) { 600 } else { 30 });
-    while pool.status() != crate::ledger::PoolStatus::new(SLOTS)
+    while pool.status() != crate::status::PoolStatus::new(SLOTS)
         || (1..=64).any(|index| pool.shared().requests.is_claimed(index))
     {
         assert!(
@@ -692,7 +692,7 @@ fn a_give_back_rings_only_if_the_slot_could_serve_what_waits() {
     let permit = granted(&mut background);
     drop((permit, background, held));
     tick(&mut scheduler);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(8));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(8));
 }
 
 /// A fast path turned away owes a ring only if its undo leaves room for a rank that waits.
@@ -728,7 +728,7 @@ fn an_undo_owes_a_ring_only_if_it_leaves_room_for_what_waits() {
     let permit = granted(&mut background);
     drop((permit, background, held));
     tick(&mut scheduler);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(4));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(4));
 }
 
 /// A give-back decides by the limits the scheduler published last: here deferred work's limit
@@ -800,5 +800,5 @@ fn an_overdue_deferred_trip_holds_back_interactive_leases_only_when_next_in_line
     assert_eq!(pool.status().queued(), 0, "nothing waits");
     drop((first, second, background, interactive, held));
     tick(&mut scheduler);
-    assert_eq!(pool.status(), crate::ledger::PoolStatus::new(8));
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(8));
 }

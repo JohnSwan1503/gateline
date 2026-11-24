@@ -136,11 +136,6 @@ use crate::{
         Acquire,
         PublishedPolicy,
     },
-    ledger::{
-        AtomicPoolStatus,
-        ExclusiveState,
-        PoolStatus,
-    },
     node::Submission,
     policy::Policy,
     profile::{
@@ -162,6 +157,11 @@ use crate::{
         Scheduler,
     },
     slab::Slab,
+    status::{
+        AtomicPoolStatus,
+        ExclusiveState,
+        PoolStatus,
+    },
 };
 
 /// What every party holds a reference to.

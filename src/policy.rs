@@ -19,8 +19,8 @@ use crate::{
 pub enum LeaderLost {
     /// The next member still waiting leads it, on the slot it holds.
     Retry,
-    /// The group ends, and members the leader had not answered read unanswered: the work may or
-    /// may not have applied.
+    /// The group ends, and members the leader had not responded to read no response: the work may
+    /// or may not have applied.
     Abort,
 }
 
@@ -32,47 +32,47 @@ pub struct Policy {
     pub slot_limits: [u16; 4],
     /// The weight in flight at which each priority stops being admitted, by [`Priority::index`]:
     /// work at a priority goes while the weight of the work that holds ordinary slots, a
-    /// [`Submission`](crate::Submission)'s `weight` each, is below its mark. A high-water mark:
-    /// what is admitted is not weighed against it, so the weight in flight passes a mark by
-    /// less than one group's weight, and a hard bound is a mark that much lower. `u32::MAX` is
-    /// no mark, and no mark is above [`Limit::WEIGHT_MAX`], 2^30. Work that passes a fence,
-    /// and the exclusive job behind it, is not weighed.
+    /// [`Submission`](crate::Submission)'s `weight` each, is below its weight limit. A high-water
+    /// mark: what is admitted is not weighed against it, so the weight in flight passes a limit by
+    /// less than one group's weight, and a hard bound is a limit that much lower. `u32::MAX` is no
+    /// limit, and no limit is above [`Limit::WEIGHT_MAX`], 2^30. Work that bypasses the exclusive
+    /// state, and the exclusive job behind it, is not weighed.
     pub weight_limits: [u32; 4],
     /// How long steady foreground traffic may keep background work waiting before background work
-    /// goes first. It counts from the scheduler's tick that admits the work, not from its
+    /// goes first. It counts from the scheduler's tick that attaches the work, not from its
     /// submission, which reads no clock: a wake of the scheduler later, at most, and up to a
     /// tick earlier for work pushed while that tick runs. Work promoted to background counts from
     /// the tick that moves it.
     pub starvation_timeout: Duration,
-    /// How long after a group departs a follower may still join it, by the follower's priority. Its
-    /// answer may then predate its arrival by this much.
+    /// How long after a group starts a follower may still join it, by the follower's priority. Its
+    /// response may then predate its arrival by this much.
     pub coalesce_window: [Duration; 4],
-    /// How long a batch that still has room is held back to let it grow. It counts from the
-    /// scheduler's tick that admits the batch's first request, as `starvation_timeout` does; a batch
-    /// admitted while the hold was zero is not held.
+    /// How long a batch that still has room lingers to grow. It counts from the scheduler's tick
+    /// that attaches the batch's first request, as `starvation_timeout` does; a batch whose first
+    /// request was attached while the linger was zero does not linger.
     pub batch_linger: Duration,
-    /// Slots that work the fence lets past may hold beside an exclusive job.
+    /// Slots that work bypassing the exclusive state may hold.
     pub bypass_slots: u8,
     /// How long an exclusive job waits for the ordinary slots to drain. Once it has waited
-    /// this long the scheduler holds the fence and sends it anyway, beside the stragglers,
+    /// this long the scheduler holds exclusive and sends it anyway, beside the stragglers,
     /// which is this policy's call to make: the job then runs alongside whatever had not
     /// finished. `Duration::MAX` waits for ever.
     pub drain_timeout: Duration,
     /// May this profile take a general slot at all? The default keeps open-ended holds out.
     pub accepts: fn(Profile) -> bool,
-    /// May this profile go past a raised fence? The default lets brief critical work past.
+    /// May this profile bypass the exclusive state? The default lets brief critical work bypass it.
     pub bypasses_exclusive: fn(Profile) -> bool,
     /// What becomes of a group of this profile, the leader's, when a caller leading it goes away
-    /// mid-flight. The default re-leads reads, and ends anything that changes state, since
+    /// mid-flight. The default retries reads, and ends anything that changes state, since
     /// running a write again may apply it twice.
     pub on_leader_lost: fn(Profile) -> LeaderLost,
 }
 
 impl Policy {
     /// Sensible knobs for a pool of `slots` slots: best-effort work may hold half of them,
-    /// background three quarters, interactive and critical all, and never none; no weight marks;
-    /// a tenth of a second of starvation timeout; a millisecond's ride window; no batch hold; one slot
-    /// beside an exclusive job, which waits for the drain for ever.
+    /// background three quarters, interactive and critical all, and never none; no weight limits; a
+    /// tenth of a second of starvation timeout; a millisecond's coalesce window; no batch linger;
+    /// one bypass slot beside an exclusive job, which waits for the drain for ever.
     pub const fn for_slots(slots: u16) -> Policy {
         Policy {
             slot_limits: [
@@ -100,7 +100,7 @@ impl Policy {
         }
     }
 
-    /// What `priority` may hold: its slots and its weight mark.
+    /// What `priority` may hold: its slots and its weight limit.
     #[inline]
     pub const fn limit(&self, priority: Priority) -> Limit {
         Limit::new(
@@ -119,7 +119,7 @@ impl Policy {
         self.coalesce_window.iter().all(|window| !window.is_zero())
     }
 
-    /// Each priority's ride window in whole nanoseconds, by its index, for callers that join
+    /// Each priority's coalesce window in whole nanoseconds, by its index, for callers that join
     /// a flight without the scheduler: saturating, and never zero for a window that is not.
     pub(crate) fn coalesce_windows(&self) -> [u64; 4] {
         self.coalesce_window.map(|window| {
@@ -128,7 +128,7 @@ impl Policy {
         })
     }
 
-    /// How long after a group departs a follower at `priority` may still join it.
+    /// How long after a group starts a follower at `priority` may still join it.
     #[inline]
     pub const fn coalesce_window(&self, priority: Priority) -> Duration {
         self.coalesce_window[priority.index()]
@@ -141,8 +141,8 @@ impl Policy {
         (self.accepts)(profile)
     }
 
-    /// May `profile` go past a raised fence? Calls the [`bypasses_exclusive`](Policy::bypasses_exclusive)
-    /// field.
+    /// May `profile` bypass the exclusive state? Calls the
+    /// [`bypasses_exclusive`](Policy::bypasses_exclusive) field.
     #[inline]
     pub fn bypasses_exclusive(&self, profile: Profile) -> bool {
         (self.bypasses_exclusive)(profile)
@@ -199,7 +199,7 @@ mod tests {
         let probe = Profile::read().with_priority(Priority::Critical);
         assert!(
             policy.bypasses_exclusive(probe),
-            "brief critical work passes"
+            "brief critical work bypasses"
         );
         assert!(
             !policy.bypasses_exclusive(Profile::read()),

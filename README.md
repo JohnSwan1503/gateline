@@ -410,7 +410,7 @@ tokio's semaphore:
 | **The same, each batch held until every task is aboard, or a millisecond** | | | | |
 | the channel and its task, waiting for every task | 514 | 398 | 212 | 221 |
 | `dataloader`'s `Loader`, its batch as large as the tasks | 576 | 1,061 | 1,041 | 1,038 |
-| `Pool::submit`, `Policy::batch_hold` a millisecond | 582 | 459 | 230 | 234 |
+| `Pool::submit`, `Policy::batch_linger` a millisecond | 582 | 459 | 230 | 234 |
 | `Pool::submit`, the same, combining driver | 538 | 493 | 239 | 240 |
 
 - With one task, every row is mostly the task's own yield: the loop with nothing in it

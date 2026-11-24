@@ -67,15 +67,15 @@ use crate::{
 ///
 /// let (pool, scheduler) = Pool::<u64, String>::builder(8)
 ///     // As many as 1,000 callers may be waiting or working at once.
-///     .room_for(1_000)
+///     .max_requests(1_000)
 ///     // Background work stops being let in once six of the eight slots are busy.
-///     .limit(Priority::Background, 6)
+///     .slot_limit(Priority::Background, 6)
 ///     // A batch waits up to a millisecond for more to join it.
-///     .batch_hold(Duration::from_millis(1))
+///     .batch_linger(Duration::from_millis(1))
 ///     // Two slots, not one, for urgent work while an exclusive job has the pool.
 ///     .policy(|policy| policy.bypass_slots = 2)
 ///     .build();
-/// assert_eq!(scheduler.policy().limits, [4, 6, 8, 8]);
+/// assert_eq!(scheduler.policy().slot_limits, [4, 6, 8, 8]);
 /// assert_eq!(pool.status().slots(), 8);
 /// ```
 ///
@@ -93,16 +93,16 @@ use crate::{
 pub struct Builder<P = (), A = ()> {
     slots: u16,
     /// `None` until set: the default is worked out from the slots.
-    room: Option<u16>,
+    max_requests: Option<u16>,
     policy: Policy,
     _carries: PhantomData<fn(P) -> A>,
 }
 
 /// Requests in flight for each slot, when nobody says: the README's eight slots and 256.
-const ROOM_PER_SLOT: u16 = 32;
+const REQUESTS_PER_SLOT: u16 = 32;
 
 /// And at least this many, however few the slots.
-const ROOM_AT_LEAST: u16 = 64;
+const MIN_REQUESTS: u16 = 64;
 
 impl<P, A> Pool<P, A> {
     /// Start setting up a pool of `slots` slots: the most work that runs at once. See
@@ -113,7 +113,7 @@ impl<P, A> Pool<P, A> {
     pub fn builder(slots: u16) -> Builder<P, A> {
         Builder {
             slots,
-            room: None,
+            max_requests: None,
             policy: Policy::for_slots(slots),
             _carries: PhantomData,
         }
@@ -130,8 +130,8 @@ impl<P, A> Builder<P, A> {
     ///
     /// By default thirty-two for each slot, and at least sixty-four. A request keeps its
     /// place until its caller has dropped its answer, so leave room to spare.
-    pub fn room_for(mut self, requests: u16) -> Builder<P, A> {
-        self.room = Some(requests);
+    pub fn max_requests(mut self, requests: u16) -> Builder<P, A> {
+        self.max_requests = Some(requests);
         self
     }
 
@@ -140,8 +140,8 @@ impl<P, A> Builder<P, A> {
     ///
     /// By default opportunistic work stops at half the slots, deferred work at three
     /// quarters, and interactive and critical work use them all.
-    pub fn limit(mut self, urgency: Priority, slots: u16) -> Builder<P, A> {
-        self.policy.limits[urgency.index()] = slots;
+    pub fn slot_limit(mut self, urgency: Priority, slots: u16) -> Builder<P, A> {
+        self.policy.slot_limits[urgency.index()] = slots;
         self
     }
 
@@ -153,14 +153,14 @@ impl<P, A> Builder<P, A> {
     ///
     /// By default weight limits nothing.
     pub fn weight_limit(mut self, urgency: Priority, weight: u32) -> Builder<P, A> {
-        self.policy.weights[urgency.index()] = weight;
+        self.policy.weight_limits[urgency.index()] = weight;
         self
     }
 
     /// How long deferred work can be kept waiting by a steady stream of interactive work.
     /// Once it has waited this long it goes first. By default a tenth of a second.
-    pub fn patience(mut self, patience: Duration) -> Builder<P, A> {
-        self.policy.patience = patience;
+    pub fn starvation_timeout(mut self, patience: Duration) -> Builder<P, A> {
+        self.policy.starvation_timeout = patience;
         self
     }
 
@@ -177,8 +177,8 @@ impl<P, A> Builder<P, A> {
 
     /// How long a batch that could still grow is kept back to let more work join it. By
     /// default not at all: a batch is whatever gathered while it waited for a slot.
-    pub fn batch_hold(mut self, hold: Duration) -> Builder<P, A> {
-        self.policy.batch_hold = hold;
+    pub fn batch_linger(mut self, hold: Duration) -> Builder<P, A> {
+        self.policy.batch_linger = hold;
         self
     }
 
@@ -192,9 +192,11 @@ impl<P, A> Builder<P, A> {
     /// The pool, and its scheduler with nothing driving it: for a
     /// [`driver`] function, or to call [`Scheduler::tick`] by hand, as a test does.
     pub fn build(self) -> (Pool<P, A>, Scheduler<P, A>) {
-        let room = self
-            .room
-            .unwrap_or_else(|| self.slots.saturating_mul(ROOM_PER_SLOT).max(ROOM_AT_LEAST));
+        let room = self.max_requests.unwrap_or_else(|| {
+            self.slots
+                .saturating_mul(REQUESTS_PER_SLOT)
+                .max(MIN_REQUESTS)
+        });
         Pool::new(self.slots, room, self.policy)
     }
 }
@@ -338,7 +340,7 @@ mod tests {
     use crate::{
         Outcome,
         Submission,
-        policy::Lost,
+        policy::LeaderLost,
         profile::Profile,
     };
 
@@ -365,17 +367,20 @@ mod tests {
         let (pool, scheduler) = Pool::<(), ()>::builder(8).build();
         let policy = scheduler.policy();
         let default = Policy::for_slots(8);
-        assert_eq!(policy.limits, default.limits);
-        assert_eq!(policy.weights, default.weights);
-        assert_eq!(policy.patience, default.patience);
+        assert_eq!(policy.slot_limits, default.slot_limits);
+        assert_eq!(policy.weight_limits, default.weight_limits);
+        assert_eq!(policy.starvation_timeout, default.starvation_timeout);
         assert_eq!(policy.coalesce_window, default.coalesce_window);
-        assert_eq!(policy.batch_hold, default.batch_hold);
+        assert_eq!(policy.batch_linger, default.batch_linger);
         assert_eq!(pool.status().slots(), 8);
         assert_eq!(room(&pool), 256);
         // Never too little to be useful, and never past what an index can name.
         assert_eq!(room(&Pool::<(), ()>::builder(1).build().0), 64);
         assert_eq!(room(&Pool::<(), ()>::builder(4_000).build().0), u16::MAX);
-        assert_eq!(room(&Pool::<(), ()>::builder(8).room_for(3).build().0), 3);
+        assert_eq!(
+            room(&Pool::<(), ()>::builder(8).max_requests(3).build().0),
+            3
+        );
     }
 
     /// How many requests `pool` takes before it says it is full.
@@ -395,25 +400,25 @@ mod tests {
     #[test]
     fn each_setting_lands_in_its_field() {
         let (_pool, scheduler) = Pool::<(), ()>::builder(8)
-            .limit(Priority::Background, 2)
-            .limit(Priority::Interactive, 6)
+            .slot_limit(Priority::Background, 2)
+            .slot_limit(Priority::Interactive, 6)
             .weight_limit(Priority::BestEffort, 10)
-            .patience(Duration::from_millis(7))
+            .starvation_timeout(Duration::from_millis(7))
             .coalesce_window(Duration::from_millis(3))
-            .batch_hold(Duration::from_millis(5))
+            .batch_linger(Duration::from_millis(5))
             .policy(|policy| {
                 policy.bypass_slots = 2;
-                policy.on_lost = |_| Lost::Unanswered;
+                policy.on_leader_lost = |_| LeaderLost::Abort;
             })
             .build();
         let policy = scheduler.policy();
-        assert_eq!(policy.limits, [4, 2, 6, 8]);
-        assert_eq!(policy.weights, [10, u32::MAX, u32::MAX, u32::MAX]);
-        assert_eq!(policy.patience, Duration::from_millis(7));
+        assert_eq!(policy.slot_limits, [4, 2, 6, 8]);
+        assert_eq!(policy.weight_limits, [10, u32::MAX, u32::MAX, u32::MAX]);
+        assert_eq!(policy.starvation_timeout, Duration::from_millis(7));
         assert_eq!(policy.coalesce_window, [Duration::from_millis(3); 4]);
-        assert_eq!(policy.batch_hold, Duration::from_millis(5));
+        assert_eq!(policy.batch_linger, Duration::from_millis(5));
         assert_eq!(policy.bypass_slots, 2);
-        assert_eq!((policy.on_lost)(Profile::read()), Lost::Unanswered);
+        assert_eq!((policy.on_leader_lost)(Profile::read()), LeaderLost::Abort);
     }
 
     #[test]

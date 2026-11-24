@@ -505,7 +505,7 @@ fn deferred_goes_first_once_patience_runs_out() {
     let interactive = pool.submit(Submission::new(Profile::write(), "work"));
     tick(&mut scheduler, now);
     pool.complete(&departures[0]);
-    let later = now + scheduler.policy().patience * 2;
+    let later = now + scheduler.policy().starvation_timeout * 2;
     let departures = tick(&mut scheduler, later);
     assert_eq!(
         departures[0].leader,
@@ -573,7 +573,10 @@ fn an_exclusive_job_fences_drains_and_runs_alone() {
 fn opportunistic_work_is_turned_away_when_there_is_no_room() {
     let (pool, mut scheduler) = pool(2);
     let now = Instant::now();
-    assert_eq!(scheduler.policy().limits[Priority::BestEffort.index()], 1);
+    assert_eq!(
+        scheduler.policy().slot_limits[Priority::BestEffort.index()],
+        1
+    );
     let busy = pool.submit(Submission::new(Profile::write(), "work"));
     let departures = tick(&mut scheduler, now);
     let opportunistic =
@@ -652,7 +655,7 @@ fn a_held_back_batch_lets_the_queue_behind_it_go_and_departs_when_the_hold_is_up
     // The hold counts from the pass that admits the batch, whose instant is made up, so this
     // costs no time.
     let hold = Duration::from_secs(1);
-    scheduler.policy_mut().batch_hold = hold;
+    scheduler.policy_mut().batch_linger = hold;
     let now = Instant::now();
     let batch = pool.submit(
         Submission::new(Profile::write_batched(), "batch")
@@ -692,7 +695,7 @@ fn the_waiting_queues_allocate_nothing_once_warm() {
     let (pool, mut scheduler) = pool(2);
     let cold = scheduler.waiting_capacity();
     // Held for the whole test: every pass uses one made-up instant, before the hold is up.
-    scheduler.policy_mut().batch_hold = Duration::from_secs(1);
+    scheduler.policy_mut().batch_linger = Duration::from_secs(1);
     let now = Instant::now();
     let batch = pool.submit(
         Submission::new(Profile::write_batched(), "batch")
@@ -735,8 +738,8 @@ fn the_waiting_queues_allocate_nothing_once_warm() {
 fn next_is_the_earliest_of_the_hold_expiry_and_the_patience_deadline() {
     let (pool, mut scheduler) = pool(1);
     let hold = Duration::from_millis(10);
-    scheduler.policy_mut().batch_hold = hold;
-    let patience = scheduler.policy().patience;
+    scheduler.policy_mut().batch_linger = hold;
+    let patience = scheduler.policy().starvation_timeout;
     assert!(hold < patience);
     let now = Instant::now();
     let busy = pool.submit(Submission::new(Profile::write(), "busy"));
@@ -849,7 +852,7 @@ fn an_exclusive_job_with_endless_patience_reports_no_deadline() {
 #[test]
 fn deferred_work_with_endless_patience_reports_no_deadline() {
     let (pool, mut scheduler) = pool(1);
-    scheduler.policy_mut().patience = Duration::MAX;
+    scheduler.policy_mut().starvation_timeout = Duration::MAX;
     let now = Instant::now();
     let _busy = pool.submit(Submission::new(Profile::write(), "busy"));
     assert_eq!(tick(&mut scheduler, now).len(), 1);
@@ -936,8 +939,8 @@ fn a_pass_reads_the_clock_only_for_what_is_timed() {
 fn timed_work_is_stamped_by_the_pass_that_admits_it_with_one_read() {
     let (pool, mut scheduler) = pool(1);
     let hold = Duration::from_millis(5);
-    scheduler.policy_mut().batch_hold = hold;
-    let patience = scheduler.policy().patience;
+    scheduler.policy_mut().batch_linger = hold;
+    let patience = scheduler.policy().starvation_timeout;
     let now = Instant::now();
     let _busy = pool.submit(Submission::new(Profile::write(), "busy"));
     let (running, reads) = counted(&mut scheduler, now);
@@ -985,7 +988,7 @@ fn timed_work_is_stamped_by_the_pass_that_admits_it_with_one_read() {
 #[test]
 fn work_promoted_to_deferred_counts_its_patience_from_the_pass_that_moves_it() {
     let (pool, mut scheduler) = pool(1);
-    let patience = scheduler.policy().patience;
+    let patience = scheduler.policy().starvation_timeout;
     let now = Instant::now();
     let _busy = pool.submit(Submission::new(Profile::write(), "busy"));
     let running = tick(&mut scheduler, now);
@@ -1032,7 +1035,7 @@ fn a_batch_admitted_while_the_policy_held_none_is_not_held_by_a_hold_set_since()
     );
     let (departures, reads) = counted(&mut scheduler, now);
     assert_eq!((departures.len(), reads), (0, 0), "no hold, no stamp");
-    scheduler.policy_mut().batch_hold = Duration::from_secs(1);
+    scheduler.policy_mut().batch_linger = Duration::from_secs(1);
     pool.complete(&running[0]);
     let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1, "not held");
@@ -2626,7 +2629,7 @@ fn a_ride_promoted_past_a_dropped_target_is_refused_with_it() {
 #[test]
 fn a_ride_of_a_refused_ride_is_refused() {
     let policy = Policy {
-        may_take: |profile| profile.priority() != Priority::Critical,
+        accepts: |profile| profile.priority() != Priority::Critical,
         ..Policy::for_slots(1)
     };
     let (pool, mut scheduler) = Pool::<P, A>::new(1, 32, policy);
@@ -3149,7 +3152,7 @@ fn a_scheduler_thread_serves_callers_until_told_to_stop() {
 /// A pool a driver has handed its clock, whose scheduler sleeps, as a driver's does between
 /// passes.
 fn driven(policy: Policy) -> (Pool<P, A>, Scheduler<P, A>) {
-    let (pool, scheduler) = Pool::new(policy.limits[Priority::Critical.index()], 32, policy);
+    let (pool, scheduler) = Pool::new(policy.slot_limits[Priority::Critical.index()], 32, policy);
     pool.hand_clock(Instant::now);
     assert!(scheduler.park());
     (pool, scheduler)
@@ -3470,7 +3473,7 @@ fn a_pool_with_no_trips_to_spare_has_its_scheduler_finish_every_member() {
 fn a_submission_the_scheduler_has_something_to_decide_for_rings() {
     fn quiet(policy: Policy, driver: bool, asked: Submission<P>) -> bool {
         let (pool, mut scheduler) =
-            Pool::<P, A>::new(policy.limits[Priority::Critical.index()], 32, policy);
+            Pool::<P, A>::new(policy.slot_limits[Priority::Critical.index()], 32, policy);
         if driver {
             pool.hand_clock(Instant::now);
         }
@@ -3515,13 +3518,13 @@ fn a_submission_the_scheduler_has_something_to_decide_for_rings() {
         "rides"
     );
     let mut holds = one();
-    holds.batch_hold = Duration::from_millis(1);
+    holds.batch_linger = Duration::from_millis(1);
     assert!(
         !quiet(holds, true, Submission::new(batch, "b").keyed(7)),
         "a batch's hold counts from the pass that seats it"
     );
     let mut picky = one();
-    picky.may_take = |profile| profile.priority() != Priority::Critical;
+    picky.accepts = |profile| profile.priority() != Priority::Critical;
     assert!(!quiet(picky, true, Submission::new(urgent, "b")), "refused");
 }
 
@@ -3541,7 +3544,7 @@ fn a_mark_with_nothing_waiting_behind_it_is_cleared_by_the_next_pass() {
 /// A pool of two slots whose policy holds batches back a second to grow, under a driver.
 fn holding() -> (Pool<P, A>, Scheduler<P, A>) {
     let mut policy = Policy::for_slots(2);
-    policy.batch_hold = Duration::from_secs(1);
+    policy.batch_linger = Duration::from_secs(1);
     driven(policy)
 }
 

@@ -84,7 +84,7 @@ fn main() {
         let queried = database.clone();
         let (users, scheduler) = Pool::builder(4)
             // A batch waits up to a millisecond for more lookups to join it.
-            .batch_hold(Duration::from_millis(1))
+            .batch_linger(Duration::from_millis(1))
             // The pool calls this with each batch, once it has a slot. It starts a task
             // that runs the one query and gives every lookup its own row.
             .spawn_tokio_with(move |users: &Users, departure| {

@@ -106,7 +106,7 @@
 //! - If the leader's call fails, the error is the leader's alone. The rest ask again, and one
 //!   of them leads.
 //! - If the leader's future is dropped under way, the policy's
-//!   [`on_lost`](crate::Policy::on_lost) says what becomes of the trip. By default the next
+//!   [`on_leader_lost`](crate::Policy::on_leader_lost) says what becomes of the trip. By default the next
 //!   request aboard leads a read, on the slot the trip holds; a trip that changes state ends,
 //!   and its requests ask again.
 //! - A request with no key shares nothing. Neither does one whose profile does not

@@ -35,8 +35,8 @@ type A = u32;
 /// by its index.
 fn marked(weights: [u32; 4]) -> (Pool<P, A>, Scheduler<P, A>) {
     let policy = Policy {
-        limits: [4; 4],
-        weights,
+        slot_limits: [4; 4],
+        weight_limits: weights,
         ..Policy::for_slots(4)
     };
     Pool::new(4, 32, policy)
@@ -365,7 +365,7 @@ fn a_batch_never_outgrows_its_weight_lane() {
 #[test]
 fn a_batch_full_by_weight_is_not_held_back_to_grow() {
     let (pool, mut scheduler) = marked([u32::MAX; 4]);
-    scheduler.policy_mut().batch_hold = Duration::from_secs(1);
+    scheduler.policy_mut().batch_linger = Duration::from_secs(1);
     let write = Submission::new(Profile::write_batched(), "work");
     let full = pool.submit(write.keyed(1).weighing(8).carrying_at_most(8));
     let room = pool.submit(write.keyed(2).weighing(7).carrying_at_most(8));
@@ -457,7 +457,7 @@ fn new_marks_reach_leases_at_the_next_pass() {
     let held = fast(&pool, Profile::write(), 10);
     let mut waiting = queued(&pool, Profile::write(), 1);
     assert!(tick(&mut scheduler).is_empty());
-    scheduler.policy_mut().weights = [u32::MAX; 4];
+    scheduler.policy_mut().weight_limits = [u32::MAX; 4];
     assert_eq!(
         scheduler.policy().limit(Priority::Interactive),
         Limit::slots(4)

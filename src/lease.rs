@@ -599,7 +599,7 @@ impl Alone {
     }
 }
 
-/// What a caller leasing without the scheduler goes by: the scheduler's limits and `may_take`,
+/// What a caller leasing without the scheduler goes by: the scheduler's limits and `accepts`,
 /// as of its last pass. Plain atomics; the scheduler stores them, callers load them. The limits
 /// go through `sync`, so loom checks that a give-back reads the ones its ring decision needs;
 /// see [`wanted`].
@@ -607,7 +607,7 @@ pub(crate) struct Terms {
     /// `Policy::limit` for each urgency, by its index, each packed into a word of its own: a
     /// lease loads its own rank's, and a give-back those of the ranks that wait.
     limits: [AtomicU64; 4],
-    /// `Policy::may_take`, as a pointer.
+    /// `Policy::accepts`, as a pointer.
     may_take: AtomicPtr<()>,
     /// Does the policy let a rider of every urgency join a trip in flight, for some while?
     /// Only then may work that is ridden depart without the scheduler: whoever asks for the

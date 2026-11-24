@@ -264,7 +264,7 @@ fn an_overdue_deferred_trip_holds_back_interactive_leases_too() {
     // An interactive lease may pass a deferred trip.
     drop(fast(&pool, Profile::write()));
     // Once the deferred trip has waited past the policy's patience, it goes first.
-    let later = still() + scheduler.policy().patience * 2;
+    let later = still() + scheduler.policy().starvation_timeout * 2;
     scheduler.tick(later, &mut |_| unreachable!());
     assert_eq!(
         pool.status().queued(),
@@ -511,7 +511,7 @@ fn dispatched_requests_still_go_to_the_dispatch_closure() {
 #[test]
 fn leases_follow_the_policy_the_scheduler_has_now() {
     let (pool, mut scheduler) = pool(4);
-    scheduler.policy_mut().limits[INTERACTIVE.index()] = 1;
+    scheduler.policy_mut().slot_limits[INTERACTIVE.index()] = 1;
     // Not yet published: the old limit stands until the next pass.
     let a = fast(&pool, Profile::write());
     let b = fast(&pool, Profile::write());
@@ -520,7 +520,7 @@ fn leases_follow_the_policy_the_scheduler_has_now() {
     let a = fast(&pool, Profile::write());
     let b = queued(&pool, Profile::write());
     drop((a, b));
-    scheduler.policy_mut().may_take = |_| false;
+    scheduler.policy_mut().accepts = |_| false;
     tick(&mut scheduler);
     assert!(
         fast_or_none(&pool, at(Priority::Critical)).is_none(),
@@ -726,7 +726,7 @@ fn a_give_back_rings_by_the_limits_published_last() {
     let mut deferred = queued(&pool, at(Priority::Background));
     tick(&mut scheduler);
     assert_eq!(pool.status().queued(), queued_bit(Priority::Background));
-    scheduler.policy_mut().limits[Priority::Background.index()] = 7;
+    scheduler.policy_mut().slot_limits[Priority::Background.index()] = 7;
     assert!(
         tick(&mut scheduler).is_empty(),
         "seven busy: still no room at seven"
@@ -751,7 +751,7 @@ fn an_overdue_deferred_trip_holds_back_interactive_leases_only_when_next_in_line
     let mut held: Vec<_> = (0..7).map(|_| fast(&pool, Profile::write())).collect();
     let mut deferred = queued(&pool, at(Priority::Background));
     tick(&mut scheduler);
-    let later = still() + scheduler.policy().patience * 2;
+    let later = still() + scheduler.policy().starvation_timeout * 2;
     scheduler.tick(later, &mut |_| unreachable!());
     assert_eq!(
         pool.status().queued(),

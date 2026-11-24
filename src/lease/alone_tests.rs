@@ -300,7 +300,7 @@ fn a_waiter_of_another_weight_is_handed_the_slot_by_the_pass_the_give_back_bring
 #[test]
 fn a_waiter_the_slot_would_not_let_through_is_not_handed_it() {
     let policy = Policy {
-        weights: [4; 4],
+        weight_limits: [4; 4],
         ..Policy::for_slots(3)
     };
     let (pool, mut scheduler) = Pool::<P, A>::new(3, 32, policy);

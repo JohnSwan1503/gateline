@@ -340,7 +340,7 @@ impl Standing {
 }
 
 /// What the scheduler publishes for callers that take a slot or join a flight without it:
-/// each urgency's limit and `may_take`, for leases, and each urgency's ride window in
+/// each urgency's limit and `accepts`, for leases, and each urgency's ride window in
 /// nanoseconds, for flights.
 type Published = (
     [Limit; 4],
@@ -438,9 +438,9 @@ impl<P, A> Scheduler<P, A> {
             spare,
             published: (
                 policy.every_limit(),
-                policy.may_take,
+                policy.accepts,
                 policy.coalesce_windows(),
-                policy.batch_hold != Duration::ZERO,
+                policy.batch_linger != Duration::ZERO,
             ),
             boarding: Vec::with_capacity(requests),
             boarded: false,
@@ -457,7 +457,7 @@ impl<P, A> Scheduler<P, A> {
     }
 
     /// The policy, to change between passes. The next pass decides by it, and stores its limits
-    /// and `may_take` for [leases taken without the scheduler](crate::pool::Pool::acquire), which
+    /// and `accepts` for [leases taken without the scheduler](crate::pool::Pool::acquire), which
     /// go by the old ones until then.
     pub fn policy_mut(&mut self) -> &mut Policy {
         &mut self.policy
@@ -568,8 +568,8 @@ impl<P, A> Scheduler<P, A> {
     pub(crate) fn times_anything(&self) -> bool {
         let policy = &self.policy;
         let ends = |duration: Duration| nanos(duration) != u64::MAX;
-        (policy.batch_hold != Duration::ZERO && ends(policy.batch_hold))
-            || ends(policy.patience)
+        (policy.batch_linger != Duration::ZERO && ends(policy.batch_linger))
+            || ends(policy.starvation_timeout)
             || policy.drain_timeout != Duration::MAX
     }
 
@@ -585,7 +585,7 @@ impl<P, A> Scheduler<P, A> {
         self.waiting.iter().map(VecDeque::capacity).sum::<usize>() + self.scratch.capacity()
     }
 
-    /// Leases taken without the scheduler go by its limits and `may_take`: store them again if
+    /// Leases taken without the scheduler go by its limits and `accepts`: store them again if
     /// the policy has changed since. Two compares when it has not.
     ///
     /// A give-back decides whether to ring by the limits, read after the ledger word it moved;
@@ -593,9 +593,9 @@ impl<P, A> Scheduler<P, A> {
     /// marked again, one `fetch_or` that changes no bit: a give-back whose word comes after it
     /// reads the new limits, and one whose word came before is in the word this pass takes by.
     fn publish_terms(&mut self) {
-        let (limits, may_take) = (self.policy.every_limit(), self.policy.may_take);
+        let (limits, may_take) = (self.policy.every_limit(), self.policy.accepts);
         let windows = self.policy.coalesce_windows();
-        let holds = self.policy.batch_hold != Duration::ZERO;
+        let holds = self.policy.batch_linger != Duration::ZERO;
         if limits != self.published.0
             || !core::ptr::fn_addr_eq(may_take, self.published.1)
             || windows != self.published.2
@@ -917,7 +917,7 @@ impl<P, A> Scheduler<P, A> {
     fn ride_beside(&mut self, index: u16, word: Request, target: u16, now: &mut Now<'_>) {
         let shared = &self.shared;
         let cancelled = word.history().cancelled();
-        if cancelled || !self.policy.may_take(word.profile()) {
+        if cancelled || !self.policy.accepts(word.profile()) {
             self.refused[usize::from(index)] = !cancelled;
             refuse(shared, index);
             return;
@@ -983,7 +983,7 @@ impl<P, A> Scheduler<P, A> {
         departure.last = last;
         let shared = &self.shared;
         let profile = shared.requests.get(head).word().load().profile();
-        if (self.policy.on_lost)(profile) == crate::policy::Lost::Relead {
+        if (self.policy.on_leader_lost)(profile) == crate::policy::LeaderLost::Retry {
             let mut member = head;
             loop {
                 let node = shared.requests.get(member);
@@ -1153,7 +1153,7 @@ impl<P, A> Scheduler<P, A> {
         if word.history().cancelled()
             || profile.priority() != urgency
             || matches!(profile.access(), Access::Exclusive)
-            || !self.policy.may_take(profile)
+            || !self.policy.accepts(profile)
             || !node.lease().sole()
             || self.moved_up(entry.index, urgency)
         {
@@ -1300,7 +1300,7 @@ impl<P, A> Scheduler<P, A> {
         // The leader of its key's flight, come for a slot of the pool; see `lead_flight`.
         // Only a request its caller runs leads one, so nothing more is read for the rest.
         let flies = leased && self.shared.requests.get(index).lease().flies();
-        if word.history().cancelled() || !self.policy.may_take(profile) {
+        if word.history().cancelled() || !self.policy.accepts(profile) {
             if flies {
                 self.abandon(index);
             }
@@ -1369,7 +1369,7 @@ impl<P, A> Scheduler<P, A> {
             return;
         }
         let timed = profile.priority() == Priority::Background
-            || (self.policy.batch_hold != Duration::ZERO && open.batches());
+            || (self.policy.batch_linger != Duration::ZERO && open.batches());
         self.trips[trip as usize] = Some(Standing {
             key,
             cap: batch_max,
@@ -1756,7 +1756,7 @@ impl<P, A> Scheduler<P, A> {
         let cancelled = word.history().cancelled();
         // A request with an answer of its own is on a trip: seated or done, never refused.
         let refused =
-            !cancelled && (!self.policy.may_take(word.profile()) || !seat.role().own_answer());
+            !cancelled && (!self.policy.accepts(word.profile()) || !seat.role().own_answer());
         self.refused[usize::from(index)] = refused;
         // A waiting ride's word is the scheduler's to seat, so the seat fails for a cancel
         // only, which marks nothing.
@@ -1846,7 +1846,7 @@ impl<P, A> Scheduler<P, A> {
         let mut next = None;
         departed += self.drive_exclusive(now, dispatch, &mut next);
         let mut fenced = self.shared.ledger.load().exclusive() != ExclusiveState::Open;
-        let patience = nanos(self.policy.patience);
+        let patience = nanos(self.policy.starvation_timeout);
         let overdue = self
             .oldest_deferred()
             .is_some_and(|since| now.nanos(&self.shared) >= since.saturating_add(patience));
@@ -1865,7 +1865,7 @@ impl<P, A> Scheduler<P, A> {
                 Priority::BestEffort,
             ]
         };
-        let hold = nanos(self.policy.batch_hold);
+        let hold = nanos(self.policy.batch_linger);
         // The ranks left with a trip waiting for a slot, to mark queued in the ledger.
         let mut blocked = 0;
         for urgency in order {

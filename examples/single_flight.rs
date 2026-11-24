@@ -97,7 +97,7 @@ fn main() {
     runtime.block_on(async {
         let (pool, scheduler) = Pool::builder(2)
             // Room for every caller to wait.
-            .room_for(1_000)
+            .max_requests(1_000)
             // A caller may join a fetch that started up to a second ago. The default is a
             // millisecond, which suits answers that go stale quickly.
             .coalesce_window(Duration::from_secs(1))

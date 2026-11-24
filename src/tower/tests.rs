@@ -259,7 +259,7 @@ fn the_more_urgent_request_goes_first() {
 #[test]
 fn a_weight_counts_against_the_mark() {
     let policy = Policy {
-        weights: [10; 4],
+        weight_limits: [10; 4],
         ..Policy::for_slots(4)
     };
     let (pool, mut scheduler) = Pool::<(), ()>::new(4, 8, policy);

@@ -644,7 +644,10 @@ fn a_raised_floor_holds_work_below_it_until_it_is_lowered() {
         State::Rejected,
         "opportunistic: turned away"
     );
-    assert!(scheduler.park(), "nothing more to do until the floor moves");
+    assert!(
+        scheduler.try_park(),
+        "nothing more to do until the floor moves"
+    );
 
     pool.raise_floor(Priority::Background);
     assert_eq!(
@@ -660,7 +663,7 @@ fn a_raised_floor_holds_work_below_it_until_it_is_lowered() {
     );
 
     pool.lower_floor(Priority::Background);
-    assert!(!scheduler.park(), "lowering the floor rings");
+    assert!(!scheduler.try_park(), "lowering the floor rings");
     let dispatches = tick(&mut scheduler, now);
     assert_eq!(dispatches.len(), 1, "and what waited goes");
     assert_eq!(dispatches[0].leader, deferred.index());
@@ -1111,7 +1114,7 @@ fn a_pass_takes_at_most_a_ring_from_each_ring_and_rings_for_the_rest() {
             2,
             "a ring's worth taken and no more: the two pushed as the pass made room are left"
         );
-        assert!(!scheduler.park(), "rung: there is more to take");
+        assert!(!scheduler.try_park(), "rung: there is more to take");
         let dispatches = tick(&mut scheduler, now);
         assert_eq!(dispatches.len(), 2, "the next pass takes them");
         assert!(queue.is_empty());
@@ -1119,7 +1122,7 @@ fn a_pass_takes_at_most_a_ring_from_each_ring_and_rings_for_the_rest() {
             pool.complete(dispatch);
         }
         assert!(tick(&mut scheduler, now).is_empty());
-        assert!(scheduler.park(), "nothing more: it may sleep");
+        assert!(scheduler.try_park(), "nothing more: it may sleep");
         assert!(tickets.iter().all(|ticket| ticket.state() == State::Done));
     });
 }
@@ -1208,9 +1211,9 @@ fn a_runner_inline_in_dispatch_that_submits_finds_room_in_its_ring() {
             previous = tickets;
         }
         drop(previous);
-        while !(scheduler.tick(now, &mut |d| pool.complete(&d)).dispatched == 0 && scheduler.park())
-        {
-        }
+        while !(scheduler.tick(now, &mut |d| pool.complete(&d)).dispatched == 0
+            && scheduler.try_park())
+        {}
         assert_eq!(
             pool.shared().queue.stalls(),
             0,
@@ -1259,7 +1262,7 @@ fn a_pass_ends_under_a_flood_of_requests_submitted_and_dropped() {
         }
         stop.store(true, Ordering::Relaxed);
     });
-    while !(tick(&mut scheduler, Instant::now()).is_empty() && scheduler.park()) {}
+    while !(tick(&mut scheduler, Instant::now()).is_empty() && scheduler.try_park()) {}
     assert_eq!(pool.status().busy(), 0);
     assert!(pool.shared().queue.is_empty());
 }
@@ -3115,7 +3118,7 @@ fn a_submission_rings_the_parked_scheduler_once() {
     let rung = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&rung);
     pool.on_notify(move || flag.store(true, Ordering::Release));
-    assert!(scheduler.park(), "nothing to do");
+    assert!(scheduler.try_park(), "nothing to do");
     let _a = pool.submit(Submission::new(Profile::write(), "work"));
     assert!(
         rung.swap(false, Ordering::AcqRel),
@@ -3147,7 +3150,7 @@ fn a_scheduler_thread_serves_callers_until_told_to_stop() {
                 if stop.load(Ordering::Acquire) {
                     return departed;
                 }
-                if scheduler.park() {
+                if scheduler.try_park() {
                     thread::park_timeout(Duration::from_millis(10));
                 }
             }
@@ -3178,7 +3181,7 @@ fn a_scheduler_thread_serves_callers_until_told_to_stop() {
 fn driven(policy: Policy) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
     let (pool, scheduler) = Pool::new(policy.slot_limits[Priority::Critical.index()], 32, policy);
     pool.hand_clock(Instant::now);
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
     (pool, scheduler)
 }
 
@@ -3191,18 +3194,24 @@ fn a_submission_that_finds_no_room_marks_its_rank_and_rings_nobody() {
     let now = Instant::now();
     let rank = queued_bit(Profile::write().priority());
     let _first = pool.submit(Submission::new(Profile::write(), "a"));
-    assert!(scheduler.rung(), "with room, there is a departure to make");
+    assert!(
+        scheduler.notified(),
+        "with room, there is a departure to make"
+    );
     let running = tick(&mut scheduler, now);
     assert_eq!(running.len(), 1);
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
 
     let second = pool.submit(Submission::new(Profile::write(), "b"));
-    assert!(!scheduler.rung(), "nothing to decide until a slot is back");
+    assert!(
+        !scheduler.notified(),
+        "nothing to decide until a slot is back"
+    );
     assert_eq!(pool.status().queued(), rank, "its rank is marked");
     assert_eq!(pool.shared().queue.len(), 1, "and it waits in its ring");
 
     pool.complete(&running[0]);
-    assert!(scheduler.rung(), "by whoever gave the slot back");
+    assert!(scheduler.notified(), "by whoever gave the slot back");
     let next = tick(&mut scheduler, now);
     assert_eq!(next.len(), 1, "seated and sent off by the one pass");
     assert_eq!(next[0].leader, second.index());
@@ -3223,21 +3232,21 @@ fn a_lease_given_back_rings_for_a_submission_that_marked_its_rank() {
     };
     // A pass since the lease took the slot has said that the pool is full.
     assert!(tick(&mut scheduler, Instant::now()).is_empty());
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
     let submitted = pool.submit(Submission::new(Profile::write(), "b"));
-    assert!(!scheduler.rung());
+    assert!(!scheduler.notified());
     // A lease that comes now does not pass it: the rank is marked, and it queues behind.
     let mut behind = pool.acquire(Profile::write());
     assert!(Pin::new(&mut behind).poll(&mut cx).is_pending());
     assert!(
-        scheduler.rung(),
+        scheduler.notified(),
         "a lease behind a marked rank is the scheduler's"
     );
     assert!(tick(&mut scheduler, Instant::now()).is_empty());
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
 
     drop(lease);
-    assert!(scheduler.rung(), "the give-back finds the mark");
+    assert!(scheduler.notified(), "the give-back finds the mark");
     let sent = tick(&mut scheduler, Instant::now());
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].leader, submitted.index(), "in the order they came");
@@ -3262,14 +3271,14 @@ fn a_submission_to_a_pool_that_filled_since_the_last_pass_rings_and_the_next_doe
         panic!("room")
     };
     let first = pool.submit(Submission::new(Profile::write(), "a"));
-    assert!(scheduler.rung(), "no pass has seen the pool full");
+    assert!(scheduler.notified(), "no pass has seen the pool full");
     assert!(tick(&mut scheduler, Instant::now()).is_empty());
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
     let _second = pool.submit(Submission::new(Profile::write(), "b"));
-    assert!(!scheduler.rung(), "the pass it rang for has");
+    assert!(!scheduler.notified(), "the pass it rang for has");
 
     drop(lease);
-    assert!(scheduler.rung(), "the give-back finds the rank marked");
+    assert!(scheduler.notified(), "the give-back finds the rank marked");
     let sent = tick(&mut scheduler, Instant::now());
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].leader, first.index());
@@ -3283,9 +3292,9 @@ fn a_submission_that_owes_a_ring_rings_though_it_finds_no_room() {
     let now = Instant::now();
     let _first = pool.submit(Submission::new(Profile::write(), "a"));
     assert_eq!(tick(&mut scheduler, now).len(), 1);
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
     let second = pool.submit(Submission::new(Profile::write(), "b"));
-    assert!(!scheduler.rung());
+    assert!(!scheduler.notified());
     // Pushed again as a caller that owes a ring pushes it. A second entry for a request is
     // one the scheduler meets as stale, or as a promotion that moves nothing.
     let asked = RequestMeta {
@@ -3295,7 +3304,7 @@ fn a_submission_that_owes_a_ring_rings_though_it_finds_no_room() {
         max_batch_weight: u16::MAX,
     };
     pool.shared().push_submitted(second.index(), &asked, true);
-    assert!(scheduler.rung());
+    assert!(scheduler.notified());
 }
 
 /// A pass says whether it leaves the pool with no room for interactive work, which a
@@ -3340,9 +3349,9 @@ fn a_batch_is_finished_by_its_runner_with_no_pass_and_no_ring() {
     for &member in &members {
         assert_eq!(pool.respond(member, Res::from(member)), Ok(()));
     }
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
     pool.complete(&sent[0]);
-    assert!(!scheduler.rung(), "nothing waits for the slot");
+    assert!(!scheduler.notified(), "nothing waits for the slot");
     assert_eq!(pool.status().busy(), 0);
     for ticket in &mut tickets {
         let index = ticket.index();
@@ -3366,10 +3375,10 @@ fn a_trip_open_to_riders_is_finished_by_the_scheduler() {
     let mut ticket = pool.submit(Submission::new(Profile::read(), "a").with_key(5));
     let sent = tick(&mut scheduler, now);
     assert_eq!(sent.len(), 1);
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
     assert_eq!(pool.respond(ticket.index(), 7), Ok(()));
     pool.complete(&sent[0]);
-    assert!(scheduler.rung());
+    assert!(scheduler.notified());
     assert!(Pin::new(&mut ticket).poll(&mut cx).is_pending());
     assert!(tick(&mut scheduler, now).is_empty());
     assert_eq!(answered(Pin::new(&mut ticket).poll(&mut cx)), Some(7));
@@ -3390,10 +3399,10 @@ fn a_ride_seated_after_its_trip_left_is_rung_for_and_finished_by_the_scheduler()
     let mut ride = pool.follow(&ridden);
     assert!(tick(&mut scheduler, now).is_empty());
     assert_eq!(ride.state(), State::Scheduled, "aboard the trip in flight");
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
     assert_eq!(pool.respond(ridden.index(), 7), Ok(()));
     pool.complete(&sent[0]);
-    assert!(scheduler.rung(), "for the ride");
+    assert!(scheduler.notified(), "for the ride");
     assert_eq!(
         answered(Pin::new(&mut ridden).poll(&mut cx)),
         Some(7),
@@ -3503,9 +3512,9 @@ fn a_submission_the_scheduler_has_something_to_decide_for_rings() {
         }
         let _first = pool.submit(Submission::new(Profile::write(), "a"));
         assert_eq!(tick(&mut scheduler, Instant::now()).len(), 1);
-        assert!(scheduler.park());
+        assert!(scheduler.try_park());
         let _second = pool.submit(asked);
-        !scheduler.rung()
+        !scheduler.notified()
     }
     let one = || Policy::for_slots(1);
     let write = Profile::write();
@@ -3562,7 +3571,7 @@ fn a_mark_with_nothing_waiting_behind_it_is_cleared_by_the_next_pass() {
         .queue(queued_bit(Priority::Interactive));
     assert!(tick(&mut scheduler, Instant::now()).is_empty());
     assert_eq!(pool.status().queued(), 0);
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
 }
 
 /// A pool of two slots whose policy holds batches back a second to grow, under a driver.
@@ -3611,10 +3620,10 @@ fn a_batch_with_one_seat_left_does_not_board() {
     };
     let _first = pool.submit(pair());
     assert!(tick(&mut scheduler, now).is_empty(), "held back to grow");
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
     assert!(!pool.shared().flights.look(9).batch_open());
     let _second = pool.submit(pair());
-    assert!(scheduler.rung());
+    assert!(scheduler.notified());
     assert_eq!(tick(&mut scheduler, now).len(), 1, "full, and sent off");
 }
 
@@ -3626,16 +3635,19 @@ fn a_request_for_a_batch_that_boards_takes_a_seat_and_rings_nobody() {
     let (pool, mut scheduler) = holding();
     let now = Instant::now();
     let first = pool.submit(row());
-    assert!(scheduler.rung(), "the first of a batch is seated at once");
+    assert!(
+        scheduler.notified(),
+        "the first of a batch is seated at once"
+    );
     assert!(tick(&mut scheduler, now).is_empty(), "held back to grow");
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
     assert!(pool.shared().flights.look(9).batch_open());
 
     let second = pool.submit(row());
-    assert!(!scheduler.rung(), "a seat, and nothing to ring for");
+    assert!(!scheduler.notified(), "a seat, and nothing to ring for");
     assert_eq!(second.state(), State::Queued, "in its ring, unseen");
     let third = pool.submit(row());
-    assert!(scheduler.rung(), "the last seat: a full batch leaves");
+    assert!(scheduler.notified(), "the last seat: a full batch leaves");
 
     let dispatches = tick(&mut scheduler, now);
     assert_eq!(dispatches.len(), 1);
@@ -3667,17 +3679,17 @@ fn a_batch_that_boards_leaves_with_whoever_took_a_seat_when_its_hold_is_up() {
     let (passed, dispatches) = timed(&mut scheduler, now);
     assert!(dispatches.is_empty());
     assert_eq!(passed.wake_at, Some(now + hold));
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
     let rest: Vec<_> = (0..5).map(|_| pool.submit(asked())).collect();
-    assert!(!scheduler.rung(), "none of them rings");
+    assert!(!scheduler.notified(), "none of them rings");
     // A pass for something else seats them, and says again that the batch boards.
     let (passed, dispatches) = timed(&mut scheduler, now + hold / 2);
     assert!(dispatches.is_empty(), "still held");
     assert_eq!(passed.wake_at, Some(now + hold));
     assert!(rest.iter().all(|ticket| ticket.state() == State::Scheduled));
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
     let late = pool.submit(asked());
-    assert!(!scheduler.rung());
+    assert!(!scheduler.notified());
 
     let dispatches = tick(&mut scheduler, now + hold);
     assert_eq!(dispatches.len(), 1, "the hold is up");
@@ -3698,9 +3710,9 @@ fn a_request_a_boarding_batch_must_change_for_rings() {
         let (pool, mut scheduler) = holding();
         let _first = pool.submit(row());
         assert!(tick(&mut scheduler, Instant::now()).is_empty());
-        assert!(scheduler.park());
+        assert!(scheduler.try_park());
         let _second = pool.submit(asked);
-        scheduler.rung()
+        scheduler.notified()
     }
     assert!(!rings(row()));
     assert!(rings(
@@ -3732,10 +3744,10 @@ fn a_batch_capped_by_weight_boards_through_the_scheduler() {
     let (pool, mut scheduler) = holding();
     let _first = pool.submit(row().with_max_batch_weight(2));
     assert!(tick(&mut scheduler, Instant::now()).is_empty(), "held");
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
     assert!(!pool.shared().flights.look(9).batch_open());
     let _second = pool.submit(row());
-    assert!(scheduler.rung());
+    assert!(scheduler.notified());
     let dispatches = tick(&mut scheduler, Instant::now());
     assert_eq!(dispatches.len(), 1, "full, by weight");
     assert_eq!(pool.members(&dispatches[0]).count(), 2);

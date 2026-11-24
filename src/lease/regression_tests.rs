@@ -745,7 +745,7 @@ fn cost_while_a_lower_rank_waits(waiting: bool, n: u32) -> (Duration, usize, u32
                         if stop.load(SeqCst) {
                             return;
                         }
-                        if scheduler.park() {
+                        if scheduler.try_park() {
                             thread::park();
                         }
                     }

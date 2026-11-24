@@ -308,7 +308,7 @@ impl Node {
     /// seated or refused. From the wrong word it can skip the seat, if the word's urgency is
     /// above the entry's ring, which leaves it to the request's own entry; refuse it spuriously,
     /// if the word is cancelled or its profile is one the policy will not take; fail
-    /// `seat_word`, if the word is on a trip, which refuses it too; or seat it, the swap
+    /// `attach_word`, if the word is on a trip, which refuses it too; or seat it, the swap
     /// retrying from the claimer's word, on a trip shaped by the wrong profile. Logic only:
     /// the reader count moves only by a claim the request then holds, as for any seat, and
     /// is given back once.
@@ -408,7 +408,7 @@ impl Node {
     /// they are read; a caller's promotion or cancel moves neither. A departure its caller
     /// formed is seated before anything can name it, and finished once, by whoever ran it: a
     /// finish that lands between the two loads reads as seated, the state before it, and the
-    /// scheduler settles which it is by the departure's lease word; see `seat_ride`.
+    /// scheduler settles which it is by the departure's lease word; see `attach_follower`.
     #[inline]
     pub(crate) fn word_and_state(&self) -> (Request, State) {
         let word = self.word.load();

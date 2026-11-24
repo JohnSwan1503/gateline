@@ -126,7 +126,7 @@ fn work_waits_while_the_weight_in_flight_is_at_its_mark_and_goes_when_it_is_unde
         "the third waits, with two slots free, and its rank is marked"
     );
     assert_eq!(c.state(), State::Scheduled);
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
 
     // The completion that brings the weight under the mark is the one the scheduler hears of.
     pool.complete(&dispatches[0]);
@@ -190,7 +190,7 @@ fn a_give_back_rings_only_when_it_brings_the_weight_under_a_waiting_ranks_mark()
     let mut deferred = queued(&pool, at(Priority::Background), 1);
     assert!(tick(&mut scheduler).is_empty());
     assert_eq!(pool.status().queued(), queued_bit(Priority::Background));
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
 
     drop(two);
     assert!(

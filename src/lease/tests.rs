@@ -127,7 +127,7 @@ fn a_lease_takes_a_slot_at_once_and_gives_it_back() {
         "nobody waited, so nobody was rung"
     );
     assert!(tick(&mut scheduler).is_empty());
-    assert!(scheduler.park(), "nothing to do");
+    assert!(scheduler.try_park(), "nothing to do");
 }
 
 #[test]
@@ -150,7 +150,10 @@ fn a_lease_with_no_room_is_granted_by_the_scheduler_when_a_slot_comes_back() {
         queued_bit(INTERACTIVE),
         "its rank is marked"
     );
-    assert!(scheduler.park(), "nothing to do until a slot comes back");
+    assert!(
+        scheduler.try_park(),
+        "nothing to do until a slot comes back"
+    );
     let [first, second] = held;
     drop(first);
     assert!(
@@ -175,7 +178,7 @@ fn a_lease_with_no_room_is_granted_by_the_scheduler_when_a_slot_comes_back() {
         1,
         "the finish wakes nobody: the caller left before the complete"
     );
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
     assert!(
         (1..=32).all(|index| !pool.shared().requests.is_claimed(index)),
         "the request's index is free again"
@@ -672,7 +675,7 @@ fn a_give_back_rings_only_if_the_slot_could_serve_what_waits() {
     let mut deferred = queued(&pool, at(Priority::Background));
     assert!(tick(&mut scheduler).is_empty());
     assert_eq!(pool.status().queued(), queued_bit(Priority::Background));
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
     for _ in 0..3 {
         drop(fast(&pool, Profile::write()));
         assert!(
@@ -702,7 +705,7 @@ fn an_undo_owes_a_ring_only_if_it_leaves_room_for_what_waits() {
     let mut deferred = queued(&pool, at(Priority::Background));
     tick(&mut scheduler);
     assert_eq!(pool.status().queued(), queued_bit(Priority::Background));
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
     // An interactive lease finds no room, and its undo leaves four busy: deferred work cannot
     // use that, so no ring is owed.
     assert_eq!(take(pool.shared(), Profile::write(), 1), Err(false));
@@ -743,7 +746,7 @@ fn a_give_back_rings_by_the_limits_published_last() {
         tick(&mut scheduler).is_empty(),
         "seven busy: still no room at seven"
     );
-    assert!(scheduler.park());
+    assert!(scheduler.try_park());
     drop(held.pop());
     assert!(
         pool.park_state().is_notified(),

@@ -2170,7 +2170,7 @@ mod direct_tests {
     /// request wait where a slot given back is handed to it.
     fn asleep(slots: u16) -> (Pool<u64, u64>, Scheduler<u64, u64>) {
         let (pool, scheduler) = pool(slots, Policy::for_slots(slots));
-        assert!(scheduler.park());
+        assert!(scheduler.try_park());
         (pool, scheduler)
     }
 
@@ -2188,7 +2188,7 @@ mod direct_tests {
             waits_alone(&pool),
             "no push: it waits where a give-back finds it"
         );
-        assert!(!scheduler.rung(), "and nobody rang");
+        assert!(!scheduler.notified(), "and nobody rang");
         assert!(poll(&mut b).is_pending());
         assert_eq!(
             slot(&pool, 7),
@@ -2203,7 +2203,7 @@ mod direct_tests {
         first.finish();
         assert!(!waits_alone(&pool));
         assert_eq!(pool.shared().flights.look(7).waits(), 0, "it has left");
-        assert!(!scheduler.rung(), "nothing for the scheduler to do");
+        assert!(!scheduler.notified(), "nothing for the scheduler to do");
         assert_eq!(pool.status().busy(), 1, "the slot never went back");
         let second = lead(&mut b);
         assert_eq!(second.members().count(), 1);
@@ -2225,7 +2225,7 @@ mod direct_tests {
         drop(b);
         assert!(!waits_alone(&pool), "taken back out");
         assert!(
-            scheduler.rung(),
+            scheduler.notified(),
             "whoever joined is the scheduler's to seat"
         );
         // It leads the key's next flight, and waits for the slot in its turn.
@@ -2266,7 +2266,7 @@ mod direct_tests {
         shared.status.release(1);
         assert!(matches!(poll(&mut c), Poll::Ready(Entered::NoResponse)));
         drop(c);
-        assert!(!scheduler.rung());
+        assert!(!scheduler.notified());
         at_rest(&pool);
     }
 
@@ -2280,11 +2280,11 @@ mod direct_tests {
         let mut b = pool.enter(read());
         assert!(!waits_alone(&pool));
         tick(&mut scheduler);
-        assert!(scheduler.park());
+        assert!(scheduler.try_park());
         assert!(waits_alone(&pool));
         assert_eq!(slot(&pool, 7), (true, false, 0));
         first.finish();
-        assert!(!scheduler.rung());
+        assert!(!scheduler.notified());
         let second = lead(&mut b);
         second.finish();
         at_rest(&pool);
@@ -2309,7 +2309,7 @@ mod direct_tests {
         let mut policy = Policy::for_slots(2);
         policy.slot_limits[Priority::Interactive.index()] = 1;
         let (pool, mut scheduler) = pool(2, policy);
-        assert!(scheduler.park());
+        assert!(scheduler.try_park());
         let mut a = pool.enter(Submission::new(Profile::read(), 1).with_key(1));
         let first = lead(&mut a);
         let mut b = pool.enter(read());
@@ -2317,7 +2317,7 @@ mod direct_tests {
         let urgent = Profile::read().with_priority(Priority::Critical);
         let mut c = pool.enter(Submission::new(urgent, 7).with_key(7));
         assert!(
-            scheduler.rung(),
+            scheduler.notified(),
             "more urgent than the flight that waits: the scheduler's"
         );
         tick(&mut scheduler);
@@ -2353,9 +2353,9 @@ mod direct_tests {
         assert!(!waits_alone(&pool), "its leader is the scheduler's");
         let critical = Priority::Critical.index() as u8;
         assert_eq!(pool.shared().flights.look(7).waits(), critical);
-        assert!(scheduler.park());
+        assert!(scheduler.try_park());
         let mut d = pool.enter(Submission::new(urgent, 7).with_key(7));
-        assert!(!scheduler.rung(), "by the word, with no pass");
+        assert!(!scheduler.notified(), "by the word, with no pass");
         first.finish();
         tick(&mut scheduler);
         let second = lead(&mut b);
@@ -2405,7 +2405,7 @@ mod direct_tests {
         let mut policy = Policy::for_slots(2);
         policy.slot_limits[Priority::Interactive.index()] = 1;
         let (pool, mut scheduler) = pool(2, policy);
-        assert!(scheduler.park());
+        assert!(scheduler.try_park());
         let mut cx = Context::from_waker(Waker::noop());
         let mut a = pool.enter(Submission::new(Profile::read(), 1).with_key(1));
         let first = lead(&mut a);
@@ -2456,7 +2456,7 @@ mod direct_tests {
         assert_ne!(seen.waits(), 0);
         first.finish();
         assert_eq!(pool.shared().flights.look(7).waits(), 0, "handed its slot");
-        assert!(scheduler.ride_under(seen, 7, submitted.index(), still()));
+        assert!(scheduler.follow_under(seen, 7, submitted.index(), still()));
         pool.shared().flights.unreserve(7);
         assert_eq!(slot(&pool, 7), (true, true, 0), "aboard");
         let second = lead(&mut b);

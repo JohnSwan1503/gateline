@@ -56,7 +56,7 @@ fn pass<P, A>(scheduler: &mut Scheduler<P, A>, now: Instant) -> Vec<Departure> {
 
 fn timed<P, A>(scheduler: &mut Scheduler<P, A>, now: Instant) -> (Passed, Vec<Departure>) {
     let mut departures = Vec::new();
-    let passed = scheduler.pass(now, &mut |departure| departures.push(departure));
+    let passed = scheduler.tick(now, &mut |departure| departures.push(departure));
     (passed, departures)
 }
 
@@ -857,7 +857,7 @@ fn deferred_work_with_endless_patience_reports_no_deadline() {
 fn counted<P, A>(scheduler: &mut Scheduler<P, A>, now: Instant) -> (Vec<Departure>, usize) {
     let mut reads = 0;
     let mut departures = Vec::new();
-    scheduler.pass(
+    scheduler.tick(
         || {
             reads += 1;
             now
@@ -944,7 +944,7 @@ fn timed_work_is_stamped_by_the_pass_that_admits_it_with_one_read() {
     let _plain = pool.submit(Submission::new(Profile::write(), "plain"));
     let admitted = now + Duration::from_millis(1);
     let mut reads = 0;
-    let passed = scheduler.pass(
+    let passed = scheduler.tick(
         || {
             reads += 1;
             admitted
@@ -1028,7 +1028,7 @@ fn a_batch_admitted_while_the_policy_held_none_is_not_held_by_a_hold_set_since()
 /// `timed`, through a function clock, as the drivers pass it.
 fn counted_timed<P, A>(scheduler: &mut Scheduler<P, A>, now: Instant) -> (Passed, Vec<Departure>) {
     let mut departures = Vec::new();
-    let passed = scheduler.pass(|| now, &mut |departure| departures.push(departure));
+    let passed = scheduler.tick(|| now, &mut |departure| departures.push(departure));
     (passed, departures)
 }
 
@@ -1155,7 +1155,7 @@ fn a_runner_inline_in_dispatch_that_submits_finds_room_in_its_ring() {
                 ))
                 .unwrap();
             let mut followed: Vec<Ticket<'_, P, A>> = Vec::new();
-            scheduler.pass(now, &mut |departure| {
+            scheduler.tick(now, &mut |departure| {
                 for member in pool.members(&departure) {
                     let _ = pool.payload(member);
                     let _ = pool.answer(member, 1);
@@ -1169,7 +1169,7 @@ fn a_runner_inline_in_dispatch_that_submits_finds_room_in_its_ring() {
             previous = tickets;
         }
         drop(previous);
-        while !(scheduler.pass(now, &mut |d| pool.complete(&d)).departed == 0 && scheduler.park()) {
+        while !(scheduler.tick(now, &mut |d| pool.complete(&d)).departed == 0 && scheduler.park()) {
         }
         assert_eq!(
             pool.shared().queue.stalls(),
@@ -3091,7 +3091,7 @@ fn a_scheduler_thread_serves_callers_until_told_to_stop() {
             let mut departed = 0;
             loop {
                 departed += scheduler
-                    .pass(Instant::now(), &mut |d| done.push(d))
+                    .tick(Instant::now(), &mut |d| done.push(d))
                     .departed;
                 for departure in done.drain(..) {
                     pool.complete(&departure);

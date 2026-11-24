@@ -67,7 +67,7 @@
 //!
 //! // The scheduler's pass seats both on one trip and sends it.
 //! let mut departures = Vec::new();
-//! scheduler.pass(Instant::now(), &mut |departure| departures.push(departure));
+//! scheduler.tick(Instant::now(), &mut |departure| departures.push(departure));
 //! assert_eq!(departures.len(), 1);
 //! let members: Vec<u16> = pool.members(&departures[0]).collect();
 //! assert_eq!(members, [a.index(), b.index()]);
@@ -79,7 +79,7 @@
 //! pool.complete(&departures[0]);
 //!
 //! // The next pass finishes both callers; the rider reads the leader's answer in place.
-//! scheduler.pass(Instant::now(), &mut |_| unreachable!());
+//! scheduler.tick(Instant::now(), &mut |_| unreachable!());
 //! let mut cx = Context::from_waker(Waker::noop());
 //! let Poll::Ready(Outcome::Done(answer)) = a.poll(&mut cx) else {
 //!     panic!("answered")
@@ -694,7 +694,7 @@ impl<P, A> Pool<P, A> {
     /// let read = || Submission::new(Profile::read(), "row 7").keyed(7);
     /// let mut first = pool.enter(read());
     /// let mut second = pool.enter(read());
-    /// scheduler.pass(Instant::now(), &mut |_| {
+    /// scheduler.tick(Instant::now(), &mut |_| {
     ///     unreachable!("nothing is dispatched")
     /// });
     ///
@@ -710,7 +710,7 @@ impl<P, A> Pool<P, A> {
     /// lead.finish();
     ///
     /// // The rider reads the leader's answer in place.
-    /// scheduler.pass(Instant::now(), &mut |_| unreachable!());
+    /// scheduler.tick(Instant::now(), &mut |_| unreachable!());
     /// let Poll::Ready(Turn::Done(answer)) = second.poll(&mut cx) else {
     ///     panic!("answered")
     /// };
@@ -934,13 +934,13 @@ impl<P, A> Pool<P, A> {
     /// // No room: the next lease waits for the scheduler, in urgency order with the rest.
     /// let mut next = pool.lease(Profile::write());
     /// assert!(next.poll(&mut cx).is_pending());
-    /// scheduler.pass(Instant::now(), &mut |_| {
+    /// scheduler.tick(Instant::now(), &mut |_| {
     ///     unreachable!("leases are not dispatched")
     /// });
     ///
     /// // The first lease drops, the scheduler grants the slot to the waiting caller.
     /// drop(lease);
-    /// scheduler.pass(Instant::now(), &mut |_| unreachable!());
+    /// scheduler.tick(Instant::now(), &mut |_| unreachable!());
     /// let Poll::Ready(Ok(lease)) = next.poll(&mut cx) else {
     ///     panic!("granted")
     /// };

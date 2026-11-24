@@ -410,7 +410,7 @@ fn stress_many_seeds() {
 
 fn pass(scheduler: &mut Scheduler<P, A>) -> Vec<Departure> {
     let mut departures = Vec::new();
-    scheduler.pass(Instant::now(), &mut |departure| departures.push(departure));
+    scheduler.tick(Instant::now(), &mut |departure| departures.push(departure));
     departures
 }
 
@@ -733,7 +733,7 @@ fn cost_while_a_lower_rank_waits(waiting: bool, n: u32) -> (Duration, usize, u32
                 thread::spawn(move || {
                     ready.wait();
                     loop {
-                        scheduler.pass(Instant::now(), &mut |_| unreachable!());
+                        scheduler.tick(Instant::now(), &mut |_| unreachable!());
                         passes.fetch_add(1, SeqCst);
                         if stop.load(SeqCst) {
                             return;

@@ -316,9 +316,9 @@ away part way, the next request aboard calls, for a read.
 ## How it is built
 
 - **No runtime inside.** The core never sleeps, spawns, or reads a clock it was not handed.
-  `Scheduler::pass` does one bounded round of work and says when it next has something timed
+  `Scheduler::tick` does one bounded round of work and says when it next has something timed
   to do. A driver is the loop around it: `driver::spawn` on a thread, `driver::tokio::spawn`
-  on a task. A test can call `pass` by hand, with a clock of its own. A driver hands the pool
+  on a task. A test can call `tick` by hand, with a clock of its own. A driver hands the pool
   its clock too, and a caller that leads keyed work without the scheduler reads it once, to
   say when the work left for whoever may still ride it.
 - **Lock-free words.** The pool's state is a handful of packed atomic words, each moved by one

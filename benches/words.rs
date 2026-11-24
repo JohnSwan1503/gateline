@@ -385,7 +385,7 @@ fn measure_pool(threads: &[usize]) -> Vec<Row> {
             let (before, spans): (Tally, Vec<(Instant, Instant)>) = thread::scope(|scope| {
                 scope.spawn(move || {
                     while remaining.load(Ordering::Acquire) > 0 {
-                        scheduler.pass(Instant::now(), &mut |departure| done.push(departure));
+                        scheduler.tick(Instant::now(), &mut |departure| done.push(departure));
                         for departure in done.drain(..) {
                             pool.complete(&departure);
                         }
@@ -483,7 +483,7 @@ fn measure_pool_woken(threads: &[usize]) -> Vec<Row> {
             let (before, spans): (Tally, Vec<(Instant, Instant)>) = thread::scope(|scope| {
                 scope.spawn(move || {
                     while remaining.load(Ordering::Acquire) > 0 {
-                        scheduler.pass(Instant::now(), &mut |departure| done.push(departure));
+                        scheduler.tick(Instant::now(), &mut |departure| done.push(departure));
                         for departure in done.drain(..) {
                             pool.complete(&departure);
                         }
@@ -567,7 +567,7 @@ const RIDES: usize = 64;
 /// Pass, complete what departed, and pass again, until a pass sends nothing.
 fn settle(pool: &Pool<(), ()>, scheduler: &mut Scheduler<(), ()>, done: &mut Vec<Departure>) {
     loop {
-        scheduler.pass(Instant::now, &mut |departure| done.push(departure));
+        scheduler.tick(Instant::now, &mut |departure| done.push(departure));
         if done.is_empty() {
             return;
         }
@@ -600,7 +600,7 @@ fn rides_in_flight<'p>(
     done: &mut Vec<Departure>,
 ) {
     let target = pool.submit(Submission::new(Profile::read(), ()));
-    scheduler.pass(Instant::now, &mut |departure| done.push(departure));
+    scheduler.tick(Instant::now, &mut |departure| done.push(departure));
     tickets.extend((0..RIDES).map(|_| pool.ride(&target)));
     settle(pool, scheduler, done);
     tickets.clear();
@@ -751,7 +751,7 @@ type Calls = fn(&Pool<u64, u64>, &mut Scheduler<u64, u64>, &mut Context<'_>) -> 
 const CALLS: usize = 64;
 
 fn pass(scheduler: &mut Scheduler<u64, u64>) {
-    scheduler.pass(Instant::now, &mut |_| {
+    scheduler.tick(Instant::now, &mut |_| {
         unreachable!("callers run their own work")
     });
 }

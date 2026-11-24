@@ -129,7 +129,7 @@ fn scenario<A: MakeAns>() {
         let mut ran = 0;
         for _ in 0..16 {
             let mut deps = Vec::new();
-            scheduler.pass(now, &mut |d| deps.push(d));
+            scheduler.tick(now, &mut |d| deps.push(d));
             for d in deps {
                 for m in pool.members(&d) {
                     if m != d.leader || m == forgotten_index {
@@ -147,7 +147,7 @@ fn scenario<A: MakeAns>() {
             }
             if ran >= 4 && pool.ledger().busy() == 0 && scheduler.waiting() == 0 {
                 // one more pass to retire and finish
-                scheduler.pass(now, &mut |_| panic!("nothing left to depart"));
+                scheduler.tick(now, &mut |_| panic!("nothing left to depart"));
                 break;
             }
         }
@@ -231,7 +231,7 @@ fn drops_zst() {
         let left = pool.submit(Submission::new(Profile::write(), ZPay));
         mem::forget(left);
         let mut deps = Vec::new();
-        scheduler.pass(now, &mut |d| deps.push(d));
+        scheduler.tick(now, &mut |d| deps.push(d));
         assert_eq!(deps.len(), 1);
         for d in deps {
             for m in pool.members(&d) {
@@ -240,8 +240,8 @@ fn drops_zst() {
             }
             pool.complete(&d);
         }
-        scheduler.pass(now, &mut |d| pool.complete(&d));
-        scheduler.pass(now, &mut |_| {});
+        scheduler.tick(now, &mut |d| pool.complete(&d));
+        scheduler.tick(now, &mut |_| {});
         let mut cx = Context::from_waker(Waker::noop());
         let Poll::Ready(Outcome::Done(answer)) = t.poll(&mut cx) else {
             panic!("done")

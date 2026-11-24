@@ -37,7 +37,7 @@ impl<P, A> Pool<P, A> {
     /// let (pool, mut scheduler) = Pool::<String, usize>::builder(8).build();
     /// let mut ticket = pool.submit(Submission::new(Profile::write(), "hello".to_string()));
     /// let mut departures = Vec::new();
-    /// scheduler.pass(Instant::now(), &mut |departure| departures.push(departure));
+    /// scheduler.tick(Instant::now(), &mut |departure| departures.push(departure));
     ///
     /// // The runner: what each request asked for, and an answer for each.
     /// let job = pool.job(departures[0]);
@@ -49,7 +49,7 @@ impl<P, A> Pool<P, A> {
     /// // Everyone aboard is told, and the slot goes back.
     /// drop(job);
     ///
-    /// scheduler.pass(Instant::now(), &mut |_| unreachable!());
+    /// scheduler.tick(Instant::now(), &mut |_| unreachable!());
     /// let mut cx = Context::from_waker(Waker::noop());
     /// let Poll::Ready(Outcome::Done(answer)) = ticket.poll(&mut cx) else {
     ///     panic!("answered")
@@ -183,7 +183,7 @@ mod tests {
     /// One pass, and the departures it sent.
     fn pass(scheduler: &mut Scheduler<P, A>) -> Vec<Departure> {
         let mut departures = Vec::new();
-        scheduler.pass(Instant::now(), &mut |departure| departures.push(departure));
+        scheduler.tick(Instant::now(), &mut |departure| departures.push(departure));
         departures
     }
 

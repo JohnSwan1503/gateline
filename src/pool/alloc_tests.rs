@@ -106,8 +106,8 @@ type A = u32;
 /// the drop of the ticket, which frees the index.
 fn solo(pool: &Pool<P, A>, scheduler: &mut Scheduler<P, A>, now: Instant) {
     let ticket = pool.submit(Submission::new(Profile::write(), "solo"));
-    scheduler.pass(now, &mut |departure| pool.complete(&departure));
-    scheduler.pass(now, &mut |_| unreachable!("nothing else waits"));
+    scheduler.tick(now, &mut |departure| pool.complete(&departure));
+    scheduler.tick(now, &mut |_| unreachable!("nothing else waits"));
     assert_eq!(ticket.state(), State::Done);
     drop(ticket);
 }
@@ -117,11 +117,11 @@ fn solo(pool: &Pool<P, A>, scheduler: &mut Scheduler<P, A>, now: Instant) {
 fn ride(pool: &Pool<P, A>, scheduler: &mut Scheduler<P, A>, now: Instant) {
     let read = Submission::new(Profile::read(), "ride").keyed(7);
     let tickets = [(); 3].map(|()| pool.submit(read));
-    scheduler.pass(now, &mut |departure| {
+    scheduler.tick(now, &mut |departure| {
         assert_eq!(pool.members(&departure).count(), 3);
         pool.complete(&departure);
     });
-    scheduler.pass(now, &mut |_| unreachable!("nothing else waits"));
+    scheduler.tick(now, &mut |_| unreachable!("nothing else waits"));
     assert!(tickets.iter().all(|ticket| ticket.state() == State::Done));
     drop(tickets);
 }
@@ -188,14 +188,14 @@ fn granted_lease(pool: &Pool<P, A>, scheduler: &mut Scheduler<P, A>, now: Instan
     });
     let mut leasing = pool.lease(Profile::write());
     assert!(leasing.poll(cx).is_pending());
-    scheduler.pass(now, &mut |_| unreachable!("granted, not dispatched"));
+    scheduler.tick(now, &mut |_| unreachable!("granted, not dispatched"));
     drop(held);
-    scheduler.pass(now, &mut |_| unreachable!("granted, not dispatched"));
+    scheduler.tick(now, &mut |_| unreachable!("granted, not dispatched"));
     let Poll::Ready(Ok(lease)) = leasing.poll(cx) else {
         panic!("granted")
     };
     drop(lease);
-    scheduler.pass(now, &mut |_| unreachable!("nothing else waits"));
+    scheduler.tick(now, &mut |_| unreachable!("nothing else waits"));
 }
 
 /// A lease costs nothing on the heap either way: the fast path touches two words and a slot,

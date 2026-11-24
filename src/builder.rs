@@ -190,7 +190,7 @@ impl<P, A> Builder<P, A> {
     }
 
     /// The pool, and its scheduler with nothing driving it: for a
-    /// [`driver`] function, or to call [`Scheduler::pass`] by hand, as a test does.
+    /// [`driver`] function, or to call [`Scheduler::tick`] by hand, as a test does.
     pub fn build(self) -> (Pool<P, A>, Scheduler<P, A>) {
         let room = self
             .room

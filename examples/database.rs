@@ -8,7 +8,7 @@
 //! - a migration needs the database to itself: the pool stops letting work in, waits for
 //!   what is running to finish, runs the migration alone, and opens again;
 //! - a health check is let past a migration, so the database does not look dead meanwhile;
-//! - a subscription, which would keep its connection for good, is turned away.
+//! - a subscription, which would keep its connection for good, is rejected.
 //!
 //! ```sh
 //! cargo run --example database --features tokio
@@ -79,7 +79,7 @@ struct Database {
     migrating: AtomicBool,
 }
 
-/// The pool had no room for another caller, or turned this one away.
+/// The pool had no room for another caller, or rejected this one.
 #[derive(Debug)]
 struct Unavailable;
 
@@ -229,7 +229,7 @@ fn main() {
         // A subscription would hold a connection for good, so the pool will not give it one.
         // It wants a connection of its own, outside the pool.
         let listen = database.pool.acquire(LISTEN).await;
-        println!("a subscription was turned away: {}", listen.is_err());
+        println!("a subscription was rejected: {}", listen.is_err());
         assert!(matches!(listen, Err(Error::Rejected)));
 
         scheduler.stop();

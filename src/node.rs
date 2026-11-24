@@ -170,7 +170,7 @@ pub struct Node {
     weight: AtomicU16,
     max_batch_size: AtomicU16,
     max_batch_weight: AtomicU16,
-    /// Whom to wake when the request is finished or refused. Kept across the polls of one
+    /// Whom to wake when the request is finished or rejected. Kept across the polls of one
     /// claim, so a ticket polled again by the same task registers nothing, and woken in place;
     /// taken out by whoever frees the index. See [`Node::register`].
     waker: UniqueWaker,
@@ -283,7 +283,7 @@ impl Node {
     /// An entry can outlive its request. One stuck behind a ring slot whose producer had not
     /// published is popped a pass late, by when its request may be finished, its index freed
     /// and claimed again, and the claimer part way through [`Node::reset`]. The first look at
-    /// the generation turns away an entry whose request is long gone, before anything else is
+    /// the generation rejects an entry whose request is long gone, before anything else is
     /// read; the second, one whose index was claimed again while this read. A claimer moves
     /// the generation on before it stores the reader word, and stores that with `Release`, so a
     /// state read from a claimer's reader word is followed by a load that finds the claimer's
@@ -305,10 +305,10 @@ impl Node {
     /// is read before it, though, so it can be the claim before's: the claimer's state paired
     /// with the claim before's word. The scheduler then acts on the claimer's request from the
     /// wrong word, perhaps before its payload is in, and the request's own entry finds it
-    /// attached or refused. From the wrong word it can skip the seat, if the word's priority is
-    /// above the entry's ring, which leaves it to the request's own entry; refuse it spuriously,
+    /// attached or rejected. From the wrong word it can skip the seat, if the word's priority is
+    /// above the entry's ring, which leaves it to the request's own entry; reject it spuriously,
     /// if the word is cancelled or its profile is one the policy will not take; fail
-    /// `attach_word`, if the word is in a group, which refuses it too; or attach it, the swap
+    /// `attach_word`, if the word is in a group, which rejects it too; or attach it, the swap
     /// retrying from the claimer's word, in a group shaped by the wrong profile. Logic only:
     /// the reader count moves only by a claim the request then holds, as for any seat, and
     /// is given back once.
@@ -387,7 +387,7 @@ impl Node {
     /// Where the request is in its life: the reader word's finished bit, then the word's role.
     /// Two loads, in that order. The scheduler attaches and detaches before it finishes, never
     /// after, so a first load that reads finished makes the second read the role the request
-    /// finished with: done in a group, refused off one. A finish that lands between the two
+    /// finished with: done in a group, rejected off one. A finish that lands between the two
     /// reads as the state before it, waiting or attached, which is safe: nothing acts on a
     /// request before it reads finished, and the finish wakes whoever registered.
     #[inline]
@@ -462,7 +462,7 @@ mod loom_tests {
 
     use super::*;
 
-    /// A request refused and freed, an entry of it popped late, and a caller claiming its
+    /// A request rejected and freed, an entry of it popped late, and a caller claiming its
     /// index again meanwhile: the scheduler reads that request, finished, or nothing; never
     /// the claimer's half-written node as the request's.
     #[test]
@@ -481,7 +481,7 @@ mod loom_tests {
                 assert_eq!(
                     state,
                     State::Rejected,
-                    "read {state:?} for a refused request"
+                    "read {state:?} for a rejected request"
                 );
             }
             claimer.join().unwrap();

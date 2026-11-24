@@ -29,14 +29,14 @@
 //!
 //! ```text
 //! role      finished    state
-//! None      no          Queued     in the queue; the scheduler may attach or refuse it
+//! None      no          Queued     in the queue; the scheduler may attach or reject it
 //! some      no          Scheduled  in a group; the scheduler finishes it as it retires the group
-//! None      yes         Rejected   turned away before any group
+//! None      yes         Rejected   rejected before any group
 //! some      yes         Done       the group is over
 //! ```
 //!
 //! Cancellation is orthogonal to state: nobody wants the answer. Recorded while waiting, the
-//! scheduler refuses the request instead of attaching it; recorded once attached, the group runs
+//! scheduler rejects the request instead of attaching it; recorded once attached, the group runs
 //! regardless and the answer is dropped.
 //!
 //! Attaching is the one place two fields must be read together, so it is a compare-and-swap: the
@@ -197,7 +197,7 @@ impl Request {
         }
     }
 
-    /// Off its group, sitting nowhere, as if never attached: a finish after this reads refused,
+    /// Off its group, sitting nowhere, as if never attached: a finish after this reads rejected,
     /// not done.
     #[cfg(any(test, feature = "internals"))]
     pub const fn detached(self) -> Request {

@@ -34,7 +34,7 @@ async fn work(
     // Asking takes the place in line. Awaiting waits for the turn.
     let asking = pool.acquire(Profile::write().with_priority(priority));
     in_line.wait().await;
-    let permit = asking.await.expect("not turned away");
+    let permit = asking.await.expect("not rejected");
     ran.lock().unwrap().push(priority);
     // The slot goes back when the lease is dropped.
     drop(permit);
@@ -55,7 +55,7 @@ fn main() {
             .await
             .expect("the pool is empty");
 
-        // Nice-to-have work does not wait for a busy pool: it is turned away at once. This
+        // Nice-to-have work does not wait for a busy pool: it is rejected at once. This
         // is `try_acquire`.
         let prefetch = Profile::read().with_priority(Priority::BestEffort);
         assert_eq!(pool.acquire(prefetch).await.err(), Some(Error::Rejected));

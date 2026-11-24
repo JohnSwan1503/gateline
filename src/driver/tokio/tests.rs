@@ -431,7 +431,7 @@ fn a_runtime_without_a_timer_drives_a_policy_that_times_nothing() {
 
 #[test]
 #[should_panic(expected = "timers are disabled")]
-fn a_runtime_without_a_timer_is_refused_at_spawn_if_the_policy_times_anything() {
+fn a_runtime_without_a_timer_is_rejected_at_spawn_if_the_policy_times_anything() {
     block_on_untimed(async {
         let _ = serve(2);
     });
@@ -679,11 +679,11 @@ fn tasks_that_share_slots(slots: u16, tasks: usize, combining: bool) -> (usize, 
                             // Polled once, and given up if that was not enough.
                             let once = std::future::poll_fn(|cx| Poll::Ready(acquire.poll(cx)));
                             if let Poll::Ready(permit) = once.await {
-                                drop(permit.expect("nothing here is refused"));
+                                drop(permit.expect("nothing here is rejected"));
                             }
                             continue;
                         }
-                        let permit = acquire.await.expect("nothing here is refused");
+                        let permit = acquire.await.expect("nothing here is rejected");
                         if permit.queued() {
                             granted.fetch_add(1, Ordering::Relaxed);
                         } else if waited {

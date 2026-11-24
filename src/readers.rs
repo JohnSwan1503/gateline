@@ -42,7 +42,7 @@ pub struct Readers {
     ///
     /// [`Response`]: crate::pool::Response
     pub count: u32,
-    /// The scheduler is done: finished or refused, nothing more will be put in the cell.
+    /// The scheduler is done: finished or rejected, nothing more will be put in the cell.
     pub finished: bool,
 }
 
@@ -492,9 +492,9 @@ mod loom_tests {
     }
 
     /// Two adds race a leave at the limit, which makes room for one: however they fall, an add
-    /// turned away takes itself back, so the word ends at what stuck.
+    /// rejected takes itself back, so the word ends at what stuck.
     #[test]
-    fn loom_an_add_turned_away_at_the_limit_takes_itself_back() {
+    fn loom_an_add_rejected_at_the_limit_takes_itself_back() {
         loom::model(|| {
             let word = Arc::new(AtomicReaders::new(Readers {
                 count: LIMIT,

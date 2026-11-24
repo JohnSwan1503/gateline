@@ -14,7 +14,7 @@
 //! members it was sent with, gives the slot back and puts the group where the scheduler
 //! retires it, and rings only if something waits for the slot: wait-free too. The caller
 //! polls the ticket, which registers a
-//! waker and reads the word, until it reads done or refused, and gets its answer as an
+//! waker and reads the word, until it reads done or rejected, and gets its answer as an
 //! [`Response`]: a reference into the cell, which stays put. A follower reads its leader's cell the
 //! same way, so an answer is never copied and `Res` need not be `Clone`; it must be `Sync`, since
 //! readers on different threads hold a reference to it each, at once. Dropping a ticket
@@ -381,8 +381,8 @@ impl<Req, Res> Shared<Req, Res> {
     ///
     /// Only work the scheduler would do nothing for but hold it until a slot comes, so that
     /// a pass now and a pass then decide the same: interactive or critical, since background
-    /// work is timed and best-effort work with no room is turned away; not exclusive,
-    /// which raises the fence as it is attached; work the policy takes, since a refusal is
+    /// work is timed and best-effort work with no room is rejected; not exclusive,
+    /// which raises the fence as it is attached; work the policy takes, since a rejection is
     /// owed at once; nothing that rides, which may join a group in flight and be answered
     /// by it; and nothing that batches while the policy holds batches to grow, since the
     /// hold counts from the pass that attaches the first of them. Only under a driver: a
@@ -448,7 +448,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Error::Full => "no slot free, and no room to wait for one",
-            Error::Rejected => "turned away by the pool",
+            Error::Rejected => "rejected by the pool",
         })
     }
 }
@@ -461,7 +461,7 @@ pub enum Outcome<'a, Req, Res> {
     Done(Response<'a, Req, Res>),
     /// The group ran, and the runner answered nothing for this request.
     NoResponse,
-    /// Turned away before any group.
+    /// Rejected before any group.
     Rejected,
     /// The pool had no room for another request in flight, and never took this one: its
     /// payload was dropped as it was submitted. Said by the ticket's first poll.
@@ -1043,7 +1043,7 @@ impl<Req, Res> Pool<Req, Res> {
     /// runner gave none. A ride of a follower, or of another ride, reads the answer that one
     /// reads, even if that one was dropped meanwhile.
     ///
-    /// It is refused if `of` is, or if the policy will not take it, and for nothing else. A
+    /// It is rejected if `of` is, or if the policy will not take it, and for nothing else. A
     /// ride the scheduler comes to before `of`, because it was promoted past it, say, has `of`
     /// attached first.
     ///
@@ -1070,7 +1070,7 @@ impl<Req, Res> Pool<Req, Res> {
         // `of` holds a claim on the cell it reads until `of` is released, so that cell cannot be
         // released under this add. But the scheduler moves an explicit ride's claim when it
         // decides it: as it attaches it, before the seat, which this load acquires, or as it
-        // refuses it, which leaves it off a group for good. So a leader is read only of an `of` on a
+        // rejects it, which leaves it off a group for good. So a leader is read only of an `of` on a
         // group, and an `of` off one is the target itself, which the scheduler follows when it
         // seats the ride. A keyed `of` gets its claim and its leader just after its seat, and
         // the scheduler adds that claim before it finishes the leader, so an add that finds
@@ -1161,9 +1161,9 @@ impl<Req, Res> Pool<Req, Res> {
     /// Shed load: admit nothing less urgent than `floor` from now on. One `fetch_or`; it never
     /// lowers the floor. Returns the pool as it was.
     ///
-    /// Work below the floor is not refused for it. Background and interactive groups wait for the
+    /// Work below the floor is not rejected for it. Background and interactive groups wait for the
     /// floor to come down, and the groups behind them at their priority wait with them;
-    /// best-effort work is turned away, as it is whenever it finds no room. Critical work is
+    /// best-effort work is rejected, as it is whenever it finds no room. Critical work is
     /// never below the floor, and what already holds a slot keeps it.
     pub fn raise_floor(&self, floor: Priority) -> PoolStatus {
         self.shared.status.raise_floor(floor)
@@ -1482,10 +1482,10 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
             .profile()
     }
 
-    /// Where the request is in its life. Two loads. Done and refused are final: the scheduler
+    /// Where the request is in its life. Two loads. Done and rejected are final: the scheduler
     /// sets them in the one move that finishes the request, so a caller that reads either may
     /// act on it at once. Waiting and attached may be a moment old. A request the pool had no
-    /// room for reads refused: it was turned away before any group.
+    /// room for reads rejected: it was rejected before any group.
     pub fn state(&self) -> State {
         if self.index == 0 {
             return State::Rejected;
@@ -1602,7 +1602,7 @@ impl<'a, Req, Res: Sync> Future for Ticket<'a, Req, Res> {
 }
 
 impl<Req, Res> Drop for Ticket<'_, Req, Res> {
-    /// Cancel, then leave: one `fetch_or` on the word, so the scheduler refuses the request if
+    /// Cancel, then leave: one `fetch_or` on the word, so the scheduler rejects the request if
     /// it is still waiting, and one leave of the reader word. A ticket that has seen its
     /// request finished skips the cancel, and leaves with one load if it is the last reader. A
     /// leave that was the last out of a finished request releases it; if the request is not

@@ -41,7 +41,7 @@
 //! that slot counted back, admits the waiter's priority under the limit the scheduler last
 //! published; and only work the scheduler would simply hold until a slot came waits here at
 //! all: interactive or critical, and not exclusive. Background work, which is timed,
-//! best-effort work, which is turned away, and exclusive jobs go to the scheduler as they
+//! best-effort work, which is rejected, and exclusive jobs go to the scheduler as they
 //! did. So does a second waiter, and the first with it: every pass takes whoever waits alone
 //! into the scheduler's own queues, ahead of whatever it popped. So the place is in use only
 //! while the scheduler sleeps with nothing to order, and whatever wakes it puts the waiter
@@ -929,7 +929,7 @@ pub(crate) enum Wait {
 ///
 /// Only work the scheduler would simply hold until a slot comes: interactive or critical,
 /// not exclusive, that the policy takes. Background work is timed and best-effort work with no
-/// room is turned away, and both are the scheduler's to do. Only with nothing marked and no
+/// room is rejected, and both are the scheduler's to do. Only with nothing marked and no
 /// fence up, since what the scheduler holds goes in its order. Only while the scheduler
 /// sleeps with nothing rung since it looked: awake, it may be attaching what came first, and
 /// rung for, something was pushed that it has not seen, and a waiter here would be handed a
@@ -1194,7 +1194,7 @@ fn enter_flight_by<Req, Res>(
     let leads = !sharing.batches();
     // The claim is the first look: it takes the slot, or returns what stands there. Whether
     // the policy takes the work at all is asked by the take that follows, as of a lease: a
-    // leader it turns away is refused by the scheduler, and its flight ended with it.
+    // leader it rejects is rejected by the scheduler, and its flight ended with it.
     let mut seen = if leads {
         match flights.claim(key, index) {
             Ok(claimed) => return lead_flight(shared, index, profile, key, weight, clock, claimed),
@@ -1203,7 +1203,7 @@ fn enter_flight_by<Req, Res>(
     } else {
         flights.look(key)
     };
-    // Nobody rides a flight with work the policy will not take: the scheduler refuses it.
+    // Nobody rides a flight with work the policy will not take: the scheduler rejects it.
     if !shared.published.accepts(profile) {
         return Err(());
     }
@@ -1320,7 +1320,7 @@ fn wait_or_finish<Req, Res>(
     clock: fn() -> Instant,
 ) -> Result<(), ()> {
     if profile.priority() < Priority::Interactive {
-        // Background work is timed and best-effort work with no room is turned away, each
+        // Background work is timed and best-effort work with no room is rejected, each
         // with its group and everyone on it: the scheduler's to do, in a group of its own.
         send_on(shared, shared.flights.end(key));
         return Err(());
@@ -1748,7 +1748,7 @@ pub(crate) fn offer(node: &Node, dispatch: &Dispatch) -> bool {
 }
 
 /// The caller of the leased request at `index` gives it up before taking a grant: cancel it, so
-/// the scheduler refuses it if it still waits; swap `GONE` into its lease word; then leave, as a
+/// the scheduler rejects it if it still waits; swap `GONE` into its lease word; then leave, as a
 /// ticket does. Returns the dispatch the scheduler granted meanwhile, if it had: nobody else
 /// will run that group, so it is the caller's to complete, or to report lost.
 pub(crate) fn give_up<Req, Res>(shared: &Shared<Req, Res>, index: u16) -> Option<Dispatch> {
@@ -1980,9 +1980,9 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
 }
 
 /// A lease on its way: ready at once if the fast path took a slot, otherwise a request the
-/// scheduler will grant a dispatch or refuse. Poll it, or await it, for the [`Permit`], or
+/// scheduler will grant a dispatch or reject. Poll it, or await it, for the [`Permit`], or
 /// for why there is none: the pool had no room for the request to wait, which the first poll
-/// says, or the scheduler refused it; see [`Error`].
+/// says, or the scheduler rejected it; see [`Error`].
 ///
 /// Dropping it gives up: a slot the fast path took goes back, a request still waiting is
 /// cancelled, and a dispatch granted meanwhile is completed, by whichever of the caller and
@@ -2050,8 +2050,8 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
     }
 
     /// Register the waker, then read the grant, then the state, in that order, so a grant or
-    /// a refusal between them is not missed: the scheduler writes the grant before it wakes,
-    /// and refuses before it wakes.
+    /// a rejection between them is not missed: the scheduler writes the grant before it wakes,
+    /// and rejects before it wakes.
     ///
     /// ## Panics
     ///
@@ -2089,7 +2089,7 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
         match node.state() {
             State::Queued | State::Scheduled => Poll::Pending,
             state => {
-                // Refused. A leased request is done only after its grant is completed, which
+                // Rejected. A leased request is done only after its grant is completed, which
                 // only its caller does while it is here.
                 debug_assert_eq!(state, State::Rejected, "done without a grant");
                 self.index = 0;

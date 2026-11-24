@@ -168,7 +168,7 @@ pub enum Error<E> {
     /// full of requests that are over. Give it room for several times the requests expected
     /// at once, and take this as the moment to shed load, or to ask again.
     Full,
-    /// The pool turned the request away: best-effort work that found no room, or work the
+    /// The pool rejected the request: best-effort work that found no room, or work the
     /// policy will not take.
     Rejected,
     /// The service's own error.
@@ -179,7 +179,7 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Full => f.write_str("no room for another request in flight"),
-            Error::Rejected => f.write_str("turned away by the pool"),
+            Error::Rejected => f.write_str("rejected by the pool"),
             Error::Service(error) => error.fmt(f),
         }
     }

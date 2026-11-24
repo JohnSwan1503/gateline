@@ -240,7 +240,7 @@ impl<Res> ShareGuard<Res> {
         // once.
         let leader = unsafe { Leader::from_raw(&self.pool, leading) };
         if let Some(response) = response {
-            // Refused only if a leader before this one answered and then went away: what it
+            // Rejected only if a leader before this one answered and then went away: what it
             // put is what the others read.
             let _ = leader.respond(response.clone());
         }

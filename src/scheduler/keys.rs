@@ -207,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn a_full_table_turns_a_new_key_away() {
+    fn a_full_table_rejects_a_new_key() {
         let mut keys = Keys::for_groups(1);
         assert_eq!(keys.slots.len(), 2);
         assert!(keys.insert(1, 1));

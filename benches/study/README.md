@@ -280,7 +280,7 @@ stacks 103 to 350.
     asking, where a lease that waits alone is handed its slot by whoever gives it back. A
     pass that attached a lease it could have left alone was a way in, seen three times in
     1,340 runs of two tasks on two processors: a slot went back between two of its looks.
-    It looks again now, and judges by the word that refused it: none in 4,000 runs. The
+    It looks again now, and judges by the word that rejected it: none in 4,000 runs. The
     state itself is as it was, for a pool that has had two leases waiting at once, until a
     moment when none waits. Not built: a pass that finds one lease waiting in a group, and
     nothing else to order, takes it back off the group and leaves it in the place for one.
@@ -561,7 +561,7 @@ is not slept beside. Loom has that, on the real rings:
 
 Only what the scheduler would do nothing for but hold until a slot comes, so that a pass
 now and a pass then decide the same: interactive or critical work, which is neither timed
-nor turned away; not exclusive; nothing that rides, which a group in flight may answer; no
+nor rejected; not exclusive; nothing that rides, which a group in flight may answer; no
 batch while the policy holds batches, whose hold counts from the pass that attaches the
 first; work the policy takes; under a driver, with no fence up and the scheduler asleep. A
 caller whose own take of a slot was undone may owe the scheduler a ring, and rings.

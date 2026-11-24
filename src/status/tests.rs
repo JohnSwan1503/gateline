@@ -329,12 +329,12 @@ fn a_carry_or_a_borrow_stays_among_the_counts() {
 }
 
 #[test]
-fn take_is_turned_away_at_the_load_or_undone_after_the_add() {
+fn take_is_rejected_at_the_load_or_undone_after_the_add() {
     let pool = AtomicPoolStatus::new(PoolStatus::new(8));
     assert_eq!(pool.take(I, 1, Limit::slots(2)).map(|p| p.busy()), Ok(0));
     assert_eq!(pool.take(I, 1, Limit::slots(2)).map(|p| p.busy()), Ok(1));
     let rejected = pool.take(I, 1, Limit::slots(2)).expect_err("at the limit");
-    assert_eq!(rejected.busy(), 2, "turned away at the load");
+    assert_eq!(rejected.busy(), 2, "rejected at the load");
     assert_eq!(pool.load().busy(), 2, "nothing added");
 
     // A rival lands between a consumer's load and its add: the add comes back over the limit
@@ -637,8 +637,8 @@ fn a_release_is_awaited_while_groups_are_queued_or_a_fence_drains() {
     );
     assert!(pool.draining().exclusive_held().awaited());
 
-    // A lease's add that comes back turned away is undone, and the undo says whether it was
-    // awaited: the scheduler may have been turned away by the add.
+    // A lease's add that comes back rejected is undone, and the undo says whether it was
+    // awaited: the scheduler may have been rejected by the add.
     let atomic = AtomicPoolStatus::new(PoolStatus::new(2).taken(1));
     let seen = atomic.load();
     assert!(seen.admits_fast(I, Limit::slots(2)), "what the lessee saw");

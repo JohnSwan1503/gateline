@@ -359,7 +359,7 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
         "a caller wake was lost"
     );
     eprintln!(
-        "slots {slots} threads {threads}: fast {} granted {} refused {} dropped {} exclusive {} \
+        "slots {slots} threads {threads}: fast {} granted {} rejected {} dropped {} exclusive {} \
          passing {} dispatched {} full {} lost {} peak {}",
         stats.fast.load(SeqCst),
         stats.granted.load(SeqCst),
@@ -528,10 +528,10 @@ fn the_onset_window_lets_fast_leases_pass_a_pushed_request() {
 
 /// A lessee caught between its `fetch_add` and its undo (emulated by holding the count it
 /// added) is a slot nobody holds, as far as anyone else can tell. The scheduler now looks twice
-/// before it turns best-effort work away, which covers a lessee's add and undo in flight for a
-/// moment; one stopped between them for the whole pass, as here, still turns it away.
+/// before it rejects best-effort work, which covers a lessee's add and undo in flight for a
+/// moment; one stopped between them for the whole pass, as here, still rejects it.
 #[test]
-fn best_effort_work_is_refused_while_a_lessees_add_is_in_flight() {
+fn best_effort_work_is_rejected_while_a_lessees_add_is_in_flight() {
     let (pool, mut scheduler) = Pool::<Req, Res>::new(4, 8, Policy::for_slots(4));
     // Best-effort may hold two of the four.
     let held = fast(&pool, Profile::write());
@@ -548,7 +548,7 @@ fn best_effort_work_is_refused_while_a_lessees_add_is_in_flight() {
     assert!(tick(&mut scheduler).is_empty());
     assert!(
         matches!(ticket.poll(&mut cx()), Poll::Ready(Outcome::Rejected)),
-        "refused for a count held across both looks"
+        "rejected for a count held across both looks"
     );
     // The undo.
     let undone = pool.shared().status.release(1);
@@ -585,7 +585,7 @@ fn stress_leaves_no_index_claimed_but_by_a_late_complete() {
                     let mut acquire = pool.acquire(Profile::write().with_priority(priority));
                     let permit = loop {
                         if let Poll::Ready(permit) = acquire.poll(&mut cx) {
-                            break permit.expect("nothing here is refused");
+                            break permit.expect("nothing here is rejected");
                         }
                         thread::park_timeout(Duration::from_millis(1));
                     };

@@ -26,7 +26,7 @@
 //! And rows whose callers share: `enter, pairs`, `stack: flight, pairs` and `stack: flight,
 //! sharded, pairs` are the same loops with two tasks for each key, so a caller finds its key in
 //! flight about as often as not, and then waits for that flight's answer in place of running
-//! the work. The pool gives a caller that leads at once no trip, and the scheduler gives it
+//! the work. The pool gives a caller that leads at once no group, and the scheduler gives it
 //! one when the other comes to share: a counting build says how often, as `adopted`. The
 //! `fours` rows have four tasks for each key, and the `herd` rows every task on one key.
 //! `dispatch, pairs` is two tasks for each key under `Pool::submit`, a runner doing the work
@@ -35,8 +35,8 @@
 //!
 //! And batched reads, the dataloader shape: every task asks for an id of its own under one
 //! group key, with a profile that batches, and a runner answers everyone aboard after one
-//! yield. `batch` leaves the policy's hold at zero, so a batch is whoever came while a trip
-//! waited for a slot; `batch, full` holds a trip until every task is aboard or a millisecond
+//! yield. `batch` leaves the policy's hold at zero, so a batch is whoever came while a group
+//! waited for a slot; `batch, full` holds a group until every task is aboard or a millisecond
 //! has gone. `stack: batcher` is what a user writes instead: a channel into one task that
 //! takes what is waiting, and runs it under a permit in a task of its own, with a oneshot back
 //! to each caller; `stack: batcher, full` waits for every task or a millisecond.
@@ -45,7 +45,7 @@
 //! share it: callers a flight, members a batch.
 //!
 //! And rows that switch a part of a pool row off: `enter, unkeyed` shares nothing, `dispatch,
-//! inline` completes each trip inside the dispatch closure with no runner, and `dispatch,
+//! inline` completes each group inside the dispatch closure with no runner, and `dispatch,
 //! runners` hands departures to tasks that live as long as the pool. `dispatch, shared` is the
 //! combining driver with a dispatch closure any number of callers may call at once.
 //!
@@ -402,7 +402,7 @@ struct Round {
     cpu: Duration,
     sys: Duration,
     sleeps: u64,
-    /// How many times the work ran, for a row whose callers share it: flights, trips or
+    /// How many times the work ran, for a row whose callers share it: flights, groups or
     /// batches. Zero for a row that does not say.
     ran: u64,
     #[cfg(gateline_probe)]
@@ -947,7 +947,7 @@ fn stack_join(tasks: u64, slots: u16, _: bool) -> Round {
     })
 }
 
-/// How a `dispatch` row runs its trips.
+/// How a `dispatch` row runs its groups.
 #[derive(Clone, Copy)]
 enum Runner {
     /// A task spawned per departure, which yields under the slot.
@@ -1121,7 +1121,7 @@ fn enter_herd(tasks: u64, slots: u16, combining: bool) -> Round {
 }
 
 /// `Pool::enter` with `per` tasks for each key. A caller whose key is not in flight leads, as
-/// in `enter`; one whose key is in flight is attached to that trip, and reads its leader's
+/// in `enter`; one whose key is in flight is attached to that group, and reads its leader's
 /// answer.
 fn enter_sharing(tasks: u64, slots: u16, combining: bool, per: u64) -> Round {
     runtime().block_on(async {
@@ -1242,7 +1242,7 @@ fn batch_full(tasks: u64, slots: u16, combining: bool) -> Round {
 
 /// Batched reads through `Pool::submit`: every task asks for an id of its own, under one group
 /// key, and a runner answers everyone aboard after one yield. With nothing held, a batch is
-/// whoever came while its trip waited for a slot. If `full`, the policy holds a trip until
+/// whoever came while its group waited for a slot. If `full`, the policy holds a group until
 /// every task is aboard, or [`LINGER`] has gone.
 fn batch_with(tasks: u64, slots: u16, combining: bool, full: bool) -> Round {
     runtime().block_on(async {
@@ -1312,7 +1312,7 @@ fn stack_batcher_full(tasks: u64, slots: u16, _: bool) -> Round {
 /// What a user writes in place of a batched `Pool::submit`: a channel into one task, which
 /// takes a permit, then whatever is waiting by then, and runs that as one batch in a task of
 /// its own, with a oneshot back to each caller. So a batch grows while it waits for its
-/// permit, as a trip does while it waits for a slot. If `full`, it waits for every task to
+/// permit, as a group does while it waits for a slot. If `full`, it waits for every task to
 /// ask, or for [`LINGER`].
 fn stack_batcher_with(tasks: u64, slots: u16, full: bool) -> Round {
     runtime().block_on(async {

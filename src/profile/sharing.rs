@@ -22,11 +22,11 @@ use crate::bitfield::bitfield;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Sharing {
-    /// One request, one trip, one answer.
+    /// One request, one group, one answer.
     Unshared = 0b00,
-    /// Identical requests (same key, same kind of work) share one trip *and one answer*.
-    /// Callers who join while it waits share a trip that starts after all of them arrived. A
-    /// later caller may ride a trip already under way if the policy lets its urgency
+    /// Identical requests (same key, same kind of work) share one group *and one answer*.
+    /// Callers who join while it waits share a group that starts after all of them arrived. A
+    /// later caller may ride a group already under way if the policy lets its urgency
     /// ([`Policy::coalesce_window`](crate::Policy::coalesce_window)); its answer can then predate its
     /// arrival by up to that window, and for a read, miss a write acknowledged just before it
     /// asked.
@@ -35,13 +35,13 @@ pub enum Sharing {
     /// already in flight is applied once and answered twice, which is how a retried commit is
     /// absorbed rather than repeated.
     Coalesce = 0b01,
-    /// Distinct requests (same key, same kind of work) share one trip, and each gets its own
+    /// Distinct requests (same key, same kind of work) share one group, and each gets its own
     /// answer. A batch forms while waiting for a slot, never joins one in flight, may be held
     /// back briefly to let it grow ([`Policy::batch_linger`](crate::Policy::batch_linger)), and
     /// never holds more members, or more weight, than any member asked for
     /// ([`Submission::with_max_batch_size`](crate::Submission::with_max_batch_size),
     /// [`Submission::with_max_batch_weight`](crate::Submission::with_max_batch_weight)). A batchable
-    /// request submitted without a key shares nothing: it goes as a trip of its own.
+    /// request submitted without a key shares nothing: it goes as a group of its own.
     Batch = 0b10,
     /// Whichever of the two the pool can arrange: ride an identical request already in flight
     /// or waiting, else batch with distinct ones waiting. What a keyed idempotent write wants.

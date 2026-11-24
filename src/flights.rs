@@ -1,10 +1,10 @@
-//! The keys in flight on trips no scheduler formed.
+//! The keys in flight in groups no scheduler formed.
 //!
 //! A caller that [enters](crate::Pool::enter) for a key leads that key's *flight* itself when
 //! it can: it writes its request into the key's slot here, takes a slot of the pool as a
-//! lease does, and runs the work, with no trip, no pass and no wake. A caller that finds a
+//! lease does, and runs the work, with no group, no pass and no wake. A caller that finds a
 //! flight for its key in the slot joins it there, by one compare-and-swap, and the leader
-//! answers it and wakes it as the flight ends. The scheduler's own table of open trips is its
+//! answers it and wakes it as the flight ends. The scheduler's own table of open groups is its
 //! alone, so what both sides need to know is kept here: two words for each of a fixed number
 //! of slots, a key's slot picked by a hash of the key.
 //!
@@ -16,7 +16,7 @@
 //!                   flight ends, by one fetch_and
 //! 16..32  top       the request that joined the flight last, or zero; each joiner links
 //!                   itself to the one before through its node, and swaps itself in
-//! 32..48  held      how many keys that hash here the scheduler holds trips of its own
+//! 32..48  held      how many keys that hash here the scheduler holds groups of its own
 //!                   open for; fetch_add, fetch_sub
 //! 48..50  waits     the urgency the flight waits at, as its place in `Priority::ALL`,
 //!                   while its leader waits for a slot of the pool, or zero; fetch_or by a
@@ -55,10 +55,10 @@
 //! always ended by its leader, or for it by the scheduler if it never got a slot, and a hold
 //! never changes that.
 //!
-//! The scheduler holds a key's slot, one `fetch_add`, before it leads a trip of its own for
-//! a key it has no trip open for. From then on no caller leads or joins there, and the word
+//! The scheduler holds a key's slot, one `fetch_add`, before it leads a group of its own for
+//! a key it has no group open for. From then on no caller leads or joins there, and the word
 //! that returns shows the flight in the air at that instant, if any: the scheduler joins a
-//! request to it on the caller's behalf, as the caller would have, or leads a trip of its
+//! request to it on the caller's behalf, as the caller would have, or leads a group of its
 //! own beside it. With its hold the only thing in the word, it may give the slot to a
 //! request it is attaching, which then leads the flight kept there and waits for its slot, so
 //! a key that came to the scheduler goes back to its callers with the next flight.
@@ -66,7 +66,7 @@
 //! ## A batch that boards
 //!
 //! A slot with no flight in it has its leader's lane at zero, and the scheduler, which holds
-//! the key of every trip it has open, may say more there of one such trip: a batch it is
+//! the key of every group it has open, may say more there of one such group: a batch it is
 //! holding back to grow. The lane of the latest joiner then counts the seats the batch has
 //! left, in its low byte, with the batch's cap in its high byte; the lane of the urgency a
 //! flight waits at says the batch's; and the tag is its key's.
@@ -362,7 +362,7 @@ impl Flights {
     /// the flight left or ended at that instant, and has nothing to move up.
     ///
     /// The word is where the flight's urgency is kept because every party reads it there. A
-    /// caller joins by it; the scheduler queues the leader's trip by it, when the leader
+    /// caller joins by it; the scheduler queues the leader's group by it, when the leader
     /// comes for one; and a leader that waits where no pass finds it looks at it once it is
     /// there ([`look_after`](Flights::look_after)), and rings if it was moved up meanwhile.
     #[inline]
@@ -491,7 +491,7 @@ impl Flights {
         );
     }
 
-    /// The scheduler holds `key`: it has, or is about to have, a trip of its own open for
+    /// The scheduler holds `key`: it has, or is about to have, a group of its own open for
     /// it. One `fetch_add`. Returns the word as the hold left it: its flight, if one is
     /// there, stands until its end, and no caller joins it or leads there from here.
     #[inline]
@@ -529,7 +529,7 @@ impl Flights {
             .is_ok()
     }
 
-    /// A batch for `key` boards, says the scheduler, which holds the key for the trip it is
+    /// A batch for `key` boards, says the scheduler, which holds the key for the group it is
     /// holding back to grow: one that waits at the urgency whose place is `rank`, carries at
     /// most `cap`, and has `seats` of those left. One compare-and-swap, from a word with
     /// nothing in it but holds. `false`, with nothing changed, if a flight for another key

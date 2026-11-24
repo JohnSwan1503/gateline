@@ -53,7 +53,7 @@ fn block_on_untimed<F: Future>(future: F) -> F::Output {
 }
 
 /// A pool of `slots` slots driven by a task. Its runner answers each member with twice its
-/// payload and completes the trip the moment it departs.
+/// payload and completes the group the moment it departs.
 fn serve(slots: u16) -> (Pool<u64, u64>, Handle) {
     serve_with(Policy::for_slots(slots))
 }
@@ -367,7 +367,7 @@ const STRANDED: Duration = Duration::from_secs(if cfg!(miri) { 900 } else { 60 }
 fn a_task_that_always_finds_work_still_leaves_the_runtime_to_its_other_tasks() {
     within(TIMEOUT, "a starved runtime", || {
         block_on(async {
-            // In a static, so the runner can keep tickets on it from one trip to the next.
+            // In a static, so the runner can keep tickets on it from one group to the next.
             static POOL: OnceLock<Pool<u64, u64>> = OnceLock::new();
             let (pool, scheduler) = Pool::<u64, u64>::new(2, 64, Policy::for_slots(2));
             assert!(POOL.set(pool).is_ok(), "one run per process");
@@ -383,7 +383,7 @@ fn a_task_that_always_finds_work_still_leaves_the_runtime_to_its_other_tasks() {
                         }
                     }
                     pool.complete(&dispatch);
-                    // Every trip brings another, so every pass sends one and every park
+                    // Every group brings another, so every pass sends one and every park
                     // finds the bell rung: the task never runs out of work.
                     if feeding.load(Ordering::Relaxed) {
                         fed.push_back(pool.submit(Submission::new(Profile::write(), 1)));

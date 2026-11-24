@@ -266,7 +266,7 @@ fn aborted_requests_give_everything_back_combining() {
 const KEYS: u32 = 8;
 
 /// A service behind `pool` that shares by key: it yields `yields` times under its slot and
-/// answers a request with its key, so whoever leads a trip answers for everyone aboard.
+/// answers a request with its key, so whoever leads a group answers for everyone aboard.
 fn sharing(
     pool: &Pool<(), u32>,
     in_flight: &Arc<InFlight>,
@@ -363,7 +363,7 @@ fn aborted_sharing_gives_back(combining: bool) {
                 })
                 .collect();
             // Long enough for some to lead, some to ride and some to wait, then gone: leaders
-            // with riders aboard among them, whose trips the rest must lead or leave.
+            // with riders aboard among them, whose groups the rest must lead or leave.
             tokio::time::sleep(Duration::from_micros(200 + 150 * u64::from(round))).await;
             for task in &tasks {
                 task.abort();

@@ -97,13 +97,13 @@ fn solo_requests_each_take_a_slot_and_finish_as_their_runner_completes() {
     assert_eq!(
         c.state(),
         State::Scheduled,
-        "leading a trip that waits for a slot"
+        "leading a group that waits for a slot"
     );
     assert_eq!(scheduler.waiting(), 1);
     for dispatch in &dispatches {
         assert_eq!(pool.members(dispatch).count(), 1);
         assert_eq!(pool.members(dispatch).next(), Some(dispatch.leader));
-        assert_eq!(dispatch.last, dispatch.leader, "a trip of one");
+        assert_eq!(dispatch.last, dispatch.leader, "a group of one");
         assert!(!dispatch.exclusive && !dispatch.bypass);
         assert_eq!(pool.group(dispatch.group).progress(), Progress::Underway);
         pool.complete(dispatch);
@@ -134,7 +134,7 @@ fn solo_requests_each_take_a_slot_and_finish_as_their_runner_completes() {
 }
 
 #[test]
-fn identical_reads_ride_one_trip() {
+fn identical_reads_ride_one_group() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let read = Submission::new(Profile::read(), "work").with_key(7);
@@ -159,7 +159,7 @@ fn identical_reads_ride_one_trip() {
 }
 
 #[test]
-fn keys_made_by_hashing_agree_across_threads_and_share_a_trip() {
+fn keys_made_by_hashing_agree_across_threads_and_share_a_group() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let read = |path: &str| Submission::new(Profile::read(), "work").with_hashed_key(path);
@@ -174,7 +174,7 @@ fn keys_made_by_hashing_agree_across_threads_and_share_a_trip() {
     let same: Vec<Ticket<'_, Req, Res>> = (0..3).map(|_| pool.submit(read("rows/7"))).collect();
     let other = pool.submit(read("rows/8"));
     let dispatches = tick(&mut scheduler, now);
-    assert_eq!(dispatches.len(), 1, "one slot, and one trip for the key");
+    assert_eq!(dispatches.len(), 1, "one slot, and one group for the key");
     assert_eq!(pool.members(&dispatches[0]).count(), 3);
     assert_eq!(
         other.request().role(),
@@ -240,7 +240,7 @@ fn a_rider_may_join_in_flight_within_the_window() {
     let dispatches = tick(&mut scheduler, now);
     assert_eq!(dispatches.len(), 1);
     let b = pool.submit(read);
-    assert!(tick(&mut scheduler, now).is_empty(), "no new trip");
+    assert!(tick(&mut scheduler, now).is_empty(), "no new group");
     assert_eq!(b.request().role(), Role::Follower);
     assert_eq!(b.request().group(), a.request().group());
     assert_eq!(pool.group(dispatches[0].group).members_up_to(u16::MAX), 2);
@@ -253,7 +253,7 @@ fn a_rider_may_join_in_flight_within_the_window() {
     let after_window = now + scheduler.policy().coalesce_window(Priority::Interactive) * 2;
     assert!(
         tick(&mut scheduler, after_window).is_empty(),
-        "no slot for a new trip"
+        "no slot for a new group"
     );
     assert_eq!(
         late.request().role(),
@@ -272,7 +272,7 @@ fn a_rider_may_join_in_flight_within_the_window() {
 }
 
 #[test]
-fn a_rider_cancelled_before_it_is_attached_leaves_no_ticket_to_the_trip() {
+fn a_rider_cancelled_before_it_is_attached_leaves_no_ticket_to_the_group() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let read = Submission::new(Profile::read(), "work").with_key(7);
@@ -300,7 +300,7 @@ fn a_rider_cancelled_before_it_is_attached_leaves_no_ticket_to_the_trip() {
 }
 
 #[test]
-fn a_rider_whose_trip_closes_as_it_joins_leads_a_new_one() {
+fn a_rider_whose_group_closes_as_it_joins_leads_a_new_one() {
     let (pool, mut scheduler) = pool(2);
     let now = Instant::now();
     let read = Submission::new(Profile::read(), "work").with_key(7);
@@ -308,18 +308,18 @@ fn a_rider_whose_trip_closes_as_it_joins_leads_a_new_one() {
     let first = tick(&mut scheduler, now);
     assert_eq!(first.len(), 1);
     let follower = pool.submit(read);
-    // A runner's `complete` closes the trip word first and pushes it to be retired last.
-    // This is the instant between: closed, and still the open trip for its key.
+    // A runner's `complete` closes the group word first and pushes it to be retired last.
+    // This is the instant between: closed, and still the open group for its key.
     pool.shared().groups.get(first[0].group).close();
     let second = tick(&mut scheduler, now);
-    assert_eq!(second.len(), 1, "turned away from the trip: it leads");
+    assert_eq!(second.len(), 1, "turned away from the group: it leads");
     assert_eq!(second[0].leader, follower.index());
     assert_eq!(follower.request().role(), Role::Leader);
     assert_ne!(follower.request().group(), first[0].group);
     assert_eq!(
         pool.group(first[0].group).member_count(),
         1,
-        "no ticket on the closed trip"
+        "no ticket in the closed group"
     );
     pool.complete(&first[0]);
     pool.complete(&second[0]);
@@ -346,7 +346,7 @@ fn cancelled_while_waiting_is_refused_and_freed() {
 }
 
 #[test]
-fn cancelled_on_a_trip_runs_regardless_and_is_freed_at_the_end() {
+fn cancelled_in_a_group_runs_regardless_and_is_freed_at_the_end() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let ticket = pool.submit(Submission::new(Profile::write(), "work"));
@@ -361,7 +361,7 @@ fn cancelled_on_a_trip_runs_regardless_and_is_freed_at_the_end() {
 }
 
 #[test]
-fn a_promotion_moves_a_waiting_trip_up() {
+fn a_promotion_moves_a_waiting_group_up() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let busy = pool.submit(Submission::new(Profile::write(), "work"));
@@ -451,7 +451,7 @@ fn an_entry_that_outlives_its_request_is_not_taken_for_the_next_claim_of_its_ind
     assert_eq!(
         pool.group(dispatches[0].group).progress(),
         Progress::Underway,
-        "on a fresh trip"
+        "in a fresh group"
     );
     assert!(best_effort.is_empty());
 }
@@ -603,7 +603,7 @@ fn opportunistic_work_is_turned_away_when_there_is_no_room() {
     let abandoned = (1..=pool.shared().groups.capacity())
         .filter(|&group| pool.group(group).progress() == Progress::Abandoned)
         .count();
-    assert_eq!(abandoned, 1, "the trip's progress says it never went");
+    assert_eq!(abandoned, 1, "the group's progress says it never went");
     assert_eq!(scheduler.waiting(), 0);
     pool.complete(&dispatches[0]);
     tick(&mut scheduler, now);
@@ -988,7 +988,7 @@ fn timed_work_is_stamped_by_the_pass_that_admits_it_with_one_read() {
         },
         &mut |_| panic!("no slot"),
     );
-    assert_eq!(reads, 1, "three deferred trips and a batch: one read");
+    assert_eq!(reads, 1, "three deferred groups and a batch: one read");
     assert_eq!(
         ticked.wake_at,
         Some(attached_at + linger),
@@ -1270,9 +1270,9 @@ fn a_pass_ends_under_a_flood_of_requests_submitted_and_dropped() {
     assert!(pool.shared().queue.is_empty());
 }
 
-/// A runner the system takes off its processor half way through putting its trip where the
-/// scheduler finds it has put nothing yet, and holds up nobody: a trip completed beside it is
-/// retired without it, and its request's place in the table comes back. The trips went in a
+/// A runner the system takes off its processor half way through putting its group where the
+/// scheduler finds it has put nothing yet, and holds up nobody: a group completed beside it is
+/// retired without it, and its request's place in the table comes back. The groups went in a
 /// ring once, where that runner held the front and everything completed behind it until it
 /// ran again; with tasks leasing a few slots in a loop the table filled with finished
 /// requests, and the next caller was told `Full`.
@@ -1289,7 +1289,7 @@ fn a_completion_caught_half_way_holds_up_no_other() {
     } else {
         (&b, &a)
     };
-    // The first trip's runner has seen the other's trip on top and written its place, and
+    // The first group's runner has seen the other's group on top and written its place, and
     // not yet put its own on.
     pool.complete(&dispatches[1]);
     pool.shared()
@@ -1574,7 +1574,7 @@ fn a_caller_sees_the_finish_as_one_step_and_one_wake() {
     assert_eq!(pool.respond(index, 7), Ok(()));
     assert!(
         ticket.poll(&mut Context::from_waker(&waker)).is_pending(),
-        "registered, and finished as its runner completes the trip"
+        "registered, and finished as its runner completes the group"
     );
     let word = ticket.request();
     let mut seen = vec![ticket.state()];
@@ -2008,10 +2008,10 @@ fn a_request_at_the_limit_turns_readers_away_and_carries_on() {
     assert!(!pool.shared().requests.is_claimed(index));
 }
 
-/// A runner completes a trip it has already completed, and someone completes a trip that never
-/// was. Only a build with no debug assertions gets past either. The second complete of a trip
+/// A runner completes a group it has already completed, and someone completes a group that never
+/// was. Only a build with no debug assertions gets past either. The second complete of a group
 /// finds it over and gives nothing back: the slot and the weight went with the first, and the
-/// trip is where the scheduler finds it already. The made-up one finds wrong counts, still a
+/// group is where the scheduler finds it already. The made-up one finds wrong counts, still a
 /// pool, and a scheduler that goes on.
 #[test]
 #[cfg(not(debug_assertions))] // a debug assertion catches it first
@@ -2029,7 +2029,7 @@ fn a_second_complete_is_nothing_and_a_made_up_one_is_wrong_counts_and_nothing_wo
         assert_eq!(pool.status(), PoolStatus::new(2), "one slot back, not two");
         assert!(tick(&mut scheduler, now).is_empty());
         assert_eq!(ticket.state(), State::Done, "finished once");
-        // Nor after the trip is retired, while its index names no other.
+        // Nor after the group is retired, while its index names no other.
         pool.complete(&dispatches[0]);
         assert_eq!(pool.status(), PoolStatus::new(2));
         assert!(tick(&mut scheduler, now).is_empty());
@@ -2050,7 +2050,7 @@ fn a_second_complete_is_nothing_and_a_made_up_one_is_wrong_counts_and_nothing_wo
     assert!(tick(&mut scheduler, now).is_empty());
 }
 
-/// A trip completed under its runner: its members read unanswered, the runner's answer lands
+/// A group completed under its runner: its members read unanswered, the runner's answer lands
 /// late in a cell that still holds readers, and its own complete comes second. Each value is
 /// still dropped once, and each index freed once, with boxes in the cells to show it.
 #[test]
@@ -2106,7 +2106,7 @@ fn a_ride_of_a_ticket_in_flight_resolves_with_its_answer() {
         2,
         "the ride reads it from the start"
     );
-    assert!(tick(&mut scheduler, now).is_empty(), "no trip of its own");
+    assert!(tick(&mut scheduler, now).is_empty(), "no group of its own");
     assert_eq!(e.request().role(), Role::Follower);
     assert_eq!(e.request().group(), a.request().group());
     assert_eq!(e.state(), State::Scheduled);
@@ -2138,7 +2138,7 @@ fn a_ride_of_a_finished_ticket_resolves_at_once() {
     let mut e = pool.follow(&a);
     assert!(
         tick(&mut scheduler, now).is_empty(),
-        "no trip: finished as it is attached"
+        "no group: finished as it is attached"
     );
     assert_eq!(e.state(), State::Done);
     assert_eq!(responded(e.poll(&mut cx)), Some(42));
@@ -2281,10 +2281,10 @@ fn a_ride_of_a_waiting_ride_of_a_finished_request_reads_the_answer() {
     );
 }
 
-/// The same with both rides taken while the trip is in flight, and the trip retired in the
+/// The same with both rides taken while the group is in flight, and the group retired in the
 /// pass that attaches them: retiring comes before admitting, so both find the leader done.
 #[test]
-fn a_ride_of_a_waiting_ride_of_a_trip_that_retires_first_reads_the_answer() {
+fn a_ride_of_a_waiting_ride_of_a_group_that_retires_first_reads_the_answer() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -2329,7 +2329,7 @@ fn a_ride_of_a_ride_dropped_before_it_is_attached_reads_the_answer() {
         !pool.shared().requests.is_claimed(index),
         "refused, and nobody reads through it"
     );
-    assert_eq!(second.state(), State::Scheduled, "on the leader's trip");
+    assert_eq!(second.state(), State::Scheduled, "on the leader's group");
     assert_eq!(pool.respond(leader.index(), 42), Ok(()));
     pool.complete(&dispatches[0]);
     tick(&mut scheduler, now);
@@ -2337,8 +2337,8 @@ fn a_ride_of_a_ride_dropped_before_it_is_attached_reads_the_answer() {
 }
 
 /// A ride promoted past its target is popped while the target still waits in a lower ring. The
-/// scheduler attaches the target first and the ride on its trip, and the ride's urgency moves the
-/// trip up, past work that was ahead of the target.
+/// scheduler attaches the target first and the ride in its group, and the ride's urgency moves the
+/// group up, past work that was ahead of the target.
 #[test]
 fn a_ride_promoted_past_its_target_is_attached_after_it() {
     let (pool, mut scheduler) = pool(1);
@@ -2365,7 +2365,7 @@ fn a_ride_promoted_past_its_target_is_attached_after_it() {
     assert_eq!(
         dispatches[0].leader,
         target.index(),
-        "the ride's urgency took the trip past the interactive one"
+        "the ride's urgency took the group past the interactive one"
     );
     assert_eq!(
         pool.members(&dispatches[0]).collect::<Vec<_>>(),
@@ -2454,10 +2454,10 @@ fn a_ride_popped_mid_promotion_of_its_target_is_attached_after_it() {
 
 /// A ride's promotion, the other way round, by hand: the urgency is raised in the word, the
 /// scheduler pops the ride's first entry and leaves it to the ring above, and the promotion's
-/// push comes after the target is attached. The ride is attached from that entry, above its trip,
-/// and takes the trip up with it: no entry of it is left to.
+/// push comes after the target is attached. The ride is attached from that entry, above its group,
+/// and takes the group up with it: no entry of it is left to.
 #[test]
-fn a_ride_attached_above_its_trip_moves_the_trip_up() {
+fn a_ride_attached_above_its_group_moves_the_group_up() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -2600,7 +2600,7 @@ fn a_ride_promoted_past_a_long_chain_is_attached_to_a_small_stack() {
 }
 
 /// A ride promoted past a keyed request that still waits: the request is attached first, as a
-/// rider of the trip its key names, and the ride follows it to that trip's leader.
+/// rider of the group its key names, and the ride follows it to that group's leader.
 #[test]
 fn a_ride_promoted_past_a_waiting_keyed_rider_follows_it_to_the_leader() {
     let (pool, mut scheduler) = pool(1);
@@ -2707,7 +2707,7 @@ fn a_ride_of_a_refused_ride_is_refused() {
 }
 
 /// A ride of a ride not yet attached, of a batch member: the first ride reads the member's cell,
-/// and so does the second, not the cell of the member's trip leader.
+/// and so does the second, not the cell of the member's group leader.
 #[test]
 fn a_ride_of_a_waiting_ride_of_a_member_reads_the_members_answer() {
     let (pool, mut scheduler) = pool(1);
@@ -2953,7 +2953,7 @@ fn a_batch_member_gets_its_own_answer() {
 }
 
 #[test]
-fn a_trip_the_runner_does_not_answer_is_unanswered() {
+fn a_group_the_runner_does_not_answer_is_unanswered() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -3181,7 +3181,7 @@ fn a_scheduler_thread_serves_callers_until_told_to_stop() {
     let dispatched = thread.join().unwrap();
     assert!(
         (4..=20).contains(&dispatched),
-        "{dispatched} trips for 20 reads on 4 keys"
+        "{dispatched} groups for 20 reads on 4 keys"
     );
     assert_eq!(pool.status().busy(), 0);
 }
@@ -3195,7 +3195,7 @@ fn driven(policy: Policy) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
     (pool, scheduler)
 }
 
-/// With no room the scheduler could only attach a submission and leave its trip waiting. So
+/// With no room the scheduler could only attach a submission and leave its group waiting. So
 /// the submission marks its rank, as the scheduler would have, and rings nobody: whoever
 /// gives the slot back rings, and one pass attaches the request and sends it off.
 #[test]
@@ -3334,8 +3334,8 @@ fn a_pass_says_when_it_leaves_the_pool_full_and_when_it_leaves_room() {
     assert!(!tight(), "and the pass after found it back");
 }
 
-/// A runner finishes every member it was sent with as it completes the trip, and wakes
-/// them: with nothing waiting for the slot it rings nobody, and the trip waits to be
+/// A runner finishes every member it was sent with as it completes the group, and wakes
+/// them: with nothing waiting for the slot it rings nobody, and the group waits to be
 /// retired by whatever pass comes next.
 #[test]
 fn a_batch_is_finished_by_its_runner_with_no_pass_and_no_ring() {
@@ -3374,11 +3374,11 @@ fn a_batch_is_finished_by_its_runner_with_no_pass_and_no_ring() {
     assert_eq!(pool.group(sent[0].group).progress(), Progress::Done);
 }
 
-/// A trip still open to riders as it leaves may take one by its key at any moment, as a
+/// A group still open to riders as it leaves may take one by its key at any moment, as a
 /// reader of its leader's cell: its runner leaves its members to the scheduler, which
 /// finishes them on the pass the completion rings for, as it always did.
 #[test]
-fn a_trip_open_to_riders_is_finished_by_the_scheduler() {
+fn a_group_open_to_riders_is_finished_by_the_scheduler() {
     let (pool, mut scheduler) = driven(Policy::for_slots(1));
     let now = Instant::now();
     let mut cx = Context::from_waker(Waker::noop());
@@ -3394,12 +3394,12 @@ fn a_trip_open_to_riders_is_finished_by_the_scheduler() {
     assert_eq!(responded(Pin::new(&mut ticket).poll(&mut cx)), Some(7));
 }
 
-/// A ride, by name, of a request whose trip has left for a runner that finishes whom it was
+/// A ride, by name, of a request whose group has left for a runner that finishes whom it was
 /// sent with boards after them, on a list of its own: the runner was not sent with it, and
-/// rings for it as it completes the trip, and the pass that comes finishes it, reading the
+/// rings for it as it completes the group, and the pass that comes finishes it, reading the
 /// answer the runner put.
 #[test]
-fn a_ride_attached_after_its_trip_left_is_rung_for_and_finished_by_the_scheduler() {
+fn a_ride_attached_after_its_group_left_is_rung_for_and_finished_by_the_scheduler() {
     let (pool, mut scheduler) = driven(Policy::for_slots(1));
     let now = Instant::now();
     let mut cx = Context::from_waker(Waker::noop());
@@ -3411,7 +3411,7 @@ fn a_ride_attached_after_its_trip_left_is_rung_for_and_finished_by_the_scheduler
     assert_eq!(
         follower.state(),
         State::Scheduled,
-        "aboard the trip in flight"
+        "aboard the group in flight"
     );
     assert!(scheduler.try_park());
     assert_eq!(pool.respond(followed.index(), 7), Ok(()));
@@ -3427,12 +3427,12 @@ fn a_ride_attached_after_its_trip_left_is_rung_for_and_finished_by_the_scheduler
     assert_eq!(responded(Pin::new(&mut follower).poll(&mut cx)), Some(7));
 }
 
-/// A runner ends its trip and then finishes whom it was sent with. A ride, by name, attached
-/// on the trip between the two finds the trip over in the word its boarding returns, and the
+/// A runner ends its group and then finishes whom it was sent with. A ride, by name, attached
+/// in the group between the two finds the group over in the word its boarding returns, and the
 /// scheduler finishes it there and then: the runner read no word of it, and rings for
 /// nobody. Here the runner's completion is taken in its two halves, with a pass between.
 #[test]
-fn a_ride_that_boards_as_its_runner_ends_the_trip_is_finished_by_the_scheduler() {
+fn a_ride_that_boards_as_its_runner_ends_the_group_is_finished_by_the_scheduler() {
     let (pool, mut scheduler) = driven(Policy::for_slots(1));
     let now = Instant::now();
     let mut cx = Context::from_waker(Waker::noop());
@@ -3467,10 +3467,10 @@ fn a_ride_that_boards_as_its_runner_ends_the_trip_is_finished_by_the_scheduler()
 }
 
 /// A `Dispatch` is plain data, and safe code can hand `complete` one it made up. What a
-/// runner finishes is the pool's own record of whom the trip was sent with, never the
+/// runner finishes is the pool's own record of whom the group was sent with, never the
 /// members a departure names, so a made-up one finishes nobody who is not aboard.
 #[test]
-fn a_runner_finishes_whom_its_trip_was_sent_with_not_whom_its_departure_names() {
+fn a_runner_finishes_whom_its_group_was_sent_with_not_whom_its_departure_names() {
     let (pool, mut scheduler) = driven(Policy::for_slots(2));
     let now = Instant::now();
     let a = pool.submit(Submission::new(Profile::write(), "a"));
@@ -3492,13 +3492,13 @@ fn a_runner_finishes_whom_its_trip_was_sent_with_not_whom_its_departure_names() 
     assert_eq!(b.state(), State::Done);
 }
 
-/// A pool keeps a trip to spare for every slot, so that trips whose runners have finished
-/// their members can wait for a pass to retire them. One too large for that, whose trip
+/// A pool keeps a group to spare for every slot, so that groups whose runners have finished
+/// their members can wait for a pass to retire them. One too large for that, whose group
 /// indices would run out, keeps one for each request, and its scheduler finishes every
 /// member, as it always did.
 #[test]
 #[cfg_attr(miri, ignore = "a pool of 65,534 requests")]
-fn a_pool_with_no_trips_to_spare_has_its_scheduler_finish_every_member() {
+fn a_pool_with_no_groups_to_spare_has_its_scheduler_finish_every_member() {
     assert_eq!(groups_for(32, 4), 36);
     assert_eq!(groups_for(u16::MAX - 1, 2), u16::MAX - 1);
     let (pool, mut scheduler) = Pool::<Req, Res>::new(2, u16::MAX - 1, Policy::for_slots(2));
@@ -3515,7 +3515,7 @@ fn a_pool_with_no_trips_to_spare_has_its_scheduler_finish_every_member() {
 
 /// What the scheduler has something to decide for rings as it always has: with room; with
 /// no driver; work that is timed, turned away or exclusive; work that rides, which may be
-/// answered by a trip in flight; and a batch when the policy holds batches to grow.
+/// answered by a group in flight; and a batch when the policy holds batches to grow.
 #[test]
 fn a_submission_the_scheduler_has_something_to_decide_for_rings() {
     fn quiet(policy: Policy, driver: bool, asked: Submission<Req>) -> bool {

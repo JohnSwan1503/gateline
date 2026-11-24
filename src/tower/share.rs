@@ -161,8 +161,8 @@ where
 }
 
 /// What a response's future holds of the pool, as plain data beside the handle it came from,
-/// as `Admit`'s does: an entry that waits, or the lead of a trip. Whatever is held when it
-/// drops is given up: an entry leaves the queue, and a trip led is lost, for the policy to
+/// as `Admit`'s does: an entry that waits, or the lead of a group. Whatever is held when it
+/// drops is given up: an entry leaves the queue, and a group led is lost, for the policy to
 /// lead again or end.
 struct ShareGuard<Res> {
     pool: Pool<(), Res>,
@@ -173,7 +173,7 @@ enum Held {
     Nothing,
     /// An entry, not yet resolved.
     Entered(RawEnter),
-    /// The lead of a trip: its slot, and everyone aboard waiting on this caller.
+    /// The lead of a group: its slot, and everyone aboard waiting on this caller.
     Leading(RawLeader),
 }
 
@@ -227,7 +227,7 @@ impl<Res> ShareGuard<Res> {
         }
     }
 
-    /// The trip this caller leads is done: `response` for everyone aboard, if the service gave
+    /// The group this caller leads is done: `response` for everyone aboard, if the service gave
     /// one, and the slot back.
     fn finish(&mut self, response: Option<&Res>)
     where
@@ -268,7 +268,7 @@ impl<Res> Drop for ShareGuard<Res> {
 pin_project! {
     /// The response of a service behind [`Share`]: the service's own if this request leads,
     /// and a clone of the leader's if another does. Dropping it gives up: a request still
-    /// waiting leaves the queue, and one that leads loses its trip, which the pool's policy
+    /// waiting leaves the queue, and one that leads loses its group, which the pool's policy
     /// hands to the next request aboard or ends.
     #[must_use = "a response does nothing unless polled; dropping it gives up"]
     pub struct ShareFuture<S, ServiceRequest>
@@ -333,7 +333,7 @@ where
                         return Poll::Ready(Ok(response));
                     }
                     // Nothing to read: the leader's service failed it, or the leader went
-                    // away and the policy ended its trip. This request asks again, and may
+                    // away and the policy ended its group. This request asks again, and may
                     // lead: it still has its own service and request.
                     EnteredOwned::NoResponse => this.guard.enter(*this.asked),
                     EnteredOwned::Rejected => {
@@ -347,7 +347,7 @@ where
                 },
                 StateProj::Leading { response } => {
                     let output = ready!(response.poll(cx));
-                    // The response's future goes first, and whatever it held, then the trip.
+                    // The response's future goes first, and whatever it held, then the group.
                     this.state.set(State::Done);
                     this.guard.finish(output.as_ref().ok());
                     return Poll::Ready(output.map_err(Error::Service));

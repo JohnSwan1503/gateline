@@ -87,7 +87,7 @@ impl Readers {
     }
 }
 
-/// The lanes do not overlap, and a word round-trips at both ends.
+/// The lanes do not overlap, and a word round-groups at both ends.
 const _: () = {
     assert!(FINISHED < ONE, "finished sits below the count");
     let full = Readers::from_bits(
@@ -229,7 +229,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_word_round_trips_through_its_bits() {
+    fn the_word_round_groups_through_its_bits() {
         for count in [0, 1, 2, LIMIT, u32::MAX >> 1] {
             for finished in [false, true] {
                 let readers = Readers { count, finished };

@@ -59,8 +59,8 @@ fn main() {
 - **Weight.** A request can weigh more than one. Each urgency stops being admitted once the
   weight in flight reaches its mark, so a few heavy jobs do not count the same as a few light
   ones.
-- **Sharing.** Identical requests, by key, ride one trip and read one answer, in place and
-  uncopied. Distinct requests to the same key batch into one trip with an answer each, capped
+- **Sharing.** Identical requests, by key, ride one group and read one answer, in place and
+  uncopied. Distinct requests to the same key batch into one group with an answer each, capped
   by count and by weight. `Pool::follow` takes another ticket for an answer already asked for.
 - **Exclusion.** An exclusive job fences the pool: admission stops for all but what the policy
   lets past, the work in flight drains, the job runs, and the fence comes down. By default
@@ -73,7 +73,7 @@ fn main() {
 |---|---|---|---|
 | `Pool::acquire` | the caller, under the slot it is given | a `Permit`, which gives the slot back when dropped | a semaphore permit |
 | `Pool::share` | the first caller for a key, once, for everyone waiting on that key | the answer: its own, or a clone of the first caller's | single-flight |
-| `Pool::submit` | a runner you supply, handed each trip as a `Job` | an `Outcome`: the answer, read in place | a worker or connection pool with a queue in front |
+| `Pool::submit` | a runner you supply, handed each group as a `Job` | an `Outcome`: the answer, read in place | a worker or connection pool with a queue in front |
 
 Each is one call and one await. The call takes the place in line, and the await says what
 came of it: a slot or an answer, or that the pool turned the work away, or had no room for it
@@ -83,7 +83,7 @@ the work or to read the leader's answer where it was put, uncopied.
 All of them wait in one order. A lease takes its turn by urgency with everything submitted and
 entered, and stops at a fence like the rest. With room and nothing waiting, it is two atomic
 instructions and never reaches the scheduler. An entry that finds room, nothing waiting and
-no trip open for its key leads at once the same way, and an entry that finds its key in
+no group open for its key leads at once the same way, and an entry that finds its key in
 flight joins that flight by one compare-and-swap.
 
 ## A tour
@@ -178,9 +178,9 @@ use gateline::{
 
 // Four ready-made profiles.
 let read = Profile::read(); // read-only, brief, rideable, interactive
-let lookups = Profile::read_batched(); // a read that may share a trip with other reads
+let lookups = Profile::read_batched(); // a read that may share a group with other reads
 let write = Profile::write(); // a write, brief, singular, interactive
-let batched = Profile::write_batched(); // a write that may share a trip with others
+let batched = Profile::write_batched(); // a write that may share a group with others
 
 // Or all four, checked as it is built. In a `const`, a profile whose sharing asks for more
 // than its effect and hold allow does not compile.
@@ -216,7 +216,7 @@ in flight together share an answer once in 2^64.
 
 The scheduler decides by a `Policy`: plain data, with a default for every field. `Pool::builder`
 sets the common ones by name, and `Builder::policy` reaches the rest. It holds each urgency's share of the slots and its weight mark, the patience
-deferred work is owed, how long after a trip departs an identical request may still ride it,
+deferred work is owed, how long after a group departs an identical request may still ride it,
 how long a batch is held to grow, and what may pass a fence.
 
 ## Behind a tower service
@@ -329,12 +329,12 @@ away part way, the next request aboard calls, for a read.
   is left to decide, behind no lock, and its runner finishes it.
 - **No allocation after `Pool::new`.** Every table is sized when the pool is made. The
   benchmarks count allocations, and every row reads zero per operation.
-- **One scheduler.** One thread or task forms every trip and orders whatever waits. Callers
-  hand it work through lock-free rings, whoever ends a trip puts it on a pile the scheduler
-  takes whole, and each is woken through its own waker. A runner that ends a trip nothing can
+- **One scheduler.** One thread or task forms every group and orders whatever waits. Callers
+  hand it work through lock-free rings, whoever ends a group puts it on a pile the scheduler
+  takes whole, and each is woken through its own waker. A runner that ends a group nothing can
   still board finishes and wakes whoever it was sent with itself, and rings only if a slot is
   wanted, so a submission costs one pass and not two. A caller that leaves it nothing to
-  decide, with room, nothing waiting at its urgency or above and no trip open for its key,
+  decide, with room, nothing waiting at its urgency or above and no group open for its key,
   takes its own slot, as a lease always has, and writes its request into its key's word. A
   caller that finds its key in flight there, and may ride it by the policy, puts itself on
   the flight's list by one compare-and-swap, and the leader answers it and wakes it as the
@@ -344,7 +344,7 @@ away part way, the next request aboard calls, for a read.
   waiting leaves it nothing to order: whoever gives a slot back hands it that slot, if the
   scheduler would have, and a second waiter puts both in the scheduler's hands, in the order
   they came. A submission that finds no room while the scheduler sleeps rings nobody: it
-  marks its rank in the ledger, as the scheduler marks the rank of a trip it leaves
+  marks its rank in the ledger, as the scheduler marks the rank of a group it leaves
   waiting, and whoever gives back a slot that rank may take rings for it. And a batch the
   scheduler holds back to grow says so in its key's word, with the attaches it has left: a
   request for it takes a seat there and rings nobody, and the pass that ends the hold
@@ -443,11 +443,11 @@ tokio's semaphore:
   parts, 272. With four tasks to a key it reads 157 in both of those columns against 181
   and more, and with all sixteen on one key 134 against 144. `benches/study/` has those
   rows and what is not built.
-- Batched reads, with a batch formed while its trip waits for a slot: with sixteen tasks
+- Batched reads, with a batch formed while its group waits for a slot: with sixteen tasks
   the pool reads 525 to 526 and 385 to 388 against 609 and 403 for the channel and its
   task, and it is ahead of `dataloader`'s loader in every column; that loader runs one
   batch at a time behind a lock, and yields ten times before each. With one task or two, a
-  batch of one or two is a trip sent by a pass: 530 to 569 and 492 to 535 against 522 and
+  batch of one or two is a group sent by a pass: 530 to 569 and 492 to 535 against 522 and
   461. Held until full, with sixteen tasks the pool reads 230 to 240 against 212 to 221 for
   the channel, and with one task or two 538 to 582 and 459 to 493 against 514 and 398: a
   member takes a seat in a held batch with one compare-and-swap and rings nobody, and is

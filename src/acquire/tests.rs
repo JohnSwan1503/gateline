@@ -171,7 +171,7 @@ fn a_lease_with_no_room_is_granted_by_the_scheduler_when_a_slot_comes_back() {
     drop(acquire);
     drop(permit);
     drop(second);
-    assert!(tick(&mut scheduler).is_empty(), "retires the granted trip");
+    assert!(tick(&mut scheduler).is_empty(), "retires the granted group");
     assert_eq!(pool.status(), crate::status::PoolStatus::new(2));
     assert_eq!(
         counter.0.load(Ordering::Acquire),
@@ -186,7 +186,7 @@ fn a_lease_with_no_room_is_granted_by_the_scheduler_when_a_slot_comes_back() {
 }
 
 #[test]
-fn a_lease_does_not_jump_a_trip_waiting_at_its_rank_or_above() {
+fn a_lease_does_not_jump_a_group_waiting_at_its_rank_or_above() {
     // Eight slots: deferred work may hold six of them, interactive and critical all eight.
     let (pool, mut scheduler) = pool(8);
     let mut held: Vec<_> = (0..8).map(|_| fast(&pool, Profile::write())).collect();
@@ -196,13 +196,13 @@ fn a_lease_does_not_jump_a_trip_waiting_at_its_rank_or_above() {
     assert_eq!(pool.status().queued(), queued_bit(INTERACTIVE));
     held.truncate(5);
     assert_eq!(pool.status().busy(), 5, "three free, under every limit");
-    // Interactive and deferred leases do not take them ahead of the waiting trip...
+    // Interactive and deferred leases do not take them ahead of the waiting group...
     let mut interactive = queued(&pool, Profile::write());
     let mut background = queued(&pool, at(Priority::Background));
     // ...but critical outranks it, as at the scheduler.
     let critical = fast(&pool, at(Priority::Critical));
     assert_eq!(pool.status().busy(), 6);
-    // The waiting trip goes first, then the interactive lease; deferred finds its six held.
+    // The waiting group goes first, then the interactive lease; deferred finds its six held.
     let dispatches = tick(&mut scheduler);
     assert_eq!(dispatches.len(), 1);
     assert_eq!(dispatches[0].leader, ticket.index());
@@ -263,22 +263,22 @@ fn urgency_order_holds_under_contention() {
 }
 
 #[test]
-fn an_overdue_deferred_trip_holds_back_interactive_leases_too() {
+fn an_overdue_deferred_group_holds_back_interactive_leases_too() {
     let (pool, mut scheduler) = pool(4);
     // Deferred may hold three of the four slots; fill those three.
     let held = [(); 3].map(|()| fast(&pool, Profile::write()));
     let mut background = queued(&pool, at(Priority::Background));
     tick(&mut scheduler);
     assert_eq!(pool.status().queued(), queued_bit(Priority::Background));
-    // An interactive lease may pass a deferred trip.
+    // An interactive lease may pass a deferred group.
     drop(fast(&pool, Profile::write()));
-    // Once the deferred trip has waited past the policy's patience, it goes first.
+    // Once the deferred group has waited past the policy's patience, it goes first.
     let later = still() + scheduler.policy().starvation_timeout * 2;
     scheduler.tick(later, &mut |_| unreachable!());
     assert_eq!(
         pool.status().queued(),
         queued_bit(INTERACTIVE) | queued_bit(Priority::Background),
-        "ranked with interactive work, and still a deferred trip, which a give-back that would \
+        "ranked with interactive work, and still a deferred group, which a give-back that would \
          let it through rings for"
     );
     let interactive = queued(&pool, Profile::write());
@@ -412,7 +412,7 @@ fn a_leasing_dropped_before_its_grant_leaves_the_slot_to_the_next() {
     assert!(tick(&mut scheduler).is_empty());
     drop(acquire);
     drop(held);
-    // The trip departs to nobody: the scheduler completes it at once.
+    // The group departs to nobody: the scheduler completes it at once.
     assert!(tick(&mut scheduler).is_empty());
     assert_eq!(pool.status().busy(), 0, "the slot came straight back");
     tick(&mut scheduler);
@@ -632,7 +632,7 @@ fn leases_from_many_threads_never_hold_more_than_the_slots() {
     });
     let _ = stop;
     // Quiescent first: a caller completes a granted lease after its last poll, and the driver
-    // retires it on a pass after that. A stop asked before then ends the driver with the trip
+    // retires it on a pass after that. A stop asked before then ends the driver with the group
     // unretired and its request claimed, which is the driver's missing drain, not a lease's.
     let deadline = Instant::now() + Duration::from_secs(if cfg!(miri) { 600 } else { 30 });
     while pool.status() != crate::status::PoolStatus::new(SLOTS)
@@ -758,12 +758,12 @@ fn a_give_back_rings_by_the_limits_published_last() {
     tick(&mut scheduler);
 }
 
-/// An overdue deferred trip holds interactive leases back only while it is next in line, one
+/// An overdue deferred group holds interactive leases back only while it is next in line, one
 /// slot given back from going: while deferred work's share is over-full, the slot an
-/// interactive lease takes is one the deferred trip could not use, so the lease keeps the fast
+/// interactive lease takes is one the deferred group could not use, so the lease keeps the fast
 /// path.
 #[test]
-fn an_overdue_deferred_trip_holds_back_interactive_leases_only_when_next_in_line() {
+fn an_overdue_deferred_group_holds_back_interactive_leases_only_when_next_in_line() {
     // Eight slots; deferred work is admitted while fewer than six are busy. Seven held.
     let (pool, mut scheduler) = pool(8);
     let mut held: Vec<_> = (0..7).map(|_| fast(&pool, Profile::write())).collect();
@@ -792,7 +792,7 @@ fn an_overdue_deferred_trip_holds_back_interactive_leases_only_when_next_in_line
     drop(held.pop());
     assert!(
         pool.park_state().is_notified(),
-        "five busy: room for the deferred trip"
+        "five busy: room for the deferred group"
     );
     scheduler.tick(later, &mut |_| unreachable!());
     let first = granted(&mut background);

@@ -1,11 +1,11 @@
-//! A trip is what takes a slot: a leader's work and whoever shares it. The leader's
-//! [`Profile`](crate::profile::Profile) says what the work is; the trip word says who may
+//! A group is what takes a slot: a leader's work and whoever shares it. The leader's
+//! [`Profile`](crate::profile::Profile) says what the work is; the group word says who may
 //! still join, how far along it is, how many are aboard and how heavy they are, and which
 //! slot it holds.
 //!
-//! A request that joins no open trip leads a fresh one, so every attached request is on exactly
-//! one trip and a solo request is a trip of one. Trips live in a [`Slab`](crate::slab::Slab),
-//! indexed by the `u16` in the request word's trip lane, with zero reserved to mean none.
+//! A request that joins no open group leads a fresh one, so every attached request is on exactly
+//! one group and a solo request is a group of one. Groups live in a [`Slab`](crate::slab::Slab),
+//! indexed by the `u16` in the request word's group lane, with zero reserved to mean none.
 //!
 //! ## The word
 //!
@@ -14,7 +14,7 @@
 //!  0..8   open      who may still join, a Sharing; narrows only (fetch_and). Batching ends
 //!                   at departure, riding when the policy's window does
 //!  8..16  progress  0b01 departed, 0b10 over; each recorded once (fetch_or). And 0b100
-//!                   beside them, which no `Group` carries: somebody boarded after the trip
+//!                   beside them, which no `Group` carries: somebody boarded after the group
 //!                   left, whom its runner was not sent with; see `AtomicGroup::join_late`
 //! 16..32  tickets   one per member, the leader's first; fetch_add by joiners
 //! 32..48  weight    what the leader and the batch weigh; fetch_add by joiners. A rider
@@ -25,13 +25,13 @@
 //! Joining is one `fetch_add`, and the word it returns is the ticket. The ticket is good if
 //! that word still admitted the joiner: open to its kind, not over, and below the cap. A
 //! ticket that is not good is void. It costs nothing and is never undone, and the member who
-//! fills the trip closes it, so a flood stops at the next load rather than the next add. The
+//! fills the group closes it, so a flood stops at the next load rather than the next add. The
 //! cohort is therefore the tickets below the cap, and the exact figure at any moment is in
 //! the word a lane operation returns.
 //!
 //! Open and progress are monotone, so like the request word they bound the changes they can
-//! make. Tickets and weight are not, until the trip closes, so a compare-and-swap loop on a
-//! forming trip retries once per join. Nothing here needs one: departure is a narrowing then
+//! make. Tickets and weight are not, until the group closes, so a compare-and-swap loop on a
+//! forming group retries once per join. Nothing here needs one: departure is a narrowing then
 //! a record, two instructions, and the word is valid between them.
 #![cfg_attr(feature = "internals", doc = "```")]
 #![cfg_attr(not(feature = "internals"), doc = "```ignore")]
@@ -74,7 +74,7 @@
 //! group.narrow(Sharing::Coalesce);
 //! assert!(group.join(Sharing::Coalesce, cap, 0, u16::MAX).is_err());
 //!
-//! // The trip is over, and the weight it took its slot with is the weight to give back.
+//! // The group is over, and the weight it took its slot with is the weight to give back.
 //! assert_eq!(group.finish().weight(), 5);
 //! assert_eq!(group.progress(), Progress::Done);
 //! ```
@@ -103,7 +103,7 @@ use crate::{
 /// bytes, open, progress, tickets, weight, slot, in that order in memory, so
 /// [`Group::to_bits`] is free and an [`AtomicGroup`] can hold one and move it in place.
 ///
-/// A trip exists only if it holds a slot exactly when it has departed, and is not open to
+/// A group exists only if it holds a slot exactly when it has departed, and is not open to
 /// batching once it has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(C)]
@@ -121,7 +121,7 @@ pub struct Group {
 }
 
 const _: () = {
-    assert!(size_of::<Group>() == 8, "a trip is one word");
+    assert!(size_of::<Group>() == 8, "a group is one word");
     assert!(
         align_of::<Group>() == 2,
         "and no stricter than its widest lane"
@@ -130,7 +130,7 @@ const _: () = {
 
 // Constructors
 impl Group {
-    /// A trip of one, the leader, who weighs `weight`, open to whatever the leader's work
+    /// A group of one, the leader, who weighs `weight`, open to whatever the leader's work
     /// may share.
     pub const fn new(open: Sharing, weight: u16) -> Group {
         Group {
@@ -166,7 +166,7 @@ impl Group {
         }
     }
 
-    /// The same trip, no longer open to these ways of joining.
+    /// The same group, no longer open to these ways of joining.
     #[cfg(any(test, feature = "internals"))]
     pub const fn narrowed(self, sharing: Sharing) -> Group {
         Group {
@@ -175,7 +175,7 @@ impl Group {
         }
     }
 
-    /// The same trip, open to no one.
+    /// The same group, open to no one.
     #[cfg(any(test, feature = "internals"))]
     pub const fn closed(self) -> Group {
         self.narrowed(Sharing::Any)
@@ -203,13 +203,13 @@ impl Group {
     ///
     /// ## Panics
     ///
-    /// Panics if `slot` is zero or the trip has already departed. In a `const` that panic is
+    /// Panics if `slot` is zero or the group has already departed. In a `const` that panic is
     /// a build error.
     #[cfg(any(test, feature = "internals"))]
     #[inline]
     pub const fn started(self, slot: u16) -> Group {
         assert!(slot != 0, "slot zero means none");
-        assert!(!self.progress.started(), "a trip departs once");
+        assert!(!self.progress.started(), "a group departs once");
         Group {
             open: self.open.without(Sharing::Batch),
             progress: self.progress.record(Progress::Underway),
@@ -230,7 +230,7 @@ impl Group {
 
 // Bits
 impl Group {
-    /// The trip's bytes as one 64bit word. memory order: open, progress, tickets, weight,
+    /// The group's bytes as one 64bit word. memory order: open, progress, tickets, weight,
     /// slot.
     #[inline(always)]
     pub const fn to_bits(self) -> u64 {
@@ -249,7 +249,7 @@ impl Group {
         ])
     }
 
-    /// `None` unless open and progress name variants and the trip holds together; see
+    /// `None` unless open and progress name variants and the group holds together; see
     /// [`Group::try_new`].
     #[inline(always)]
     pub const fn from_bits(bits: u64) -> Option<Group> {
@@ -271,7 +271,7 @@ impl Group {
         }
     }
 
-    /// Reinterpret a word as a trip. Free.
+    /// Reinterpret a word as a group. Free.
     ///
     /// ## Safety
     ///
@@ -302,7 +302,7 @@ impl Group {
         self.members
     }
 
-    /// What the members weigh together: what the trip takes its slot with, and gives back.
+    /// What the members weigh together: what the group takes its slot with, and gives back.
     pub const fn weight(&self) -> u16 {
         self.weight
     }
@@ -329,7 +329,7 @@ impl Group {
         !self.progress.over() && self.open.covers(kind) && self.members < cap
     }
 
-    /// Would the trip weigh at most `most` with `weight` more aboard? What keeps a batch
+    /// Would the group weigh at most `most` with `weight` more aboard? What keeps a batch
     /// under its members' weight cap, and the weight within its lane.
     #[inline(always)]
     pub const fn fits_weight(&self, weight: u16, most: u16) -> bool {
@@ -337,49 +337,49 @@ impl Group {
     }
 }
 
-/// The word with only these open bits set, to clear from a packed trip.
+/// The word with only these open bits set, to clear from a packed group.
 const fn open_field(sharing: Sharing) -> u64 {
     u64::from_ne_bytes([sharing.discriminant(), 0, 0, 0, 0, 0, 0, 0])
 }
 
-/// The word with only this progress recorded, to OR into a packed trip.
+/// The word with only this progress recorded, to OR into a packed group.
 const fn progress_field(progress: Progress) -> u64 {
     u64::from_ne_bytes([0, progress.discriminant(), 0, 0, 0, 0, 0, 0])
 }
 
-/// The word with only `tickets` in the tickets lane, to add to a packed trip.
+/// The word with only `tickets` in the tickets lane, to add to a packed group.
 const fn members_field(members: u16) -> u64 {
     let [t0, t1] = members.to_ne_bytes();
     u64::from_ne_bytes([0, 0, t0, t1, 0, 0, 0, 0])
 }
 
-/// The word with only `weight` in the weight lane, to add to a packed trip.
+/// The word with only `weight` in the weight lane, to add to a packed group.
 const fn weight_field(weight: u16) -> u64 {
     let [w0, w1] = weight.to_ne_bytes();
     u64::from_ne_bytes([0, 0, 0, 0, w0, w1, 0, 0])
 }
 
-/// Somebody boarded after the trip left: a bit beside the progress lane's two, which no
-/// [`Group`] carries and every [`AtomicGroup`] read takes off. Whoever ends the trip reads it in
+/// Somebody boarded after the group left: a bit beside the progress lane's two, which no
+/// [`Group`] carries and every [`AtomicGroup`] read takes off. Whoever ends the group reads it in
 /// the word its end returns ([`AtomicGroup::end`]), and whoever sets it reads there whether
-/// the trip had ended ([`AtomicGroup::join_late`]): each moves the word once, so of an end
+/// the group had ended ([`AtomicGroup::join_late`]): each moves the word once, so of an end
 /// and a boarding at the same instant one sees the other.
 const LATE: u64 = u64::from_ne_bytes([0, 0b100, 0, 0, 0, 0, 0, 0]);
 
-/// The word with only `slot` in the slot lane, to OR into a packed trip.
+/// The word with only `slot` in the slot lane, to OR into a packed group.
 const fn slot_field(slot: u16) -> u64 {
     let [s0, s1] = slot.to_ne_bytes();
     u64::from_ne_bytes([0, 0, 0, 0, 0, 0, s0, s1])
 }
 
-/// A trip that can change while others read it. Every lane moves by one instruction, and
-/// every word ever stored is a valid trip.
+/// A group that can change while others read it. Every lane moves by one instruction, and
+/// every word ever stored is a valid group.
 ///
 /// [`join`] is one `fetch_add` of a ticket and the joiner's weight. [`narrow`] and [`close`]
 /// are one `fetch_and` on the open lane. [`start`] is a narrowing then a record; [`finish`]
-/// is a record. Each returns the trip as it was, so the caller sees the cohort and weight at
+/// is a record. Each returns the group as it was, so the caller sees the cohort and weight at
 /// that moment. Tickets must stay within their lane, which is the caller's cap to keep; the
-/// weight does, since a joiner the trip cannot bear is turned away.
+/// weight does, since a joiner the group cannot bear is turned away.
 ///
 /// [`join`]: AtomicGroup::join
 /// [`narrow`]: AtomicGroup::narrow
@@ -415,7 +415,7 @@ impl AtomicGroup {
         self.load().progress()
     }
 
-    /// Start over as `trip`. For the arena's claimer only, before the index is published:
+    /// Start over as `group`. For the arena's claimer only, before the index is published:
     /// nothing else may be looking.
     #[inline]
     pub fn reset(&self, group: Group) {
@@ -426,13 +426,13 @@ impl AtomicGroup {
 // Open lane
 impl AtomicGroup {
     /// No longer open to these ways of joining. One `fetch_and`; never widens. Returns the
-    /// trip as it was.
+    /// group as it was.
     #[inline]
     pub fn narrow(&self, sharing: Sharing) -> Group {
         Self::decode(self.0.fetch_and(!open_field(sharing), Ordering::AcqRel))
     }
 
-    /// Open to no one. One `fetch_and`. Returns the trip as it was, so `prior.members_up_to(cap)`
+    /// Open to no one. One `fetch_and`. Returns the group as it was, so `prior.members_up_to(cap)`
     /// is the cohort that will travel.
     #[inline]
     pub fn close(&self) -> Group {
@@ -443,17 +443,17 @@ impl AtomicGroup {
 // Tickets and weight
 impl AtomicGroup {
     /// Join as a `kind` of member, [`Sharing::Coalesce`] or [`Sharing::Batch`], weighing `weight`,
-    /// if the trip admits one, see [`Group::admits`], and would weigh at most `most` with it
+    /// if the group admits one, see [`Group::admits`], and would weigh at most `most` with it
     /// aboard, see [`Group::fits_weight`].
     ///
     /// One load to turn away what cannot join, then one `fetch_add` of the ticket and the
     /// weight together, whose returned word is the ticket. `Ok` carries a good ticket's number.
     /// `Err` carries the word that turned the joiner away, and the ticket, if one was taken,
     /// is void: it stays, and its weight is taken back, one `fetch_sub`. The member who fills
-    /// the trip closes it, as does a void ticket past the cap, so a flood stops at the load.
+    /// the group closes it, as does a void ticket past the cap, so a flood stops at the load.
     ///
     /// The weight is asked of the load alone. The scheduler is the one joiner there is, and a
-    /// runner that closes or finishes a trip under a join moves no weight, so what the load
+    /// runner that closes or finishes a group under a join moves no weight, so what the load
     /// bears the add bears.
     #[inline]
     pub fn join(&self, kind: Sharing, cap: u16, weight: u16, most: u16) -> Result<u16, Group> {
@@ -478,7 +478,7 @@ impl AtomicGroup {
             return Err(prior);
         }
         if prior.member_count() >= cap - 1 {
-            // Admitted, so `cap` is at least one: this member filled the trip.
+            // Admitted, so `cap` is at least one: this member filled the group.
             self.close();
         }
         Ok(prior.member_count())
@@ -488,12 +488,12 @@ impl AtomicGroup {
 // Progress lane
 impl AtomicGroup {
     /// Depart on `slot`. Ends batching with one `fetch_and`, then records departed and the
-    /// slot with one `fetch_or`; the word is valid between them. Returns the trip as it was
+    /// slot with one `fetch_or`; the word is valid between them. Returns the group as it was
     /// just before departing, so `prior.members_up_to(cap)` is the cohort that batched.
     ///
     /// ## Panics
     ///
-    /// Panics if `slot` is zero. A trip departs once; a second departure is a bug, caught in
+    /// Panics if `slot` is zero. A group departs once; a second departure is a bug, caught in
     /// debug builds.
     #[inline]
     pub fn start(&self, slot: u16) -> Group {
@@ -503,12 +503,12 @@ impl AtomicGroup {
             progress_field(Progress::Underway) | slot_field(slot),
             Ordering::AcqRel,
         ));
-        debug_assert!(!prior.progress().started(), "a trip departs once");
+        debug_assert!(!prior.progress().started(), "a group departs once");
         prior
     }
 
-    /// Over. One `fetch_or` of the over bit, which reads as `Abandoned` on a trip that never
-    /// departed and `Done` on one that did. Returns the trip as it was.
+    /// Over. One `fetch_or` of the over bit, which reads as `Abandoned` in a group that never
+    /// departed and `Done` on one that did. Returns the group as it was.
     #[inline]
     pub fn finish(&self) -> Group {
         self.end().0
@@ -516,7 +516,7 @@ impl AtomicGroup {
 
     /// Over, as [`finish`](AtomicGroup::finish) is, the same one `fetch_or`; and whether
     /// somebody had boarded after it left ([`join_late`](AtomicGroup::join_late)), whom
-    /// whoever ends the trip was not sent with and owes the scheduler word of.
+    /// whoever ends the group was not sent with and owes the scheduler word of.
     #[inline]
     pub fn end(&self) -> (Group, bool) {
         let prior = self
@@ -525,8 +525,8 @@ impl AtomicGroup {
         (Self::decode(prior), prior & LATE != 0)
     }
 
-    /// Somebody boards a trip that has left, by the scheduler's hand. One `fetch_or`, which
-    /// returns the trip as it was. If it was not over, whoever ends it reads of the boarder
+    /// Somebody boards a group that has left, by the scheduler's hand. One `fetch_or`, which
+    /// returns the group as it was. If it was not over, whoever ends it reads of the boarder
     /// in the word its [`end`](AtomicGroup::end) returns. If it was, nobody will: the boarder
     /// is the scheduler's to see to.
     #[inline]
@@ -566,15 +566,15 @@ mod loom_tests {
 
     use super::*;
 
-    /// The scheduler attaches a rider to a trip that has left, by name, as its runner ends the
-    /// trip having finished whom it was sent with. One of the two sees the other: the
+    /// The scheduler attaches a rider to a group that has left, by name, as its runner ends the
+    /// group having finished whom it was sent with. One of the two sees the other: the
     /// runner reads of the rider in the word its end returns, and rings for the scheduler
-    /// to finish it; or the scheduler reads that the trip is over in the word its boarding
+    /// to finish it; or the scheduler reads that the group is over in the word its boarding
     /// returns, and finishes the rider there and then, with the answer the runner put
     /// before the end there to read. Never neither, which strands the rider, and never
     /// both, which finishes it twice.
     #[test]
-    fn loom_a_rider_that_boards_as_its_trip_ends_is_seen_by_one_side() {
+    fn loom_a_rider_that_boards_as_its_group_ends_is_seen_by_one_side() {
         loom::model(|| {
             let group = Arc::new(AtomicGroup::new(Group::new(Sharing::Unshared, 1)));
             group.start(3);

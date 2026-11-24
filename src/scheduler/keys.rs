@@ -1,8 +1,8 @@
-//! The scheduler's table from key to open trip: open addressing in one slice, sized when the
+//! The scheduler's table from key to open group: open addressing in one slice, sized when the
 //! pool is made, so finding, naming and forgetting a key allocate nothing.
 //!
-//! Each standing trip names at most one key, and the table has at least twice as many slots
-//! as there are trips, so it is never more than half full and a probe is a slot or two. A key
+//! Each standing group names at most one key, and the table has at least twice as many slots
+//! as there are groups, so it is never more than half full and a probe is a slot or two. A key
 //! is hashed by one multiply, by 2^64 over the golden ratio, keeping the top bits, which
 //! spreads neighbouring keys apart; zero is no key, so it marks an empty slot. A run of slots
 //! is probed in order and wraps round the end. Forgetting a key shifts back whatever behind
@@ -11,7 +11,7 @@
 /// 2^64 over the golden ratio, rounded down. It is odd, so multiplying by it loses nothing.
 const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// Which trip is open for each key, as `(key, trip)` slots.
+/// Which group is open for each key, as `(key, group)` slots.
 pub(crate) struct Keys {
     /// A power of two of them; key zero marks an empty one.
     slots: Box<[(u64, u16)]>,
@@ -20,7 +20,7 @@ pub(crate) struct Keys {
 }
 
 impl Keys {
-    /// Room for the keys of `trips` trips: twice as many slots, rounded up to a power of two.
+    /// Room for the keys of `groups` groups: twice as many slots, rounded up to a power of two.
     pub(crate) fn for_groups(groups: u16) -> Keys {
         let len = (2 * groups as usize).next_power_of_two().max(2);
         Keys {
@@ -29,7 +29,7 @@ impl Keys {
         }
     }
 
-    /// The trip open for `key`, if any. Zero is no key and has none.
+    /// The group open for `key`, if any. Zero is no key and has none.
     #[inline]
     pub(crate) fn get(&self, key: u64) -> Option<u16> {
         if key == 0 {
@@ -39,7 +39,7 @@ impl Keys {
         (held == key).then_some(group)
     }
 
-    /// `trip` is open for `key`, in place of any trip that was. `false` if the table is full
+    /// `group` is open for `key`, in place of any group that was. `false` if the table is full
     /// without `key`, which its size rules out, or if `key` is zero.
     #[inline]
     pub(crate) fn insert(&mut self, key: u64, group: u16) -> bool {
@@ -53,7 +53,7 @@ impl Keys {
         true
     }
 
-    /// `trip` is no longer open for `key`. Only if `key` still names `trip`: a newer trip for
+    /// `group` is no longer open for `key`. Only if `key` still names `group`: a newer group for
     /// the same key keeps it. `true` if it was forgotten.
     #[inline]
     pub(crate) fn remove(&mut self, key: u64, group: u16) -> bool {
@@ -128,16 +128,16 @@ mod tests {
     }
 
     #[test]
-    fn a_key_names_its_trip_until_it_is_removed() {
+    fn a_key_names_its_group_until_it_is_removed() {
         let mut keys = Keys::for_groups(4);
-        assert_eq!(keys.slots.len(), 8, "twice the trips, a power of two");
+        assert_eq!(keys.slots.len(), 8, "twice the groups, a power of two");
         assert_eq!(keys.get(7), None);
         assert!(keys.insert(7, 1));
         assert!(keys.insert(9, 2));
         assert_eq!((keys.get(7), keys.get(9)), (Some(1), Some(2)));
-        assert!(keys.insert(7, 3), "a newer trip takes the key");
+        assert!(keys.insert(7, 3), "a newer group takes the key");
         assert_eq!(keys.get(7), Some(3));
-        assert!(!keys.remove(7, 1), "the older trip no longer has it");
+        assert!(!keys.remove(7, 1), "the older group no longer has it");
         assert_eq!(keys.get(7), Some(3));
         assert!(keys.remove(7, 3));
         assert_eq!(keys.get(7), None);
@@ -218,7 +218,7 @@ mod tests {
             None,
             "a probe with no empty slot to stop at still ends"
         );
-        assert!(keys.insert(2, 4), "a key it holds may name another trip");
+        assert!(keys.insert(2, 4), "a key it holds may name another group");
         assert!(keys.remove(1, 1));
         assert!(keys.insert(3, 3), "room again");
         assert_eq!(

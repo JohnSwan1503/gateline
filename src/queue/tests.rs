@@ -16,7 +16,7 @@ fn entry(index: u16) -> Entry {
 }
 
 #[test]
-fn an_entry_round_trips_through_its_bits_with_the_index_in_the_low_half() {
+fn an_entry_round_groups_through_its_bits_with_the_index_in_the_low_half() {
     for index in [0, 1, 7, 0x8000, u16::MAX] {
         for generation in [0, 1, 0x8000, u16::MAX] {
             let entry = Entry { index, generation };

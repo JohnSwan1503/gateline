@@ -112,7 +112,7 @@ fn unshared(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Ins
     drop(ticket);
 }
 
-/// Three identical keyed reads, start to finish, on this thread: the first leads a trip and
+/// Three identical keyed reads, start to finish, on this thread: the first leads a group and
 /// the other two ride it, which the dispatch checks before completing it as `unshared` does.
 fn coalesce(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Instant) {
     let read = Submission::new(Profile::read(), "ride").with_key(7);
@@ -127,12 +127,12 @@ fn coalesce(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Ins
 }
 
 /// The numbers are the code's as it stands, not a wish. A request costs nothing on the heap:
-/// a trip's members are linked through their nodes, so standing a trip, joining it and
+/// a group's members are linked through their nodes, so standing a group, joining it and
 /// handing it to a runner as a `Dispatch` allocate nothing, on the scheduler's side or the
 /// runner's. The caller allocates nothing to submit, poll or drop, and nothing is allocated per
 /// pass. Change these on purpose or not at all.
 #[test]
-fn a_warm_pool_allocates_nothing_per_solo_request_or_per_trip_of_three() {
+fn a_warm_pool_allocates_nothing_per_solo_request_or_per_group_of_three() {
     let (pool, mut scheduler) = Pool::<Req, Res>::new(4, 64, Policy::for_slots(4));
     let now = Instant::now();
     // Warm, so that what is counted is the steady state.
@@ -160,7 +160,7 @@ fn a_warm_pool_allocates_nothing_per_solo_request_or_per_trip_of_three() {
     assert_eq!(
         tally().since(before),
         Tally::ZERO,
-        "nothing per trip of three"
+        "nothing per group of three"
     );
 }
 
@@ -176,7 +176,7 @@ fn fast_permit(pool: &Pool<Req, Res>) {
 
 /// One lease the scheduler grants, start to finish, with every slot held: queue it; a pass,
 /// which finds no room and marks its rank; give a slot back; a pass, which grants it; poll it
-/// out and drop it, which completes the trip; a pass, which retires it.
+/// out and drop it, which completes the group; a pass, which retires it.
 fn granted_permit(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Instant) {
     let cx = &mut Context::from_waker(std::task::Waker::noop());
     let held = [(); 4].map(|()| {

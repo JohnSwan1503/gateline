@@ -230,7 +230,7 @@ fn new_panics_exactly_where_try_new_is_none() {
 }
 
 #[test]
-fn bits_round_trip_every_profile() {
+fn bits_round_group_every_profile() {
     let mut seen = HashSet::new();
     for profile in profiles() {
         let bits = profile.to_bits();

@@ -274,7 +274,7 @@ fn a_waiter_that_gives_up_as_it_is_claimed_is_finished_by_the_hander() {
 
 /// A slot goes on with the weight it was taken with. A waiter that asks another weight is
 /// not handed it: the slot goes back, the give-back rings, and the pass it brings hands the
-/// waiter the slot, with no trip, since nothing else waits.
+/// waiter the slot, with no group, since nothing else waits.
 #[test]
 fn a_waiter_of_another_weight_is_handed_the_slot_by_the_pass_the_give_back_brings() {
     let (pool, mut scheduler) = pool(1);
@@ -292,7 +292,7 @@ fn a_waiter_of_another_weight_is_handed_the_slot_by_the_pass_the_give_back_bring
     let Poll::Ready(Ok(permit)) = heavy.poll(&mut cx()) else {
         panic!("handed the slot")
     };
-    assert!(!permit.queued(), "by the scheduler, and with no trip");
+    assert!(!permit.queued(), "by the scheduler, and with no group");
     assert_eq!(pool.status().weight(), 3);
     drop(permit);
     assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
@@ -605,9 +605,9 @@ fn a_lead_that_finishes_hands_its_slot_to_a_lease_that_waits_alone() {
 }
 
 /// A lease the scheduler pops with nothing else waiting is not attached. With a slot free it
-/// is handed that slot, with no trip: nothing to retire, and its give-back needs no pass.
+/// is handed that slot, with no group: nothing to retire, and its give-back needs no pass.
 #[test]
-fn a_lease_that_is_all_that_waits_is_handed_a_slot_with_no_trip() {
+fn a_lease_that_is_all_that_waits_is_handed_a_slot_with_no_group() {
     let (pool, mut scheduler) = pool(1);
     let held = fast(&pool, Profile::write());
     // Awake as the lease comes, so it is pushed.
@@ -732,7 +732,7 @@ fn a_lease_that_is_all_that_waits_under_a_raised_floor_is_attached() {
     let Poll::Ready(Ok(permit)) = acquire.poll(&mut cx()) else {
         panic!("the floor is down")
     };
-    assert!(permit.queued(), "a trip, as it was attached");
+    assert!(permit.queued(), "a group, as it was attached");
     drop(permit);
     tick(&mut scheduler);
     assert_eq!(pool.status(), crate::status::PoolStatus::new(2));
@@ -740,9 +740,9 @@ fn a_lease_that_is_all_that_waits_under_a_raised_floor_is_attached() {
 }
 
 /// A pool with one waiter at a time comes to rest on slots handed from hand to hand, whatever
-/// went before. Two wait at once and the scheduler attaches both, on trips; when one is left,
-/// it is granted its trip; and the next lease the scheduler has to itself gets a slot with
-/// no trip, after which nothing rings.
+/// went before. Two wait at once and the scheduler attaches both, in groups; when one is left,
+/// it is granted its group; and the next lease the scheduler has to itself gets a slot with
+/// no group, after which nothing rings.
 #[test]
 fn one_waiter_at_a_time_comes_to_rest_on_slots_handed_on() {
     let (pool, mut scheduler) = pool(1);
@@ -756,28 +756,28 @@ fn one_waiter_at_a_time_comes_to_rest_on_slots_handed_on() {
     let Poll::Ready(Ok(permit)) = first.poll(&mut cx()) else {
         panic!("granted")
     };
-    assert!(permit.queued(), "a trip");
+    assert!(permit.queued(), "a group");
     drop(permit);
     tick(&mut scheduler);
     let Poll::Ready(Ok(group)) = second.poll(&mut cx()) else {
         panic!("granted")
     };
-    assert!(group.queued(), "a trip");
+    assert!(group.queued(), "a group");
     assert_eq!(scheduler.waiting(), 0, "and nothing waits");
 
-    // One waiter from here on. It waits alone, behind a slot held on a trip.
+    // One waiter from here on. It waits alone, behind a slot held in a group.
     let mut third = waiting(&pool, Profile::write());
     assert_eq!(sole_waiter(&pool), third.index());
     drop(group);
     assert!(
         pool.park_state().is_notified(),
-        "a trip is the scheduler's to retire"
+        "a group is the scheduler's to retire"
     );
     tick(&mut scheduler);
     let Poll::Ready(Ok(mut permit)) = third.poll(&mut cx()) else {
         panic!("handed the slot")
     };
-    assert!(!permit.queued(), "with no trip: the only thing waiting");
+    assert!(!permit.queued(), "with no group: the only thing waiting");
     assert_eq!(scheduler.waiting(), 0);
 
     // And from then on the slot goes from hand to hand, and the scheduler sleeps.
@@ -1112,7 +1112,7 @@ fn two_callers_and_one_slot_wait_alone_and_give_up_beside_a_thread_that_spins() 
 /// A flight is moved up, for a more urgent request the scheduler joined to it, before its
 /// leader has come to rest where it waits alone, so the pass that moved it up found nobody
 /// there to attach. The leader finds its word moved up once it is there, and rings; and the
-/// pass that brings attaches it to a trip at that urgency.
+/// pass that brings attaches it to a group at that urgency.
 #[test]
 fn a_leader_that_comes_to_rest_under_a_flight_moved_up_rings_to_be_attached() {
     let (pool, mut scheduler) = pool(1);

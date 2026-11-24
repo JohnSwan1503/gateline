@@ -3,7 +3,7 @@ use crate::bitfield::{
     or_closed,
 };
 
-/// What has happened to the trip that cannot unhappen: it departed, which is to say took a
+/// What has happened to the group that cannot unhappen: it departed, which is to say took a
 /// slot, and it is over. Each recorded at most once and never erased, so the lane only ever
 /// gains bits and recording one is a `fetch_or`. Every combination is a progress, so the lane
 /// is closed under OR.
@@ -12,11 +12,11 @@ use crate::bitfield::{
 pub enum Progress {
     /// Neither yet: forming, or waiting for a slot.
     Pending = 0b00,
-    /// Took a slot; the trip is under way.
+    /// Took a slot; the group is under way.
     Underway = 0b01,
     /// Over without ever taking a slot.
     Abandoned = 0b10,
-    /// Took a slot, and the trip is over.
+    /// Took a slot, and the group is over.
     Done = 0b11,
 }
 

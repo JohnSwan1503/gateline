@@ -15,10 +15,10 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Hold {
-    /// One round trip, cheap to perform: a single statement, an insert, an update, a delete.
+    /// One round group, cheap to perform: a single statement, an insert, an update, a delete.
     /// Callers may ride it or batch it.
     Brief = 0b000,
-    /// One round trip that takes seconds to minutes: a table scan, a bulk load. Callers may
+    /// One round group that takes seconds to minutes: a table scan, a bulk load. Callers may
     /// ride it, but nothing is batched into it.
     Long = 0b010,
     /// Held by the caller across several calls, which says when it is done: a multi-statement

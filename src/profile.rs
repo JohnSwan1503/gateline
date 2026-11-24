@@ -1,6 +1,6 @@
 //! A pool does not care what a request is *called*; it cares how the request will behave once
 //! it has a slot. A [`Profile`] is that behaviour in four knobs: what the request changes
-//! ([`Access`]), how long it keeps the slot ([`Hold`]), whether others may share the trip
+//! ([`Access`]), how long it keeps the slot ([`Hold`]), whether others may share the group
 //! ([`Sharing`]), and how soon it needs one ([`Priority`]). Translating a caller's own domain
 //! enum (say `Commit` / `Read`) into a profile is the caller's job.
 //!
@@ -16,7 +16,7 @@
 //! ```text
 //! byte      bit     set when
 //! effect    0b001   the pool is needed whole, so the answer cannot be shared  (withholds RIDE)
-//!           0b010   the pool is needed whole, so nor can the trip             (withholds BATCH)
+//!           0b010   the pool is needed whole, so nor can the group             (withholds BATCH)
 //!           0b100   state changes
 //! hold      0b001   the slot cannot be ridden                                 (withholds RIDE)
 //!           0b010   the slot cannot be batched                                (withholds BATCH)
@@ -67,7 +67,7 @@ pub struct Profile {
     access: Access,
     /// How long does it keep the slot? Fixed for the life of the request.
     hold: Hold,
-    /// May others share the trip? Only ever narrows.
+    /// May others share the group? Only ever narrows.
     sharing: Sharing,
     /// How soon does it need to run? Only ever rises.
     priority: Priority,
@@ -150,7 +150,7 @@ impl Profile {
     }
 
     /// A point read someone is waiting on: read-only, brief, rideable, interactive. Callers
-    /// waiting together share one trip; riding a trip already under way is the policy's call.
+    /// waiting together share one group; riding a group already under way is the policy's call.
     #[inline]
     pub const fn read() -> Profile {
         Profile::new(
@@ -172,7 +172,7 @@ impl Profile {
         )
     }
 
-    /// A read someone is waiting on that may share a trip with other reads to the same key,
+    /// A read someone is waiting on that may share a group with other reads to the same key,
     /// each with an answer of its own: lookups by id that one query can serve together.
     /// [`read`](Profile::read) is for callers who all want the same answer.
     #[inline]
@@ -185,7 +185,7 @@ impl Profile {
         )
     }
 
-    /// A write someone is waiting on that may share a trip with others to the same key.
+    /// A write someone is waiting on that may share a group with others to the same key.
     #[inline]
     pub const fn write_batched() -> Profile {
         Profile::new(
@@ -288,7 +288,7 @@ impl Profile {
         self.hold
     }
 
-    /// What it may share a trip with.
+    /// What it may share a group with.
     pub const fn sharing(&self) -> Sharing {
         self.sharing
     }

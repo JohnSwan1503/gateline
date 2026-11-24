@@ -36,7 +36,7 @@ use crate::{
 
 type Pooled = Pool<(), u32>;
 
-/// A request rides a trip for its key however long ago it left, so no test leans on how fast
+/// A request rides a group for its key however long ago it left, so no test leans on how fast
 /// it runs.
 fn policy(slots: u16) -> Policy {
     Policy {
@@ -120,7 +120,7 @@ fn a_request_that_comes_while_the_leader_is_under_way_reads_its_response() {
     let mut late = call(&mut service, 44);
     tick(&mut scheduler);
     assert!(late.as_mut().poll(&mut cx()).is_pending());
-    assert_eq!(pool.status().busy(), 1, "aboard the trip in flight");
+    assert_eq!(pool.status().busy(), 1, "aboard the group in flight");
 
     seen.held.store(false, Ordering::SeqCst);
     assert_eq!(first.as_mut().poll(&mut cx()), Poll::Ready(Ok(84)));
@@ -188,12 +188,12 @@ fn when_the_leader_goes_away_the_next_request_leads() {
     assert!(second.as_mut().poll(&mut cx()).is_pending());
     assert_eq!(*seen.called.lock().unwrap(), [42]);
 
-    // A read's trip is led again when its leader goes, by the policy's default.
+    // A read's group is led again when its leader goes, by the policy's default.
     drop(first);
     tick(&mut scheduler);
     assert!(second.as_mut().poll(&mut cx()).is_pending());
     assert_eq!(*seen.called.lock().unwrap(), [42, 44], "the second calls");
-    assert_eq!(pool.status().busy(), 1, "on the slot the trip held");
+    assert_eq!(pool.status().busy(), 1, "on the slot the group held");
 
     seen.held.store(false, Ordering::SeqCst);
     assert_eq!(second.as_mut().poll(&mut cx()), Poll::Ready(Ok(88)));
@@ -242,7 +242,7 @@ fn a_response_never_polled_gives_up_what_it_was_given() {
     let (pool, mut scheduler) = pool(1, 8);
     let (mut service, seen) = share(&pool);
 
-    // Granted the lead of its trip, and dropped unpolled: the trip is lost, and nobody else
+    // Granted the lead of its group, and dropped unpolled: the group is lost, and nobody else
     // is aboard to lead it.
     let unpolled = call(&mut service, 42);
     tick(&mut scheduler);

@@ -110,9 +110,9 @@
 //! ```
 
 #[cfg(all(test, not(loom)))]
-mod alone_tests;
-#[cfg(all(test, not(loom)))]
 mod regression_tests;
+#[cfg(all(test, not(loom)))]
+mod sole_waiter_tests;
 #[cfg(all(test, not(loom)))]
 mod tests;
 

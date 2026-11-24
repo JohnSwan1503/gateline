@@ -142,6 +142,7 @@ macro_rules! probe {
     };
 }
 
+mod acquire;
 mod bitfield;
 mod builder;
 mod cache_padded;
@@ -151,7 +152,6 @@ mod flights;
 mod group;
 mod handoff;
 mod job;
-mod lease;
 mod node;
 mod policy;
 mod pool;
@@ -171,6 +171,10 @@ mod sync;
 pub mod tower;
 mod waker;
 
+pub use acquire::{
+    Acquire,
+    Permit,
+};
 pub use builder::Builder;
 pub use enter::{
     Enter,
@@ -181,10 +185,6 @@ pub use enter::{
 pub use job::{
     Job,
     JobMember,
-};
-pub use lease::{
-    Acquire,
-    Permit,
 };
 pub use node::Submission;
 pub use policy::{

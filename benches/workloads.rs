@@ -826,7 +826,7 @@ fn share_sharing(tasks: u64, slots: u16, combining: bool, per: u64) -> Round {
                                 break;
                             }
                             Err(Error::Full) => yield_now().await,
-                            Err(Error::Rejected) => panic!("a read is not refused"),
+                            Err(Error::Rejected) => panic!("a read is not rejected"),
                         }
                     }
                 }
@@ -1054,7 +1054,7 @@ fn acquire(tasks: u64, slots: u16, combining: bool) -> Round {
                         match pool.acquire(Profile::write()).await {
                             Ok(permit) => break permit,
                             Err(Error::Full) => yield_now().await,
-                            Err(Error::Rejected) => panic!("not refused"),
+                            Err(Error::Rejected) => panic!("not rejected"),
                         }
                     };
                     yield_now().await;

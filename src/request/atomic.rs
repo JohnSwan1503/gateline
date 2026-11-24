@@ -73,7 +73,7 @@ impl AtomicRequest {
 impl AtomicRequest {
     /// Nobody wants the answer any more. One `fetch_or`.
     ///
-    /// Returns the request as it was: with no seat, the scheduler will refuse it, if it has
+    /// Returns the request as it was: with no seat, the scheduler will reject it, if it has
     /// not already; with one, the group runs regardless.
     #[inline]
     pub fn cancel(&self) -> Request {
@@ -105,7 +105,7 @@ impl AtomicRequest {
     /// together. Returns the request as it was.
     ///
     /// For the scheduler, when a group is abandoned before it departs: the request sits
-    /// nowhere again, and the finish that follows reads as a refusal rather than as done.
+    /// nowhere again, and the finish that follows reads as a rejection rather than as done.
     /// Nothing else moves the seat field, so this commutes with every other operation.
     #[inline]
     pub fn detach(&self) -> Request {

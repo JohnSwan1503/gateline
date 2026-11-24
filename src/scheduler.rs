@@ -37,9 +37,9 @@
 //! which the pool status tells the scheduler on its next pass, or when the policy's patience for
 //! the drain runs out, beside whatever is still busy; brief critical work may pass the fence
 //! meanwhile. A batch with room is held back for the policy's hold to let it grow, and the
-//! queue behind it is not. Best-effort work that finds no room is turned away rather than queued:
-//! its group is abandoned and every request on it is detached and refused, so each reads as
-//! refused, never as done.
+//! queue behind it is not. Best-effort work that finds no room is rejected rather than queued:
+//! its group is abandoned and every request on it is detached and rejected, so each reads as
+//! rejected, never as done.
 //!
 //! A caller under a driver may form a dispatch of its own, with no group. Work that shares
 //! nothing does when nothing is left to decide: room, and nothing waiting at its priority or
@@ -323,7 +323,7 @@ enum Attempt {
     Dispatched(Dispatch, RunBy),
     /// It cannot take a slot now, and waits.
     Blocked,
-    /// Best-effort work with no room: turn it away.
+    /// Best-effort work with no room: reject it.
     Reject,
 }
 
@@ -374,8 +374,8 @@ pub struct Scheduler<Req, Res> {
     scratch: VecDeque<u16>,
     /// The exclusive group that has raised the fence, and when it did, until it is retired.
     exclusive: Option<(u16, Instant)>,
-    /// By request index: was the explicit ride there refused for anything but a cancel? A ride
-    /// of one that was is refused too; see `resolve_target`. Written as `attach_follower` decides each ride.
+    /// By request index: was the explicit ride there rejected for anything but a cancel? A ride
+    /// of one that was is rejected too; see `resolve_target`. Written as `attach_follower` decides each ride.
     rejected: Vec<bool>,
     /// Rides put off while what they ride is attached first, the last put off the first attached;
     /// see `attach`. Empty between seats, with room for every request from the start.
@@ -1133,7 +1133,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// the mark and be attached behind it. With two tasks for one slot that is every handover
     /// through the scheduler for as long as they both keep asking, and it was seen: three
     /// times in 1,340 runs of two tasks on two processors, each from one such look. So it
-    /// judges by the word that refused its take, not by a later one, and when a slot goes
+    /// judges by the word that rejected its take, not by a later one, and when a slot goes
     /// back as the lease is left in the place, it tries again, [`LOOKS`] times before it
     /// seats the lease.
     #[inline(never)]
@@ -1184,7 +1184,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                 }
                 Err(rejected) => rejected,
             };
-            // Would a slot given back serve it? By the pool that turned the take away.
+            // Would a slot given back serve it? By the pool that rejected the take.
             if rejected.busy() == 0
                 || rejected.weight() < u32::from(weight)
                 || !rejected.released(weight).admits(priority, limit)
@@ -1261,14 +1261,14 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// something that waits too, it is put off in turn, and so on down. Each ride put off is
     /// attached on the way back up, the deepest first. So every ride finds what it rides attached
     /// or finished, as it does when the rings hand them over in the order they were taken, and
-    /// none is refused for coming round early. The entries left behind find their requests
+    /// none is rejected for coming round early. The entries left behind find their requests
     /// attached or finished, and do what entries of such requests do: move a group up, or
     /// nothing.
     ///
     /// Down and back in this one loop, so a chain costs no stack however long it is, and a
     /// caller can make one as long as the arena. Each request on it is held by the claim of
     /// the ride above it, so none is released meanwhile, and only the scheduler attaches or
-    /// refuses, so each still waits when its turn comes. How many are put off is counted
+    /// rejects, so each still waits when its turn comes. How many are put off is counted
     /// here, so a request that puts nothing off, as nearly all do, looks at nothing more.
     fn attach(&mut self, mut index: u16, mut word: Request, now: &mut Now<'_>) {
         let mut put_off = 0_usize;
@@ -1294,7 +1294,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     }
 
     /// Seat a waiting request that rides nothing: join an open group for its key, or lead a
-    /// new one. A cancelled request, or one the policy will not take, is refused. A new group
+    /// new one. A cancelled request, or one the policy will not take, is rejected. A new group
     /// is stamped with the pass's time if anything will count from it: its patience, if it is
     /// background, or its hold, if it is a batch and the policy holds batches. Nothing else
     /// reads the clock here.
@@ -1491,7 +1491,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         self.waiting[priority.index()].push_back(group);
     }
 
-    /// The request at `index` led the flight in its key's slot and is refused before any
+    /// The request at `index` led the flight in its key's slot and is rejected before any
     /// group: the flight is over before it left. Its list is closed, and whoever had joined
     /// is sent back to be attached afresh, as if it had found no flight, the first to have
     /// joined first.
@@ -1506,7 +1506,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// `seen`, finds a flight in its key's slot. If the flight is one it may ride, it is
     /// joined to it as its own caller would have joined it: attached as a follower of no group,
     /// linked, and swapped onto the flight's list, to be answered and woken by whoever ends
-    /// the flight. `true` if the request is decided, joined or refused. `false` if the
+    /// the flight. `true` if the request is decided, joined or rejected. `false` if the
     /// flight is not its to ride, or ended first, and the request leads a group instead.
     ///
     /// What `join` asks of a group in flight: the same key, whole; work that rides; nothing
@@ -1689,7 +1689,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             {
                 continue;
             }
-            // One load turns away what the group would turn away anyway, a kind it is not open
+            // One load rejects what the group would reject anyway, a kind it is not open
             // to, no room left or too much weight, so only a runner closing it this instant
             // costs a seat and a detach.
             let seen = self.shared.groups.get(group).load();
@@ -1714,7 +1714,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                 .join(kind, cap, weight, most)
                 .is_err()
             {
-                // Turned away: the group is full, closed by the member that filled it, or a
+                // Rejected: the group is full, closed by the member that filled it, or a
                 // runner finished it this instant. The scheduler is the one actor on tickets,
                 // so nothing else can. One `fetch_and` takes the seat back, and the next
                 // kind, or a new group, takes the request.
@@ -1757,8 +1757,8 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// be finished with it, and moves it up to its own priority if that is higher, as a follower
     /// by key does. If it is done, its answer is in the cell already: the ride is attached to
     /// the group it took, long since retired, and finished at once, so it reads done. If it
-    /// was refused, it has no answer to read, and the ride is refused, as it is for a cancel
-    /// and by the policy. A refusal for anything but a cancel is marked in `refused`, for a
+    /// was rejected, it has no answer to read, and the ride is rejected, as it is for a cancel
+    /// and by the policy. A rejection for anything but a cancel is marked in `rejected`, for a
     /// ride of this one: one plain store per ride, and no atomic.
     ///
     /// And if `target` still waits, nothing is decided and nothing moves: `false`, for `attach`
@@ -1785,7 +1785,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             return true;
         }
         let cancelled = word.history().cancelled();
-        // A request with an answer of its own is in a group: attached or done, never refused.
+        // A request with an answer of its own is in a group: attached or done, never rejected.
         let rejected = !cancelled
             && (!self.policy.accepts(word.profile()) || !target_word.role().own_response());
         self.rejected[usize::from(index)] = rejected;
@@ -1947,7 +1947,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                     // before it looks and undoes what it should not have taken, so the count may
                     // have been one over for that moment: look once more before turning the
                     // work away. A lessee stopped between its add and its undo for longer still
-                    // turns it away.
+                    // rejects it.
                     Attempt::Reject => true,
                     Attempt::Dispatched(..) => false,
                 };
@@ -2299,16 +2299,16 @@ impl<Req, Res> Scheduler<Req, Res> {
     }
 
     /// Best-effort work that found no room: the group is abandoned and each member taken
-    /// off it and refused, so it reads as refused, not done; the group's progress says it
+    /// off it and rejected, so it reads as rejected, not done; the group's progress says it
     /// never went. Unseating is the scheduler's alone, and comes first, so the finish that
-    /// follows reads refused.
+    /// follows reads rejected.
     fn reject_group(&mut self, group: u16) {
         let Some(gone) = self.groups[group as usize].take() else {
             return;
         };
         debug_assert!(
             !gone.flight,
-            "only work that is never turned away leads a flight"
+            "only work that is never rejected leads a flight"
         );
         self.shared.groups.get(group).finish();
         each_member(&self.shared, gone.leader, gone.last, |member| {
@@ -2408,15 +2408,15 @@ fn attach_word<Req, Res>(
 ///
 /// So one step is enough: a target is decided before any ride of it is followed past it. A
 /// target attached as a follower was followed in turn, or joined by key, so its leader owns its
-/// answer and reads its own cell; a target refused was followed before it was. A ride of a
+/// answer and reads its own cell; a target rejected was followed before it was. A ride of a
 /// ride is one link from a cell however it was taken. `release` walks any chain in a loop.
 ///
-/// A target that reads refused on its own account, `refused`, is not followed: the ride reads
-/// what the target reads, refused, and keeps its claim on the target, given back as it was
-/// taken, once. Only a ride is marked, as it is refused, and a ride is decided before it can
-/// read refused, so the mark is that claim's. A mark left by an index's claim before is read
-/// only of a keyed follower its group turned away, whose leader was turned away with it, so
-/// following it reads refused all the same. A target refused for a cancel only, dropped
+/// A target that reads rejected on its own account, `rejected`, is not followed: the ride reads
+/// what the target reads, rejected, and keeps its claim on the target, given back as it was
+/// taken, once. Only a ride is marked, as it is rejected, and a ride is decided before it can
+/// read rejected, so the mark is that claim's. A mark left by an index's claim before is read
+/// only of a keyed follower its group rejected, whose leader was rejected with it, so
+/// following it reads rejected all the same. A target rejected for a cancel only, dropped
 /// before it was popped, is followed, as it would have been attached.
 ///
 /// The add comes first: the ride holds a claim on `target`, so `target` is not released and
@@ -2532,13 +2532,13 @@ fn each_member<Req, Res>(
     }
 }
 
-/// Turn a request away before any group: a finish with no seat, which reads refused. The
-/// scheduler is the one party that attaches or refuses, so nothing can attach it meanwhile, and no
+/// Reject a request before any group: a finish with no seat, which reads rejected. The
+/// scheduler is the one party that attaches or rejects, so nothing can attach it meanwhile, and no
 /// loop is needed to make sure.
 fn reject<Req, Res>(shared: &Shared<Req, Res>, index: u16) {
     debug_assert!(
         !shared.requests.get(index).word().load().role().in_group(),
-        "a refusal is a finish with no seat"
+        "a rejection is a finish with no seat"
     );
     finish(shared, index);
 }

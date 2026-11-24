@@ -3,11 +3,11 @@
 /// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum State {
-    /// In the queue. The scheduler may attach it or refuse it.
+    /// In the queue. The scheduler may attach it or reject it.
     Queued,
     /// In a group, which has not been retired: waiting for a slot, or running.
     Scheduled,
-    /// Turned away before any group.
+    /// Rejected before any group.
     Rejected,
     /// The group is over. Whether it was answered is the [`Outcome`](crate::Outcome)'s to say.
     Done,

@@ -276,7 +276,7 @@ fn a_pool_with_no_room_for_the_request_says_so() {
 }
 
 #[test]
-fn work_the_pool_turns_away_says_so() {
+fn work_the_pool_rejects_says_so() {
     let (pool, mut scheduler) = pool(1, 8);
     let (mut service, seen) = share(&pool);
     seen.held.store(true, Ordering::SeqCst);
@@ -284,7 +284,7 @@ fn work_the_pool_turns_away_says_so() {
     let mut holder = call(&mut service, 42);
     tick(&mut scheduler);
     assert!(holder.as_mut().poll(&mut cx()).is_pending());
-    // Best-effort work is not queued: with no room it is turned away.
+    // Best-effort work is not queued: with no room it is rejected.
     let mut spare = call(&mut service, 950);
     tick(&mut scheduler);
     assert_eq!(

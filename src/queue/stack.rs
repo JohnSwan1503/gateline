@@ -115,13 +115,13 @@ impl Stack {
     ///
     /// Any guess is a right one to begin with. The compare-and-swap puts a value over the
     /// top the pusher took for it and over no other, and its place holds that same word; a
-    /// refused one says what is on top instead. So what the load returns decides how many
+    /// rejected one says what is on top instead. So what the load returns decides how many
     /// times a put goes round, and nothing about the stack it leaves.
     ///
     /// A load, and not a read that writes, which asks for the top's line to write twice
     /// where this asks once: 50 ns a value against 14 for the one thread putting and one
     /// taking, and 675 ns against 663 for the sixteen tasks. And not an empty stack taken on
-    /// trust, with no read: a put over a value is then refused once, and a refusal costs, 61
+    /// trust, with no read: a put over a value is then rejected once, and a rejection costs, 61
     /// ns against 47 for a request submitted, scheduled and completed on one thread,
     /// sixty-four at a time.
     #[cfg(not(loom))]

@@ -200,7 +200,7 @@ fn nothing_waits_alone_beside_what_the_scheduler_holds() {
 }
 
 /// A waiter that gives up before anyone came for it takes itself back out: no word left
-/// anywhere, and nothing for the scheduler to refuse.
+/// anywhere, and nothing for the scheduler to reject.
 #[test]
 fn a_waiter_alone_that_gives_up_leaves_nothing_behind() {
     let (pool, scheduler) = pool(1);
@@ -352,7 +352,7 @@ fn a_waiter_the_slot_would_not_let_through_is_not_handed_it() {
     assert!(nothing_claimed(&pool));
 }
 
-/// Background work is timed and best-effort work with no room is turned away: both are the
+/// Background work is timed and best-effort work with no room is rejected: both are the
 /// scheduler's to do, so neither waits alone. Nor does an exclusive job, whose fence is the
 /// scheduler's to raise. Interactive and critical work, which the scheduler would simply hold
 /// until a slot came, does.
@@ -391,7 +391,7 @@ fn only_work_the_scheduler_would_simply_hold_waits_alone() {
                         acquire.poll(&mut cx()),
                         Poll::Ready(Err(crate::Error::Rejected))
                     ),
-                    "turned away, as it always was"
+                    "rejected, as it always was"
                 );
             }
             drop(held);
@@ -432,8 +432,8 @@ fn without_a_driver_every_waiter_is_the_schedulers() {
 fn room_that_came_as_it_wrote_itself_in_is_taken_by_the_waiter() {
     let (pool, scheduler) = pool(1);
     let shared = pool.shared();
-    // A request as `lease` makes one, at the point the fast path has turned it away, and the
-    // slot it was turned away for given back since.
+    // A request as `lease` makes one, at the point the fast path has rejected it, and the
+    // slot it was rejected for given back since.
     let index = shared.requests.claim().unwrap();
     shared
         .requests
@@ -464,7 +464,7 @@ fn room_that_came_as_a_flights_leader_wrote_itself_in_sends_the_flight_off() {
     let shared = pool.shared();
     let profile = Profile::read();
     // A request as `enter` makes one, at the point `enter_flight` has claimed its key's slot and
-    // the take has turned it away, and the slot it was turned away for given back since.
+    // the take has rejected it, and the slot it was rejected for given back since.
     let index = shared.requests.claim().unwrap();
     shared
         .requests
@@ -551,7 +551,7 @@ fn a_give_back_hands_nothing_on_past_a_marked_rank() {
 /// the count its attempt took and gave back may be the room a waiter alone looked for and
 /// did not see. So it rings.
 #[test]
-fn a_caller_turned_away_by_a_full_table_rings_for_a_waiter_alone() {
+fn a_caller_rejected_by_a_full_table_rings_for_a_waiter_alone() {
     let (pool, mut scheduler) = pool_of(1, 1);
     let held = fast(&pool, Profile::write());
     let mut acquire = waiting(&pool, Profile::write());
@@ -1021,7 +1021,7 @@ fn callers_that_wait_alone_and_give_up(slots: u16, callers: usize, spin: Option<
                         // Polled once, and given up if that was not enough.
                         7 => {
                             if let Poll::Ready(permit) = acquire.poll(&mut cx) {
-                                drop(permit.expect("nothing here is refused"));
+                                drop(permit.expect("nothing here is rejected"));
                             }
                             continue;
                         }
@@ -1030,7 +1030,7 @@ fn callers_that_wait_alone_and_give_up(slots: u16, callers: usize, spin: Option<
                     let deadline = Instant::now() + Duration::from_secs(20);
                     let permit = loop {
                         if let Poll::Ready(permit) = acquire.poll(&mut cx) {
-                            break permit.expect("nothing here is refused");
+                            break permit.expect("nothing here is rejected");
                         }
                         if Instant::now() >= deadline {
                             failed.store(true, Ordering::Relaxed);

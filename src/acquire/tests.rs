@@ -320,7 +320,7 @@ fn a_lease_the_pool_has_no_room_for_says_so_at_its_first_poll_and_holds_nothing(
         Error::Full.to_string(),
         "no slot free, and no room to wait for one"
     );
-    assert_eq!(Error::Rejected.to_string(), "turned away by the pool");
+    assert_eq!(Error::Rejected.to_string(), "rejected by the pool");
 }
 
 #[test]
@@ -424,7 +424,7 @@ fn a_leasing_dropped_before_its_grant_leaves_the_slot_to_the_next() {
 }
 
 #[test]
-fn a_leasing_dropped_while_still_waiting_is_refused_and_freed() {
+fn a_leasing_dropped_while_still_waiting_is_rejected_and_freed() {
     let (pool, mut scheduler) = pool(1);
     let held = fast(&pool, Profile::write());
     let acquire = queued(&pool, Profile::write());
@@ -432,7 +432,7 @@ fn a_leasing_dropped_while_still_waiting_is_refused_and_freed() {
     drop(acquire);
     assert!(
         tick(&mut scheduler).is_empty(),
-        "cancelled: refused, not attached"
+        "cancelled: rejected, not attached"
     );
     assert!(!pool.shared().requests.is_claimed(index));
     assert_eq!(pool.status().queued(), 0, "nothing waits");
@@ -464,9 +464,9 @@ fn a_leasing_dropped_after_its_grant_completes_it() {
 }
 
 #[test]
-fn a_refused_lease_resolves_to_none() {
+fn a_rejected_lease_resolves_to_none() {
     let (pool, mut scheduler) = pool(1);
-    // Best-effort work with no room is turned away.
+    // Best-effort work with no room is rejected.
     let held = fast(&pool, Profile::write());
     let mut best_effort = queued(&pool, at(Priority::BestEffort));
     tick(&mut scheduler);
@@ -608,7 +608,7 @@ fn leases_from_many_threads_never_hold_more_than_the_slots() {
                     let deadline = Instant::now() + Duration::from_secs(10);
                     let permit = loop {
                         if let Poll::Ready(permit) = acquire.poll(&mut cx) {
-                            break permit.expect("nothing here is refused");
+                            break permit.expect("nothing here is rejected");
                         }
                         assert!(Instant::now() < deadline, "a lease was never granted");
                         thread::park_timeout(Duration::from_millis(1));
@@ -695,7 +695,7 @@ fn a_give_back_rings_only_if_the_slot_could_serve_what_waits() {
     assert_eq!(pool.status(), crate::status::PoolStatus::new(8));
 }
 
-/// A fast path turned away owes a ring only if its undo leaves room for a rank that waits.
+/// A fast path rejected owes a ring only if its undo leaves room for a rank that waits.
 #[test]
 fn an_undo_owes_a_ring_only_if_it_leaves_room_for_what_waits() {
     // Four slots, background work admitted while fewer than three are busy. All four held: a
@@ -721,7 +721,7 @@ fn an_undo_owes_a_ring_only_if_it_leaves_room_for_what_waits() {
         pool.park_state().is_notified(),
         "two busy: background work fits"
     );
-    // Before the scheduler looks, a background lease is turned away by the mark; its undo leaves
+    // Before the scheduler looks, a background lease is rejected by the mark; its undo leaves
     // the room it found, which the waiting background work could use, so it owes a ring.
     assert_eq!(take(pool.shared(), at(Priority::Background), 1), Err(true));
     tick(&mut scheduler);

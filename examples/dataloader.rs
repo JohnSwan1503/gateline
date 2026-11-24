@@ -51,7 +51,7 @@ impl Database {
 /// user.
 type Users = Pool<u64, Option<String>>;
 
-/// No query answered the lookup: the pool had no room for it or turned it away, or the
+/// No query answered the lookup: the pool had no room for it or rejected it, or the
 /// query's task ended before it had an answer.
 #[derive(Debug, PartialEq)]
 struct Unavailable;
@@ -68,7 +68,7 @@ async fn load(users: &Users, id: u64) -> Result<Option<String>, Unavailable> {
         // The query ran, and this is what it had for this id: a name, or no row.
         Outcome::Done(name) => Ok(Option::clone(&name)),
         // Nothing was said of this id, which is not the same as no such user. Nor is a
-        // lookup the pool turned away, or had no room for.
+        // lookup the pool rejected, or had no room for.
         Outcome::NoResponse | Outcome::Rejected | Outcome::Full => Err(Unavailable),
     }
 }

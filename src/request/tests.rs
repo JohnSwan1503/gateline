@@ -135,7 +135,7 @@ fn state_is_read_off_the_role_and_the_reader_word() {
     assert_eq!(
         detached.state(),
         State::Rejected,
-        "a seat taken back before the finish comes off as a refusal"
+        "a seat taken back before the finish comes off as a rejection"
     );
     for node in [&queued, &scheduled, &rejected, &done] {
         let state = node.state();
@@ -294,7 +294,7 @@ fn a_cancel_fails_the_seat_decided_before_it() {
     assert_eq!(
         now.role(),
         Role::None,
-        "still sitting nowhere, so the scheduler refuses it instead"
+        "still sitting nowhere, so the scheduler rejects it instead"
     );
 }
 

@@ -20,8 +20,8 @@ use crate::bitfield::{
 pub enum Priority {
     /// Nice to have, and not required to run: a prefetch, cache warming.
     ///
-    /// The first work turned away when the pool is busy: best-effort work that finds no room
-    /// is refused, not queued.
+    /// The first work rejected when the pool is busy: best-effort work that finds no room
+    /// is rejected, not queued.
     BestEffort = 0b000,
     /// Nobody is waiting, but it must run eventually: compaction, garbage collection.
     ///

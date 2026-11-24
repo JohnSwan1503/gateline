@@ -162,7 +162,7 @@ fn each_priority_goes_by_its_own_mark() {
     );
     assert!(
         matches!(shed.poll(&mut cx()), Poll::Ready(Outcome::Rejected)),
-        "best-effort work at its mark is turned away, as with no slot"
+        "best-effort work at its mark is rejected, as with no slot"
     );
     assert_eq!(pool.status().weight(), 36);
     assert_eq!(pool.status().queued(), queued_bit(Priority::Background));
@@ -245,7 +245,7 @@ fn a_lease_the_scheduler_grants_gives_back_the_weight_it_asked_with() {
 }
 
 #[test]
-fn a_fast_path_turned_away_by_the_weight_leaves_none_behind() {
+fn a_fast_path_rejected_by_the_weight_leaves_none_behind() {
     let (pool, mut scheduler) = with_weight_limits([10; 4]);
     let held = fast(&pool, Profile::write(), 10);
     let waiting = queued(&pool, Profile::write(), 300);

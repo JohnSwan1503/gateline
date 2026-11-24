@@ -43,7 +43,7 @@ pub(super) struct Seen {
 
 /// A service that answers a request with twice it, once `held` is lowered, and fails an odd
 /// one. Each clone knows whether it was polled ready, as a service that reserves something
-/// does, and refuses a call it was not polled ready for.
+/// does, and rejects a call it was not polled ready for.
 pub(super) struct Double {
     pub(super) seen: Arc<Seen>,
     pub(super) ready: bool,
@@ -317,7 +317,7 @@ fn a_response_dropped_while_it_waits_leaves_the_queue() {
         "and nothing was called for it"
     );
 
-    // Its place in the table is free again once the scheduler has retired what it refused:
+    // Its place in the table is free again once the scheduler has retired what it rejected:
     // two more can wait at once.
     tick(&mut scheduler);
     seen.held.store(true, Ordering::SeqCst);
@@ -402,14 +402,14 @@ fn a_pool_with_no_room_for_the_request_says_so() {
 }
 
 #[test]
-fn work_the_pool_turns_away_says_so() {
+fn work_the_pool_rejects_says_so() {
     let (pool, mut scheduler) = pool(1, 8);
     let seen = Arc::new(Seen::default());
     let inner = Double {
         seen: Arc::clone(&seen),
         ready: false,
     };
-    // Best-effort work is not queued: with no room it is turned away.
+    // Best-effort work is not queued: with no room it is rejected.
     let mut service = Admit::new(inner, pool.clone(), |request: &u32| {
         if *request >= 100 {
             Profile::write().with_priority(Priority::BestEffort)

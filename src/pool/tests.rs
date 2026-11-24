@@ -295,7 +295,7 @@ fn a_follower_cancelled_before_it_is_attached_leaves_no_ticket_to_the_group() {
     assert_eq!(group.members_up_to(u16::MAX), 1);
     assert!(
         !pool.shared().requests.is_claimed(index),
-        "refused and freed"
+        "rejected and freed"
     );
 }
 
@@ -312,7 +312,7 @@ fn a_follower_whose_group_closes_as_it_joins_leads_a_new_one() {
     // This is the instant between: closed, and still the open group for its key.
     pool.shared().groups.get(first[0].group).close();
     let second = tick(&mut scheduler, now);
-    assert_eq!(second.len(), 1, "turned away from the group: it leads");
+    assert_eq!(second.len(), 1, "rejected from the group: it leads");
     assert_eq!(second[0].leader, follower.index());
     assert_eq!(follower.request().role(), Role::Leader);
     assert_ne!(follower.request().group(), first[0].group);
@@ -331,7 +331,7 @@ fn a_follower_whose_group_closes_as_it_joins_leads_a_new_one() {
 }
 
 #[test]
-fn cancelled_while_waiting_is_refused_and_freed() {
+fn cancelled_while_waiting_is_rejected_and_freed() {
     let (pool, mut scheduler) = pool(1);
     let ticket = pool.submit(Submission::new(Profile::write(), "work"));
     let index = ticket.index();
@@ -579,7 +579,7 @@ fn an_exclusive_job_fences_drains_and_runs_alone() {
 }
 
 #[test]
-fn best_effort_work_is_turned_away_when_there_is_no_room() {
+fn best_effort_work_is_rejected_when_there_is_no_room() {
     let (pool, mut scheduler) = pool(2);
     let now = Instant::now();
     assert_eq!(
@@ -596,7 +596,7 @@ fn best_effort_work_is_turned_away_when_there_is_no_room() {
     assert_eq!(
         (prefetch.state(), follower.state()),
         (State::Rejected, State::Rejected),
-        "turned away, its follower too: it never went"
+        "rejected, its follower too: it never went"
     );
     assert_eq!(prefetch.request().group(), 0, "and sits nowhere");
     assert_eq!(follower.request().group(), 0);
@@ -631,11 +631,7 @@ fn a_raised_floor_holds_work_below_it_until_it_is_lowered() {
         State::Scheduled,
         "below the floor: it waits"
     );
-    assert_eq!(
-        prefetch.state(),
-        State::Rejected,
-        "best-effort: turned away"
-    );
+    assert_eq!(prefetch.state(), State::Rejected, "best-effort: rejected");
     assert!(
         scheduler.try_park(),
         "nothing more to do until the floor moves"
@@ -1193,7 +1189,7 @@ fn a_runner_inline_in_dispatch_that_submits_finds_room_in_its_ring() {
                 ticket.promote(Priority::Critical);
             }
             // Only once the ring would have filled, had the stale entries been left: a
-            // follow-up holds its index until the next pass refuses it, and the pool has four.
+            // follow-up holds its index until the next pass rejects it, and the pool has four.
             follow_up.set(round == 3);
             let ring = pool.shared().queue.ring(Priority::Background);
             done_tx
@@ -1310,7 +1306,7 @@ fn a_completion_caught_half_way_holds_up_no_other() {
 }
 
 #[test]
-fn open_ended_holds_are_refused_by_the_default_policy() {
+fn open_ended_holds_are_rejected_by_the_default_policy() {
     let (pool, mut scheduler) = pool(2);
     let feed = Profile::new(
         Access::Read,
@@ -1545,7 +1541,7 @@ fn a_finish_before_the_first_poll_wakes_nobody() {
 }
 
 #[test]
-fn a_refusal_wakes_too() {
+fn a_rejection_wakes_too() {
     let (pool, mut scheduler) = pool(1);
     let counter = Arc::new(Counter(AtomicUsize::new(0)));
     let waker = std::task::Waker::from(Arc::clone(&counter));
@@ -1975,7 +1971,7 @@ fn a_fan_out_past_sixteen_bits_keeps_its_answer_and_frees_it_once() {
 }
 
 /// 2^30 readers, the cheap way, of a request with one ticket and one answer. A clone, a poll and
-/// a ride are each turned away on the thread that asked, and leave the word as they found it.
+/// a ride are each rejected on the thread that asked, and leave the word as they found it.
 #[test]
 fn a_request_at_the_limit_turns_readers_away_and_carries_on() {
     let (pool, mut scheduler) = pool(1);
@@ -2316,7 +2312,7 @@ fn a_ride_of_a_waiting_ride_of_a_group_that_retires_first_reads_the_answer() {
 }
 
 /// A ride of a ride not yet attached, whose ticket drops before the scheduler pops it: the first
-/// ride is refused, and the second still follows it to the cell it read.
+/// ride is rejected, and the second still follows it to the cell it read.
 #[test]
 fn a_ride_of_a_ride_dropped_before_it_is_attached_reads_the_answer() {
     let (pool, mut scheduler) = pool(1);
@@ -2331,7 +2327,7 @@ fn a_ride_of_a_ride_dropped_before_it_is_attached_reads_the_answer() {
     tick(&mut scheduler, now);
     assert!(
         !pool.shared().requests.is_claimed(index),
-        "refused, and nobody reads through it"
+        "rejected, and nobody reads through it"
     );
     assert_eq!(second.state(), State::Scheduled, "on the leader's group");
     assert_eq!(pool.respond(leader.index(), 42), Ok(()));
@@ -2643,9 +2639,9 @@ fn a_ride_promoted_past_a_waiting_keyed_follower_follows_it_to_the_leader() {
 }
 
 /// A ride promoted past a target whose ticket drops before either is popped: the target is
-/// refused as it would have been in its turn, the ride with it, and every claim is given back.
+/// rejected as it would have been in its turn, the ride with it, and every claim is given back.
 #[test]
-fn a_ride_promoted_past_a_dropped_target_is_refused_with_it() {
+fn a_ride_promoted_past_a_dropped_target_is_rejected_with_it() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -2662,12 +2658,12 @@ fn a_ride_promoted_past_a_dropped_target_is_refused_with_it() {
     assert!(tick(&mut scheduler, now).is_empty(), "stale entries only");
 }
 
-/// A ride the policy will not take is refused on its own account, and a ride of it reads what
-/// it reads, refused, though the target departs and is answered meanwhile and the first's
+/// A ride the policy will not take is rejected on its own account, and a ride of it reads what
+/// it reads, rejected, though the target departs and is answered meanwhile and the first's
 /// ticket drops before the scheduler pops the ride. A ride dropped before it is popped is still
-/// followed, here to the first, so a ride of that reads refused too.
+/// followed, here to the first, so a ride of that reads rejected too.
 #[test]
-fn a_ride_of_a_refused_ride_is_refused() {
+fn a_ride_of_a_rejected_ride_is_rejected() {
     let policy = Policy {
         accepts: |profile| profile.priority() != Priority::Critical,
         ..Policy::for_slots(1)
@@ -2866,7 +2862,7 @@ fn a_ride_followed_to_a_leader_at_the_limit_does_not_panic_the_scheduler() {
 }
 
 #[test]
-fn a_ride_dropped_before_it_is_attached_is_refused_and_leaves_its_target() {
+fn a_ride_dropped_before_it_is_attached_is_rejected_and_leaves_its_target() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let a = pool.submit(Submission::new(Profile::write(), "work"));
@@ -2882,13 +2878,13 @@ fn a_ride_dropped_before_it_is_attached_is_refused_and_leaves_its_target() {
     assert_eq!(tick(&mut scheduler, now).len(), 1, "the target departs");
     assert!(
         !pool.shared().requests.is_claimed(index),
-        "refused and freed"
+        "rejected and freed"
     );
     assert_eq!(readers(&pool, a.index()).count, 1);
 }
 
 #[test]
-fn a_ride_of_a_refused_ticket_is_refused() {
+fn a_ride_of_a_rejected_ticket_is_rejected() {
     let (pool, mut scheduler) = pool(1);
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let feed = Profile::new(
@@ -2981,7 +2977,7 @@ fn a_group_the_runner_does_not_answer_is_unanswered() {
 }
 
 #[test]
-fn a_ticket_dropped_while_waiting_frees_its_payload_when_refused() {
+fn a_ticket_dropped_while_waiting_frees_its_payload_when_rejected() {
     let (pool, mut scheduler) = Pool::<Arc<()>, Res>::new(1, 1, Policy::for_slots(1));
     let payload = Arc::new(());
     let ticket = pool.submit(Submission::new(Profile::write(), Arc::clone(&payload)));
@@ -2992,7 +2988,7 @@ fn a_ticket_dropped_while_waiting_frees_its_payload_when_refused() {
         2,
         "in the cell, awaiting the scheduler"
     );
-    assert!(tick(&mut scheduler, Instant::now()).is_empty(), "refused");
+    assert!(tick(&mut scheduler, Instant::now()).is_empty(), "rejected");
     assert!(!pool.shared().requests.is_claimed(index));
     assert_eq!(
         Arc::strong_count(&payload),
@@ -3518,7 +3514,7 @@ fn a_pool_with_no_groups_to_spare_has_its_scheduler_finish_every_member() {
 }
 
 /// What the scheduler has something to decide for rings as it always has: with room; with
-/// no driver; work that is timed, turned away or exclusive; work that rides, which may be
+/// no driver; work that is timed, rejected or exclusive; work that rides, which may be
 /// answered by a group in flight; and a batch when the policy holds batches to grow.
 #[test]
 fn a_submission_the_scheduler_has_something_to_decide_for_rings() {
@@ -3558,10 +3554,7 @@ fn a_submission_the_scheduler_has_something_to_decide_for_rings() {
         "timed"
     );
     let spare = write.with_priority(Priority::BestEffort);
-    assert!(
-        !quiet(one(), true, Submission::new(spare, "b")),
-        "turned away"
-    );
+    assert!(!quiet(one(), true, Submission::new(spare, "b")), "rejected");
     assert!(
         !quiet(one(), true, Submission::new(EXCLUSIVE, "b")),
         "fences"
@@ -3579,7 +3572,10 @@ fn a_submission_the_scheduler_has_something_to_decide_for_rings() {
     );
     let mut picky = one();
     picky.accepts = |profile| profile.priority() != Priority::Critical;
-    assert!(!quiet(picky, true, Submission::new(urgent, "b")), "refused");
+    assert!(
+        !quiet(picky, true, Submission::new(urgent, "b")),
+        "rejected"
+    );
 }
 
 /// A mark with nothing behind it is cleared by the next pass: a submission's own, whose

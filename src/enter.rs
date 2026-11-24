@@ -85,7 +85,7 @@ pub enum Entered<'a, Req, Res> {
     Done(Response<'a, Req, Res>),
     /// A leader ran it and answered nothing for this request, or every leader went away.
     NoResponse,
-    /// Turned away before any group.
+    /// Rejected before any group.
     Rejected,
     /// The pool had no room for another request in flight, and never took this one: its
     /// payload was dropped as it was entered. Said by the first poll.
@@ -400,7 +400,7 @@ impl<Req, Res> Pool<Req, Res> {
                 match enter.await {
                     Entered::Leader(leader) => {
                         let response = work(leader.slot()).await;
-                        // Refused only if a caller that ran this before answered and then
+                        // Rejected only if a caller that ran this before answered and then
                         // went away: what it put is what the others read.
                         let _ = leader.respond(response.clone());
                         leader.finish();
@@ -1229,7 +1229,7 @@ mod tests {
                                 }
                                 // Every leader of its group went away.
                                 Entered::NoResponse => {}
-                                Entered::Rejected => panic!("nothing refuses a read with room"),
+                                Entered::Rejected => panic!("nothing rejects a read with room"),
                                 Entered::Full => panic!("the pool had room"),
                             }
                         }
@@ -1429,7 +1429,7 @@ mod tests {
                                         assert_eq!(*response, key * 10, "the key's answer");
                                     }
                                     Outcome::NoResponse => {}
-                                    Outcome::Rejected => panic!("nothing refuses a read"),
+                                    Outcome::Rejected => panic!("nothing rejects a read"),
                                     Outcome::Full => panic!("the pool had room"),
                                 }
                                 if let Some(mut follower) = follower {
@@ -1438,7 +1438,7 @@ mod tests {
                                             assert_eq!(*response, key * 10, "the key's answer");
                                         }
                                         Outcome::NoResponse => {}
-                                        Outcome::Rejected => panic!("nothing refuses a read"),
+                                        Outcome::Rejected => panic!("nothing rejects a read"),
                                         Outcome::Full => panic!("the pool had room"),
                                     }
                                 }
@@ -1483,7 +1483,7 @@ mod tests {
                                 }
                                 // Every leader of its flight went away.
                                 Entered::NoResponse => {}
-                                Entered::Rejected => panic!("nothing refuses a read"),
+                                Entered::Rejected => panic!("nothing rejects a read"),
                                 Entered::Full => panic!("the pool had room"),
                             }
                         }
@@ -1619,7 +1619,7 @@ mod tests {
                                     responded.fetch_add(1, Ordering::Relaxed);
                                 }
                                 Err(Error::Full) => tokio::task::yield_now().await,
-                                Err(Error::Rejected) => panic!("a read is not refused"),
+                                Err(Error::Rejected) => panic!("a read is not rejected"),
                             }
                         }
                     })
@@ -2492,7 +2492,7 @@ mod direct_tests {
         let mut c = pool.enter(read());
         let mut d = pool.enter(read());
         drop(b);
-        // The scheduler refuses the leader, ends its flight, and attaches the rest afresh: the
+        // The scheduler rejects the leader, ends its flight, and attaches the rest afresh: the
         // first of them leads the key's flight, and the other joins it.
         tick(&mut scheduler);
         tick(&mut scheduler);
@@ -2577,15 +2577,15 @@ mod direct_tests {
     }
 
     /// Work the policy will not take neither rides a flight nor keeps one: the scheduler
-    /// refuses it, as it refuses any such request, and a flight it began is ended with it,
+    /// rejects it, as it rejects any such request, and a flight it began is ended with it,
     /// with whoever joined in that moment attached afresh.
     #[test]
-    fn work_the_policy_will_not_take_is_refused_and_keeps_no_flight() {
+    fn work_the_policy_will_not_take_is_rejected_and_keeps_no_flight() {
         let mut policy = Policy::for_slots(2);
         policy.accepts = |profile| profile.priority() != Priority::Critical;
         let (pool, mut scheduler) = pool(2, policy);
         let unwanted = Profile::read().with_priority(Priority::Critical);
-        // It claims its key's slot, as any leader does, and the take turns it away.
+        // It claims its key's slot, as any leader does, and the take rejects it.
         let mut a = pool.enter(Submission::new(unwanted, 7).with_key(7));
         assert!(poll(&mut a).is_pending());
         assert_eq!(slot(&pool, 7), (true, false, 0));

@@ -379,7 +379,7 @@ const fn slot_field(slot: u16) -> u64 {
 /// are one `fetch_and` on the open field. [`start`] is a narrowing then a record; [`finish`]
 /// is a record. Each returns the group as it was, so the caller sees the cohort and weight at
 /// that moment. Tickets must stay within their field, which is the caller's cap to keep; the
-/// weight does, since a joiner the group cannot bear is turned away.
+/// weight does, since a joiner the group cannot bear is rejected.
 ///
 /// [`join`]: AtomicGroup::join
 /// [`narrow`]: AtomicGroup::narrow
@@ -446,9 +446,9 @@ impl AtomicGroup {
     /// if the group admits one, see [`Group::admits`], and would weigh at most `most` with it
     /// aboard, see [`Group::fits_weight`].
     ///
-    /// One load to turn away what cannot join, then one `fetch_add` of the ticket and the
+    /// One load to reject what cannot join, then one `fetch_add` of the ticket and the
     /// weight together, whose returned word is the ticket. `Ok` carries a good ticket's number.
-    /// `Err` carries the word that turned the joiner away, and the ticket, if one was taken,
+    /// `Err` carries the word that rejected the joiner, and the ticket, if one was taken,
     /// is void: it stays, and its weight is taken back, one `fetch_sub`. The member who fills
     /// the group closes it, as does a void ticket past the cap, so a flood stops at the load.
     ///

@@ -9,7 +9,7 @@ use crate::bitfield::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Role {
-    /// Not in a group: waiting, or refused.
+    /// Not in a group: waiting, or rejected.
     None = 0b000,
     /// Shares the group and its answer.
     Follower = 0b001,

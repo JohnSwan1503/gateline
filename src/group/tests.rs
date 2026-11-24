@@ -209,7 +209,7 @@ fn join_hands_out_tickets_and_the_filler_closes() {
     assert_eq!(
         full.member_count(),
         3,
-        "turned away at the load, no ticket taken"
+        "rejected at the load, no ticket taken"
     );
     assert_eq!(full.members_up_to(3), 3);
     assert_eq!(full.weight(), 7);

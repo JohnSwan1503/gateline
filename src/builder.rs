@@ -427,7 +427,7 @@ mod tests {
     #[test]
     fn a_spawned_pool_leases_and_answers_a_submission_with_nothing() {
         let (pool, scheduler) = Pool::<u8, u8>::builder(1).spawn();
-        let permit = block_on(pool.acquire(Profile::write())).expect("not refused");
+        let permit = block_on(pool.acquire(Profile::write())).expect("not rejected");
         assert_eq!(permit.slot(), 1);
         // Behind the lease, so through the scheduler: nothing performs it, and it is ended.
         let ticket = pool.submit(Submission::new(Profile::write(), 7));
@@ -476,7 +476,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let (pool, scheduler) = Pool::<(), ()>::builder(1).spawn_tokio();
-            let permit = pool.acquire(Profile::write()).await.expect("not refused");
+            let permit = pool.acquire(Profile::write()).await.expect("not rejected");
             let ticket = pool.submit(Submission::new(Profile::write(), ()));
             drop(permit);
             assert_eq!(ticket.await, Outcome::NoResponse);

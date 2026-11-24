@@ -43,7 +43,7 @@ fn main() {
 
 | Example | What it shows |
 |---|---|
-| `priority_semaphore` | A semaphore that serves the most urgent caller first, and turns nice-to-have work away. |
+| `priority_semaphore` | A semaphore that serves the most urgent caller first, and rejects nice-to-have work. |
 | `single_flight` | Three hundred callers, three cache misses, three fetches, two at a time. |
 | `dataloader` | Fifty `load(id)` calls answered by one or two queries. |
 | `overload` | A tower service under overload: latency by class with and without priority, and shedding. |
@@ -54,7 +54,7 @@ fn main() {
 - **Priority.** Four levels: critical, interactive, background, best-effort. The most urgent
   work goes first, and each level has its own share of the slots. Background work is not
   starved: once it has waited the policy's patience it goes ahead of interactive work.
-  Best-effort work that finds no room is turned away, not queued. A request that waits can
+  Best-effort work that finds no room is rejected, not queued. A request that waits can
   be promoted.
 - **Weight.** A request can weigh more than one. Each priority stops being admitted once the
   weight in flight reaches its mark, so a few heavy jobs do not count the same as a few light
@@ -76,7 +76,7 @@ fn main() {
 | `Pool::submit` | a runner you supply, handed each group as a `Job` | an `Outcome`: the answer, read in place | a worker or connection pool with a queue in front |
 
 Each is one call and one await. The call takes the place in line, and the await says what
-came of it: a slot or an answer, or that the pool turned the work away, or had no room for it
+came of it: a slot or an answer, or that the pool rejected the work, or had no room for it
 to wait. `Pool::enter` is `share` with the turns taken by hand: it returns an `Entered`, to lead
 the work or to read the leader's answer where it was put, uncopied.
 
@@ -269,7 +269,7 @@ fn main() {
 It is `Pool::acquire` and no more, so it is not a fourth way in: a request waits in the one order
 everything leased, entered and submitted waits in, and the same pool can stand behind a
 service and be used by hand. A response is the service's own, or `Error::Full` if the pool
-had no room for the request to wait, `Error::Rejected` if the pool turned it away, or
+had no room for the request to wait, `Error::Rejected` if the pool rejected it, or
 `Error::Service` with the service's error. The service must be `Clone`: its slot is asked for
 when a request is called, since only then is it known what the request asks.
 

@@ -45,7 +45,7 @@
 //! Taking a slot is optimistic: one `fetch_add`, and if the word it returns did not admit
 //! the consumer after all, one `fetch_sub` to put it back. Two instructions at worst and no
 //! loop. The count may read one over the limit for the moment in between, which only ever
-//! turns a rival away early. The counts go both ways, so unlike the request and group words
+//! rejects a rival early. The counts go both ways, so unlike the request and group words
 //! nothing bounds a compare-and-swap loop here; nothing needs one.
 //!
 //! ## The fence
@@ -58,7 +58,7 @@
 //!
 //! ## The floor
 //!
-//! Load shedding. Raise the floor to turn away everything less urgent; lower it to let them
+//! Load shedding. Raise the floor to reject everything less urgent; lower it to let them
 //! back in. Because priority is a thermometer code, raising is OR and lowering is AND, and the
 //! field can never hold anything but a priority. Critical work is never below the floor.
 //!
@@ -564,7 +564,7 @@ const _: () = assert!(
 /// so the callers' takes and releases take no other field's line from whoever reads it next.
 ///
 /// [`take`], [`take_fast`] and [`take_bypass`] are one `fetch_add`, and one `fetch_sub` if the word that
-/// came back turned the consumer away after all. [`release`] and [`release_bypass`] are one
+/// came back rejected the consumer after all. [`release`] and [`release_bypass`] are one
 /// `fetch_sub`. [`begin_drain`], [`hold_exclusive`], [`raise_floor`] and [`queue`] are one `fetch_or`;
 /// [`end_exclusive`], [`lower_floor`] and [`dequeue`] one `fetch_and`. Each returns the pool as it was.
 /// The fence has one actor, the scheduler, and so does the queue field; the counts and the floor
@@ -628,10 +628,10 @@ impl AtomicPoolStatus {
     /// Take an ordinary slot for `priority`, for work weighing `weight`, if the pool admits one;
     /// see [`PoolStatus::admits`].
     ///
-    /// One load to turn away what cannot take, then one `fetch_add` of the slot and the weight
+    /// One load to reject what cannot take, then one `fetch_add` of the slot and the weight
     /// together, and one `fetch_sub` to give them back if the word that came back turned the
     /// consumer away after all. `Ok` carries the pool as it was, with the slot not yet counted;
-    /// `Err` carries the word that turned the consumer away.
+    /// `Err` carries the word that rejected the consumer.
     #[inline]
     pub fn take(
         &self,
@@ -657,10 +657,10 @@ impl AtomicPoolStatus {
     /// see [`PoolStatus::admits_fast`].
     ///
     /// No load first: one `fetch_add`, and one `fetch_sub` to undo it if the word that came
-    /// back turned the consumer away. On a word many threads move, a load costs more than it
+    /// back rejected the consumer. On a word many threads move, a load costs more than it
     /// saves: it pulls the line in only for the add to take it away again, while an add alone
     /// may be done where the line lives. The price is an add and an undo where a load would
-    /// have turned the consumer away, which is the contended case, where the consumer queues anyway.
+    /// have rejected the consumer, which is the contended case, where the consumer queues anyway.
     ///
     /// `Ok` carries the pool as it was. `Err` carries the word the undo returned: an undo is a
     /// release, and is rung for as one; see [`acquire::wanted`](crate::acquire).
@@ -878,7 +878,7 @@ mod loom_tests {
         Arc::new(PublishedPolicy::new(limits.map(Limit::slots), |_| true))
     }
 
-    /// A lessee gives the one slot back while the scheduler is turned away for want of it:
+    /// A lessee gives the one slot back while the scheduler is rejected for want of it:
     /// either the scheduler's second look takes it, or the release finds the mark, sees the slot
     /// would let the rank through, and its ring wakes the parked scheduler. Never a parked
     /// scheduler beside a free slot and no ring.
@@ -906,7 +906,7 @@ mod loom_tests {
     }
 
     /// The same, with a second lessee racing for the slot the first gives back, at the
-    /// scheduler's rank: its take is turned away by the mark or lands before it, and its undo
+    /// scheduler's rank: its take is rejected by the mark or lands before it, and its undo
     /// or its own release rings if the scheduler waits on it.
     #[test]
     fn loom_a_lessee_racing_the_scheduler_neither_jumps_the_mark_nor_strands_it() {
@@ -950,7 +950,7 @@ mod loom_tests {
     }
 
     /// Background work may hold one of two slots, and both are held. Two holders give theirs back
-    /// while the scheduler is turned away: the first release leaves background work at its limit,
+    /// while the scheduler is rejected: the first release leaves background work at its limit,
     /// so it need not ring; the one that brings the count under the limit must, or the
     /// scheduler's second look must see it.
     #[test]
@@ -982,7 +982,7 @@ mod loom_tests {
 
     /// Background work goes while the weight in flight is below three, and two holders have five
     /// in flight between them, with slots to spare. They give theirs back while the scheduler is
-    /// turned away: the release that leaves the weight at the mark need not ring; the one that
+    /// rejected: the release that leaves the weight at the mark need not ring; the one that
     /// brings it under must, or the scheduler's second look must see it.
     #[test]
     fn loom_the_release_that_brings_the_weight_under_the_mark_rings() {

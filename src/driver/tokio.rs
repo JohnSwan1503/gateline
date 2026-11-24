@@ -39,7 +39,7 @@
 //! goes: dropping a lease never runs anybody else's pass.
 //!
 //! Tokio's timer ticks once a millisecond, and a deadline resolves to the tick after it. So a
-//! batch hold or a patience under a millisecond lands on the next tick, up to a millisecond
+//! batch hold or a starvation timeout under a millisecond lands on the next tick, up to a millisecond
 //! late. If that matters, the `tokio-hrtime` crate's sleep can stand in for [`Sleep`]; the
 //! loop does not care what it awaits.
 
@@ -134,7 +134,7 @@ pub struct Handle {
 /// ## Panics
 ///
 /// Here and now, rather than at the first deadline, if the scheduler's policy times anything
-/// (a batch hold, background work's patience, the fence's: every policy but one with no hold and
+/// (a batch hold, background work's starvation timeout, the fence's: every policy but one with no hold and
 /// both patiences `Duration::MAX`) and the runtime has no timer: build it with `enable_time`.
 pub fn spawn<Req, Res>(
     pool: Pool<Req, Res>,

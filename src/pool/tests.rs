@@ -502,7 +502,7 @@ fn an_entry_whose_generation_is_not_the_nodes_is_skipped_without_touching_the_no
 }
 
 #[test]
-fn background_goes_first_once_patience_runs_out() {
+fn background_goes_first_once_starvation_timeout_runs_out() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let busy = pool.submit(Submission::new(Profile::write(), "work"));
@@ -739,11 +739,11 @@ fn the_waiting_queues_allocate_nothing_once_warm() {
     );
 }
 
-/// Holds and patience count from the pass that admits the request, not from its submission:
+/// Holds and starvation timeout count from the pass that admits the request, not from its submission:
 /// each deadline here is the admitting pass's `now`, which is made up, plus the hold or the
-/// patience, whenever the request was submitted.
+/// starvation timeout, whenever the request was submitted.
 #[test]
-fn next_is_the_earliest_of_the_hold_expiry_and_the_patience_deadline() {
+fn next_is_the_earliest_of_the_hold_expiry_and_the_starvation_deadline() {
     let (pool, mut scheduler) = pool(1);
     let linger = Duration::from_millis(10);
     scheduler.policy_mut().batch_linger = linger;
@@ -764,7 +764,7 @@ fn next_is_the_earliest_of_the_hold_expiry_and_the_patience_deadline() {
     assert_eq!(
         ticked.wake_at,
         Some(attached_at + starvation_timeout),
-        "next is the patience deadline, from the pass that admitted it"
+        "next is the starvation deadline, from the pass that admitted it"
     );
 
     let batch = pool.submit(
@@ -787,12 +787,12 @@ fn next_is_the_earliest_of_the_hold_expiry_and_the_patience_deadline() {
     assert_eq!(
         dispatches[0].leader,
         batch.index(),
-        "interactive, hold up, patience not yet out"
+        "interactive, hold up, starvation timeout not yet out"
     );
     assert_eq!(
         ticked.wake_at,
         Some(attached_at + starvation_timeout),
-        "back to the patience deadline"
+        "back to the starvation deadline"
     );
     assert_eq!(busy.state(), State::Done);
 
@@ -804,7 +804,7 @@ fn next_is_the_earliest_of_the_hold_expiry_and_the_patience_deadline() {
 }
 
 #[test]
-fn fence_patience_sends_the_exclusive_job_beside_a_straggler() {
+fn drain_timeout_sends_the_exclusive_job_beside_a_straggler() {
     let (pool, mut scheduler) = pool(2);
     let starvation_timeout = Duration::from_millis(10);
     scheduler.policy_mut().drain_timeout = starvation_timeout;
@@ -828,7 +828,7 @@ fn fence_patience_sends_the_exclusive_job_beside_a_straggler() {
     assert_eq!(ticked.wake_at, Some(now + starvation_timeout));
 
     let (ticked, dispatches) = timed(&mut scheduler, now + starvation_timeout);
-    assert_eq!(dispatches.len(), 1, "out of patience: it goes");
+    assert_eq!(dispatches.len(), 1, "out of starvation timeout: it goes");
     assert!(dispatches[0].exclusive);
     assert_eq!(dispatches[0].leader, exclusive.index());
     assert_eq!(pool.status().exclusive(), ExclusiveState::Held);
@@ -847,7 +847,7 @@ fn fence_patience_sends_the_exclusive_job_beside_a_straggler() {
 }
 
 #[test]
-fn an_exclusive_job_with_endless_patience_reports_no_deadline() {
+fn an_exclusive_job_with_endless_starvation_timeout_reports_no_deadline() {
     let (pool, mut scheduler) = pool(2);
     let now = Instant::now();
     let _busy = pool.submit(Submission::new(Profile::write(), "busy"));
@@ -862,7 +862,7 @@ fn an_exclusive_job_with_endless_patience_reports_no_deadline() {
 }
 
 #[test]
-fn background_work_with_endless_patience_reports_no_deadline() {
+fn background_work_with_endless_starvation_timeout_reports_no_deadline() {
     let (pool, mut scheduler) = pool(1);
     scheduler.policy_mut().starvation_timeout = Duration::MAX;
     let now = Instant::now();
@@ -876,7 +876,7 @@ fn background_work_with_endless_patience_reports_no_deadline() {
     assert!(dispatches.is_empty(), "no slot");
     assert_eq!(
         ticked.wake_at, None,
-        "a patience that never runs out names no moment to wake at"
+        "a starvation timeout that never runs out names no moment to wake at"
     );
 }
 
@@ -927,14 +927,18 @@ fn a_pass_reads_the_clock_only_for_what_is_timed() {
     assert_eq!((dispatches.len(), reads), (0, 1), "the ride window");
     assert_eq!(follower.request().role(), Role::Follower);
 
-    // Background work waiting for a slot: its patience is timed, once a pass however many
+    // Background work waiting for a slot: its starvation timeout is timed, once a pass however many
     // decisions use it.
     let _background = pool.submit(Submission::new(
         Profile::write().with_priority(Priority::Background),
         "later",
     ));
     let (dispatches, reads) = counted(&mut scheduler, now);
-    assert_eq!((dispatches.len(), reads), (0, 1), "patience, read once");
+    assert_eq!(
+        (dispatches.len(), reads),
+        (0, 1),
+        "starvation timeout, read once"
+    );
 
     pool.complete(&running[0]);
     let (dispatches, _) = counted(&mut scheduler, now);
@@ -953,7 +957,7 @@ fn a_pass_reads_the_clock_only_for_what_is_timed() {
 
 /// Background work and held batches are timed from the pass that admits them, which reads its
 /// clock once however many it admits; the work beside them that needs no time costs nothing
-/// more. The hold and the patience count from that pass's instant.
+/// more. The hold and the starvation timeout count from that pass's instant.
 #[test]
 fn timed_work_is_stamped_by_the_pass_that_admits_it_with_one_read() {
     let (pool, mut scheduler) = pool(1);
@@ -995,7 +999,7 @@ fn timed_work_is_stamped_by_the_pass_that_admits_it_with_one_read() {
         "the hold is up first, counted from the admitting pass"
     );
     // The hold runs out: the batch is no longer held, though it still has no slot, and the
-    // patience is what is timed now, from the same pass.
+    // starvation timeout is what is timed now, from the same pass.
     let (ticked, dispatches) = timed(&mut scheduler, attached_at + linger);
     assert!(dispatches.is_empty(), "no slot");
     assert_eq!(ticked.wake_at, Some(attached_at + starvation_timeout));
@@ -1003,9 +1007,9 @@ fn timed_work_is_stamped_by_the_pass_that_admits_it_with_one_read() {
 }
 
 /// Best-effort work needs no time, so it is admitted untimed. Promoted to background while it
-/// waits, here behind a raised fence, it counts its patience from the pass that moves it.
+/// waits, here behind a raised fence, it counts its starvation timeout from the pass that moves it.
 #[test]
-fn work_promoted_to_background_counts_its_patience_from_the_pass_that_moves_it() {
+fn work_promoted_to_background_counts_its_starvation_timeout_from_the_pass_that_moves_it() {
     let (pool, mut scheduler) = pool(1);
     let starvation_timeout = scheduler.policy().starvation_timeout;
     let now = Instant::now();

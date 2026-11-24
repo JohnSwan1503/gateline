@@ -220,7 +220,7 @@ impl Consumer {
     }
 
     /// The front of the ring for `priority`, if one is published. For sweeping a lower ring,
-    /// or honouring patience.
+    /// or honouring starvation timeout.
     #[inline]
     pub fn pop_from(&mut self, priority: Priority) -> Option<Entry> {
         self.heads[priority.index()].pop().map(Entry::from_bits)

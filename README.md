@@ -53,7 +53,7 @@ fn main() {
 
 - **Priority.** Four levels: critical, interactive, background, best-effort. The most urgent
   work goes first, and each level has its own share of the slots. Background work is not
-  starved: once it has waited the policy's patience it goes ahead of interactive work.
+  starved: once it has waited the policy's starvation timeout it goes ahead of interactive work.
   Best-effort work that finds no room is rejected, not queued. A request that waits can
   be promoted.
 - **Weight.** A request can weigh more than one. Each priority stops being admitted once the
@@ -215,7 +215,7 @@ process draws at random: nobody outside can choose keys that collide, and two di
 in flight together share an answer once in 2^64.
 
 The scheduler decides by a `Policy`: plain data, with a default for every field. `Pool::builder`
-sets the common ones by name, and `Builder::policy` reaches the rest. It holds each priority's share of the slots and its weight mark, the patience
+sets the common ones by name, and `Builder::policy` reaches the rest. It holds each priority's share of the slots and its weight mark, the starvation timeout
 background work is owed, how long after a group departs an identical request may still ride it,
 how long a batch is held to grow, and what may pass a fence.
 

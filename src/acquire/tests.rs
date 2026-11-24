@@ -272,7 +272,7 @@ fn an_overdue_background_group_holds_back_interactive_leases_too() {
     assert_eq!(pool.status().queued(), queued_bit(Priority::Background));
     // An interactive lease may pass a background group.
     drop(fast(&pool, Profile::write()));
-    // Once the background group has waited past the policy's patience, it goes first.
+    // Once the background group has waited past the policy's starvation timeout, it goes first.
     let later = still() + scheduler.policy().starvation_timeout * 2;
     scheduler.tick(later, &mut |_| unreachable!());
     assert_eq!(

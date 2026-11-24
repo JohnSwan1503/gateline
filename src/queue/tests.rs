@@ -158,7 +158,7 @@ fn queue_pops_the_most_urgent_first_and_in_order_within() {
     assert_eq!(
         consumer.pop_from(Priority::BestEffort),
         Some(entry(1)),
-        "patience, say"
+        "starvation timeout, say"
     );
     assert_eq!(consumer.pop(), Some((Priority::Background, entry(2))));
     assert_eq!(consumer.pop(), Some((Priority::Background, entry(4))));

@@ -110,7 +110,7 @@ impl Occupancy {
             assert_eq!(
                 self.ordinary.load(SeqCst),
                 0,
-                "an exclusive holder beside ordinary work (patience is for ever)"
+                "an exclusive holder beside ordinary work (starvation timeout is for ever)"
             );
         } else if bypass {
             let now = self.bypass.fetch_add(1, SeqCst) + 1;

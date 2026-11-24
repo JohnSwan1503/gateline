@@ -56,7 +56,7 @@
 //!
 //! let (queue, mut consumer) = Queue::new(64);
 //! let park_state = AtomicParkState::new();
-//! let entry = |index| Entry { index, serial: 1 };
+//! let entry = |index| Entry { index, generation: 1 };
 //!
 //! // Callers push their requests' entries and ring the bell.
 //! queue.push(Priority::Background, entry(7));
@@ -116,20 +116,20 @@ pub struct Entry {
     /// The request's index in the arena.
     pub index: u16,
     /// Which claim of the index the request is.
-    pub serial: u16,
+    pub generation: u16,
 }
 
 impl Entry {
     #[inline(always)]
     pub const fn to_bits(self) -> u32 {
-        self.index as u32 | ((self.serial as u32) << u16::BITS)
+        self.index as u32 | ((self.generation as u32) << u16::BITS)
     }
 
     #[inline(always)]
     pub const fn from_bits(bits: u32) -> Entry {
         Entry {
             index: bits as u16,
-            serial: (bits >> u16::BITS) as u16,
+            generation: (bits >> u16::BITS) as u16,
         }
     }
 }
@@ -139,19 +139,19 @@ const _: () = {
     let low = Entry::from_bits(
         Entry {
             index: u16::MAX,
-            serial: 0,
+            generation: 0,
         }
         .to_bits(),
     );
-    assert!(low.index == u16::MAX && low.serial == 0);
+    assert!(low.index == u16::MAX && low.generation == 0);
     let high = Entry::from_bits(
         Entry {
             index: 0,
-            serial: u16::MAX,
+            generation: u16::MAX,
         }
         .to_bits(),
     );
-    assert!(high.index == 0 && high.serial == u16::MAX);
+    assert!(high.index == 0 && high.generation == u16::MAX);
 };
 
 /// One ring per urgency. The producers' side; the one [`Consumer`] pops.
@@ -182,12 +182,12 @@ impl Queue {
 
     /// Push `entry` at the back of the ring for `urgency`. One `fetch_add` and two stores.
     #[inline]
-    pub fn push(&self, urgency: Priority, entry: Entry) {
-        self.rings[urgency.index()].push(entry.to_bits());
+    pub fn push(&self, priority: Priority, entry: Entry) {
+        self.rings[priority.index()].push(entry.to_bits());
     }
 
-    pub fn ring(&self, urgency: Priority) -> &Ring {
-        &self.rings[urgency.index()]
+    pub fn ring(&self, priority: Priority) -> &Ring {
+        &self.rings[priority.index()]
     }
 
     /// How many are queued across every urgency, give or take the pushes in flight.
@@ -216,23 +216,23 @@ impl Consumer {
         Priority::ALL
             .into_iter()
             .rev()
-            .find_map(|urgency| self.pop_from(urgency).map(|entry| (urgency, entry)))
+            .find_map(|priority| self.pop_from(priority).map(|entry| (priority, entry)))
     }
 
     /// The front of the ring for `urgency`, if one is published. For sweeping a lower ring,
     /// or honouring patience.
     #[inline]
-    pub fn pop_from(&mut self, urgency: Priority) -> Option<Entry> {
-        self.heads[urgency.index()].pop().map(Entry::from_bits)
+    pub fn pop_from(&mut self, priority: Priority) -> Option<Entry> {
+        self.heads[priority.index()].pop().map(Entry::from_bits)
     }
 
     /// The front of the ring for `urgency`, if one is published, without taking it.
-    pub fn peek_from(&self, urgency: Priority) -> Option<Entry> {
-        self.heads[urgency.index()].peek().map(Entry::from_bits)
+    pub fn peek_from(&self, priority: Priority) -> Option<Entry> {
+        self.heads[priority.index()].peek().map(Entry::from_bits)
     }
 
     #[cfg(any(test, feature = "internals"))]
-    pub fn head(&self, urgency: Priority) -> &Head {
-        &self.heads[urgency.index()]
+    pub fn head(&self, priority: Priority) -> &Head {
+        &self.heads[priority.index()]
     }
 }

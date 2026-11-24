@@ -289,7 +289,7 @@ impl<Req, Res> Shared<Req, Res> {
     pub(crate) fn push(&self, index: u16, urgency: Priority) {
         let entry = Entry {
             index,
-            serial: self.requests.get(index).serial(),
+            generation: self.requests.get(index).serial(),
         };
         self.queue.push(urgency, entry);
         self.ring();
@@ -331,7 +331,7 @@ impl<Req, Res> Shared<Req, Res> {
         }
         let entry = Entry {
             index,
-            serial: self.requests.get(index).serial(),
+            generation: self.requests.get(index).serial(),
         };
         let limit = self.terms.limit(urgency);
         let quiet = lease::push_quietly(

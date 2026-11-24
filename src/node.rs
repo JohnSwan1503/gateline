@@ -38,7 +38,7 @@ use crate::{
 
 /// What a caller asks for, and what it hands the runner to do it with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Submission<P> {
+pub struct Submission<Req> {
     /// How the work behaves.
     pub profile: Profile,
     /// What it may share a trip with. For riding, the same key is the same work; for
@@ -56,13 +56,13 @@ pub struct Submission<P> {
     /// the least any member asked for.
     pub max_batch_weight: u16,
     /// What the runner takes, by the request's index, to perform the work.
-    pub payload: P,
+    pub payload: Req,
 }
 
-impl<P> Submission<P> {
+impl<Req> Submission<Req> {
     /// `profile` carrying `payload`, keyed to nothing, weighing one, sharing with any number
     /// of any weight.
-    pub const fn new(profile: Profile, payload: P) -> Submission<P> {
+    pub const fn new(profile: Profile, payload: Req) -> Submission<Req> {
         Submission {
             profile,
             key: 0,
@@ -84,8 +84,8 @@ impl<P> Submission<P> {
     /// requests at one answer; [`with_hashed_key`](Submission::with_hashed_key) hashes under a key of the
     /// process's own.
     // Not `const`: moving the payload out of `self` leaves a remainder whose drop a const fn
-    // may not evaluate, since `P` may have one.
-    pub fn with_key(self, key: u64) -> Submission<P> {
+    // may not evaluate, since `Req` may have one.
+    pub fn with_key(self, key: u64) -> Submission<Req> {
         Submission { key, ..self }
     }
 
@@ -111,17 +111,17 @@ impl<P> Submission<P> {
     /// // Never zero, which is no key.
     /// assert_ne!(read("").key, 0);
     /// ```
-    pub fn with_hashed_key<K: Hash + ?Sized>(self, key: &K) -> Submission<P> {
+    pub fn with_hashed_key<K: Hash + ?Sized>(self, key: &K) -> Submission<Req> {
         self.with_key(hashed(key))
     }
 
     /// Weighing `weight` rather than one.
-    pub fn with_weight(self, weight: u16) -> Submission<P> {
+    pub fn with_weight(self, weight: u16) -> Submission<Req> {
         Submission { weight, ..self }
     }
 
     /// Batched only into a trip of at most `batch_max` members, this request among them.
-    pub fn with_max_batch_size(self, batch_max: u16) -> Submission<P> {
+    pub fn with_max_batch_size(self, batch_max: u16) -> Submission<Req> {
         Submission {
             max_batch_size: batch_max,
             ..self
@@ -132,7 +132,7 @@ impl<P> Submission<P> {
     /// cap on a batch by what it carries, as [`with_max_batch_size`](Submission::with_max_batch_size)
     /// is by how many. The request's own weight is not held to it: heavier than the cap, it
     /// leads a trip nothing else is batched into.
-    pub fn with_max_batch_weight(self, weight_max: u16) -> Submission<P> {
+    pub fn with_max_batch_weight(self, weight_max: u16) -> Submission<Req> {
         Submission {
             max_batch_weight: weight_max,
             ..self
@@ -228,14 +228,14 @@ impl Node {
     /// [`Node::state_for`] tells whose node it reads. One load and one store more than the
     /// fields themselves, and no read-modify-write, since nobody else writes the serial.
     #[inline]
-    pub fn reset<P>(&self, submission: &Submission<P>, leader: u16) {
+    pub fn reset<Req>(&self, submission: &Submission<Req>, leader: u16) {
         self.reset_as(submission, leader, false);
     }
 
     /// [`reset`](Node::reset), for a request whose caller runs it, if `leased`: its departure
     /// is granted to the caller rather than handed to the dispatch closure.
     #[inline]
-    pub(crate) fn reset_as<P>(&self, submission: &Submission<P>, leader: u16, leased: bool) {
+    pub(crate) fn reset_as<Req>(&self, submission: &Submission<Req>, leader: u16, leased: bool) {
         let serial = self.serial.load(Ordering::Relaxed).wrapping_add(1);
         self.serial.store(serial, Ordering::Relaxed);
         self.word.reset(Request::new(submission.profile));

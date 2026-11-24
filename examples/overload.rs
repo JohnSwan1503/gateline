@@ -79,7 +79,7 @@ struct Measured {
     reports: usize,
 }
 
-async fn run(describe: fn(&Request) -> Profile, shed: bool) -> Measured {
+async fn run(classify: fn(&Request) -> Profile, shed: bool) -> Measured {
     let (pool, scheduler) = Pool::<(), ()>::builder(4).max_requests(1_000).spawn_tokio();
     if shed {
         pool.raise_floor(Priority::Interactive);
@@ -87,7 +87,7 @@ async fn run(describe: fn(&Request) -> Profile, shed: bool) -> Measured {
 
     // The service: two milliseconds of work for whatever it is asked.
     let service = ServiceBuilder::new()
-        .layer(AdmitLayer::new(pool.clone(), describe))
+        .layer(AdmitLayer::new(pool.clone(), classify))
         .service_fn(|_: Request| async {
             tokio::time::sleep(Duration::from_millis(2)).await;
             Ok::<_, Infallible>(())

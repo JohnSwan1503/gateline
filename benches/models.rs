@@ -473,10 +473,10 @@ where
 
 /// The tokio driver, of one kind or the other. The combining one's callers call `dispatch`
 /// too, at once, so it is a closure any thread may call.
-fn drive<P: Send + 'static, A: Send + 'static>(
+fn drive<Req: Send + 'static, Res: Send + 'static>(
     combining: bool,
-    pool: Pool<P, A>,
-    scheduler: Scheduler<P, A>,
+    pool: Pool<Req, Res>,
+    scheduler: Scheduler<Req, Res>,
     dispatch: impl Fn(Dispatch) + Send + Sync + 'static,
 ) -> driver::tokio::Handle {
     if combining {

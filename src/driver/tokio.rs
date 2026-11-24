@@ -136,14 +136,14 @@ pub struct Handle {
 /// Here and now, rather than at the first deadline, if the scheduler's policy times anything
 /// (a batch hold, deferred work's patience, the fence's: every policy but one with no hold and
 /// both patiences `Duration::MAX`) and the runtime has no timer: build it with `enable_time`.
-pub fn spawn<P, A>(
-    pool: Pool<P, A>,
-    scheduler: Scheduler<P, A>,
+pub fn spawn<Req, Res>(
+    pool: Pool<Req, Res>,
+    scheduler: Scheduler<Req, Res>,
     dispatch: impl FnMut(Dispatch) + Send + 'static,
 ) -> Handle
 where
-    P: Send + 'static,
-    A: Send + 'static,
+    Req: Send + 'static,
+    Res: Send + 'static,
 {
     let (wake, timer) = wire(&scheduler);
     let ring = Arc::clone(&wake);
@@ -189,14 +189,14 @@ where
 /// ## Panics
 ///
 /// As [`spawn`].
-pub fn spawn_combining<P, A>(
-    pool: Pool<P, A>,
-    scheduler: Scheduler<P, A>,
+pub fn spawn_combining<Req, Res>(
+    pool: Pool<Req, Res>,
+    scheduler: Scheduler<Req, Res>,
     dispatch: impl Fn(Dispatch) + Send + Sync + 'static,
 ) -> Handle
 where
-    P: Send + 'static,
-    A: Send + 'static,
+    Req: Send + 'static,
+    Res: Send + 'static,
 {
     let (wake, timer) = wire(&scheduler);
     let dispatch = Arc::new(dispatch);
@@ -223,7 +223,7 @@ where
 /// policy times anything. The timer is made now, so a runtime without one says so to whoever
 /// spawns, while there is still someone to tell, and not by killing the task later with
 /// requests in flight.
-fn wire<P, A>(scheduler: &Scheduler<P, A>) -> (Arc<Wake>, Option<Sleep>) {
+fn wire<Req, Res>(scheduler: &Scheduler<Req, Res>) -> (Arc<Wake>, Option<Sleep>) {
     let timer = scheduler
         .times_anything()
         .then(|| tokio::time::sleep(Duration::MAX));
@@ -258,7 +258,7 @@ const COMBINE: usize = 4;
 /// woken to a quiet bell would park at once and pass nothing.
 ///
 /// Once the task has ended there is no scheduler to pass with, and nobody to wake.
-fn combine<P, A, D>(seat: &Mutex<Option<Own<P, A, D>>>, waker: &SharedWaker)
+fn combine<Req, Res, D>(seat: &Mutex<Option<Own<Req, Res, D>>>, waker: &SharedWaker)
 where
     D: FnMut(Dispatch),
 {
@@ -289,16 +289,16 @@ where
 }
 
 /// The scheduler and its dispatch: what a pass needs.
-struct Own<P, A, D> {
-    scheduler: Scheduler<P, A>,
+struct Own<Req, Res, D> {
+    scheduler: Scheduler<Req, Res>,
     dispatch: D,
 }
 
 /// The same behind a lock, for a driver whose ringers may pass. Held by the task, which
 /// empties it as it ends.
-struct Shared<P, A, D>(Arc<Mutex<Option<Own<P, A, D>>>>);
+struct Shared<Req, Res, D>(Arc<Mutex<Option<Own<Req, Res, D>>>>);
 
-impl<P, A, D> Drop for Shared<P, A, D> {
+impl<Req, Res, D> Drop for Shared<Req, Res, D> {
     /// The pool keeps its ring as long as it lives, the ring keeps this lock, and the scheduler
     /// behind the lock keeps the pool: left there, neither would ever be freed, nor anything a
     /// request still held. So the task takes the scheduler out when it ends, however it ends,
@@ -313,31 +313,31 @@ impl<P, A, D> Drop for Shared<P, A, D> {
 
 /// Where the task finds its scheduler: its own, or one it shares with ringers. The task's loop
 /// is the same either way, and the one that shares nothing takes no lock.
-trait Seat<P, A> {
+trait Seat<Req, Res> {
     fn with<R>(
         &mut self,
-        turn: impl FnOnce(&mut Scheduler<P, A>, &mut dyn FnMut(Dispatch)) -> R,
+        turn: impl FnOnce(&mut Scheduler<Req, Res>, &mut dyn FnMut(Dispatch)) -> R,
     ) -> R;
 }
 
-impl<P, A, D: FnMut(Dispatch)> Seat<P, A> for Own<P, A, D> {
+impl<Req, Res, D: FnMut(Dispatch)> Seat<Req, Res> for Own<Req, Res, D> {
     #[inline]
     fn with<R>(
         &mut self,
-        turn: impl FnOnce(&mut Scheduler<P, A>, &mut dyn FnMut(Dispatch)) -> R,
+        turn: impl FnOnce(&mut Scheduler<Req, Res>, &mut dyn FnMut(Dispatch)) -> R,
     ) -> R {
         turn(&mut self.scheduler, &mut self.dispatch)
     }
 }
 
-impl<P, A, D: FnMut(Dispatch)> Seat<P, A> for Shared<P, A, D> {
+impl<Req, Res, D: FnMut(Dispatch)> Seat<Req, Res> for Shared<Req, Res, D> {
     /// A pass that panicked under the lock left the scheduler half way through one, which no
     /// later pass repairs; see [`Scheduler::tick`]. So the poison is passed on, and ends the
     /// task.
     #[inline]
     fn with<R>(
         &mut self,
-        turn: impl FnOnce(&mut Scheduler<P, A>, &mut dyn FnMut(Dispatch)) -> R,
+        turn: impl FnOnce(&mut Scheduler<Req, Res>, &mut dyn FnMut(Dispatch)) -> R,
     ) -> R {
         let mut held = self.0.lock().expect("a pass panicked on another thread");
         let Own {
@@ -356,7 +356,7 @@ impl<P, A, D: FnMut(Dispatch)> Seat<P, A> for Shared<P, A, D> {
 /// in, so its wake finds the waker, or crosses the registration and has the registrar wake
 /// itself; a ring before the park makes the park fail and the task pass again. A stop stores
 /// its flag, then wakes, so the wait either sees the flag or is woken.
-async fn serve<P, A>(mut seat: impl Seat<P, A>, wake: Arc<Wake>, timer: Option<Sleep>) {
+async fn serve<Req, Res>(mut seat: impl Seat<Req, Res>, wake: Arc<Wake>, timer: Option<Sleep>) {
     let _unregister = Unregister(&wake.waker);
     let mut timer = pin!(timer);
     // The deadline the timer is set to, so it is reset only when the deadline moves.

@@ -98,13 +98,13 @@ unsafe impl GlobalAlloc for Counting {
     }
 }
 
-type P = &'static str;
-type A = u32;
+type Req = &'static str;
+type Res = u32;
 
 /// One solo write, start to finish, on this thread: submit; a pass, which departs it and
 /// whose dispatch is the runner, completing it on the spot; a pass, which finishes it; and
 /// the drop of the ticket, which frees the index.
-fn solo(pool: &Pool<P, A>, scheduler: &mut Scheduler<P, A>, now: Instant) {
+fn solo(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Instant) {
     let ticket = pool.submit(Submission::new(Profile::write(), "solo"));
     scheduler.tick(now, &mut |dispatch| pool.complete(&dispatch));
     scheduler.tick(now, &mut |_| unreachable!("nothing else waits"));
@@ -114,7 +114,7 @@ fn solo(pool: &Pool<P, A>, scheduler: &mut Scheduler<P, A>, now: Instant) {
 
 /// Three identical keyed reads, start to finish, on this thread: the first leads a trip and
 /// the other two ride it, which the dispatch checks before completing it as `solo` does.
-fn ride(pool: &Pool<P, A>, scheduler: &mut Scheduler<P, A>, now: Instant) {
+fn ride(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Instant) {
     let read = Submission::new(Profile::read(), "ride").with_key(7);
     let tickets = [(); 3].map(|()| pool.submit(read));
     scheduler.tick(now, &mut |dispatch| {
@@ -133,7 +133,7 @@ fn ride(pool: &Pool<P, A>, scheduler: &mut Scheduler<P, A>, now: Instant) {
 /// pass. Change these on purpose or not at all.
 #[test]
 fn a_warm_pool_allocates_nothing_per_solo_request_or_per_trip_of_three() {
-    let (pool, mut scheduler) = Pool::<P, A>::new(4, 64, Policy::for_slots(4));
+    let (pool, mut scheduler) = Pool::<Req, Res>::new(4, 64, Policy::for_slots(4));
     let now = Instant::now();
     // Warm, so that what is counted is the steady state.
     for _ in 0..4 {
@@ -165,7 +165,7 @@ fn a_warm_pool_allocates_nothing_per_solo_request_or_per_trip_of_three() {
 }
 
 /// One lease the fast path takes, start to finish: take it, poll it out, drop it.
-fn fast_lease(pool: &Pool<P, A>) {
+fn fast_lease(pool: &Pool<Req, Res>) {
     let mut leasing = pool.acquire(Profile::write());
     let Poll::Ready(Ok(lease)) = leasing.poll(&mut Context::from_waker(std::task::Waker::noop()))
     else {
@@ -177,7 +177,7 @@ fn fast_lease(pool: &Pool<P, A>) {
 /// One lease the scheduler grants, start to finish, with every slot held: queue it; a pass,
 /// which finds no room and marks its rank; give a slot back; a pass, which grants it; poll it
 /// out and drop it, which completes the trip; a pass, which retires it.
-fn granted_lease(pool: &Pool<P, A>, scheduler: &mut Scheduler<P, A>, now: Instant) {
+fn granted_lease(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Instant) {
     let cx = &mut Context::from_waker(std::task::Waker::noop());
     let held = [(); 4].map(|()| {
         let mut leasing = pool.acquire(Profile::write());
@@ -202,7 +202,7 @@ fn granted_lease(pool: &Pool<P, A>, scheduler: &mut Scheduler<P, A>, now: Instan
 /// and the scheduler's grant travels in the request's lease word.
 #[test]
 fn a_warm_pool_allocates_nothing_per_lease_taken_at_once_or_granted() {
-    let (pool, mut scheduler) = Pool::<P, A>::new(4, 64, Policy::for_slots(4));
+    let (pool, mut scheduler) = Pool::<Req, Res>::new(4, 64, Policy::for_slots(4));
     let now = Instant::now();
     for _ in 0..4 {
         fast_lease(&pool);

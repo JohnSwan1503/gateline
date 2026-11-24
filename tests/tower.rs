@@ -57,10 +57,10 @@ fn runtime() -> Runtime {
         .expect("a runtime")
 }
 
-fn drive<A: Send + Sync + 'static>(
+fn drive<Res: Send + Sync + 'static>(
     combining: bool,
-    pool: Pool<(), A>,
-    scheduler: Scheduler<(), A>,
+    pool: Pool<(), Res>,
+    scheduler: Scheduler<(), Res>,
 ) -> driver::tokio::Handle {
     let dispatch = |_| unreachable!("a layer runs its own work: nothing is dispatched");
     if combining {
@@ -149,7 +149,7 @@ where
 /// to it, and one it had granted just as its caller went takes a slot for a moment and gives
 /// it back. So the pool is drained once it is seen with nothing busy and, with every slot
 /// held, a place in the table for every request it has room for.
-async fn assert_drained<A>(pool: &Pool<(), A>) {
+async fn assert_drained<Res>(pool: &Pool<(), Res>) {
     for _ in 0..2_000 {
         let ledger = pool.status();
         if (ledger.busy(), ledger.weight()) == (0, 0) {

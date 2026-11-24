@@ -38,8 +38,8 @@ use crate::{
     scheduler::Scheduler,
 };
 
-type P = u64;
-type A = u64;
+type Req = u64;
+type Res = u64;
 
 /// Wakes a parked thread and says that it did.
 struct Flagged {
@@ -210,7 +210,7 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
     let requests = 64;
     let policy = Policy::for_slots(slots);
     let beside = policy.bypass_slots;
-    let (pool, scheduler) = Pool::<P, A>::new(slots, requests, policy);
+    let (pool, scheduler) = Pool::<Req, Res>::new(slots, requests, policy);
     let occupancy = Arc::new(Occupancy::new(slots, beside));
     let stats = Arc::new(Stats::default());
     let handle = {
@@ -408,7 +408,7 @@ fn stress_many_seeds() {
     }
 }
 
-fn tick(scheduler: &mut Scheduler<P, A>) -> Vec<Dispatch> {
+fn tick(scheduler: &mut Scheduler<Req, Res>) -> Vec<Dispatch> {
     let mut dispatches = Vec::new();
     scheduler.tick(Instant::now(), &mut |dispatch| dispatches.push(dispatch));
     dispatches
@@ -418,7 +418,7 @@ fn cx() -> Context<'static> {
     Context::from_waker(Waker::noop())
 }
 
-fn fast<'a>(pool: &'a Pool<P, A>, profile: Profile) -> Permit<'a, P, A> {
+fn fast<'a>(pool: &'a Pool<Req, Res>, profile: Profile) -> Permit<'a, Req, Res> {
     let mut leasing = pool.acquire(profile);
     assert_eq!(leasing.index(), 0, "the fast path took it");
     match leasing.poll(&mut cx()) {
@@ -432,7 +432,7 @@ fn fast<'a>(pool: &'a Pool<P, A>, profile: Profile) -> Permit<'a, P, A> {
 /// then take the fast path again.
 #[test]
 fn an_exclusive_leasing_dropped_while_draining_lowers_the_fence() {
-    let (pool, mut scheduler) = Pool::<P, A>::new(2, 8, Policy::for_slots(2));
+    let (pool, mut scheduler) = Pool::<Req, Res>::new(2, 8, Policy::for_slots(2));
     let held = fast(&pool, Profile::write());
     let mut job = pool.acquire(exclusive_profile(Priority::Interactive));
     assert!(job.poll(&mut cx()).is_pending());
@@ -457,7 +457,7 @@ fn an_exclusive_leasing_dropped_while_draining_lowers_the_fence() {
 /// ticket for a dispatched exclusive job does not do this: its runner completes it.)
 #[test]
 fn a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
-    let (pool, mut scheduler) = Pool::<P, A>::new(2, 8, Policy::for_slots(2));
+    let (pool, mut scheduler) = Pool::<Req, Res>::new(2, 8, Policy::for_slots(2));
     let mut job = pool.acquire(exclusive_profile(Priority::Interactive));
     assert!(job.poll(&mut cx()).is_pending());
     core::mem::forget(job);
@@ -477,7 +477,7 @@ fn a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
     );
     assert_eq!(pool.status().exclusive(), ExclusiveState::Held);
     // Compare: a forgotten ticket for a dispatched exclusive job.
-    let (pool2, mut scheduler2) = Pool::<P, A>::new(2, 8, Policy::for_slots(2));
+    let (pool2, mut scheduler2) = Pool::<Req, Res>::new(2, 8, Policy::for_slots(2));
     let ticket = pool2.submit(Submission::new(exclusive_profile(Priority::Interactive), 1));
     core::mem::forget(ticket);
     let dispatches = tick(&mut scheduler2);
@@ -496,7 +496,7 @@ fn a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
 /// lease at the same urgency, and by any number of them until the scheduler's next pass.
 #[test]
 fn the_onset_window_lets_fast_leases_pass_a_pushed_request() {
-    let (pool, mut scheduler) = Pool::<P, A>::new(1, 8, Policy::for_slots(1));
+    let (pool, mut scheduler) = Pool::<Req, Res>::new(1, 8, Policy::for_slots(1));
     let held = fast(&pool, Profile::write());
     let mut ticket = pool.submit(Submission::new(Profile::write(), 1));
     drop(held);
@@ -532,7 +532,7 @@ fn the_onset_window_lets_fast_leases_pass_a_pushed_request() {
 /// moment; one stopped between them for the whole pass, as here, still turns it away.
 #[test]
 fn opportunistic_work_is_refused_while_a_lessees_add_is_in_flight() {
-    let (pool, mut scheduler) = Pool::<P, A>::new(4, 8, Policy::for_slots(4));
+    let (pool, mut scheduler) = Pool::<Req, Res>::new(4, 8, Policy::for_slots(4));
     // Opportunistic may hold two of the four.
     let held = fast(&pool, Profile::write());
     let mut ticket = pool.submit(Submission::new(
@@ -562,7 +562,7 @@ fn opportunistic_work_is_refused_while_a_lessees_add_is_in_flight() {
 #[test]
 fn stress_leaves_no_index_claimed_but_by_a_late_complete() {
     const SLOTS: u16 = 3;
-    let (pool, scheduler) = Pool::<P, A>::new(SLOTS, 64, Policy::for_slots(SLOTS));
+    let (pool, scheduler) = Pool::<Req, Res>::new(SLOTS, 64, Policy::for_slots(SLOTS));
     let handle = crate::driver::spawn(pool.clone(), scheduler, |_| unreachable!());
     thread::scope(|scope| {
         for caller in 0..if cfg!(miri) { 4usize } else { 8 } {
@@ -639,7 +639,7 @@ fn driver_stop_strands_a_caller_completed_trip() {
         .unwrap_or(300);
     let mut stranded_runs = 0;
     for _ in 0..rounds {
-        let (pool, scheduler) = Pool::<P, A>::new(1, 16, Policy::for_slots(1));
+        let (pool, scheduler) = Pool::<Req, Res>::new(1, 16, Policy::for_slots(1));
         let handle = crate::driver::spawn(pool.clone(), scheduler, |_| unreachable!());
         thread::scope(|scope| {
             for _ in 0..4 {
@@ -729,7 +729,7 @@ fn cost_while_a_lower_rank_waits(waiting: bool, n: u32) -> (Duration, usize, u32
     {
         let mut policy = Policy::for_slots(8);
         policy.starvation_timeout = Duration::from_secs(3600);
-        let (pool, mut scheduler) = Pool::<P, A>::new(8, 64, policy);
+        let (pool, mut scheduler) = Pool::<Req, Res>::new(8, 64, policy);
         let passes = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let driver = {

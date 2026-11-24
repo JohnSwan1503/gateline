@@ -37,12 +37,12 @@ use crate::{
     },
 };
 
-type P = &'static str;
-type A = u32;
+type Req = &'static str;
+type Res = u32;
 
 const INTERACTIVE: Priority = Priority::Interactive;
 
-fn pool(slots: u16) -> (Pool<P, A>, Scheduler<P, A>) {
+fn pool(slots: u16) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
     Pool::new(slots, 32, Policy::for_slots(slots))
 }
 
@@ -52,7 +52,7 @@ fn at(urgency: Priority) -> Profile {
 
 /// A pass, collecting what it dispatches. By a clock that stands still: deferred work is
 /// overdue when a test says so, not when the machine was slow.
-fn tick(scheduler: &mut Scheduler<P, A>) -> Vec<Dispatch> {
+fn tick(scheduler: &mut Scheduler<Req, Res>) -> Vec<Dispatch> {
     let mut dispatches = Vec::new();
     scheduler.tick(still(), &mut |dispatch| dispatches.push(dispatch));
     dispatches
@@ -63,7 +63,7 @@ fn cx() -> Context<'static> {
 }
 
 /// A lease the fast path took at once.
-fn fast<'a>(pool: &'a Pool<P, A>, profile: Profile) -> Permit<'a, P, A> {
+fn fast<'a>(pool: &'a Pool<Req, Res>, profile: Profile) -> Permit<'a, Req, Res> {
     let mut leasing = pool.acquire(profile);
     assert_eq!(leasing.index(), 0, "the fast path took it");
     match leasing.poll(&mut cx()) {
@@ -76,7 +76,7 @@ fn fast<'a>(pool: &'a Pool<P, A>, profile: Profile) -> Permit<'a, P, A> {
 }
 
 /// A lease request the fast path turned to the scheduler.
-fn queued<'a>(pool: &'a Pool<P, A>, profile: Profile) -> Acquire<'a, P, A> {
+fn queued<'a>(pool: &'a Pool<Req, Res>, profile: Profile) -> Acquire<'a, Req, Res> {
     let mut leasing = pool.acquire(profile);
     assert_ne!(leasing.index(), 0, "sent to the scheduler");
     assert!(leasing.poll(&mut cx()).is_pending(), "waiting for a grant");
@@ -84,7 +84,7 @@ fn queued<'a>(pool: &'a Pool<P, A>, profile: Profile) -> Acquire<'a, P, A> {
 }
 
 /// The lease `leasing` was granted.
-fn granted<'a>(leasing: &mut Acquire<'a, P, A>) -> Permit<'a, P, A> {
+fn granted<'a>(leasing: &mut Acquire<'a, Req, Res>) -> Permit<'a, Req, Res> {
     match leasing.poll(&mut cx()) {
         Poll::Ready(Ok(lease)) => {
             assert!(lease.queued(), "the scheduler granted it");
@@ -287,7 +287,7 @@ fn an_overdue_deferred_trip_holds_back_interactive_leases_too() {
 #[test]
 fn a_lease_the_pool_has_no_room_for_says_so_at_its_first_poll_and_holds_nothing() {
     // One slot, and room for one request to wait.
-    let (pool, mut scheduler) = Pool::<P, A>::new(1, 1, Policy::for_slots(1));
+    let (pool, mut scheduler) = Pool::<Req, Res>::new(1, 1, Policy::for_slots(1));
     let held = fast(&pool, Profile::write());
     let mut waiting = queued(&pool, Profile::write());
     let mut full = pool.acquire(Profile::write());
@@ -317,7 +317,7 @@ fn a_lease_the_pool_has_no_room_for_says_so_at_its_first_poll_and_holds_nothing(
 #[test]
 #[should_panic(expected = "polled after it resolved")]
 fn a_lease_that_said_the_pool_was_full_is_not_polled_again() {
-    let (pool, _scheduler) = Pool::<P, A>::new(1, 1, Policy::for_slots(1));
+    let (pool, _scheduler) = Pool::<Req, Res>::new(1, 1, Policy::for_slots(1));
     let _held = fast(&pool, Profile::write());
     let _waiting = queued(&pool, Profile::write());
     let mut full = pool.acquire(Profile::write());
@@ -325,7 +325,7 @@ fn a_lease_that_said_the_pool_was_full_is_not_polled_again() {
     let _ = full.poll(&mut cx());
 }
 
-fn fast_or_none<'a>(pool: &'a Pool<P, A>, profile: Profile) -> Option<Permit<'a, P, A>> {
+fn fast_or_none<'a>(pool: &'a Pool<Req, Res>, profile: Profile) -> Option<Permit<'a, Req, Res>> {
     let mut leasing = pool.acquire(profile);
     if leasing.index() != 0 {
         return None;
@@ -570,7 +570,7 @@ fn a_lease_from_a_thread_is_woken_by_a_driver_thread() {
 #[test]
 fn leases_from_many_threads_never_hold_more_than_the_slots() {
     const SLOTS: u16 = 3;
-    let (pool, scheduler) = Pool::<P, A>::new(SLOTS, 64, Policy::for_slots(SLOTS));
+    let (pool, scheduler) = Pool::<Req, Res>::new(SLOTS, 64, Policy::for_slots(SLOTS));
     let handle = crate::driver::spawn(pool.clone(), scheduler, |_| unreachable!());
     let holding = AtomicUsize::new(0);
     let peak = AtomicUsize::new(0);

@@ -43,18 +43,18 @@ use crate::{
 };
 
 /// Callers hand over a name and get a number back.
-type P = &'static str;
-type A = u32;
+type Req = &'static str;
+type Res = u32;
 
-fn pool(slots: u16) -> (Pool<P, A>, Scheduler<P, A>) {
+fn pool(slots: u16) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
     Pool::new(slots, 32, Policy::for_slots(slots))
 }
 
-fn tick<P, A>(scheduler: &mut Scheduler<P, A>, now: Instant) -> Vec<Dispatch> {
+fn tick<Req, Res>(scheduler: &mut Scheduler<Req, Res>, now: Instant) -> Vec<Dispatch> {
     timed(scheduler, now).1
 }
 
-fn timed<P, A>(scheduler: &mut Scheduler<P, A>, now: Instant) -> (Tick, Vec<Dispatch>) {
+fn timed<Req, Res>(scheduler: &mut Scheduler<Req, Res>, now: Instant) -> (Tick, Vec<Dispatch>) {
     let mut dispatches = Vec::new();
     let passed = scheduler.tick(now, &mut |dispatch| dispatches.push(dispatch));
     (passed, dispatches)
@@ -62,7 +62,7 @@ fn timed<P, A>(scheduler: &mut Scheduler<P, A>, now: Instant) -> (Tick, Vec<Disp
 
 /// The answer `poll` carries, by value; `None` for anything else. The reader it hands out is
 /// dropped here.
-fn answered(poll: Poll<Outcome<'_, P, A>>) -> Option<A> {
+fn answered(poll: Poll<Outcome<'_, Req, Res>>) -> Option<Res> {
     match poll {
         Poll::Ready(Outcome::Done(answer)) => Some(*answer),
         _ => None,
@@ -70,7 +70,7 @@ fn answered(poll: Poll<Outcome<'_, P, A>>) -> Option<A> {
 }
 
 /// Who reads the request at `index`, and whether the scheduler is done with it.
-fn readers(pool: &Pool<P, A>, index: u16) -> Readers {
+fn readers(pool: &Pool<Req, Res>, index: u16) -> Readers {
     pool.shared().requests.get(index).readers().load()
 }
 
@@ -138,7 +138,7 @@ fn identical_reads_ride_one_trip() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let read = Submission::new(Profile::read(), "work").with_key(7);
-    let tickets: Vec<Ticket<'_, P, A>> = (0..3).map(|_| pool.submit(read)).collect();
+    let tickets: Vec<Ticket<'_, Req, Res>> = (0..3).map(|_| pool.submit(read)).collect();
     let dispatches = tick(&mut scheduler, now);
     assert_eq!(dispatches.len(), 1);
     let dispatch = &dispatches[0];
@@ -167,7 +167,7 @@ fn keys_made_by_hashing_agree_across_threads_and_share_a_trip() {
     assert_ne!(read("rows/7").key, read("rows/8").key);
     assert_ne!(read("").key, 0, "zero is no key");
 
-    let same: Vec<Ticket<'_, P, A>> = (0..3).map(|_| pool.submit(read("rows/7"))).collect();
+    let same: Vec<Ticket<'_, Req, Res>> = (0..3).map(|_| pool.submit(read("rows/7"))).collect();
     let other = pool.submit(read("rows/8"));
     let dispatches = tick(&mut scheduler, now);
     assert_eq!(dispatches.len(), 1, "one slot, and one trip for the key");
@@ -193,7 +193,7 @@ fn distinct_writes_batch_up_to_the_smallest_cap() {
     let (pool, mut scheduler) = pool(2);
     let now = Instant::now();
     let write = Submission::new(Profile::write_batched(), "work").with_key(9);
-    let tickets: Vec<Ticket<'_, P, A>> = (0..5)
+    let tickets: Vec<Ticket<'_, Req, Res>> = (0..5)
         .map(|i| {
             pool.submit(if i == 1 {
                 write.with_max_batch_size(3)
@@ -701,7 +701,7 @@ fn the_waiting_queues_allocate_nothing_once_warm() {
     let mut warm = 0;
     for round in 1..=20 {
         // Three come on odd rounds and one on even, so one is left behind every other pass.
-        let fresh: Vec<Ticket<'_, P, A>> = (0..if round % 2 == 1 { 3 } else { 1 })
+        let fresh: Vec<Ticket<'_, Req, Res>> = (0..if round % 2 == 1 { 3 } else { 1 })
             .map(|_| pool.submit(Submission::new(Profile::write(), "solo")))
             .collect();
         let dispatches = tick(&mut scheduler, now);
@@ -865,7 +865,7 @@ fn deferred_work_with_endless_patience_reports_no_deadline() {
 }
 
 /// A pass whose clock counts its reads: what departed, and how many reads.
-fn counted<P, A>(scheduler: &mut Scheduler<P, A>, now: Instant) -> (Vec<Dispatch>, usize) {
+fn counted<Req, Res>(scheduler: &mut Scheduler<Req, Res>, now: Instant) -> (Vec<Dispatch>, usize) {
     let mut reads = 0;
     let mut dispatches = Vec::new();
     scheduler.tick(
@@ -950,11 +950,11 @@ fn timed_work_is_stamped_by_the_pass_that_admits_it_with_one_read() {
         Profile::write().with_priority(Priority::Background),
         "later",
     );
-    let _later: Vec<Ticket<'_, P, A>> = (0..3).map(|_| pool.submit(deferred)).collect();
+    let _later: Vec<Ticket<'_, Req, Res>> = (0..3).map(|_| pool.submit(deferred)).collect();
     let rows = Submission::new(Profile::write_batched(), "rows")
         .with_key(9)
         .with_max_batch_size(4);
-    let _rows: Vec<Ticket<'_, P, A>> = (0..2).map(|_| pool.submit(rows)).collect();
+    let _rows: Vec<Ticket<'_, Req, Res>> = (0..2).map(|_| pool.submit(rows)).collect();
     let _plain = pool.submit(Submission::new(Profile::write(), "plain"));
     let admitted = now + Duration::from_millis(1);
     let mut reads = 0;
@@ -1040,7 +1040,10 @@ fn a_batch_admitted_while_the_policy_held_none_is_not_held_by_a_hold_set_since()
 }
 
 /// `timed`, through a function clock, as the drivers pass it.
-fn counted_timed<P, A>(scheduler: &mut Scheduler<P, A>, now: Instant) -> (Tick, Vec<Dispatch>) {
+fn counted_timed<Req, Res>(
+    scheduler: &mut Scheduler<Req, Res>,
+    now: Instant,
+) -> (Tick, Vec<Dispatch>) {
     let mut dispatches = Vec::new();
     let passed = scheduler.tick(|| now, &mut |dispatch| dispatches.push(dispatch));
     (passed, dispatches)
@@ -1052,7 +1055,7 @@ fn counted_timed<P, A>(scheduler: &mut Scheduler<P, A>, now: Instant) -> (Tick, 
 #[test]
 fn a_pass_takes_at_most_a_ring_from_each_ring_and_rings_for_the_rest() {
     const N: u16 = 4;
-    let (pool, mut scheduler) = Pool::<P, A>::new(N, N, Policy::for_slots(N));
+    let (pool, mut scheduler) = Pool::<Req, Res>::new(N, N, Policy::for_slots(N));
     let now = Instant::now();
     let queue = &pool.shared().queue;
     let ring = queue.ring(Priority::Background);
@@ -1078,7 +1081,7 @@ fn a_pass_takes_at_most_a_ring_from_each_ring_and_rings_for_the_rest() {
         assert!(tick(&mut scheduler, now).is_empty(), "nothing live in it");
         // Each pushes once the pass has made room: while it runs, or as soon after as the
         // system gives its thread a processor.
-        let tickets: Vec<Ticket<'_, P, A>> = submitters
+        let tickets: Vec<Ticket<'_, Req, Res>> = submitters
             .into_iter()
             .map(|submitter| submitter.join().unwrap())
             .collect();
@@ -1107,12 +1110,12 @@ fn a_pass_takes_at_most_a_ring_from_each_ring_and_rings_for_the_rest() {
 #[test]
 fn stale_entries_of_requests_promoted_twice_are_swept_every_pass() {
     const N: u16 = 4;
-    let (pool, mut scheduler) = Pool::<P, A>::new(N, N, Policy::for_slots(N));
+    let (pool, mut scheduler) = Pool::<Req, Res>::new(N, N, Policy::for_slots(N));
     let now = Instant::now();
     let deferred = Submission::new(Profile::write().with_priority(Priority::Background), "work");
     let queue = &pool.shared().queue;
     for _round in 0..3 {
-        let tickets: Vec<Ticket<'_, P, A>> = (0..N).map(|_| pool.submit(deferred)).collect();
+        let tickets: Vec<Ticket<'_, Req, Res>> = (0..N).map(|_| pool.submit(deferred)).collect();
         for ticket in &tickets {
             ticket.promote(Priority::Interactive);
             ticket.promote(Priority::Critical);
@@ -1143,16 +1146,16 @@ fn a_runner_inline_in_dispatch_that_submits_finds_room_in_its_ring() {
     let (done_tx, done_rx) = std::sync::mpsc::channel::<String>();
     let worker = thread::spawn(move || {
         const N: u16 = 4;
-        let (pool, mut scheduler) = Pool::<P, A>::new(N, N, Policy::for_slots(N));
+        let (pool, mut scheduler) = Pool::<Req, Res>::new(N, N, Policy::for_slots(N));
         let now = Instant::now();
         let deferred =
             Submission::new(Profile::write().with_priority(Priority::Background), "work");
         let follow_up = core::cell::Cell::new(false);
-        let mut previous: Vec<Ticket<'_, P, A>> = Vec::new();
+        let mut previous: Vec<Ticket<'_, Req, Res>> = Vec::new();
         for round in 0..4 {
             // Last round's tickets go now; this round's pass finishes their requests.
             previous.clear();
-            let tickets: Vec<Ticket<'_, P, A>> =
+            let tickets: Vec<Ticket<'_, Req, Res>> =
                 (0..N / 2).map(|_| pool.submit(deferred)).collect();
             for ticket in &tickets {
                 ticket.promote(Priority::Interactive);
@@ -1169,7 +1172,7 @@ fn a_runner_inline_in_dispatch_that_submits_finds_room_in_its_ring() {
                     ring.capacity()
                 ))
                 .unwrap();
-            let mut followed: Vec<Ticket<'_, P, A>> = Vec::new();
+            let mut followed: Vec<Ticket<'_, Req, Res>> = Vec::new();
             scheduler.tick(now, &mut |dispatch| {
                 for member in pool.members(&dispatch) {
                     let _ = pool.payload(member);
@@ -1291,7 +1294,7 @@ fn open_ended_holds_are_refused_by_the_default_policy() {
 
 #[test]
 fn the_pool_fills_and_frees() {
-    let (pool, mut scheduler) = Pool::<P, A>::new(1, 2, Policy::for_slots(1));
+    let (pool, mut scheduler) = Pool::<Req, Res>::new(1, 2, Policy::for_slots(1));
     let a = pool.submit(Submission::new(Profile::write(), "work"));
     let b = pool.submit(Submission::new(Profile::write(), "work"));
     // No room for a third: its ticket names no request, and says so however often it is
@@ -1333,7 +1336,7 @@ fn the_pool_fills_and_frees() {
 
 #[test]
 fn the_payload_of_a_submission_the_pool_has_no_room_for_is_dropped_as_it_is_submitted() {
-    let (pool, _scheduler) = Pool::<Arc<()>, A>::new(1, 1, Policy::for_slots(1));
+    let (pool, _scheduler) = Pool::<Arc<()>, Res>::new(1, 1, Policy::for_slots(1));
     let payload = Arc::new(());
     let held = pool.submit(Submission::new(Profile::write(), Arc::clone(&payload)));
     assert_eq!(Arc::strong_count(&payload), 2);
@@ -1410,7 +1413,7 @@ fn a_waker_is_kept_for_its_ticket_and_dropped_as_the_index_is_freed() {
     let second = Arc::new(Counter(AtomicUsize::new(0)));
     let second_waker = std::task::Waker::from(Arc::clone(&second));
     let woken = |counter: &Counter| counter.0.load(Ordering::Acquire);
-    let round = |waker: &std::task::Waker, scheduler: &mut Scheduler<P, A>| {
+    let round = |waker: &std::task::Waker, scheduler: &mut Scheduler<Req, Res>| {
         let mut ticket = pool.submit(Submission::new(Profile::write(), "work"));
         let index = ticket.index();
         assert!(ticket.poll(&mut Context::from_waker(waker)).is_pending());
@@ -1479,7 +1482,7 @@ fn a_finish_before_the_first_poll_wakes_nobody() {
     let now = Instant::now();
     let previous = Arc::new(Counter(AtomicUsize::new(0)));
     let waker = std::task::Waker::from(Arc::clone(&previous));
-    let run = |scheduler: &mut Scheduler<P, A>| {
+    let run = |scheduler: &mut Scheduler<Req, Res>| {
         let dispatches = tick(scheduler, now);
         for dispatch in &dispatches {
             assert_eq!(pool.respond(dispatch.leader, 1), Ok(()));
@@ -1588,7 +1591,7 @@ fn a_caller_sees_the_finish_as_one_step_and_one_wake() {
 fn the_runner_takes_each_members_payload_once() {
     let (pool, mut scheduler) = pool(1);
     let write = Submission::new(Profile::write_batched(), "").with_key(9);
-    let tickets: Vec<Ticket<'_, P, A>> = ["one", "two", "three"]
+    let tickets: Vec<Ticket<'_, Req, Res>> = ["one", "two", "three"]
         .into_iter()
         .map(|name| {
             pool.submit(Submission {
@@ -1600,7 +1603,7 @@ fn the_runner_takes_each_members_payload_once() {
     let dispatches = tick(&mut scheduler, Instant::now());
     assert_eq!(dispatches.len(), 1);
     assert_eq!(pool.members(&dispatches[0]).count(), 3);
-    let payloads: Vec<Option<P>> = pool
+    let payloads: Vec<Option<Req>> = pool
         .members(&dispatches[0])
         .map(|member| pool.payload(member))
         .collect();
@@ -2131,7 +2134,8 @@ fn a_ride_of_a_rider_reads_the_leader() {
     let rider = pool.submit(read);
     let index = leader.index();
     let dispatches = tick(&mut scheduler, now);
-    let leader_of = |ticket: &Ticket<'_, P, A>| pool.shared().requests.get(ticket.index()).leader();
+    let leader_of =
+        |ticket: &Ticket<'_, Req, Res>| pool.shared().requests.get(ticket.index()).leader();
     let mut seated = pool.follow(&rider);
     assert_eq!(leader_of(&seated), index, "straight to the leader");
     assert_eq!(
@@ -2176,7 +2180,8 @@ fn a_ride_of_a_waiting_ride_targets_the_ride() {
     let read = Submission::new(Profile::read(), "row").with_key(7);
     let leader = pool.submit(read);
     let rider = pool.submit(read);
-    let leader_of = |ticket: &Ticket<'_, P, A>| pool.shared().requests.get(ticket.index()).leader();
+    let leader_of =
+        |ticket: &Ticket<'_, Req, Res>| pool.shared().requests.get(ticket.index()).leader();
     let ride = pool.follow(&rider);
     let mut second = pool.follow(&ride);
     assert_eq!(leader_of(&ride), rider.index());
@@ -2477,7 +2482,8 @@ fn a_ride_promoted_past_a_chain_of_waiting_rides_is_seated_after_them_all() {
     third.promote(Priority::Critical);
     let dispatches = tick(&mut scheduler, now);
     assert_eq!(dispatches.len(), 1);
-    let leader_of = |ticket: &Ticket<'_, P, A>| pool.shared().requests.get(ticket.index()).leader();
+    let leader_of =
+        |ticket: &Ticket<'_, Req, Res>| pool.shared().requests.get(ticket.index()).leader();
     for ride in [&first, &second, &third] {
         assert_eq!(ride.state(), State::Scheduled);
         assert_eq!(leader_of(ride), target.index(), "followed to the target");
@@ -2628,7 +2634,7 @@ fn a_ride_of_a_refused_ride_is_refused() {
         accepts: |profile| profile.priority() != Priority::Critical,
         ..Policy::for_slots(1)
     };
-    let (pool, mut scheduler) = Pool::<P, A>::new(1, 32, policy);
+    let (pool, mut scheduler) = Pool::<Req, Res>::new(1, 32, policy);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let target = pool.submit(Submission::new(Profile::read(), "row"));
@@ -2791,7 +2797,8 @@ fn a_ride_followed_to_a_leader_at_the_limit_does_not_panic_the_scheduler() {
     let leader = pool.submit(Submission::new(Profile::write(), "work"));
     let index = leader.index();
     let word = pool.shared().requests.get(index).readers();
-    let leader_of = |ticket: &Ticket<'_, P, A>| pool.shared().requests.get(ticket.index()).leader();
+    let leader_of =
+        |ticket: &Ticket<'_, Req, Res>| pool.shared().requests.get(ticket.index()).leader();
     let dispatches = tick(&mut scheduler, now);
     let first = pool.follow(&leader);
     let mut second = pool.follow(&first);
@@ -2868,7 +2875,7 @@ fn a_ride_of_a_refused_ticket_is_refused() {
 
 #[test]
 fn a_ride_with_no_room_leaves_its_target_as_it_was() {
-    let (pool, _scheduler) = Pool::<P, A>::new(1, 1, Policy::for_slots(1));
+    let (pool, _scheduler) = Pool::<Req, Res>::new(1, 1, Policy::for_slots(1));
     let a = pool.submit(Submission::new(Profile::write(), "work"));
     let mut ride = pool.follow(&a);
     assert_eq!(ride.index(), 0, "a ticket for no request");
@@ -2937,7 +2944,7 @@ fn a_trip_the_runner_does_not_answer_is_unanswered() {
 
 #[test]
 fn a_ticket_dropped_while_waiting_frees_its_payload_when_refused() {
-    let (pool, mut scheduler) = Pool::<Arc<()>, A>::new(1, 1, Policy::for_slots(1));
+    let (pool, mut scheduler) = Pool::<Arc<()>, Res>::new(1, 1, Policy::for_slots(1));
     let payload = Arc::new(());
     let ticket = pool.submit(Submission::new(Profile::write(), Arc::clone(&payload)));
     let index = ticket.index();
@@ -2990,7 +2997,7 @@ fn a_ticket_dropped_with_its_answer_untaken_frees_the_answer() {
 
 #[test]
 fn a_ticket_dropped_in_flight_has_its_payload_dropped_by_the_finish() {
-    let (pool, mut scheduler) = Pool::<Arc<()>, A>::new(1, 1, Policy::for_slots(1));
+    let (pool, mut scheduler) = Pool::<Arc<()>, Res>::new(1, 1, Policy::for_slots(1));
     let now = Instant::now();
     let payload = Arc::new(());
     let ticket = pool.submit(Submission::new(Profile::write(), Arc::clone(&payload)));
@@ -3015,7 +3022,7 @@ fn a_ticket_dropped_in_flight_has_its_payload_dropped_by_the_finish() {
 
 #[test]
 fn a_leader_dropped_in_flight_has_its_payload_dropped_once_its_last_reader_is_out() {
-    let (pool, mut scheduler) = Pool::<Arc<()>, A>::new(1, 4, Policy::for_slots(1));
+    let (pool, mut scheduler) = Pool::<Arc<()>, Res>::new(1, 4, Policy::for_slots(1));
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let payload = Arc::new(());
@@ -3052,7 +3059,7 @@ fn a_leader_dropped_in_flight_has_its_payload_dropped_once_its_last_reader_is_ou
 
 #[test]
 fn an_untaken_payload_is_dropped_by_the_time_the_last_answer_drops() {
-    let (pool, mut scheduler) = Pool::<Arc<()>, A>::new(1, 1, Policy::for_slots(1));
+    let (pool, mut scheduler) = Pool::<Arc<()>, Res>::new(1, 1, Policy::for_slots(1));
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let payload = Arc::new(());
@@ -3102,7 +3109,7 @@ fn a_submission_rings_the_parked_scheduler_once() {
 
 #[test]
 fn a_scheduler_thread_serves_callers_until_told_to_stop() {
-    let (pool, mut scheduler) = Pool::<P, A>::new(2, 64, Policy::for_slots(2));
+    let (pool, mut scheduler) = Pool::<Req, Res>::new(2, 64, Policy::for_slots(2));
     let stop = Arc::new(AtomicBool::new(false));
     let thread = {
         let (pool, stop) = (pool.clone(), Arc::clone(&stop));
@@ -3127,7 +3134,7 @@ fn a_scheduler_thread_serves_callers_until_told_to_stop() {
     };
     let handle = thread.thread().clone();
     pool.on_ring(move || handle.unpark());
-    let tickets: Vec<Ticket<'_, P, A>> = (0..20u64)
+    let tickets: Vec<Ticket<'_, Req, Res>> = (0..20u64)
         .map(|i| pool.submit(Submission::new(Profile::read(), "work").with_key(i % 4)))
         .collect();
     for ticket in &tickets {
@@ -3147,7 +3154,7 @@ fn a_scheduler_thread_serves_callers_until_told_to_stop() {
 
 /// A pool a driver has handed its clock, whose scheduler sleeps, as a driver's does between
 /// passes.
-fn driven(policy: Policy) -> (Pool<P, A>, Scheduler<P, A>) {
+fn driven(policy: Policy) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
     let (pool, scheduler) = Pool::new(policy.slot_limits[Priority::Critical.index()], 32, policy);
     pool.hand_clock(Instant::now);
     assert!(scheduler.park());
@@ -3310,7 +3317,7 @@ fn a_batch_is_finished_by_its_runner_with_no_pass_and_no_ring() {
     let members: Vec<u16> = pool.members(&sent[0]).collect();
     assert_eq!(members.len(), 3, "one batch");
     for &member in &members {
-        assert_eq!(pool.respond(member, A::from(member)), Ok(()));
+        assert_eq!(pool.respond(member, Res::from(member)), Ok(()));
     }
     assert!(scheduler.park());
     pool.complete(&sent[0]);
@@ -3320,7 +3327,7 @@ fn a_batch_is_finished_by_its_runner_with_no_pass_and_no_ring() {
         let index = ticket.index();
         assert_eq!(
             answered(Pin::new(ticket).poll(&mut cx)),
-            Some(A::from(index))
+            Some(Res::from(index))
         );
     }
     assert!(tick(&mut scheduler, now).is_empty());
@@ -3450,7 +3457,7 @@ fn a_runner_finishes_whom_its_trip_was_sent_with_not_whom_its_departure_names() 
 fn a_pool_with_no_trips_to_spare_has_its_scheduler_finish_every_member() {
     assert_eq!(trips_for(32, 4), 36);
     assert_eq!(trips_for(u16::MAX - 1, 2), u16::MAX - 1);
-    let (pool, mut scheduler) = Pool::<P, A>::new(2, u16::MAX - 1, Policy::for_slots(2));
+    let (pool, mut scheduler) = Pool::<Req, Res>::new(2, u16::MAX - 1, Policy::for_slots(2));
     let now = Instant::now();
     let mut cx = Context::from_waker(Waker::noop());
     let mut ticket = pool.submit(Submission::new(Profile::write(), "a"));
@@ -3467,9 +3474,9 @@ fn a_pool_with_no_trips_to_spare_has_its_scheduler_finish_every_member() {
 /// answered by a trip in flight; and a batch when the policy holds batches to grow.
 #[test]
 fn a_submission_the_scheduler_has_something_to_decide_for_rings() {
-    fn quiet(policy: Policy, driver: bool, asked: Submission<P>) -> bool {
+    fn quiet(policy: Policy, driver: bool, asked: Submission<Req>) -> bool {
         let (pool, mut scheduler) =
-            Pool::<P, A>::new(policy.slot_limits[Priority::Critical.index()], 32, policy);
+            Pool::<Req, Res>::new(policy.slot_limits[Priority::Critical.index()], 32, policy);
         if driver {
             pool.hand_clock(Instant::now);
         }
@@ -3538,14 +3545,14 @@ fn a_mark_with_nothing_waiting_behind_it_is_cleared_by_the_next_pass() {
 }
 
 /// A pool of two slots whose policy holds batches back a second to grow, under a driver.
-fn holding() -> (Pool<P, A>, Scheduler<P, A>) {
+fn holding() -> (Pool<Req, Res>, Scheduler<Req, Res>) {
     let mut policy = Policy::for_slots(2);
     policy.batch_linger = Duration::from_secs(1);
     driven(policy)
 }
 
 /// A batched write for key nine, in a batch of three at most.
-fn row() -> Submission<P> {
+fn row() -> Submission<Req> {
     Submission::new(Profile::write_batched(), "row")
         .with_key(9)
         .with_max_batch_size(3)
@@ -3663,7 +3670,7 @@ fn a_batch_that_boards_leaves_with_whoever_took_a_seat_when_its_hold_is_up() {
 /// asks for fewer aboard, or for less weight, which caps it.
 #[test]
 fn a_request_a_boarding_batch_must_change_for_rings() {
-    fn rings(asked: Submission<P>) -> bool {
+    fn rings(asked: Submission<Req>) -> bool {
         let (pool, mut scheduler) = holding();
         let _first = pool.submit(row());
         assert!(tick(&mut scheduler, Instant::now()).is_empty());

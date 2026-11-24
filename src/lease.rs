@@ -722,8 +722,8 @@ impl Terms {
 /// a count given back, that the scheduler may want; see [`wanted`]. The caller's submission
 /// rings anyway, after the undo, which settles it; a caller that cannot submit rings itself.
 #[inline(always)]
-pub(crate) fn take<P, A>(
-    shared: &Shared<P, A>,
+pub(crate) fn take<Req, Res>(
+    shared: &Shared<Req, Res>,
     profile: Profile,
     weight: u16,
 ) -> Result<u16, bool> {
@@ -750,7 +750,7 @@ pub(crate) fn take<P, A>(
 /// `fetch_sub`, with a load of the waiter's place before the two and another after, and a
 /// ring only if one is owed; see [`owed`].
 #[inline]
-fn give_back<P, A>(shared: &Shared<P, A>, slot: u16, weight: u16) {
+fn give_back<Req, Res>(shared: &Shared<Req, Res>, slot: u16, weight: u16) {
     if hand_back(shared, slot, weight).is_some_and(|prior| owed(shared, prior, weight)) {
         shared.ring_as(Ringer::RunsOn);
     }
@@ -760,7 +760,7 @@ fn give_back<P, A>(shared: &Shared<P, A>, slot: u16, weight: u16) {
 /// there is one they can go straight to, and `None`; or to the pool, and `Some` of the pool
 /// as the release found it, for the ring that may be [`owed`].
 #[inline]
-fn hand_back<P, A>(shared: &Shared<P, A>, slot: u16, weight: u16) -> Option<PoolStatus> {
+fn hand_back<Req, Res>(shared: &Shared<Req, Res>, slot: u16, weight: u16) -> Option<PoolStatus> {
     let waiter = shared.alone.waiter();
     if waiter != 0 && hand_on(shared, slot, weight, waiter) {
         return None;
@@ -790,7 +790,7 @@ fn hand_back<P, A>(shared: &Shared<P, A>, slot: u16, weight: u16) -> Option<Pool
 /// or word that it gave up. Then its request is finished here, as the scheduler finishes a
 /// lease it finds given up, and the slot goes back the ordinary way.
 #[inline(never)]
-fn hand_on<P, A>(shared: &Shared<P, A>, slot: u16, weight: u16, waiter: u64) -> bool {
+fn hand_on<Req, Res>(shared: &Shared<Req, Res>, slot: u16, weight: u16, waiter: u64) -> bool {
     if !claim_for(&shared.alone, &shared.ledger, &shared.terms, weight, waiter) {
         return false;
     }
@@ -806,7 +806,7 @@ fn hand_on<P, A>(shared: &Shared<P, A>, slot: u16, weight: u16, waiter: u64) -> 
 /// if the caller gave up first: the request is finished here, as the scheduler finishes a
 /// lease it finds given up, and the slot is still the hander's, to give back.
 #[inline]
-pub(crate) fn hand_slot<P, A>(shared: &Shared<P, A>, index: u16, slot: u16) -> bool {
+pub(crate) fn hand_slot<Req, Res>(shared: &Shared<Req, Res>, index: u16, slot: u16) -> bool {
     let node = shared.requests.get(index);
     if node.lease().flies() {
         return hand_flight(shared, index, slot);
@@ -833,7 +833,7 @@ pub(crate) fn hand_slot<P, A>(shared: &Shared<P, A>, index: u16, slot: u16) -> b
 /// before its grant do, and the slot is still the hander's.
 #[cold]
 #[inline(never)]
-fn hand_flight<P, A>(shared: &Shared<P, A>, leader: u16, slot: u16) -> bool {
+fn hand_flight<Req, Res>(shared: &Shared<Req, Res>, leader: u16, slot: u16) -> bool {
     let node = shared.requests.get(leader);
     let key = node.key();
     let mut word = node.word().load();
@@ -869,8 +869,8 @@ fn hand_flight<P, A>(shared: &Shared<P, A>, leader: u16, slot: u16) -> bool {
 /// for it, and [`Settled::Queue`] if the place is taken or there is something to order, and
 /// the lease is the scheduler's to seat.
 #[inline]
-pub(crate) fn leave_alone<P, A>(
-    shared: &Shared<P, A>,
+pub(crate) fn leave_alone<Req, Res>(
+    shared: &Shared<Req, Res>,
     index: u16,
     urgency: Priority,
     weight: u16,
@@ -931,8 +931,8 @@ pub(crate) enum Wait {
 /// and finds the waiter; see [`owed`]. So no slot goes back unseen beside a waiter asleep.
 /// A rank marked or a fence raised meanwhile is in the same word, and the waiter queues.
 #[inline]
-pub(crate) fn wait_alone<P, A>(
-    shared: &Shared<P, A>,
+pub(crate) fn wait_alone<Req, Res>(
+    shared: &Shared<Req, Res>,
     index: u16,
     profile: Profile,
     weight: u16,
@@ -949,7 +949,12 @@ pub(crate) fn wait_alone<P, A>(
 /// [`wait_alone`], once the pool looks quiet. Out of line: the waiter that queues goes
 /// nowhere near it.
 #[inline(never)]
-fn write_in<P, A>(shared: &Shared<P, A>, index: u16, profile: Profile, weight: u16) -> Wait {
+fn write_in<Req, Res>(
+    shared: &Shared<Req, Res>,
+    index: u16,
+    profile: Profile,
+    weight: u16,
+) -> Wait {
     let urgency = profile.priority();
     if urgency < Priority::Interactive
         || matches!(profile.access(), Access::Exclusive)
@@ -1049,8 +1054,8 @@ pub(crate) fn shares(profile: Profile, key: u64) -> bool {
 /// it one only for an explicit [ride](Pool::follow) of it, by its lease word; see
 /// [`end_direct`]. Work that may share a trip by its key departs by [`fly`] instead.
 #[inline]
-pub(crate) fn depart_direct<P, A>(
-    shared: &Shared<P, A>,
+pub(crate) fn depart_direct<Req, Res>(
+    shared: &Shared<Req, Res>,
     index: u16,
     profile: Profile,
     weight: u16,
@@ -1065,8 +1070,8 @@ pub(crate) fn depart_direct<P, A>(
 /// What [`depart_direct`] does once a driver drives the pool. Out of line: [`take`] is a
 /// lease's fast path first, and is inlined there.
 #[inline(never)]
-fn depart_by<P, A>(
-    shared: &Shared<P, A>,
+fn depart_by<Req, Res>(
+    shared: &Shared<Req, Res>,
     index: u16,
     profile: Profile,
     weight: u16,
@@ -1129,8 +1134,8 @@ const TRIES: usize = 16;
 /// pool its clock, and only while the policy lets a rider of every urgency join a trip in
 /// flight for some while.
 #[inline]
-pub(crate) fn fly<P, A>(
-    shared: &Shared<P, A>,
+pub(crate) fn fly<Req, Res>(
+    shared: &Shared<Req, Res>,
     index: u16,
     profile: Profile,
     key: u64,
@@ -1144,8 +1149,8 @@ pub(crate) fn fly<P, A>(
 
 /// What [`fly`] does once it has the driver's clock.
 #[inline(never)]
-fn fly_by<P, A>(
-    shared: &Shared<P, A>,
+fn fly_by<Req, Res>(
+    shared: &Shared<Req, Res>,
     index: u16,
     profile: Profile,
     key: u64,
@@ -1249,8 +1254,8 @@ fn fly_by<P, A>(
 /// on whoever joined in that moment, and goes to the scheduler as any request does. Both
 /// are `Err`: the caller pushes the request.
 #[inline]
-fn lead<P, A>(
-    shared: &Shared<P, A>,
+fn lead<Req, Res>(
+    shared: &Shared<Req, Res>,
     index: u16,
     profile: Profile,
     key: u64,
@@ -1281,8 +1286,8 @@ fn lead<P, A>(
 /// a flight to send off ([`hand_flight`]).
 #[cold]
 #[inline(never)]
-fn wait_or_land<P, A>(
-    shared: &Shared<P, A>,
+fn wait_or_land<Req, Res>(
+    shared: &Shared<Req, Res>,
     index: u16,
     profile: Profile,
     key: u64,
@@ -1309,8 +1314,8 @@ fn wait_or_land<P, A>(
 /// that urgency. A leader that was not there yet for that pass to find looks at its word
 /// once it is, and rings if it was moved up: one of the two sees the other, so no flight
 /// rests alone at an urgency below the one it waits at.
-fn rest_or_land<P, A>(
-    shared: &Shared<P, A>,
+fn rest_or_land<Req, Res>(
+    shared: &Shared<Req, Res>,
     index: u16,
     profile: Profile,
     key: u64,
@@ -1364,7 +1369,7 @@ pub(crate) fn stamp(nanos: u64) -> u64 {
 /// first to have joined first. By whoever closed the list.
 #[cold]
 #[inline(never)]
-pub(crate) fn send_on<P, A>(shared: &Shared<P, A>, top: u16) {
+pub(crate) fn send_on<Req, Res>(shared: &Shared<Req, Res>, top: u16) {
     let mut rider = reversed(shared, top);
     while rider != 0 {
         let next = shared.requests.get(rider).next();
@@ -1376,7 +1381,7 @@ pub(crate) fn send_on<P, A>(shared: &Shared<P, A>, top: u16) {
 /// [`send_on`], for one request, whose link has been read.
 #[cold]
 #[inline(never)]
-fn send_one_on<P, A>(shared: &Shared<P, A>, rider: u16) {
+fn send_one_on<Req, Res>(shared: &Shared<Req, Res>, rider: u16) {
     let node = shared.requests.get(rider);
     node.set_next(0);
     let urgency = node.word().unseat().profile().priority();
@@ -1385,7 +1390,7 @@ fn send_one_on<P, A>(shared: &Shared<P, A>, rider: u16) {
 
 /// The list `top` heads, latest first, turned round in place: returns its head, the first
 /// to have joined. By whoever closed the list, to which the links are then private.
-pub(crate) fn reversed<P, A>(shared: &Shared<P, A>, top: u16) -> u16 {
+pub(crate) fn reversed<Req, Res>(shared: &Shared<Req, Res>, top: u16) -> u16 {
     let (mut rider, mut before) = (top, 0);
     while rider != 0 {
         let node = shared.requests.get(rider);
@@ -1415,7 +1420,7 @@ pub(crate) fn reversed<P, A>(shared: &Shared<P, A>, top: u16) -> u16 {
 /// then whose answer the request reads; then its finish, which is what its caller's poll
 /// reads first. Its link is read before that, since the finish may free its index for a
 /// claimer to reset.
-pub(crate) fn land<P, A>(shared: &Shared<P, A>, leader: u16, key: u64, top: u16) {
+pub(crate) fn land<Req, Res>(shared: &Shared<Req, Res>, leader: u16, key: u64, top: u16) {
     let cell = shared.requests.get(leader);
     let mut rider = top;
     while rider != 0 {
@@ -1476,8 +1481,8 @@ pub(crate) fn answer(cell: &Node, rider: &Node, leader: u16) -> crate::readers::
 ///
 /// Work that shares nothing has no flight. The scheduler gives its departure a trip only
 /// for an explicit ride of it, by its lease word, and then ends it, on a word put here.
-pub(crate) fn end_direct<P, A>(
-    shared: &Shared<P, A>,
+pub(crate) fn end_direct<Req, Res>(
+    shared: &Shared<Req, Res>,
     dispatch: &Dispatch,
     runner: bool,
     lost: bool,
@@ -1492,8 +1497,8 @@ pub(crate) fn end_direct<P, A>(
 /// [`end_direct`], once the lease word says the departure is this party's to end: by its
 /// conclusion, or for a caller that gave up as it was granted, by the swap that took the
 /// grant.
-pub(crate) fn end_concluded<P, A>(
-    shared: &Shared<P, A>,
+pub(crate) fn end_concluded<Req, Res>(
+    shared: &Shared<Req, Res>,
     dispatch: &Dispatch,
     runner: bool,
     lost: bool,
@@ -1600,7 +1605,7 @@ fn wanted(prior: PoolStatus, weight: u16, terms: &Terms) -> bool {
 /// nobody writes while nobody waits alone. Whoever gives a count back and does not come here,
 /// or does not push after, strands such a waiter beside a free slot.
 #[inline]
-pub(crate) fn owed<P, A>(shared: &Shared<P, A>, prior: PoolStatus, weight: u16) -> bool {
+pub(crate) fn owed<Req, Res>(shared: &Shared<Req, Res>, prior: PoolStatus, weight: u16) -> bool {
     owed_by(&shared.alone, &shared.terms, prior, weight)
 }
 
@@ -1715,7 +1720,7 @@ pub(crate) fn offer(node: &Node, dispatch: &Dispatch) -> bool {
 /// the scheduler refuses it if it still waits; swap `GONE` into its lease word; then leave, as a
 /// ticket does. Returns the departure the scheduler granted meanwhile, if it had: nobody else
 /// will run that trip, so it is the caller's to complete, or to report lost.
-pub(crate) fn give_up<P, A>(shared: &Shared<P, A>, index: u16) -> Option<Dispatch> {
+pub(crate) fn give_up<Req, Res>(shared: &Shared<Req, Res>, index: u16) -> Option<Dispatch> {
     let node = shared.requests.get(index);
     if node.lease().flies() && withdraw(shared, index) {
         return None;
@@ -1749,7 +1754,7 @@ pub(crate) fn give_up<P, A>(shared: &Shared<P, A>, index: u16) -> Option<Dispatc
 /// `false` if it is not in the place: the scheduler has it, or whoever is handing it a slot.
 #[cold]
 #[inline(never)]
-fn withdraw<P, A>(shared: &Shared<P, A>, index: u16) -> bool {
+fn withdraw<Req, Res>(shared: &Shared<Req, Res>, index: u16) -> bool {
     let node = shared.requests.get(index);
     // The request's own fields, read while the index is this claim's: they make the word it
     // wrote, if it wrote itself in.
@@ -1777,8 +1782,8 @@ fn withdraw<P, A>(shared: &Shared<P, A>, index: u16) -> bool {
 /// one keeps the fence held for ever, so nothing ordinary is admitted again, as forgetting a
 /// `MutexGuard` keeps its mutex locked: nothing can tell a forgotten guard from a long job.
 #[must_use = "dropping a lease gives its slot back at once"]
-pub struct Permit<'a, P = (), A = ()> {
-    shared: &'a Shared<P, A>,
+pub struct Permit<'a, Req = (), Res = ()> {
+    shared: &'a Shared<Req, Res>,
     slot: u16,
     /// What the fast path took the slot with, to give back with it. A granted trip's weight is
     /// in its trip word.
@@ -1788,8 +1793,8 @@ pub struct Permit<'a, P = (), A = ()> {
     granted: Option<Dispatch>,
 }
 
-impl<'a, P, A> Permit<'a, P, A> {
-    fn fast(shared: &'a Shared<P, A>, slot: u16, weight: u16) -> Permit<'a, P, A> {
+impl<'a, Req, Res> Permit<'a, Req, Res> {
+    fn fast(shared: &'a Shared<Req, Res>, slot: u16, weight: u16) -> Permit<'a, Req, Res> {
         Permit {
             shared,
             slot,
@@ -1798,7 +1803,7 @@ impl<'a, P, A> Permit<'a, P, A> {
         }
     }
 
-    fn granted(shared: &'a Shared<P, A>, dispatch: Dispatch) -> Permit<'a, P, A> {
+    fn granted(shared: &'a Shared<Req, Res>, dispatch: Dispatch) -> Permit<'a, Req, Res> {
         Permit {
             shared,
             slot: dispatch.slot,
@@ -1830,7 +1835,7 @@ impl<'a, P, A> Permit<'a, P, A> {
     }
 }
 
-impl<P, A> Drop for Permit<'_, P, A> {
+impl<Req, Res> Drop for Permit<'_, Req, Res> {
     fn drop(&mut self) {
         let shared = self.shared;
         match self.granted {
@@ -1846,7 +1851,7 @@ impl<P, A> Drop for Permit<'_, P, A> {
     }
 }
 
-impl<P, A> fmt::Debug for Permit<'_, P, A> {
+impl<Req, Res> fmt::Debug for Permit<'_, Req, Res> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Permit")
             .field("slot", &self.slot)
@@ -1867,7 +1872,7 @@ pub(crate) struct RawPermit {
 }
 
 #[cfg(feature = "tower")]
-impl<'a, P, A> Permit<'a, P, A> {
+impl<'a, Req, Res> Permit<'a, Req, Res> {
     /// Take the borrow off. Nothing is given back: whoever has the raw lease owes it.
     pub(crate) fn into_raw(self) -> RawPermit {
         let raw = RawPermit {
@@ -1886,7 +1891,10 @@ impl<'a, P, A> Permit<'a, P, A> {
     /// `raw` came from [`into_raw`](Permit::into_raw) on a lease of `pool`, and is put back
     /// together once: a lease made twice gives its slot back twice, and one of another pool
     /// gives back a slot nobody took.
-    pub(crate) unsafe fn from_raw(pool: &'a Pool<P, A>, raw: RawPermit) -> Permit<'a, P, A> {
+    pub(crate) unsafe fn from_raw(
+        pool: &'a Pool<Req, Res>,
+        raw: RawPermit,
+    ) -> Permit<'a, Req, Res> {
         Permit {
             shared: pool.shared(),
             slot: raw.slot,
@@ -1905,7 +1913,7 @@ pub(crate) struct RawAcquire {
 }
 
 #[cfg(feature = "tower")]
-impl<'a, P, A> Acquire<'a, P, A> {
+impl<'a, Req, Res> Acquire<'a, Req, Res> {
     /// Take the borrow off. Nothing is given up: the request keeps its place, and whoever has
     /// the raw leasing owes its poll or its drop.
     pub(crate) fn into_raw(mut self) -> RawAcquire {
@@ -1924,7 +1932,10 @@ impl<'a, P, A> Acquire<'a, P, A> {
     ///
     /// `raw` came from [`into_raw`](Acquire::into_raw) on a leasing of `pool`, and is put back
     /// together once: the request it names has one poller, and is given up once.
-    pub(crate) unsafe fn from_raw(pool: &'a Pool<P, A>, raw: RawAcquire) -> Acquire<'a, P, A> {
+    pub(crate) unsafe fn from_raw(
+        pool: &'a Pool<Req, Res>,
+        raw: RawAcquire,
+    ) -> Acquire<'a, Req, Res> {
         Acquire {
             pool,
             // SAFETY: a raw lease inside a raw leasing came from that leasing's own, of `pool`.
@@ -1955,18 +1966,18 @@ impl<'a, P, A> Acquire<'a, P, A> {
 /// scheduler's among them; give such a loop an await that yields, or wrap the lease in
 /// something that spends the budget, as `tokio::sync::Semaphore::acquire` does.
 #[must_use = "a lease does nothing unless polled; dropping it gives up"]
-pub struct Acquire<'a, P = (), A = ()> {
-    pool: &'a Pool<P, A>,
+pub struct Acquire<'a, Req = (), Res = ()> {
+    pool: &'a Pool<Req, Res>,
     /// What the fast path took, until it is polled out.
-    ready: Option<Permit<'a, P, A>>,
+    ready: Option<Permit<'a, Req, Res>>,
     /// The request that waits, with the scheduler or alone, or zero.
     index: u16,
     /// The pool had no room for a request to wait, and the caller has not been told yet.
     full: bool,
 }
 
-impl<'a, P, A> Acquire<'a, P, A> {
-    pub(crate) fn ready(pool: &'a Pool<P, A>, slot: u16, weight: u16) -> Acquire<'a, P, A> {
+impl<'a, Req, Res> Acquire<'a, Req, Res> {
+    pub(crate) fn ready(pool: &'a Pool<Req, Res>, slot: u16, weight: u16) -> Acquire<'a, Req, Res> {
         Acquire {
             pool,
             ready: Some(Permit::fast(pool.shared(), slot, weight)),
@@ -1975,7 +1986,7 @@ impl<'a, P, A> Acquire<'a, P, A> {
         }
     }
 
-    pub(crate) fn queued(pool: &'a Pool<P, A>, index: u16) -> Acquire<'a, P, A> {
+    pub(crate) fn queued(pool: &'a Pool<Req, Res>, index: u16) -> Acquire<'a, Req, Res> {
         Acquire {
             pool,
             ready: None,
@@ -1986,7 +1997,7 @@ impl<'a, P, A> Acquire<'a, P, A> {
 
     /// A lease that will not come: the pool had no room for its request to wait. Its first
     /// poll says so.
-    pub(crate) fn full(pool: &'a Pool<P, A>) -> Acquire<'a, P, A> {
+    pub(crate) fn full(pool: &'a Pool<Req, Res>) -> Acquire<'a, Req, Res> {
         Acquire {
             pool,
             ready: None,
@@ -2014,7 +2025,7 @@ impl<'a, P, A> Acquire<'a, P, A> {
     /// ## Panics
     ///
     /// Panics if polled again after it resolved.
-    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Permit<'a, P, A>, Error>> {
+    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Permit<'a, Req, Res>, Error>> {
         if let Some(lease) = self.ready.take() {
             return Poll::Ready(Ok(lease));
         }
@@ -2064,21 +2075,24 @@ impl<'a, P, A> Acquire<'a, P, A> {
     ///
     /// Panics if it has said so already, or the lease resolved any other way.
     #[cold]
-    fn unqueued(&mut self) -> Poll<Result<Permit<'a, P, A>, Error>> {
+    fn unqueued(&mut self) -> Poll<Result<Permit<'a, Req, Res>, Error>> {
         assert!(core::mem::take(&mut self.full), "polled after it resolved");
         Poll::Ready(Err(Error::Full))
     }
 }
 
-impl<'a, P, A> Future for Acquire<'a, P, A> {
-    type Output = Result<Permit<'a, P, A>, Error>;
+impl<'a, Req, Res> Future for Acquire<'a, Req, Res> {
+    type Output = Result<Permit<'a, Req, Res>, Error>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<Permit<'a, P, A>, Error>> {
+    fn poll(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Permit<'a, Req, Res>, Error>> {
         Acquire::poll(self.get_mut(), cx)
     }
 }
 
-impl<P, A> Drop for Acquire<'_, P, A> {
+impl<Req, Res> Drop for Acquire<'_, Req, Res> {
     /// A slot still held in `ready` goes back with it. A request that waits alone, with
     /// nobody come for it, is taken back out and is over. Any other is given up as `give_up`
     /// says, and what was granted already is given back here, since nobody else will: a trip
@@ -2120,7 +2134,7 @@ impl<P, A> Drop for Acquire<'_, P, A> {
     }
 }
 
-impl<P, A> fmt::Debug for Acquire<'_, P, A> {
+impl<Req, Res> fmt::Debug for Acquire<'_, Req, Res> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Acquire")
             .field("ready", &self.ready)

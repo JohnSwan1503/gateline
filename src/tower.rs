@@ -64,7 +64,7 @@
 //! trip of the pool. The first to be admitted leads: it takes the slot and calls the service.
 //! The rest wait, and are handed clones of its response out of the one cell the leader put it
 //! in, so a response must be `Clone` and `Sync`. The pool's answers are those responses: a
-//! `Pool<(), R>` stands behind a service that responds with `R`.
+//! `Pool<(), Res>` stands behind a service that responds with `Res`.
 //!
 //! ```
 //! use std::convert::Infallible;

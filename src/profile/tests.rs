@@ -69,7 +69,7 @@ fn effect_is_a_thermometer_code() {
                 Some(a.max(b))
             );
             if a <= b {
-                assert!(a.grants().covers(b.grants()), "stronger withholds more");
+                assert!(a.allows().covers(b.allows()), "stronger withholds more");
             }
         }
     }
@@ -86,71 +86,73 @@ fn effect_is_a_thermometer_code() {
 }
 
 #[test]
-fn grants_and_needs_are_the_documented_tables() {
-    assert_eq!(Effect::ReadOnly.grants(), Grant::Both);
+fn what_each_effect_and_hold_allows_is_the_documented_table() {
+    assert_eq!(Effect::ReadOnly.allows(), Sharing::Any);
     assert_eq!(
-        Effect::Write.grants(),
-        Grant::Both,
+        Effect::Write.allows(),
+        Sharing::Any,
         "an idempotent write rides"
     );
-    assert_eq!(Effect::Exclusive.grants(), Grant::None);
+    assert_eq!(Effect::Exclusive.allows(), Sharing::Unshared);
 
-    assert_eq!(Hold::Brief.grants(), Grant::Both);
-    assert_eq!(Hold::Long.grants(), Grant::Ride);
-    assert_eq!(Hold::Pinned.grants(), Grant::None);
-    assert_eq!(Hold::OpenEnded.grants(), Grant::Both);
+    assert_eq!(Hold::Brief.allows(), Sharing::Any);
+    assert_eq!(Hold::Long.allows(), Sharing::Coalesce);
+    assert_eq!(Hold::Pinned.allows(), Sharing::Unshared);
+    assert_eq!(Hold::OpenEnded.allows(), Sharing::Any);
     assert!(!Hold::Brief.needs_release());
     assert!(!Hold::Long.needs_release());
     assert!(Hold::Pinned.needs_release());
     assert!(Hold::OpenEnded.needs_release());
 
-    assert_eq!(Sharing::Singular.needs(), Grant::None);
-    assert_eq!(Sharing::Rideable.needs(), Grant::Ride);
-    assert_eq!(Sharing::Batchable.needs(), Grant::Batch);
-    assert_eq!(Sharing::Any.needs(), Grant::Both);
+    assert_eq!(Sharing::Unshared.discriminant(), 0b00);
+    assert_eq!(Sharing::Coalesce.discriminant(), 0b01);
+    assert_eq!(Sharing::Batch.discriminant(), 0b10);
+    assert_eq!(Sharing::Any.discriminant(), 0b11);
 }
 
 #[test]
-fn sharing_is_the_grant_lane() {
+fn sharing_is_its_two_bits() {
     for sharing in Sharing::ALL {
-        assert_eq!(Sharing::from_grant(sharing.needs()), sharing);
+        assert_eq!(Sharing::from_bits(sharing.discriminant()), sharing);
+        assert_eq!(Sharing::of(sharing.coalesces(), sharing.batches()), sharing);
     }
-    for grant in Grant::ALL {
-        assert_eq!(Sharing::from_grant(grant).needs(), grant);
-    }
-    assert_eq!(Sharing::Any.without(Grant::Ride), Sharing::Batchable);
-    assert_eq!(Sharing::Any.without(Grant::Batch), Sharing::Rideable);
-    assert_eq!(Sharing::Any.without(Grant::None), Sharing::Any);
-    assert_eq!(Sharing::Rideable.without(Grant::Batch), Sharing::Rideable);
-    assert_eq!(Sharing::Singular.without(Grant::Both), Sharing::Singular);
+    assert_eq!(Sharing::Any.without(Sharing::Coalesce), Sharing::Batch);
+    assert_eq!(Sharing::Any.without(Sharing::Batch), Sharing::Coalesce);
+    assert_eq!(Sharing::Any.without(Sharing::Unshared), Sharing::Any);
+    assert_eq!(Sharing::Coalesce.without(Sharing::Batch), Sharing::Coalesce);
+    assert_eq!(Sharing::Unshared.without(Sharing::Any), Sharing::Unshared);
 }
 
 #[test]
-fn grant_is_a_two_bit_set() {
-    assert_eq!(Grant::None.riding().batching(), Grant::Both);
-    assert_eq!(Grant::Both.complement(), Grant::None);
-    assert_eq!(Grant::Ride.complement(), Grant::Batch);
-    assert_eq!(Grant::Ride.and(Grant::Batch), Grant::None);
-    assert_eq!(Grant::Ride.or(Grant::Batch), Grant::Both);
-    assert_eq!(Grant::Both.without(Grant::Ride), Grant::Batch);
-    assert_eq!(Grant::Ride.without(Grant::Batch), Grant::Ride);
-    assert_eq!(Grant::from_bits(0xFF), Grant::Both, "high bits are dropped");
-    for a in Grant::ALL {
-        for b in Grant::ALL {
+fn sharing_is_a_two_bit_set() {
+    assert_eq!(Sharing::Unshared.with_coalesce().with_batch(), Sharing::Any);
+    assert_eq!(Sharing::Any.complement(), Sharing::Unshared);
+    assert_eq!(Sharing::Coalesce.complement(), Sharing::Batch);
+    assert_eq!(Sharing::Coalesce.and(Sharing::Batch), Sharing::Unshared);
+    assert_eq!(Sharing::Coalesce.or(Sharing::Batch), Sharing::Any);
+    assert_eq!(Sharing::Any.without(Sharing::Coalesce), Sharing::Batch);
+    assert_eq!(Sharing::Coalesce.without(Sharing::Batch), Sharing::Coalesce);
+    assert_eq!(
+        Sharing::from_bits(0xFF),
+        Sharing::Any,
+        "high bits are dropped"
+    );
+    for a in Sharing::ALL {
+        for b in Sharing::ALL {
             assert_eq!(a.covers(b), a.and(b) == b, "{a:?} covers {b:?}");
             assert_eq!(a.without(b), a.and(b.complement()));
         }
     }
-    assert_eq!(format!("{:?}", Grant::Both), "Both");
-    assert_eq!(format!("{:?}", Grant::Ride), "Ride");
+    assert_eq!(format!("{:?}", Sharing::Any), "Any");
+    assert_eq!(format!("{:?}", Sharing::Coalesce), "Coalesce");
 }
 
 #[test]
 fn consistency_is_one_mask() {
     for (effect, hold, sharing) in triples() {
-        let by_grant = effect.grants().and(hold.grants()).covers(sharing.needs());
+        let by_sharing = effect.allows().and(hold.allows()).covers(sharing);
         let by_mask = sharing.discriminant() & (effect.discriminant() | hold.discriminant()) == 0;
-        assert_eq!(by_grant, by_mask, "{effect:?} {hold:?} {sharing:?}");
+        assert_eq!(by_sharing, by_mask, "{effect:?} {hold:?} {sharing:?}");
         assert_eq!(
             Profile::try_new(effect, hold, sharing, Urgency::Deferred).is_some(),
             by_mask
@@ -163,16 +165,16 @@ fn only_exclusive_and_pinned_work_share_nothing() {
     let mut built = 0;
     for (effect, hold, sharing) in triples() {
         let profile = Profile::try_new(effect, hold, sharing, Urgency::Interactive);
-        if effect == Effect::Exclusive && sharing != Sharing::Singular {
+        if effect == Effect::Exclusive && sharing != Sharing::Unshared {
             assert!(profile.is_none(), "exclusive work shares nothing");
         }
-        if hold == Hold::Pinned && sharing != Sharing::Singular {
+        if hold == Hold::Pinned && sharing != Sharing::Unshared {
             assert!(profile.is_none(), "a pinned slot is one caller's");
         }
-        if hold == Hold::Long && sharing.needs().batch() {
+        if hold == Hold::Long && sharing.batches() {
             assert!(profile.is_none(), "a scan is not batched");
         }
-        if sharing == Sharing::Singular {
+        if sharing == Sharing::Unshared {
             assert!(profile.is_some(), "singular work needs nothing");
         }
         if effect != Effect::Exclusive && matches!(hold, Hold::Brief | Hold::OpenEnded) {
@@ -188,7 +190,7 @@ fn only_exclusive_and_pinned_work_share_nothing() {
         Profile::try_new(
             Effect::Write,
             Hold::Brief,
-            Sharing::Rideable,
+            Sharing::Coalesce,
             Urgency::Interactive
         )
         .is_some(),
@@ -209,15 +211,15 @@ fn only_exclusive_and_pinned_work_share_nothing() {
 #[test]
 fn the_ready_made_profiles_are_what_they_say() {
     let made = |effect, sharing| Profile::new(effect, Hold::Brief, sharing, Urgency::Interactive);
-    assert_eq!(Profile::read(), made(Effect::ReadOnly, Sharing::Rideable));
+    assert_eq!(Profile::read(), made(Effect::ReadOnly, Sharing::Coalesce));
     assert_eq!(
         Profile::read_batched(),
-        made(Effect::ReadOnly, Sharing::Batchable)
+        made(Effect::ReadOnly, Sharing::Batch)
     );
-    assert_eq!(Profile::write(), made(Effect::Write, Sharing::Singular));
+    assert_eq!(Profile::write(), made(Effect::Write, Sharing::Unshared));
     assert_eq!(
         Profile::write_batched(),
-        made(Effect::Write, Sharing::Batchable)
+        made(Effect::Write, Sharing::Batch)
     );
 }
 
@@ -294,7 +296,7 @@ fn from_bits_rejects_junk() {
         Some(Profile::new(
             Effect::Write,
             Hold::Brief,
-            Sharing::Rideable,
+            Sharing::Coalesce,
             Urgency::Interactive
         )),
         "an idempotent write rides"
@@ -314,7 +316,7 @@ fn from_bits_rejects_junk() {
         Some(Profile::new(
             Effect::ReadOnly,
             Hold::Brief,
-            Sharing::Singular,
+            Sharing::Unshared,
             Urgency::Opportunistic
         ))
     );

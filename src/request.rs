@@ -63,7 +63,7 @@
 //! let seen = request.load();
 //! if node.state() == State::Waiting
 //!     && !seen.history().cancelled()
-//!     && seen.profile().needs().ride()
+//!     && seen.profile().sharing().coalesces()
 //! {
 //!     match request.seat(seen, Role::Rider, trip) {
 //!         Ok(_) => { /* it rides */ }

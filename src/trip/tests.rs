@@ -77,13 +77,13 @@ fn new_is_a_trip_of_one() {
     assert_eq!(trip.progress(), Progress::Pending);
     assert_eq!(trip.cohort(CAP), 1);
     assert_eq!(trip.cohort(1), 1);
-    assert!(trip.admits(Grant::Ride, CAP));
-    assert!(trip.admits(Grant::Batch, CAP));
-    assert!(!trip.admits(Grant::Ride, 1), "full at a cap of one");
-    let solo = Trip::new(Sharing::Singular, 5);
-    assert!(!solo.admits(Grant::Ride, CAP) && !solo.admits(Grant::Batch, CAP));
-    let rideable = Trip::new(Sharing::Rideable, 5);
-    assert!(rideable.admits(Grant::Ride, CAP) && !rideable.admits(Grant::Batch, CAP));
+    assert!(trip.admits(Sharing::Coalesce, CAP));
+    assert!(trip.admits(Sharing::Batch, CAP));
+    assert!(!trip.admits(Sharing::Coalesce, 1), "full at a cap of one");
+    let solo = Trip::new(Sharing::Unshared, 5);
+    assert!(!solo.admits(Sharing::Coalesce, CAP) && !solo.admits(Sharing::Batch, CAP));
+    let rideable = Trip::new(Sharing::Coalesce, 5);
+    assert!(rideable.admits(Sharing::Coalesce, CAP) && !rideable.admits(Sharing::Batch, CAP));
 }
 
 #[test]
@@ -96,22 +96,22 @@ fn value_moves_match_the_atomic_ones() {
         u16::MAX,
         "saturates at the value level"
     );
-    assert_eq!(trip.narrowed(Grant::Ride).open(), Sharing::Batchable);
-    assert_eq!(trip.closed().open(), Sharing::Singular);
+    assert_eq!(trip.narrowed(Sharing::Coalesce).open(), Sharing::Batch);
+    assert_eq!(trip.closed().open(), Sharing::Unshared);
     let departed = trip.departed(7);
     assert_eq!(departed.slot(), 7);
     assert_eq!(departed.progress(), Progress::Underway);
     assert_eq!(
         departed.open(),
-        Sharing::Rideable,
+        Sharing::Coalesce,
         "batching ended, riding did not"
     );
-    assert!(!departed.admits(Grant::Batch, CAP));
-    assert!(departed.admits(Grant::Ride, CAP));
+    assert!(!departed.admits(Sharing::Batch, CAP));
+    assert!(departed.admits(Sharing::Coalesce, CAP));
     assert_eq!(departed.finished().progress(), Progress::Done);
     assert_eq!(trip.finished().progress(), Progress::Abandoned);
     assert!(
-        !trip.finished().admits(Grant::Ride, CAP),
+        !trip.finished().admits(Sharing::Coalesce, CAP),
         "nothing joins what is over"
     );
     assert!(
@@ -147,8 +147,8 @@ fn lanes_sit_where_the_docs_say() {
     assert_eq!(trip.ticketed().to_bits(), bits + tickets_lane(1));
     assert_eq!(trip.weighed(3).to_bits(), bits + weight_lane(3));
     assert_eq!(
-        trip.narrowed(Grant::Ride).to_bits(),
-        bits & !open_lane(Grant::Ride)
+        trip.narrowed(Sharing::Coalesce).to_bits(),
+        bits & !open_lane(Sharing::Coalesce)
     );
     assert_eq!(
         trip.finished().to_bits(),
@@ -156,10 +156,10 @@ fn lanes_sit_where_the_docs_say() {
     );
     assert_eq!(
         trip.departed(7).to_bits(),
-        (bits & !open_lane(Grant::Batch)) | progress_lane(Progress::Underway) | slot_lane(7)
+        (bits & !open_lane(Sharing::Batch)) | progress_lane(Progress::Underway) | slot_lane(7)
     );
     let [open, progress, _, _, _, _, s0, s1] = trip.departed(0x1234).to_bits().to_ne_bytes();
-    assert_eq!(open, Sharing::Rideable.discriminant());
+    assert_eq!(open, Sharing::Coalesce.discriminant());
     assert_eq!(progress, Progress::Underway.discriminant());
     assert_eq!(u16::from_ne_bytes([s0, s1]), 0x1234);
 }
@@ -178,35 +178,37 @@ fn from_bits_rejects_junk() {
         "progress out of range"
     );
     assert_eq!(
-        Trip::try_new(Sharing::Singular, Progress::Underway, 1, 0, 0),
+        Trip::try_new(Sharing::Unshared, Progress::Underway, 1, 0, 0),
         None,
         "departed without a slot"
     );
     assert_eq!(
-        Trip::try_new(Sharing::Singular, Progress::Pending, 1, 0, 7),
+        Trip::try_new(Sharing::Unshared, Progress::Pending, 1, 0, 7),
         None,
         "a slot without departing"
     );
     assert_eq!(
-        Trip::try_new(Sharing::Batchable, Progress::Underway, 1, 0, 7),
+        Trip::try_new(Sharing::Batch, Progress::Underway, 1, 0, 7),
         None,
         "open to batching while under way"
     );
-    assert!(Trip::try_new(Sharing::Rideable, Progress::Underway, 1, 0, 7).is_some());
+    assert!(Trip::try_new(Sharing::Coalesce, Progress::Underway, 1, 0, 7).is_some());
     assert_eq!(
         Trip::from_bits(0),
-        Trip::try_new(Sharing::Singular, Progress::Pending, 0, 0, 0)
+        Trip::try_new(Sharing::Unshared, Progress::Pending, 0, 0, 0)
     );
 }
 
 #[test]
 fn join_hands_out_tickets_and_the_filler_closes() {
     let trip = AtomicTrip::new(Trip::new(Sharing::Any, 2));
-    assert_eq!(trip.join(Grant::Ride, 3, 1, u16::MAX), Ok(1));
+    assert_eq!(trip.join(Sharing::Coalesce, 3, 1, u16::MAX), Ok(1));
     assert_eq!(trip.open(), Sharing::Any, "room for one more");
-    assert_eq!(trip.join(Grant::Batch, 3, 4, u16::MAX), Ok(2));
-    assert_eq!(trip.open(), Sharing::Singular, "the filler closed it");
-    let full = trip.join(Grant::Ride, 3, 1, u16::MAX).expect_err("closed");
+    assert_eq!(trip.join(Sharing::Batch, 3, 4, u16::MAX), Ok(2));
+    assert_eq!(trip.open(), Sharing::Unshared, "the filler closed it");
+    let full = trip
+        .join(Sharing::Coalesce, 3, 1, u16::MAX)
+        .expect_err("closed");
     assert_eq!(
         full.tickets(),
         3,
@@ -218,12 +220,12 @@ fn join_hands_out_tickets_and_the_filler_closes() {
 
 #[test]
 fn join_checks_the_kind() {
-    let trip = AtomicTrip::new(Trip::new(Sharing::Rideable, 0));
-    assert!(trip.join(Grant::Batch, CAP, 0, u16::MAX).is_err());
-    assert_eq!(trip.join(Grant::Ride, CAP, 0, u16::MAX), Ok(1));
-    trip.narrow(Grant::Ride);
+    let trip = AtomicTrip::new(Trip::new(Sharing::Coalesce, 0));
+    assert!(trip.join(Sharing::Batch, CAP, 0, u16::MAX).is_err());
+    assert_eq!(trip.join(Sharing::Coalesce, CAP, 0, u16::MAX), Ok(1));
+    trip.narrow(Sharing::Coalesce);
     assert!(
-        trip.join(Grant::Ride, CAP, 0, u16::MAX).is_err(),
+        trip.join(Sharing::Coalesce, CAP, 0, u16::MAX).is_err(),
         "the window closed"
     );
     assert_eq!(trip.load().tickets(), 2, "no void tickets at the load");
@@ -234,44 +236,47 @@ fn a_void_ticket_costs_nothing_but_closes_a_full_trip() {
     // A joiner that loaded before the trip filled, and added after.
     let trip = AtomicTrip::new(Trip::try_new(Sharing::Any, Progress::Pending, CAP, 0, 0).unwrap());
     let seen = Trip::new(Sharing::Any, 0);
-    assert!(seen.admits(Grant::Ride, CAP), "what the late joiner saw");
+    assert!(
+        seen.admits(Sharing::Coalesce, CAP),
+        "what the late joiner saw"
+    );
     let prior = Trip::from_bits(trip.0.fetch_add(tickets_lane(1), Ordering::AcqRel)).unwrap();
-    assert!(!prior.admits(Grant::Ride, CAP), "the ticket is void");
+    assert!(!prior.admits(Sharing::Coalesce, CAP), "the ticket is void");
     assert_eq!(trip.load().tickets(), CAP + 1, "and never undone");
     assert_eq!(trip.load().cohort(CAP), CAP, "but counts for nothing");
     // Through the API the same late joiner closes the trip.
     let trip = AtomicTrip::new(Trip::try_new(Sharing::Any, Progress::Pending, CAP, 0, 0).unwrap());
-    assert!(trip.join(Grant::Ride, CAP, 1, u16::MAX).is_err());
+    assert!(trip.join(Sharing::Coalesce, CAP, 1, u16::MAX).is_err());
     assert_eq!(trip.load().weight(), 0, "no weight for a void ticket");
 }
 
 #[test]
 fn departure_ends_batching_not_riding() {
     let trip = AtomicTrip::new(Trip::new(Sharing::Any, 2));
-    assert_eq!(trip.join(Grant::Batch, CAP, 3, u16::MAX), Ok(1));
+    assert_eq!(trip.join(Sharing::Batch, CAP, 3, u16::MAX), Ok(1));
     let before = trip.depart(7);
     assert_eq!(before.cohort(CAP), 2);
     assert_eq!(before.progress(), Progress::Pending);
     let now = trip.load();
     assert_eq!(now.progress(), Progress::Underway);
     assert_eq!(now.slot(), 7);
-    assert_eq!(now.open(), Sharing::Rideable);
-    assert!(trip.join(Grant::Batch, CAP, 1, u16::MAX).is_err());
-    assert_eq!(trip.join(Grant::Ride, CAP, 1, u16::MAX), Ok(2));
+    assert_eq!(now.open(), Sharing::Coalesce);
+    assert!(trip.join(Sharing::Batch, CAP, 1, u16::MAX).is_err());
+    assert_eq!(trip.join(Sharing::Coalesce, CAP, 1, u16::MAX), Ok(2));
     assert_eq!(trip.finish().weight(), 6);
     assert_eq!(trip.progress(), Progress::Done);
     assert!(
-        trip.join(Grant::Ride, CAP, 1, u16::MAX).is_err(),
+        trip.join(Sharing::Coalesce, CAP, 1, u16::MAX).is_err(),
         "nothing joins what is over"
     );
 }
 
 #[test]
 fn finish_is_done_or_abandoned() {
-    let never_left = AtomicTrip::new(Trip::new(Sharing::Singular, 0));
+    let never_left = AtomicTrip::new(Trip::new(Sharing::Unshared, 0));
     assert_eq!(never_left.finish().progress(), Progress::Pending);
     assert_eq!(never_left.progress(), Progress::Abandoned);
-    let left = AtomicTrip::new(Trip::new(Sharing::Singular, 0).departed(3));
+    let left = AtomicTrip::new(Trip::new(Sharing::Unshared, 0).departed(3));
     assert_eq!(left.finish().progress(), Progress::Underway);
     assert_eq!(left.progress(), Progress::Done);
     assert_eq!(
@@ -289,9 +294,9 @@ fn concurrent_joins_hand_out_distinct_tickets_up_to_the_cap() {
             .map(|i| {
                 let trip = Arc::clone(&trip);
                 let kind = if i % 2 == 0 {
-                    Grant::Ride
+                    Sharing::Coalesce
                 } else {
-                    Grant::Batch
+                    Sharing::Batch
                 };
                 thread::spawn(move || trip.join(kind, 8, 1, u16::MAX).ok())
             })
@@ -307,7 +312,7 @@ fn concurrent_joins_hand_out_distinct_tickets_up_to_the_cap() {
         );
         assert_eq!(distinct, (1..8).collect());
         let end = trip.load();
-        assert_eq!(end.open(), Sharing::Singular, "the filler closed it");
+        assert_eq!(end.open(), Sharing::Unshared, "the filler closed it");
         assert_eq!(end.cohort(8), 8);
         assert_eq!(end.weight(), 8, "one per member, none for a void ticket");
         assert!(end.tickets() >= 8);
@@ -317,8 +322,8 @@ fn concurrent_joins_hand_out_distinct_tickets_up_to_the_cap() {
 #[test]
 fn a_reset_starts_the_word_over_whatever_it_held() {
     let trip = AtomicTrip::new(Trip::new(Sharing::Any, 9).departed(2));
-    trip.reset(Trip::new(Sharing::Singular, 0));
-    assert_eq!(trip.load(), Trip::new(Sharing::Singular, 0));
+    trip.reset(Trip::new(Sharing::Unshared, 0));
+    assert_eq!(trip.load(), Trip::new(Sharing::Unshared, 0));
 }
 
 #[test]

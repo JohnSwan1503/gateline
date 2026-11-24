@@ -186,7 +186,7 @@ fn wait<T>(
 }
 
 fn exclusive_profile(urgency: Urgency) -> Profile {
-    Profile::new(Effect::Exclusive, Hold::Brief, Sharing::Singular, urgency)
+    Profile::new(Effect::Exclusive, Hold::Brief, Sharing::Unshared, urgency)
 }
 
 struct Rng(u64);

@@ -1215,7 +1215,7 @@ fn dispatch_pairs(tasks: u64, slots: u16, combining: bool) -> Round {
 const BATCHED: Profile = Profile::new(
     Effect::ReadOnly,
     Hold::Brief,
-    Sharing::Batchable,
+    Sharing::Batch,
     Urgency::Interactive,
 );
 

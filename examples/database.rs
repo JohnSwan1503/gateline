@@ -43,7 +43,7 @@ use gateline::{
 const MIGRATION: Profile = Profile::new(
     Effect::Exclusive,
     Hold::Long,
-    Sharing::Singular,
+    Sharing::Unshared,
     Urgency::Interactive,
 );
 
@@ -51,7 +51,7 @@ const MIGRATION: Profile = Profile::new(
 const LISTEN: Profile = Profile::new(
     Effect::ReadOnly,
     Hold::OpenEnded,
-    Sharing::Singular,
+    Sharing::Unshared,
     Urgency::Interactive,
 );
 

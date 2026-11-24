@@ -39,7 +39,6 @@
 //! `fetch_or` on the request word that holds the profile.
 
 mod effect;
-mod grant;
 mod hold;
 mod sharing;
 mod urgency;
@@ -50,7 +49,6 @@ mod tests;
 use core::hint::cold_path;
 
 pub use effect::Effect;
-pub use grant::Grant;
 pub use hold::Hold;
 pub use sharing::Sharing;
 pub use urgency::Urgency;
@@ -91,7 +89,7 @@ impl Profile {
             sharing,
             urgency,
         };
-        if profile.grants().covers(profile.needs()) {
+        if profile.allows().covers(profile.sharing) {
             Some(profile)
         } else {
             None
@@ -117,7 +115,7 @@ impl Profile {
     ///     Profile::new(
     ///         Effect::Write,
     ///         Hold::Long,
-    ///         Sharing::Batchable,
+    ///         Sharing::Batch,
     ///         Urgency::Deferred
     ///     )
     /// };
@@ -138,7 +136,7 @@ impl Profile {
     ///     Profile::new(
     ///         Effect::Write,
     ///         Hold::Brief,
-    ///         Sharing::Rideable,
+    ///         Sharing::Coalesce,
     ///         Urgency::Interactive,
     ///     )
     /// };
@@ -158,7 +156,7 @@ impl Profile {
         Profile::new(
             Effect::ReadOnly,
             Hold::Brief,
-            Sharing::Rideable,
+            Sharing::Coalesce,
             Urgency::Interactive,
         )
     }
@@ -169,7 +167,7 @@ impl Profile {
         Profile::new(
             Effect::Write,
             Hold::Brief,
-            Sharing::Singular,
+            Sharing::Unshared,
             Urgency::Interactive,
         )
     }
@@ -182,7 +180,7 @@ impl Profile {
         Profile::new(
             Effect::ReadOnly,
             Hold::Brief,
-            Sharing::Batchable,
+            Sharing::Batch,
             Urgency::Interactive,
         )
     }
@@ -193,7 +191,7 @@ impl Profile {
         Profile::new(
             Effect::Write,
             Hold::Brief,
-            Sharing::Batchable,
+            Sharing::Batch,
             Urgency::Interactive,
         )
     }
@@ -216,7 +214,7 @@ impl Profile {
 
     /// The same work, giving up these ways of sharing. Needing less never fails.
     #[inline]
-    pub const fn narrowed(self, grant: Grant) -> Profile {
+    pub const fn narrowed(self, grant: Sharing) -> Profile {
         Profile {
             sharing: self.sharing.without(grant),
             ..self
@@ -225,8 +223,8 @@ impl Profile {
 
     /// The same work, sharing nothing.
     #[inline]
-    pub const fn solo(self) -> Profile {
-        self.narrowed(Grant::Both)
+    pub const fn unshared(self) -> Profile {
+        self.narrowed(Sharing::Any)
     }
 }
 
@@ -302,14 +300,8 @@ impl Profile {
 
     /// What the effect and hold together let callers share.
     #[inline]
-    pub const fn grants(&self) -> Grant {
-        self.effect.grants().and(self.hold.grants())
-    }
-
-    /// What the sharing asks for.
-    #[inline]
-    pub const fn needs(&self) -> Grant {
-        self.sharing.needs()
+    pub const fn allows(&self) -> Sharing {
+        self.effect.allows().and(self.hold.allows())
     }
 }
 

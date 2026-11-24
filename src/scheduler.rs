@@ -122,7 +122,6 @@ use crate::{
     },
     profile::{
         Effect,
-        Grant,
         Sharing,
         Urgency,
     },
@@ -718,7 +717,7 @@ impl<P, A> Scheduler<P, A> {
         shared
             .trips
             .get(trip)
-            .reset(Trip::new(Sharing::Singular, node.weight()));
+            .reset(Trip::new(Sharing::Unshared, node.weight()));
         shared.trips.get(trip).depart(slot);
         shared.heads[usize::from(trip)]
             .store(u64::from(leader), core::sync::atomic::Ordering::Relaxed);
@@ -796,7 +795,7 @@ impl<P, A> Scheduler<P, A> {
                 let _ = shared
                     .trips
                     .get(trip)
-                    .join(Grant::Ride, u16::MAX, 0, u16::MAX);
+                    .join(Sharing::Coalesce, u16::MAX, 0, u16::MAX);
                 shared.requests.get(last).set_next(rider);
                 last = rider;
             } else {
@@ -1312,11 +1311,11 @@ impl<P, A> Scheduler<P, A> {
         let open = if key != 0 {
             profile.sharing()
         } else {
-            Sharing::Singular
+            Sharing::Unshared
         };
         // Does this call hold the key's slot, for an entry in `open` it has yet to make?
         let mut held = false;
-        if open != Sharing::Singular {
+        if open != Sharing::Unshared {
             if let Some(trip) = self.open.get(key) {
                 if self.join(trip, index, word, now) {
                     return;
@@ -1367,7 +1366,7 @@ impl<P, A> Scheduler<P, A> {
             return;
         }
         let timed = profile.urgency() == Urgency::Deferred
-            || (self.policy.batch_hold != Duration::ZERO && open.needs().batch());
+            || (self.policy.batch_hold != Duration::ZERO && open.batches());
         self.trips[trip as usize] = Some(Standing {
             key,
             cap: batch_max,
@@ -1384,7 +1383,7 @@ impl<P, A> Scheduler<P, A> {
             runs: false,
             late: 0,
         });
-        if open != Sharing::Singular {
+        if open != Sharing::Unshared {
             // Keyed, or it would be singular; and the table has room for every trip's key.
             // One hold on the key's slot for each key named here: this call's, which is
             // only taken while the key names no trip.
@@ -1403,7 +1402,7 @@ impl<P, A> Scheduler<P, A> {
     fn leads_flights(&self, profile: crate::profile::Profile) -> bool {
         // The clock first: a scheduler passed by hand has none, and asks nothing more.
         self.shared.clock.get().is_some()
-            && profile.sharing() == Sharing::Rideable
+            && profile.sharing() == Sharing::Coalesce
             && profile.urgency() >= Urgency::Interactive
             && !matches!(profile.effect(), Effect::Exclusive)
             && self.policy.rides_in_flight()
@@ -1430,7 +1429,7 @@ impl<P, A> Scheduler<P, A> {
         shared
             .trips
             .get(trip)
-            .reset(Trip::new(Sharing::Singular, node.weight()));
+            .reset(Trip::new(Sharing::Unshared, node.weight()));
         if !seat_word(shared, index, word, Role::Leader, trip) {
             // Cancelled at this instant.
             shared.trips.release(trip);
@@ -1510,7 +1509,7 @@ impl<P, A> Scheduler<P, A> {
         let profile = word.profile();
         let leader = seen.leader();
         if !seen.flies()
-            || !profile.sharing().needs().ride()
+            || !profile.sharing().coalesces()
             || node.batch_max() != u16::MAX
             || shared.requests.get(leader).key() != key
         {
@@ -1643,14 +1642,14 @@ impl<P, A> Scheduler<P, A> {
         let (cap, departed, urgency) = (standing.cap, standing.departed, standing.urgency);
         let node = self.shared.requests.get(index);
         let profile = word.profile();
-        let wants = profile.sharing().needs();
+        let wants = profile.sharing();
         let cap = cap.min(node.batch_max());
         let weight_cap = standing.weight_cap.min(node.weight_max());
-        for kind in [Grant::Ride, Grant::Batch] {
+        for kind in [Sharing::Coalesce, Sharing::Batch] {
             // A rider adds no weight: no work is done for it. So a trip weighs what its
             // leader and its batch do, which is settled when it departs, and the weight its
             // completion gives back is the weight its departure took.
-            let (weight, most) = if kind == Grant::Batch {
+            let (weight, most) = if kind == Sharing::Batch {
                 (node.weight(), weight_cap)
             } else {
                 (0, u16::MAX)
@@ -1659,7 +1658,7 @@ impl<P, A> Scheduler<P, A> {
                 continue;
             }
             if let Some(at) = departed
-                && (kind != Grant::Ride
+                && (kind != Sharing::Coalesce
                     || now.get().duration_since(at) > self.policy.ride_window(profile.urgency()))
             {
                 continue;
@@ -1671,7 +1670,7 @@ impl<P, A> Scheduler<P, A> {
             if !(seen.admits(kind, cap) && seen.bears(weight, most)) {
                 continue;
             }
-            let role = if kind == Grant::Ride {
+            let role = if kind == Sharing::Coalesce {
                 Role::Rider
             } else {
                 Role::Member
@@ -1712,7 +1711,7 @@ impl<P, A> Scheduler<P, A> {
                 node.set_leader(standing.leader);
             }
             standing.cap = cap;
-            if kind == Grant::Batch {
+            if kind == Sharing::Batch {
                 standing.weight_cap = weight_cap;
             }
             link(&self.shared, standing, index);
@@ -2030,7 +2029,7 @@ impl<P, A> Scheduler<P, A> {
         }
         let expiry = since?.saturating_add(hold);
         let word = self.shared.trips.get(trip).load();
-        (word.open().needs().batch()
+        (word.open().batches()
             && word.cohort(cap) < cap
             && word.weight() < weight_cap
             && now.nanos(&self.shared) < expiry)
@@ -2233,9 +2232,8 @@ impl<P, A> Scheduler<P, A> {
                 .get(trip)
                 .load()
                 .open()
-                .without(Grant::Batch)
-                .needs()
-                .covers(Grant::Ride);
+                .without(Sharing::Batch)
+                .covers(Sharing::Coalesce);
         // Before the word says it departed: whoever completes a trip reads this once the
         // word has told it so.
         self.shared.heads[usize::from(trip)].store(

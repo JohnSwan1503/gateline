@@ -3,7 +3,7 @@ use crate::{
         lane,
         thermometer,
     },
-    profile::grant::Grant,
+    profile::sharing::Sharing,
 };
 
 /// What the work does to the resource behind the pool.
@@ -11,9 +11,9 @@ use crate::{
 /// A stronger effect ranks after a weaker one, so `>=` reads "at least".
 ///
 /// The low two bits of the discriminant are what the effect *withholds* from sharers, in
-/// [`Grant`] bits, and [`Effect::WRITES`] is set when state changes. Each variant keeps the bits
+/// [`Sharing`] bits, and [`Effect::WRITES`] is set when state changes. Each variant keeps the bits
 /// of the one before it, so like [`Urgency`](crate::profile::Urgency) this is a thermometer
-/// code: the OR of two effects is the stronger one, and [`Effect::grants`] is the complement of
+/// code: the OR of two effects is the stronger one, and [`Effect::allows`] is the complement of
 /// the low bits, not a table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
@@ -48,8 +48,8 @@ impl Effect {
 
     /// What callers may share of this work: everything the low bits do not withhold.
     #[inline(always)]
-    pub const fn grants(self) -> Grant {
-        Grant::from_bits(self.discriminant()).complement()
+    pub const fn allows(self) -> Sharing {
+        Sharing::from_bits(self.discriminant()).complement()
     }
 
     /// Does state change?
@@ -73,10 +73,10 @@ impl Effect {
 thermometer!(Effect);
 
 const _: () = {
-    assert!(matches!(Effect::ReadOnly.grants(), Grant::Both));
+    assert!(matches!(Effect::ReadOnly.allows(), Sharing::Any));
     assert!(!Effect::ReadOnly.writes());
-    assert!(matches!(Effect::Write.grants(), Grant::Both));
+    assert!(matches!(Effect::Write.allows(), Sharing::Any));
     assert!(Effect::Write.writes());
-    assert!(matches!(Effect::Exclusive.grants(), Grant::None));
+    assert!(matches!(Effect::Exclusive.allows(), Sharing::Unshared));
     assert!(Effect::Exclusive.writes());
 };

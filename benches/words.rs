@@ -68,7 +68,6 @@ use gateline::{
         Trip,
     },
     profile::{
-        Grant,
         Profile,
         Sharing,
         Urgency,
@@ -1092,7 +1091,7 @@ fn main() {
         || AtomicTrip::new(Trip::new(Sharing::Any, 0)),
         |trip| trip.reset(Trip::new(Sharing::Any, 0)),
         |trip, _| {
-            black_box(trip.join(Grant::Ride, u16::MAX, 0, u16::MAX).is_ok());
+            black_box(trip.join(Sharing::Coalesce, u16::MAX, 0, u16::MAX).is_ok());
         },
     ));
     rows.extend(measure(

@@ -1029,7 +1029,7 @@ pub(crate) fn adopt(alone: &Alone) -> Option<(u16, Urgency, u16)> {
 /// joined on its own?
 #[inline]
 pub(crate) fn shares(profile: Profile, key: u64) -> bool {
-    key != 0 && profile.sharing() != Sharing::Singular
+    key != 0 && profile.sharing() != Sharing::Unshared
 }
 
 /// A direct departure of work that shares nothing: the request at `index`, which its caller
@@ -1153,18 +1153,18 @@ fn fly_by<P, A>(
     clock: fn() -> Instant,
 ) -> Result<(), ()> {
     let node = shared.requests.get(index);
-    let sharing = profile.sharing().needs();
+    let sharing = profile.sharing();
     // Work that only batches rides nothing: each member of a batch reads an answer of its
     // own, and a flight has one answer for everyone on it.
     if !shared.terms.rides()
-        || !sharing.ride()
+        || !sharing.coalesces()
         || node.batch_max() != u16::MAX
         || matches!(profile.effect(), Effect::Exclusive)
     {
         return Err(());
     }
     let flights = &shared.flights;
-    let leads = !sharing.batch();
+    let leads = !sharing.batches();
     // The claim is the first look: it takes the slot, or returns what stands there. Whether
     // the policy takes the work at all is asked by the take that follows, as of a lease: a
     // leader it turns away is refused by the scheduler, and its flight ended with it.

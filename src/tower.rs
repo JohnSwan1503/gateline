@@ -110,7 +110,7 @@
 //!   request aboard leads a read, on the slot the trip holds; a trip that changes state ends,
 //!   and its requests ask again.
 //! - A request with no key shares nothing. Neither does one whose profile does not
-//!   [ride](crate::profile::Sharing::Rideable): a write runs once for each request, and work
+//!   [ride](crate::profile::Sharing::Coalesce): a write runs once for each request, and work
 //!   that batches is called for one request a trip, since a layer has one request to call the
 //!   service with.
 //!

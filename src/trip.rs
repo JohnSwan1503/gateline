@@ -41,10 +41,7 @@
 //!         Progress,
 //!         Trip,
 //!     },
-//!     profile::{
-//!         Grant,
-//!         Sharing,
-//!     },
+//!     profile::Sharing,
 //! };
 //!
 //! let cap = 8;
@@ -52,10 +49,10 @@
 //! let trip = AtomicTrip::new(Trip::new(Sharing::Any, 2));
 //!
 //! // Two callers join: one rides, one batches. Each is one fetch_add.
-//! assert_eq!(trip.join(Grant::Ride, cap, 0, u16::MAX), Ok(1));
-//! assert_eq!(trip.join(Grant::Batch, cap, 3, u16::MAX), Ok(2));
+//! assert_eq!(trip.join(Sharing::Coalesce, cap, 0, u16::MAX), Ok(1));
+//! assert_eq!(trip.join(Sharing::Batch, cap, 3, u16::MAX), Ok(2));
 //! assert!(
-//!     trip.join(Grant::Batch, cap, 3, 7).is_err(),
+//!     trip.join(Sharing::Batch, cap, 3, 7).is_err(),
 //!     "it would weigh more than this joiner will share"
 //! );
 //!
@@ -64,18 +61,18 @@
 //! assert_eq!(before.cohort(cap), 3);
 //! assert_eq!(trip.progress(), Progress::Underway);
 //! assert!(
-//!     trip.join(Grant::Batch, cap, 1, u16::MAX).is_err(),
+//!     trip.join(Sharing::Batch, cap, 1, u16::MAX).is_err(),
 //!     "a batch never joins one in flight"
 //! );
 //! assert_eq!(
-//!     trip.join(Grant::Ride, cap, 0, u16::MAX),
+//!     trip.join(Sharing::Coalesce, cap, 0, u16::MAX),
 //!     Ok(3),
 //!     "a rider may, within the window"
 //! );
 //!
 //! // The window closed.
-//! trip.narrow(Grant::Ride);
-//! assert!(trip.join(Grant::Ride, cap, 0, u16::MAX).is_err());
+//! trip.narrow(Sharing::Coalesce);
+//! assert!(trip.join(Sharing::Coalesce, cap, 0, u16::MAX).is_err());
 //!
 //! // The trip is over, and the weight it took its slot with is the weight to give back.
 //! assert_eq!(trip.finish().weight(), 5);
@@ -95,10 +92,7 @@ use core::{
 pub use progress::Progress;
 
 use crate::{
-    profile::{
-        Grant,
-        Sharing,
-    },
+    profile::Sharing,
     sync::{
         AtomicU64,
         Ordering,
@@ -159,7 +153,7 @@ impl Trip {
         slot: u16,
     ) -> Option<Trip> {
         let departed = progress.departed();
-        if departed == (slot != 0) && (!departed || !open.needs().batch()) {
+        if departed == (slot != 0) && (!departed || !open.batches()) {
             Some(Trip {
                 open,
                 progress,
@@ -174,7 +168,7 @@ impl Trip {
 
     /// The same trip, no longer open to these ways of joining.
     #[cfg(any(test, feature = "internals"))]
-    pub const fn narrowed(self, grant: Grant) -> Trip {
+    pub const fn narrowed(self, grant: Sharing) -> Trip {
         Trip {
             open: self.open.without(grant),
             ..self
@@ -184,7 +178,7 @@ impl Trip {
     /// The same trip, open to no one.
     #[cfg(any(test, feature = "internals"))]
     pub const fn closed(self) -> Trip {
-        self.narrowed(Grant::Both)
+        self.narrowed(Sharing::Any)
     }
 
     /// One more ticket handed out.
@@ -217,7 +211,7 @@ impl Trip {
         assert!(slot != 0, "slot zero means none");
         assert!(!self.progress.departed(), "a trip departs once");
         Trip {
-            open: self.open.without(Grant::Batch),
+            open: self.open.without(Sharing::Batch),
             progress: self.progress.record(Progress::Underway),
             slot,
             ..self
@@ -328,11 +322,11 @@ impl Trip {
         }
     }
 
-    /// Would a joiner of this `kind`, [`Grant::Ride`] or [`Grant::Batch`], get a good ticket?
+    /// Would a joiner of this `kind`, [`Sharing::Coalesce`] or [`Sharing::Batch`], get a good ticket?
     /// Open to it, not over, and room below `cap`.
     #[inline(always)]
-    pub const fn admits(&self, kind: Grant, cap: u16) -> bool {
-        !self.progress.over() && self.open.needs().covers(kind) && self.tickets < cap
+    pub const fn admits(&self, kind: Sharing, cap: u16) -> bool {
+        !self.progress.over() && self.open.covers(kind) && self.tickets < cap
     }
 
     /// Would the trip weigh at most `most` with `weight` more aboard? What keeps a batch
@@ -344,7 +338,7 @@ impl Trip {
 }
 
 /// The word with only these open bits set, to clear from a packed trip.
-const fn open_lane(grant: Grant) -> u64 {
+const fn open_lane(grant: Sharing) -> u64 {
     u64::from_ne_bytes([grant.discriminant(), 0, 0, 0, 0, 0, 0, 0])
 }
 
@@ -434,7 +428,7 @@ impl AtomicTrip {
     /// No longer open to these ways of joining. One `fetch_and`; never widens. Returns the
     /// trip as it was.
     #[inline]
-    pub fn narrow(&self, grant: Grant) -> Trip {
+    pub fn narrow(&self, grant: Sharing) -> Trip {
         Self::decode(self.0.fetch_and(!open_lane(grant), Ordering::AcqRel))
     }
 
@@ -442,13 +436,13 @@ impl AtomicTrip {
     /// is the cohort that will travel.
     #[inline]
     pub fn close(&self) -> Trip {
-        self.narrow(Grant::Both)
+        self.narrow(Sharing::Any)
     }
 }
 
 // Tickets and weight
 impl AtomicTrip {
-    /// Join as a `kind` of member, [`Grant::Ride`] or [`Grant::Batch`], weighing `weight`,
+    /// Join as a `kind` of member, [`Sharing::Coalesce`] or [`Sharing::Batch`], weighing `weight`,
     /// if the trip admits one, see [`Trip::admits`], and would weigh at most `most` with it
     /// aboard, see [`Trip::bears`].
     ///
@@ -462,9 +456,9 @@ impl AtomicTrip {
     /// runner that closes or finishes a trip under a join moves no weight, so what the load
     /// bears the add bears.
     #[inline]
-    pub fn join(&self, kind: Grant, cap: u16, weight: u16, most: u16) -> Result<u16, Trip> {
+    pub fn join(&self, kind: Sharing, cap: u16, weight: u16, most: u16) -> Result<u16, Trip> {
         debug_assert!(
-            matches!(kind, Grant::Ride | Grant::Batch),
+            matches!(kind, Sharing::Coalesce | Sharing::Batch),
             "one kind at a time"
         );
         let seen = self.load();
@@ -504,7 +498,7 @@ impl AtomicTrip {
     #[inline]
     pub fn depart(&self, slot: u16) -> Trip {
         assert!(slot != 0, "slot zero means none");
-        self.narrow(Grant::Batch);
+        self.narrow(Sharing::Batch);
         let prior = Self::decode(self.0.fetch_or(
             progress_lane(Progress::Underway) | slot_lane(slot),
             Ordering::AcqRel,
@@ -582,7 +576,7 @@ mod loom_tests {
     #[test]
     fn loom_a_rider_that_boards_as_its_trip_ends_is_seen_by_one_side() {
         loom::model(|| {
-            let trip = Arc::new(AtomicTrip::new(Trip::new(Sharing::Singular, 1)));
+            let trip = Arc::new(AtomicTrip::new(Trip::new(Sharing::Unshared, 1)));
             trip.depart(3);
             let answer = Arc::new(Cell::new(0));
             let runner = {

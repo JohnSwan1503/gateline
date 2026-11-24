@@ -9,7 +9,7 @@
 //! at submit, then reads the node and the answer at its last poll, clears both cells and frees
 //! the index. The scheduler reads and attaches the node as it admits the request, and finishes
 //! and wakes it as it retires the group. The runner takes the payload and puts the answer in
-//! between. In an arena of nodes and one of each cell, packed side by side, every turn would
+//! between. In a slab of nodes and one of each cell, packed side by side, every turn would
 //! move three lines, each of which also held other requests' state. Together, a turn moves
 //! one.
 //!
@@ -62,7 +62,7 @@ impl<Req, Res> Record<Req, Res> {
     }
 }
 
-/// The request arena: a [`Record`] per index, each on lines of its own, and the arena's bitmap
+/// The request slab: a [`Record`] per index, each on lines of its own, and the slab's bitmap
 /// to claim and free them.
 pub(crate) struct Records<Req, Res> {
     slab: Slab<CachePadded<Record<Req, Res>>>,

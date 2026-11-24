@@ -415,7 +415,7 @@ impl AtomicGroup {
         self.load().progress()
     }
 
-    /// Start over as `group`. For the arena's claimer only, before the index is published:
+    /// Start over as `group`. For the slab's claimer only, before the index is published:
     /// nothing else may be looking.
     #[inline]
     pub fn reset(&self, group: Group) {

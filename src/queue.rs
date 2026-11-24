@@ -17,7 +17,7 @@
 //! into the higher ring and its entry in the lower one goes stale: when the scheduler pops
 //! it, the request's word says so, already attached or more urgent than this ring, and it is
 //! skipped. A ring therefore holds at most one live entry per request plus the stale ones not
-//! yet swept. Sizing each ring at twice the request arena keeps it from ever filling, provided
+//! yet swept. Sizing each ring at twice the request slab keeps it from ever filling, provided
 //! the scheduler sweeps every ring each pass, which it does. Should a ring fill regardless,
 //! the producer whose slot is still occupied waits for the one consumer, and the ring counts
 //! the stall so that it can be seen.
@@ -113,7 +113,7 @@ use crate::profile::Priority;
 /// 65536 times, or a multiple of that, between the entry's push and its pop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Entry {
-    /// The request's index in the arena.
+    /// The request's index in the slab.
     pub index: u16,
     /// Which claim of the index the request is.
     pub generation: u16,

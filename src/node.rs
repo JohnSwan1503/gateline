@@ -151,7 +151,7 @@ fn hashed<K: Hash + ?Sized>(key: &K) -> u64 {
     }
 }
 
-/// A request's place in the arena: the word, the submission, whom to wake, who reads its
+/// A request's place in the slab: the word, the submission, whom to wake, who reads its
 /// answer, whose answer it reads, which member follows it in its group, and which claim of the
 /// index it is. It heads the request's record, the line it shares with the request's answer
 /// and payload cells; see `record`.
@@ -217,7 +217,7 @@ impl Node {
     }
 
     /// Start over as `submission`, reading `leader`'s cell, or zero for its own, with the ticket
-    /// as the one reader. For the arena's claimer, before the index is published. The payload is
+    /// as the one reader. For the slab's claimer, before the index is published. The payload is
     /// not the node's: it travels in its own handoff cell, beside the node in the request's
     /// record. The waker is not touched: whoever freed the index took the last claim's waker
     /// out, unless a finish's wake still held the slot then, and the claimer's first
@@ -350,7 +350,7 @@ impl Node {
     /// The one poller of the request, the holder of its ticket: no other `register`, and nothing
     /// that takes the waker out, runs at the same time, and every earlier registration or take
     /// of the waker happens before this call. A ticket polls with `&mut self`, and its claim
-    /// came from the arena, whose release by the index's last holder, after its take, the claim
+    /// came from the slab, whose release by the index's last holder, after its take, the claim
     /// acquired. See [`UniqueWaker::register`].
     #[inline]
     pub unsafe fn register(&self, waker: &Waker) {

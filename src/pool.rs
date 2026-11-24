@@ -1,7 +1,7 @@
 //! The pool: what callers hold, what runners call back, and what the scheduler shares with
 //! them.
 //!
-//! A caller [`submit`]s a payload and gets a [`Ticket`]. That is one arena claim, a few
+//! A caller [`submit`]s a payload and gets a [`Ticket`]. That is one slab claim, a few
 //! relaxed stores, one handoff, one push and one ring, and no reference count and no clock:
 //! wait-free. A request that finds no room while the scheduler sleeps rings nobody: it marks
 //! its rank, and whoever gives back a slot that rank may take rings for it; see `submit`. The
@@ -785,7 +785,7 @@ impl<Req, Res> Pool<Req, Res> {
         let _ = self.shared.direct.set(Box::new(dispatch));
     }
 
-    /// Submit a request. One arena claim, a few stores, one handoff, one push, at most one
+    /// Submit a request. One slab claim, a few stores, one handoff, one push, at most one
     /// ring. No clock: background work's starvation timeout and a batch's hold count from the pass that
     /// admits the request, which reads the time only for those.
     ///
@@ -1035,7 +1035,7 @@ impl<Req, Res> Pool<Req, Res> {
     }
 
     /// Another ticket for the answer `of` will get: a follower of it, with no payload and no
-    /// weight of its own. One arena claim, one reader added, a few stores, one push, one ring.
+    /// weight of its own. One slab claim, one reader added, a few stores, one push, one ring.
     ///
     /// The ride carries `of`'s profile, so it queues at `of`'s priority. The scheduler attaches it
     /// on `of`'s group if that still stands, to be finished with it, and finishes it at once if
@@ -1558,7 +1558,7 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
         // SAFETY: the ticket is the request's one poller: it holds the index until it is
         // dropped, and polling takes `&mut self`, so its own registrations come one after
         // another. What wrote the slot before them, the index's last release, freed the index
-        // after it did, and the arena claim this ticket's index came from acquired that.
+        // after it did, and the slab claim this ticket's index came from acquired that.
         unsafe { node.register(cx.waker()) };
         match node.state() {
             State::Done => {

@@ -109,7 +109,10 @@ fn a_lease_takes_a_slot_at_once_and_gives_it_back() {
     assert!((1..=2).contains(&lease.slot()));
     assert!(pool.shared().slots.is_claimed(lease.slot()));
     assert_eq!(pool.status().busy(), 1);
-    assert!(!pool.bell().is_rung(), "the scheduler hears nothing of it");
+    assert!(
+        !pool.bell().is_notified(),
+        "the scheduler hears nothing of it"
+    );
     assert_eq!(pool.shared().queue.len(), 0, "nothing queued");
     let other = fast(&pool, Profile::read());
     assert_ne!(other.slot(), lease.slot(), "a slot each");
@@ -119,7 +122,10 @@ fn a_lease_takes_a_slot_at_once_and_gives_it_back() {
     assert_eq!(pool.status().busy(), 1);
     drop(other);
     assert_eq!(pool.status(), crate::ledger::PoolStatus::new(2), "all back");
-    assert!(!pool.bell().is_rung(), "nobody waited, so nobody was rung");
+    assert!(
+        !pool.bell().is_notified(),
+        "nobody waited, so nobody was rung"
+    );
     assert!(tick(&mut scheduler).is_empty());
     assert!(scheduler.park(), "nothing to do");
 }
@@ -148,7 +154,7 @@ fn a_lease_with_no_room_is_granted_by_the_scheduler_when_a_slot_comes_back() {
     let [first, second] = held;
     drop(first);
     assert!(
-        pool.bell().is_rung(),
+        pool.bell().is_notified(),
         "a release the scheduler waits for rings"
     );
     assert!(
@@ -351,7 +357,7 @@ fn a_fence_stops_leases_and_waits_for_the_ones_out_to_drain() {
     assert_eq!(pool.status().exclusive(), ExclusiveState::Draining);
     let [first, second] = held;
     drop(first);
-    assert!(pool.bell().is_rung(), "the drain is awaited");
+    assert!(pool.bell().is_notified(), "the drain is awaited");
     // Interactive work does not pass a fence; brief critical work would, in a passing slot.
     let mut blocked = queued(&pool, Profile::write());
     tick(&mut scheduler);
@@ -670,12 +676,12 @@ fn a_give_back_rings_only_if_the_slot_could_serve_what_waits() {
     for _ in 0..3 {
         drop(fast(&pool, Profile::write()));
         assert!(
-            !pool.bell().is_rung(),
+            !pool.bell().is_notified(),
             "six of eight still busy: nothing deferred work could take"
         );
     }
     drop(held.pop());
-    assert!(pool.bell().is_rung(), "five busy: deferred work fits");
+    assert!(pool.bell().is_notified(), "five busy: deferred work fits");
     tick(&mut scheduler);
     let lease = granted(&mut deferred);
     drop((lease, deferred, held));
@@ -700,12 +706,12 @@ fn an_undo_owes_a_ring_only_if_it_leaves_room_for_what_waits() {
     // One given back leaves three busy: still nothing for deferred work, and no ring.
     drop(held.pop());
     assert!(
-        !pool.bell().is_rung(),
+        !pool.bell().is_notified(),
         "three busy: deferred work does not fit"
     );
     // A second leaves two: room, and the give-back rings for it.
     drop(held.pop());
-    assert!(pool.bell().is_rung(), "two busy: deferred work fits");
+    assert!(pool.bell().is_notified(), "two busy: deferred work fits");
     // Before the scheduler looks, a deferred lease is turned away by the mark; its undo leaves
     // the room it found, which the waiting deferred work could use, so it owes a ring.
     assert_eq!(take(pool.shared(), at(Priority::Background), 1), Err(true));
@@ -733,7 +739,10 @@ fn a_give_back_rings_by_the_limits_published_last() {
     );
     assert!(scheduler.park());
     drop(held.pop());
-    assert!(pool.bell().is_rung(), "six busy: room under the new limit");
+    assert!(
+        pool.bell().is_notified(),
+        "six busy: room under the new limit"
+    );
     tick(&mut scheduler);
     let lease = granted(&mut deferred);
     drop((lease, deferred, held));
@@ -761,7 +770,7 @@ fn an_overdue_deferred_trip_holds_back_interactive_leases_only_when_next_in_line
     drop(fast(&pool, Profile::write()));
     drop(held.pop());
     assert!(
-        !pool.bell().is_rung(),
+        !pool.bell().is_notified(),
         "six busy: still nothing deferred work could take"
     );
     // Six busy: the next slot back lets it through, so interactive leases now wait behind it.
@@ -773,7 +782,7 @@ fn an_overdue_deferred_trip_holds_back_interactive_leases_only_when_next_in_line
     let mut interactive = queued(&pool, Profile::write());
     drop(held.pop());
     assert!(
-        pool.bell().is_rung(),
+        pool.bell().is_notified(),
         "five busy: room for the deferred trip"
     );
     scheduler.tick(later, &mut |_| unreachable!());

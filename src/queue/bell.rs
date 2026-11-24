@@ -13,123 +13,126 @@ use crate::{
 /// parked, set by the scheduler just before it sleeps, and rung, set by a producer just after
 /// it pushes. Every combination is a state, so the lane is closed under OR, and within one
 /// pass each bit goes on once, so recording either is a `fetch_or`. Like
-/// [`History`](crate::request::History), the enum is the state and [`AtomicBell`] moves it.
+/// [`History`](crate::request::History), the enum is the state and [`AtomicParkState`] moves it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
-pub enum Bell {
+pub enum ParkState {
     /// The scheduler is awake, and nothing has rung since it last looked.
-    Quiet = 0b00,
+    Idle = 0b00,
     /// The scheduler is asleep, or about to be, and nothing has rung since it last looked.
     Parked = 0b01,
     /// A producer rang since the scheduler last looked. It is awake and will see.
-    Rung = 0b10,
+    Notified = 0b10,
     /// A producer rang a parked scheduler: a wake is on its way.
     Woken = 0b11,
 }
 
-bitfield!(Bell {
-    Quiet,
+bitfield!(ParkState {
+    Idle,
     Parked,
-    Rung,
+    Notified,
     Woken
 });
 
-impl Bell {
+impl ParkState {
     #[cfg(any(test, feature = "internals"))]
     #[inline(always)]
     pub const fn parked(self) -> bool {
-        self.discriminant() & Bell::Parked.discriminant() != 0
+        self.discriminant() & ParkState::Parked.discriminant() != 0
     }
 
     #[inline(always)]
-    pub const fn rung(self) -> bool {
-        self.discriminant() & Bell::Rung.discriminant() != 0
+    pub const fn notified(self) -> bool {
+        self.discriminant() & ParkState::Notified.discriminant() != 0
     }
 
     /// The state in the low two bits of `bits`. Every two-bit value is one.
     #[inline(always)]
-    pub const fn from_bits(bits: u8) -> Bell {
+    pub const fn from_bits(bits: u8) -> ParkState {
         match bits & 0b11 {
-            0b00 => Bell::Quiet,
-            0b01 => Bell::Parked,
-            0b10 => Bell::Rung,
-            _ => Bell::Woken,
+            0b00 => ParkState::Idle,
+            0b01 => ParkState::Parked,
+            0b10 => ParkState::Notified,
+            _ => ParkState::Woken,
         }
     }
 }
 
 // Recording is OR: the lane is closed under it, which is what lets a record be one `fetch_or`.
-or_closed!(Bell);
+or_closed!(ParkState);
 
 const _: () = {
     let mut i = 0;
-    while i < Bell::ALL.len() {
+    while i < ParkState::ALL.len() {
         assert!(
-            Bell::from_bits(Bell::ALL[i].discriminant()).discriminant()
-                == Bell::ALL[i].discriminant(),
+            ParkState::from_bits(ParkState::ALL[i].discriminant()).discriminant()
+                == ParkState::ALL[i].discriminant(),
             "from_bits is the identity"
         );
         i += 1;
     }
 };
 
-/// The scheduler's pass is [`looking`], which makes the bell quiet, then drain every ring,
+/// The scheduler's pass is [`begin_tick`], which makes the bell quiet, then drain every ring,
 /// then [`park`], which sleeps only if nothing rang since the look. A producer pushes, then
-/// [`ring`]s. The producer whose ring finds the bell parked and not yet rung is the one that
+/// calls [`notify`]. The producer whose ring finds the bell parked and not yet rung is the one that
 /// wakes the scheduler; every other producer in that idle period sees it rung already and does
 /// nothing. The actual sleep and wake are the caller's: `thread::park` and `unpark`, or
 /// whatever the runtime offers.
 ///
-/// [`looking`]: AtomicBell::looking
-/// [`park`]: AtomicBell::park
-/// [`ring`]: AtomicBell::ring
+/// [`begin_tick`]: AtomicParkState::begin_tick
+/// [`park`]: AtomicParkState::park
+/// [`notify`]: AtomicParkState::notify
 #[cfg_attr(feature = "internals", doc = "```")]
 #[cfg_attr(not(feature = "internals"), doc = "```ignore")]
 /// use gateline::internals::{
-///     AtomicBell,
-///     Bell,
+///     AtomicParkState,
+///     ParkState,
 /// };
 ///
-/// let bell = AtomicBell::new();
+/// let park_state = AtomicParkState::new();
 ///
 /// // A producer pushes and rings while the scheduler is busy elsewhere.
 /// assert!(
-///     !bell.ring(),
+///     !park_state.notify(),
 ///     "not asleep: it will see the push on its next look"
 /// );
-/// assert_eq!(bell.load(), Bell::Rung);
+/// assert_eq!(park_state.load(), ParkState::Notified);
 ///
 /// // The scheduler looks, finds nothing more to do, and sleeps.
-/// bell.looking();
-/// assert!(bell.park(), "nothing rang since it looked");
-/// assert_eq!(bell.load(), Bell::Parked);
-/// assert!(bell.ring(), "the first producer after that wakes it");
-/// assert!(!bell.ring(), "the second does not");
-/// assert_eq!(bell.load(), Bell::Woken);
+/// park_state.begin_tick();
+/// assert!(park_state.park(), "nothing rang since it looked");
+/// assert_eq!(park_state.load(), ParkState::Parked);
+/// assert!(park_state.notify(), "the first producer after that wakes it");
+/// assert!(!park_state.notify(), "the second does not");
+/// assert_eq!(park_state.load(), ParkState::Woken);
 ///
 /// // Awake, it looks again, and a producer rings between that look and its park.
-/// bell.looking();
-/// assert!(!bell.ring());
-/// assert!(!bell.park(), "so it must look again instead of sleeping");
-/// assert_eq!(bell.load(), Bell::Quiet);
+/// park_state.begin_tick();
+/// assert!(!park_state.notify());
+/// assert!(!park_state.park(), "so it must look again instead of sleeping");
+/// assert_eq!(park_state.load(), ParkState::Idle);
 /// ```
-pub struct AtomicBell(AtomicU8);
+pub struct AtomicParkState(AtomicU8);
 
-impl AtomicBell {
-    pub fn new() -> AtomicBell {
-        AtomicBell(AtomicU8::new(Bell::Quiet.discriminant()))
+impl AtomicParkState {
+    pub fn new() -> AtomicParkState {
+        AtomicParkState(AtomicU8::new(ParkState::Idle.discriminant()))
     }
 
-    pub fn load(&self) -> Bell {
-        Bell::from_bits(self.0.load(Ordering::Acquire))
+    pub fn load(&self) -> ParkState {
+        ParkState::from_bits(self.0.load(Ordering::Acquire))
     }
 
     /// A producer rings after pushing. One `fetch_or`. `true` means the scheduler was parked
     /// and nobody had rung since: the caller wakes it.
     #[inline]
-    pub fn ring(&self) -> bool {
-        let prior = Bell::from_bits(self.0.fetch_or(Bell::Rung.discriminant(), Ordering::AcqRel));
-        prior == Bell::Parked
+    pub fn notify(&self) -> bool {
+        let prior = ParkState::from_bits(
+            self.0
+                .fetch_or(ParkState::Notified.discriminant(), Ordering::AcqRel),
+        );
+        prior == ParkState::Parked
     }
 
     /// The scheduler, having drained everything since its last look, is about to sleep. One
@@ -137,12 +140,12 @@ impl AtomicBell {
     /// is quiet again, and the scheduler should look again.
     #[inline]
     pub fn park(&self) -> bool {
-        let prior = Bell::from_bits(
+        let prior = ParkState::from_bits(
             self.0
-                .fetch_or(Bell::Parked.discriminant(), Ordering::AcqRel),
+                .fetch_or(ParkState::Parked.discriminant(), Ordering::AcqRel),
         );
-        if prior.rung() {
-            self.looking();
+        if prior.notified() {
+            self.begin_tick();
             false
         } else {
             true
@@ -152,8 +155,11 @@ impl AtomicBell {
     /// The scheduler is awake and about to look at the rings: whatever rang before now, it
     /// will see. One `swap`. Returns the state as it was.
     #[inline]
-    pub fn looking(&self) -> Bell {
-        Bell::from_bits(self.0.swap(Bell::Quiet.discriminant(), Ordering::AcqRel))
+    pub fn begin_tick(&self) -> ParkState {
+        ParkState::from_bits(
+            self.0
+                .swap(ParkState::Idle.discriminant(), Ordering::AcqRel),
+        )
     }
 
     #[cfg(any(test, feature = "internals"))]
@@ -167,17 +173,17 @@ impl AtomicBell {
     /// what stands behind a push not yet finished.
     #[inline]
     pub fn is_asleep(&self) -> bool {
-        self.load() == Bell::Parked
+        self.load() == ParkState::Parked
     }
 
-    pub fn is_rung(&self) -> bool {
-        self.load().rung()
+    pub fn is_notified(&self) -> bool {
+        self.load().notified()
     }
 }
 
-impl Default for AtomicBell {
-    fn default() -> AtomicBell {
-        AtomicBell::new()
+impl Default for AtomicParkState {
+    fn default() -> AtomicParkState {
+        AtomicParkState::new()
     }
 }
 
@@ -198,20 +204,20 @@ mod loom_tests {
     #[test]
     fn loom_no_wakeup_is_lost() {
         loom::model(|| {
-            let bell = Arc::new(AtomicBell::new());
+            let park_state = Arc::new(AtomicParkState::new());
             let pushed = Arc::new(AtomicUsize::new(0));
             let producers: Vec<_> = (0..2)
                 .map(|_| {
-                    let (bell, pushed) = (Arc::clone(&bell), Arc::clone(&pushed));
+                    let (park_state, pushed) = (Arc::clone(&park_state), Arc::clone(&pushed));
                     thread::spawn(move || {
                         pushed.fetch_add(1, Ordering::Release);
-                        bell.ring()
+                        park_state.notify()
                     })
                 })
                 .collect();
-            bell.looking();
+            park_state.begin_tick();
             let seen = pushed.load(Ordering::Acquire);
-            let parked = bell.park();
+            let parked = park_state.park();
             let wakes = producers
                 .into_iter()
                 .map(|producer| usize::from(producer.join().unwrap()))

@@ -348,7 +348,7 @@ mod loom_tests {
     };
 
     use crate::{
-        queue::AtomicBell,
+        queue::AtomicParkState,
         sync::Ordering,
         waker::SharedWaker,
     };
@@ -368,12 +368,12 @@ mod loom_tests {
     /// could not tell.
     fn a_ring_alone_wakes_the_task(register_first: bool) {
         loom::model(move || {
-            let bell = Shared::new(AtomicBell::new());
+            let bell = Shared::new(AtomicParkState::new());
             let slot = Shared::new(SharedWaker::new());
             let pushed = Shared::new(loom::sync::atomic::AtomicUsize::new(0));
             let counter = Arc::new(Counter(AtomicUsize::new(0)));
             let waker = Waker::from(Arc::clone(&counter));
-            bell.looking();
+            bell.begin_tick();
             let producers: Vec<_> = (0..2)
                 .map(|_| {
                     let (bell, slot, pushed) = (
@@ -383,7 +383,7 @@ mod loom_tests {
                     );
                     thread::spawn(move || {
                         pushed.fetch_add(1, Ordering::Release);
-                        if bell.ring() {
+                        if bell.notify() {
                             slot.wake();
                         }
                     })
@@ -424,17 +424,17 @@ mod loom_tests {
     #[test]
     fn loom_a_waiting_task_is_woken_by_a_ring_or_a_stop() {
         loom::model(|| {
-            let bell = Shared::new(AtomicBell::new());
+            let bell = Shared::new(AtomicParkState::new());
             let slot = Shared::new(SharedWaker::new());
             let stop = Shared::new(AtomicBool::new(false));
             let counter = Arc::new(Counter(AtomicUsize::new(0)));
             let waker = Waker::from(Arc::clone(&counter));
             // The task has passed: it looked, and found nothing more to do.
-            bell.looking();
+            bell.begin_tick();
             let producer = {
                 let (bell, slot) = (Shared::clone(&bell), Shared::clone(&slot));
                 thread::spawn(move || {
-                    if bell.ring() {
+                    if bell.notify() {
                         slot.wake();
                     }
                 })
@@ -487,7 +487,7 @@ mod loom_combining {
     };
 
     use crate::{
-        queue::AtomicBell,
+        queue::AtomicParkState,
         waker::SharedWaker,
     };
 
@@ -502,7 +502,7 @@ mod loom_combining {
     struct Host {
         /// The scheduler: what its last pass saw of `pushed`.
         seen: Mutex<usize>,
-        bell: AtomicBell,
+        bell: AtomicParkState,
         waker: SharedWaker,
         pushed: AtomicUsize,
     }
@@ -510,7 +510,7 @@ mod loom_combining {
     impl Host {
         /// A pass, by whoever holds the lock: look, then take what was pushed.
         fn tick(&self, seen: &mut usize) {
-            self.bell.looking();
+            self.bell.begin_tick();
             *seen = self.pushed.load(Ordering::Acquire);
         }
 
@@ -518,7 +518,7 @@ mod loom_combining {
         /// to spend.
         fn produce(&self, passes: usize) {
             self.pushed.fetch_add(1, Ordering::Release);
-            if !self.bell.ring() {
+            if !self.bell.notify() {
                 return;
             }
             let Ok(mut seen) = self.seen.try_lock() else {
@@ -531,7 +531,7 @@ mod loom_combining {
                     return;
                 }
             }
-            self.bell.ring();
+            self.bell.notify();
             drop(seen);
             self.waker.wake();
         }
@@ -554,7 +554,7 @@ mod loom_combining {
         loom::model(move || {
             let host = Arc::new(Host {
                 seen: Mutex::new(0),
-                bell: AtomicBell::new(),
+                bell: AtomicParkState::new(),
                 waker: SharedWaker::new(),
                 pushed: AtomicUsize::new(0),
             });

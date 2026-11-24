@@ -194,15 +194,15 @@ fn a_give_back_rings_only_when_it_brings_the_weight_under_a_waiting_ranks_mark()
 
     drop(two);
     assert!(
-        !pool.bell().is_rung(),
+        !pool.bell().is_notified(),
         "seven in flight: nothing deferred work can use"
     );
     // An interactive lease is not held back by the mark below it, nor by deferred work's weight
     // mark; its give-back leaves seven again.
     drop(fast(&pool, Profile::write(), 50));
-    assert!(!pool.bell().is_rung());
+    assert!(!pool.bell().is_notified());
     drop(three);
-    assert!(pool.bell().is_rung(), "four in flight: under the mark");
+    assert!(pool.bell().is_notified(), "four in flight: under the mark");
     tick(&mut scheduler);
     let lease = granted(&mut deferred);
     assert!(lease.queued());

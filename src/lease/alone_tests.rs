@@ -108,14 +108,17 @@ fn a_lease_that_waits_alone_is_handed_the_slot_with_no_pass() {
     assert!(next.poll(&mut Context::from_waker(&waker)).is_pending());
     assert_eq!(alone(&pool), index, "it wrote itself in");
     assert_eq!(pool.shared().queue.len(), 0, "and pushed nothing");
-    assert!(!pool.bell().is_rung(), "and rang nothing");
+    assert!(!pool.bell().is_notified(), "and rang nothing");
 
     drop(held);
     assert_eq!(alone(&pool), 0, "claimed by the give-back");
     assert_eq!(counter.0.load(Ordering::Acquire), 1, "and woken");
     assert_eq!(pool.status().busy(), 1, "the count never went back");
     assert!(pool.shared().slots.is_claimed(slot), "nor the slot's index");
-    assert!(!pool.bell().is_rung(), "and the scheduler hears nothing");
+    assert!(
+        !pool.bell().is_notified(),
+        "and the scheduler hears nothing"
+    );
 
     let Poll::Ready(Ok(lease)) = next.poll(&mut Context::from_waker(&waker)) else {
         panic!("handed the slot")
@@ -135,7 +138,7 @@ fn a_lease_that_waits_alone_is_handed_the_slot_with_no_pass() {
     };
     drop(lease);
     assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
-    assert!(!pool.bell().is_rung());
+    assert!(!pool.bell().is_notified());
     assert!(scheduler.park(), "nothing ever rang");
 }
 
@@ -150,7 +153,7 @@ fn a_second_waiter_puts_both_in_the_schedulers_hands_in_the_order_they_came() {
     let mut second = waiting(&pool, Profile::write());
     assert_eq!(alone(&pool), first.index(), "the place is taken");
     assert_eq!(pool.shared().queue.len(), 1, "so the second is pushed");
-    assert!(pool.bell().is_rung());
+    assert!(pool.bell().is_notified());
 
     tick(&mut scheduler);
     assert_eq!(alone(&pool), 0, "adopted");
@@ -206,7 +209,7 @@ fn a_waiter_alone_that_gives_up_leaves_nothing_behind() {
     drop(leasing);
     assert_eq!(alone(&pool), 0);
     assert!(nothing_claimed(&pool));
-    assert!(!pool.bell().is_rung());
+    assert!(!pool.bell().is_notified());
     drop(held);
     assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
     assert!(scheduler.park());
@@ -279,7 +282,7 @@ fn a_waiter_of_another_weight_is_handed_the_slot_by_the_pass_the_give_back_bring
     drop(held);
     assert_eq!(pool.status().busy(), 0, "not handed: given back");
     assert_eq!(alone(&pool), heavy.index(), "still there");
-    assert!(pool.bell().is_rung(), "so the scheduler is told");
+    assert!(pool.bell().is_notified(), "so the scheduler is told");
     tick(&mut scheduler);
     assert_eq!(alone(&pool), 0);
     assert_eq!(scheduler.waiting(), 0, "never seated");
@@ -325,7 +328,7 @@ fn a_waiter_the_slot_would_not_let_through_is_not_handed_it() {
         "five still in flight, over the mark: given back, not handed on"
     );
     assert_eq!(alone(&pool), third.index());
-    assert!(pool.bell().is_rung(), "so the scheduler is told");
+    assert!(pool.bell().is_notified(), "so the scheduler is told");
     tick(&mut scheduler);
     assert_eq!(alone(&pool), third.index(), "and leaves it there");
     assert_eq!(scheduler.waiting(), 0);
@@ -439,7 +442,7 @@ fn room_that_came_as_it_wrote_itself_in_is_taken_by_the_waiter() {
     assert_eq!(alone(&pool), 0, "taken back out");
     assert_eq!(pool.status().busy(), 1);
     assert!(shared.slots.is_claimed(slot));
-    assert!(!pool.bell().is_rung());
+    assert!(!pool.bell().is_notified());
     // What `lease` does with it.
     shared.requests.get(index).readers().finish();
     leave(shared, index);
@@ -471,7 +474,7 @@ fn room_that_came_as_a_flights_leader_wrote_itself_in_sends_the_flight_off() {
     );
     assert_eq!(alone(&pool), 0, "taken back out");
     assert_eq!(pool.status().busy(), 1);
-    assert!(!pool.bell().is_rung());
+    assert!(!pool.bell().is_notified());
     let seen = shared.flights.look(7);
     assert_eq!((seen.leader(), seen.waits()), (index, 0), "it has left");
     assert_ne!(
@@ -531,7 +534,7 @@ fn a_give_back_hands_nothing_on_past_a_marked_rank() {
     drop(held);
     assert_eq!(pool.status().busy(), 0, "given back, not handed on");
     assert_eq!(alone(&pool), leasing.index());
-    assert!(pool.bell().is_rung());
+    assert!(pool.bell().is_notified());
     shared.ledger.dequeue(queued_bit(Priority::Critical));
     tick(&mut scheduler);
     let Poll::Ready(Ok(lease)) = leasing.poll(&mut cx()) else {
@@ -550,12 +553,15 @@ fn a_caller_turned_away_by_a_full_table_rings_for_a_waiter_alone() {
     let held = fast(&pool, Profile::write());
     let mut leasing = waiting(&pool, Profile::write());
     assert_eq!(alone(&pool), leasing.index());
-    assert!(!pool.bell().is_rung());
+    assert!(!pool.bell().is_notified());
     assert!(
         pool.acquire(Profile::write()).is_full(),
         "the table is full"
     );
-    assert!(pool.bell().is_rung(), "the scheduler is told of the waiter");
+    assert!(
+        pool.bell().is_notified(),
+        "the scheduler is told of the waiter"
+    );
     tick(&mut scheduler);
     assert_eq!(
         alone(&pool),
@@ -586,7 +592,7 @@ fn a_lead_that_finishes_hands_its_slot_to_a_lease_that_waits_alone() {
     assert_eq!(pool.shared().alone.waiter() as u16, leasing.index());
     lead.finish();
     assert_eq!(pool.status().busy(), 1, "handed on, count and all");
-    assert!(!pool.bell().is_rung());
+    assert!(!pool.bell().is_notified());
     let Poll::Ready(Ok(lease)) = leasing.poll(&mut cx()) else {
         panic!("handed the slot")
     };
@@ -602,7 +608,7 @@ fn a_lease_that_is_all_that_waits_is_handed_a_slot_with_no_trip() {
     let (pool, mut scheduler) = pool(1);
     let held = fast(&pool, Profile::write());
     // Awake as the lease comes, so it is pushed.
-    pool.bell().looking();
+    pool.bell().begin_tick();
     let mut leasing = waiting(&pool, Profile::write());
     assert_eq!(pool.shared().queue.len(), 1);
     drop(held);
@@ -618,7 +624,7 @@ fn a_lease_that_is_all_that_waits_is_handed_a_slot_with_no_trip() {
     drop(lease);
     assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
     assert!(
-        !pool.bell().is_rung(),
+        !pool.bell().is_notified(),
         "and nothing for the scheduler to do"
     );
 }
@@ -630,7 +636,7 @@ fn a_lease_that_is_all_that_waits_is_handed_a_slot_with_no_trip() {
 fn a_lease_that_is_all_that_waits_and_has_no_slot_is_left_in_the_place_for_one() {
     let (pool, mut scheduler) = pool(1);
     let held = fast(&pool, Profile::write());
-    pool.bell().looking();
+    pool.bell().begin_tick();
     let mut leasing = waiting(&pool, Profile::write());
     assert_eq!(alone(&pool), 0, "pushed");
     tick(&mut scheduler);
@@ -638,7 +644,7 @@ fn a_lease_that_is_all_that_waits_and_has_no_slot_is_left_in_the_place_for_one()
     assert_eq!(scheduler.waiting(), 0, "never seated");
     assert_eq!(pool.status().queued(), 0, "nothing marked");
     drop(held);
-    assert!(!pool.bell().is_rung(), "handed on, with no pass");
+    assert!(!pool.bell().is_notified(), "handed on, with no pass");
     let Poll::Ready(Ok(lease)) = leasing.poll(&mut cx()) else {
         panic!("handed the slot")
     };
@@ -648,7 +654,7 @@ fn a_lease_that_is_all_that_waits_and_has_no_slot_is_left_in_the_place_for_one()
 
     // And one that gives up there is out of it, whoever put it in.
     let held = fast(&pool, Profile::write());
-    pool.bell().looking();
+    pool.bell().begin_tick();
     let leasing = waiting(&pool, Profile::write());
     tick(&mut scheduler);
     assert_eq!(alone(&pool), leasing.index());
@@ -701,7 +707,7 @@ fn a_lease_that_is_all_that_waits_under_a_raised_floor_is_seated() {
     assert_eq!(alone(&pool), leasing.index(), "asleep, and nothing marked");
     drop(held);
     assert_eq!(pool.status().busy(), 0, "under the floor: not handed on");
-    assert!(pool.bell().is_rung(), "and the scheduler is told");
+    assert!(pool.bell().is_notified(), "and the scheduler is told");
     tick(&mut scheduler);
     assert_eq!(alone(&pool), 0);
     assert_eq!(
@@ -752,7 +758,10 @@ fn one_waiter_at_a_time_comes_to_rest_on_slots_handed_on() {
     let mut third = waiting(&pool, Profile::write());
     assert_eq!(alone(&pool), third.index());
     drop(trip);
-    assert!(pool.bell().is_rung(), "a trip is the scheduler's to retire");
+    assert!(
+        pool.bell().is_notified(),
+        "a trip is the scheduler's to retire"
+    );
     tick(&mut scheduler);
     let Poll::Ready(Ok(mut lease)) = third.poll(&mut cx()) else {
         panic!("handed the slot")
@@ -765,7 +774,7 @@ fn one_waiter_at_a_time_comes_to_rest_on_slots_handed_on() {
         let mut next = waiting(&pool, Profile::write());
         assert_eq!(alone(&pool), next.index());
         drop(lease);
-        assert!(!pool.bell().is_rung(), "nothing for the scheduler");
+        assert!(!pool.bell().is_notified(), "nothing for the scheduler");
         let Poll::Ready(Ok(handed)) = next.poll(&mut cx()) else {
             panic!("handed the slot")
         };
@@ -787,7 +796,7 @@ fn a_waiter_comes_to_the_place_only_while_the_scheduler_sleeps() {
     // Awake: a pass is under way, or about to be.
     let (pool, mut scheduler) = pool(1);
     let held = fast(&pool, Profile::write());
-    pool.bell().looking();
+    pool.bell().begin_tick();
     let awake = waiting(&pool, Profile::write());
     assert_eq!(alone(&pool), 0, "awake");
     assert_eq!(pool.shared().queue.len(), 1, "pushed");
@@ -796,7 +805,7 @@ fn a_waiter_comes_to_the_place_only_while_the_scheduler_sleeps() {
     assert!(nothing_claimed(&pool));
 
     // Asleep, and rung for: a wake is on its way, for something this waiter came after.
-    assert!(pool.bell().ring(), "it slept");
+    assert!(pool.bell().notify(), "it slept");
     let rung = waiting(&pool, Profile::write());
     assert_eq!(alone(&pool), 0, "rung for");
     assert_eq!(pool.shared().queue.len(), 1, "pushed");
@@ -821,10 +830,10 @@ fn what_was_pushed_before_a_lease_came_stays_ahead_of_it() {
     let (pool, mut scheduler) = pool(1);
     let held = fast(&pool, Profile::write());
     // The scheduler is awake as the first comes, so the first is pushed, and rings.
-    pool.bell().looking();
+    pool.bell().begin_tick();
     let mut first = waiting(&pool, Profile::write());
     assert_eq!(alone(&pool), 0);
-    assert!(pool.bell().is_rung());
+    assert!(pool.bell().is_notified());
     // Nothing is marked yet and nobody waits alone, and the second still queues.
     assert!(!pool.status().awaited());
     let mut second = waiting(&pool, Profile::write());
@@ -1112,7 +1121,7 @@ fn a_leader_that_comes_to_rest_under_a_flight_moved_up_rings_to_be_seated() {
         Ok(())
     );
     assert_eq!(alone(&pool), index, "it waits alone");
-    assert!(pool.bell().is_rung(), "and rang");
+    assert!(pool.bell().is_notified(), "and rang");
     tick(&mut scheduler);
     assert_eq!(alone(&pool), 0, "seated, at the urgency its word says");
     assert_eq!(pool.status().queued(), queued_bit(Priority::Critical));

@@ -1,4 +1,4 @@
-//! The pool word: how many slots are busy, which urgencies are admitted, which have groups
+//! The pool word: how many slots are busy, which priorities are admitted, which have groups
 //! waiting for a slot, and whether an exclusive job has fenced the pool. One word for the whole
 //! pool, so taking a slot is a `fetch_add`, releasing one is a `fetch_sub`, and the word either
 //! returns tells the caller what it needs: whether the take stuck, or whether the scheduler is
@@ -9,7 +9,7 @@
 //! ```text
 //! bits    lane      moves
 //!  0..3   floor     the least Priority admitted; raising is fetch_or, lowering is fetch_and
-//!  3..7   queued    one bit per urgency, by Priority::index: the scheduler has groups at that
+//!  3..7   queued    one bit per priority, by Priority::index: the scheduler has groups at that
 //!                   rank it could not send; set by fetch_or, cleared by fetch_and, by the
 //!                   scheduler alone
 //!  7..9   fence     Open 0b00, Raised 0b01, Held 0b11; thermometer within one fence
@@ -24,7 +24,7 @@
 //! The three counts sit on top. A carry or a borrow only runs up the word and off the end, so a
 //! count moved too far, by a release of a slot nobody holds, say, is a wrong count and nothing
 //! else: never a floor or a fence that was not set. Every word is a pool: the floor is as many
-//! urgencies up as it has bits set, and the fence is held if its high bit is.
+//! priorities up as it has bits set, and the fence is held if its high bit is.
 //!
 //! ## Weight
 //!
@@ -59,15 +59,15 @@
 //! ## The floor
 //!
 //! Load shedding. Raise the floor to turn away everything less urgent; lower it to let them
-//! back in. Because urgency is a thermometer code, raising is OR and lowering is AND, and the
-//! lane can never hold anything but an urgency. Critical work is never below the floor.
+//! back in. Because priority is a thermometer code, raising is OR and lowering is AND, and the
+//! lane can never hold anything but a priority. Critical work is never below the floor.
 //!
 //! ## The queue lane
 //!
 //! A caller that runs its own work takes its slot here, with no scheduler between: a
 //! [`take_fast`](AtomicPoolStatus::take_fast). It must not jump ahead of groups the scheduler is holding for
 //! want of a slot, so the scheduler marks each rank it leaves groups waiting at, and a lease is
-//! admitted only if nothing at its urgency or above is marked. The mark is in the word the
+//! admitted only if nothing at its priority or above is marked. The mark is in the word the
 //! lease adds to, so the check and the take are one instruction, and a release that finds a
 //! mark, or a raised fence, knows the scheduler is waiting on it and rings.
 //!
@@ -207,7 +207,7 @@ impl Limit {
 }
 
 /// The pool as it stood at one moment: how many slots are busy and what their work weighs, how
-/// many are taken past a fence, the floor, the fence, and which urgencies the scheduler holds
+/// many are taken past a fence, the floor, the fence, and which priorities the scheduler holds
 /// groups at. [`Pool::status`](crate::Pool::status) reads one, with one load.
 ///
 /// Sixteen bytes: the pool word, every lane of it, and the slot count beside it.
@@ -221,7 +221,7 @@ pub struct PoolStatus {
 
 // Constructors
 impl PoolStatus {
-    /// An empty, open pool of `slots` slots, admitting every urgency.
+    /// An empty, open pool of `slots` slots, admitting every priority.
     pub const fn new(slots: u16) -> PoolStatus {
         PoolStatus { bits: 0, slots }
     }
@@ -352,13 +352,13 @@ impl PoolStatus {
     }
 }
 
-/// The queue lane's bit for `urgency`: the scheduler holds groups at this rank.
+/// The queue lane's bit for `priority`: the scheduler holds groups at this rank.
 #[inline(always)]
 pub const fn queued_bit(priority: Priority) -> u8 {
     1 << priority.index()
 }
 
-/// The queue lane's bits for `urgency` and every rank above it: the ranks a lease at `urgency`
+/// The queue lane's bits for `priority` and every rank above it: the ranks a lease at `priority`
 /// must not jump.
 #[inline(always)]
 pub const fn queued_at_or_above(priority: Priority) -> u8 {
@@ -385,13 +385,13 @@ impl PoolStatus {
         (self.bits >> WEIGHT_SHIFT) as u32
     }
 
-    /// The least urgency admitted: as many urgencies up as the lane has bits set.
+    /// The least priority admitted: as many priorities up as the lane has bits set.
     pub const fn floor(&self) -> Priority {
         Priority::ALL[(self.bits & FLOOR).count_ones() as usize]
     }
 
-    /// Which urgencies the scheduler holds groups at, for want of a slot: one bit each, at
-    /// [`Priority::index`]. A [lease](crate::Pool::acquire) at a marked urgency, or a lower one,
+    /// Which priorities the scheduler holds groups at, for want of a slot: one bit each, at
+    /// [`Priority::index`]. A [lease](crate::Pool::acquire) at a marked priority, or a lower one,
     /// goes through the scheduler and not past them.
     #[inline(always)]
     pub const fn queued(&self) -> u8 {
@@ -437,7 +437,7 @@ impl PoolStatus {
         }
     }
 
-    /// Would work at `urgency` be admitted now, under `limit`, its urgency's in the policy
+    /// Would work at `priority` be admitted now, under `limit`, its priority's in the policy
     /// ([`Policy::limit`](crate::Policy::limit))? No fence, at or above the floor, fewer busy
     /// slots than the limit's, less weight in flight than its mark, and a slot free. What the
     /// work itself weighs is no part of it.
@@ -452,8 +452,8 @@ impl PoolStatus {
             && self.free() > 0
     }
 
-    /// Would a [`take_fast`](AtomicPoolStatus::take_fast) for `urgency` stick? What an ordinary take asks,
-    /// and nothing queued at `urgency` or above: a lease does not jump groups the scheduler
+    /// Would a [`take_fast`](AtomicPoolStatus::take_fast) for `priority` stick? What an ordinary take asks,
+    /// and nothing queued at `priority` or above: a lease does not jump groups the scheduler
     /// holds at its rank or a higher one.
     #[inline(always)]
     pub(crate) const fn admits_fast(&self, priority: Priority, limit: Limit) -> bool {
@@ -518,7 +518,7 @@ const fn ordinary(weight: u16) -> u64 {
     busy_field(1) | weight_field(weight)
 }
 
-/// The word with only this urgency in the floor lane.
+/// The word with only this priority in the floor lane.
 const fn floor_field(floor: Priority) -> u64 {
     floor.discriminant() as u64
 }
@@ -625,7 +625,7 @@ impl AtomicPoolStatus {
 
 // Counts
 impl AtomicPoolStatus {
-    /// Take an ordinary slot for `urgency`, for work weighing `weight`, if the pool admits one;
+    /// Take an ordinary slot for `priority`, for work weighing `weight`, if the pool admits one;
     /// see [`PoolStatus::admits`].
     ///
     /// One load to turn away what cannot take, then one `fetch_add` of the slot and the weight
@@ -653,7 +653,7 @@ impl AtomicPoolStatus {
     }
 
     /// Take an ordinary slot for a caller that runs its own work, with no scheduler between:
-    /// as [`take`](AtomicPoolStatus::take), but only if nothing is queued at `urgency` or above;
+    /// as [`take`](AtomicPoolStatus::take), but only if nothing is queued at `priority` or above;
     /// see [`PoolStatus::admits_fast`].
     ///
     /// No load first: one `fetch_add`, and one `fetch_sub` to undo it if the word that came
@@ -850,7 +850,7 @@ mod loom_tests {
         prior.awaited() && wanted_under(prior, weight, published) && park_state.notify()
     }
 
-    /// The scheduler, one pass at `urgency` under `limit`: look, try to take a slot, and if it
+    /// The scheduler, one pass at `priority` under `limit`: look, try to take a slot, and if it
     /// cannot, mark the rank and look once more; if that fails too, ring itself if the ledger
     /// has room after all (its own add may have hidden a release's room), then park. `true` if
     /// it took the slot, and whether it parked.

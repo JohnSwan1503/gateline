@@ -47,7 +47,7 @@ fn index_all_and_discriminant_agree() {
 }
 
 #[test]
-fn urgency_is_a_thermometer_code() {
+fn priority_is_a_thermometer_code() {
     for a in Priority::ALL {
         for b in Priority::ALL {
             assert_eq!(
@@ -266,7 +266,7 @@ fn from_bits_rejects_junk() {
     assert_eq!(
         Profile::from_bits(word([0, 0, 0, 0b010])),
         None,
-        "urgency not a thermometer code"
+        "priority not a thermometer code"
     );
     assert_eq!(
         Profile::from_bits(word([0b100, 0b010, 0b10, 0b001])),

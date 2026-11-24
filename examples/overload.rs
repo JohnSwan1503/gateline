@@ -1,4 +1,4 @@
-//! What telling the pool about urgency buys a service under overload.
+//! What telling the pool about priority buys a service under overload.
 //!
 //! A service that can do four things at once is asked for far more: forty-eight background
 //! reports that come back as fast as they are served, eight users loading pages, and a
@@ -163,8 +163,8 @@ fn main() {
         println!("                         health p99    page p99    pages    reports");
         for (name, measured) in [
             ("all alike", &mut alike),
-            ("by urgency", &mut urgent),
-            ("by urgency, shedding", &mut shed),
+            ("by priority", &mut urgent),
+            ("by priority, shedding", &mut shed),
         ] {
             println!(
                 "{name:<24} {:>10.1?} {:>11.1?} {:>8} {:>10}",
@@ -175,7 +175,7 @@ fn main() {
             );
         }
 
-        // Described alike, a health check waits behind every report in line. By urgency it
+        // Described alike, a health check waits behind every report in line. By priority it
         // waits for a slot to come free and no longer.
         assert!(p99(&mut urgent.health) * 2 < p99(&mut alike.health));
         assert!(p99(&mut urgent.pages) * 2 < p99(&mut alike.pages));

@@ -69,7 +69,7 @@ four workers unless it says otherwise; each commit's message has the runs and th
 | bench rows for the floors, and for what a user would stack up | `bare`, `baton`, `stack: flight`, `stack: oneshot`, `stack: join`, `spawn, join`, and rows that switch a part of a pool row off. | The comparisons below. |
 | the slot a thread gives back is the one it tries next | One thread-local store beside the release. | `lease` 16/16: 98 to 69 on that commit alone. A lease with room, alone on a thread, pays the store: half a nanosecond to a nanosecond. |
 | a thread keeps a home in four arenas, not two | A pool's requests and slots are numbered two apart and threw each other's home out. | `enter` through the scheduler, alone on a thread: 84.2 to 75.3. `enter` that leads at once, 16/16: 153 to 111. |
-| an entry with nothing left to decide leads at once | With room, nothing queued at its urgency or above, and no group open for its key, the caller takes its slot and leads: no group, no pass, no wake. | `enter` 1/1: 489 to 373. 16/16: 471 to 108. |
+| an entry with nothing left to decide leads at once | With room, nothing queued at its priority or above, and no group open for its key, the caller takes its slot and leads: no group, no pass, no wake. | `enter` 1/1: 489 to 373. 16/16: 471 to 108. |
 | a submission with nothing left to decide is dispatched by its caller | The same for work that shares nothing, under the driver whose callers may call the dispatch. | `submit`, combining, 1/1: 496 to 412. 16/16: 784 to 685, and 271 with a dispatch any thread may call. |
 | a submission looks at the ledger before it takes from it | One load, and no add that would be undone. | `submit`, combining, 16/4: 648 back to 616, against 598 before the study, in the same runs. |
 
@@ -384,7 +384,7 @@ All of that is as it was on 2026-11-12. The next section is what was built for i
 
 Built on 2026-11-13, for items 3 and 4. A key's flight is kept in the key's slot of
 `flights`, in one word: who leads, the list of who has joined, how many keys the scheduler
-holds there, whether the leader still waits for a slot of the pool and at what urgency, and
+holds there, whether the leader still waits for a slot of the pool and at what priority, and
 fourteen bits of the key's hash. A second word says when the flight left.
 
 - A caller that finds its key in flight judges the flight by that word, and puts itself on
@@ -500,11 +500,11 @@ sends the flight off: the leader attached, the moment it left in its key's slot,
 of its word, the grant. No push, no ring and no pass. The scheduler leaves a leader it
 finds to be all that waits in that place too, as it leaves a lease.
 
-One thing moved for it. The urgency a flight waits at, once a more urgent request has
+One thing moved for it. The priority a flight waits at, once a more urgent request has
 joined it, was a note of the scheduler's; a leader that waits where no pass comes cannot
 read that, so it is in the flight's word now, moved by the scheduler from a word it knows.
 The pass that moves a flight up takes its leader out of the place and attaches it at that
-urgency, behind what waits there already, as a group that is moved up goes. A leader that
+priority, behind what waits there already, as a group that is moved up goes. A leader that
 came to rest after that pass looked finds its word moved, and rings. Loom caught the first
 form of that look, a load: each side wrote and then read, with nothing to order the two,
 and both could miss. It is a `fetch_or` of no bits now, as the ledger's look is.
@@ -543,7 +543,7 @@ sends and may run on another worker.
 Fifty mutants are caught now. Three more survived at first, and each was a test that was
 missing: the moment a flight granted by a pass leaves, once the test that had covered it
 came to hand its leader the slot with no pass; the order a flight that is moved up takes
-at its new urgency; and the leader's look, as a load, which only the model catches.
+at its new priority; and the leader's look, as a load, which only the model catches.
 
 ### A submission that waits unseen
 
@@ -674,7 +674,7 @@ Built on 2026-11-13. While the policy holds a batch back to grow, every request 
 pushed and rang, and a pass attached it to the batch and left the batch waiting: a pass and a
 wake of the scheduler for each member, where the hand-built batcher's task drains a channel
 it is already awake for. Now a batch the scheduler holds back says so in its key's word as
-the pass leaves it: the attaches it has left, its cap, and the urgency it waits at. A request
+the pass leaves it: the attaches it has left, its cap, and the priority it waits at. A request
 that would only be attached to it takes a seat there, by one compare-and-swap after it
 pushes, and rings nobody; whoever takes the last seat rings, since a full batch goes at
 once. Every pass takes those words back before it looks at its rings, so whoever took a

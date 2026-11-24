@@ -6,13 +6,13 @@ use crate::bitfield::{
 /// How soon the work needs a slot, and whether anyone is waiting for it.
 ///
 /// A more urgent variant ranks after a less urgent one, so `>=` reads "at least as urgent". The
-/// scheduler sends the most urgent work first, each urgency has its own share of the slots and
-/// its own weight mark in the [`Policy`](crate::Policy), and a request's urgency only ever
+/// scheduler sends the most urgent work first, each priority has its own share of the slots and
+/// its own weight mark in the [`Policy`](crate::Policy), and a request's priority only ever
 /// rises, by [`Ticket::promote`](crate::Ticket::promote).
 ///
 /// The discriminants are a thermometer code: each level keeps the bits of the one below and
 /// adds its own, `0b001` it must run, `0b010` someone is waiting, `0b100` it is the pool's own.
-/// So the OR of two urgencies is the higher one, and raising a request's urgency is one
+/// So the OR of two priorities is the higher one, and raising a request's priority is one
 /// `fetch_or` on its word. [`Priority::index`] is the position in [`Priority::ALL`], not the
 /// discriminant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -54,5 +54,5 @@ impl Priority {
     }
 }
 
-// The OR of any two urgencies is the higher one. Promotion depends on it, so the build does.
+// The OR of any two priorities is the higher one. Promotion depends on it, so the build does.
 thermometer!(Priority);

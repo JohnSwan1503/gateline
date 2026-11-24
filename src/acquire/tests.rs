@@ -221,7 +221,7 @@ fn a_lease_does_not_jump_a_group_waiting_at_its_rank_or_above() {
 }
 
 #[test]
-fn urgency_order_holds_under_contention() {
+fn priority_order_holds_under_contention() {
     let (pool, mut scheduler) = pool(1);
     let held = fast(&pool, Profile::write());
     let mut background = queued(&pool, at(Priority::Background));
@@ -573,7 +573,7 @@ fn a_lease_from_a_thread_is_woken_by_a_driver_thread() {
     assert_eq!(pool.status().busy(), 0);
 }
 
-/// Many threads leasing at three urgencies against a driver thread, never more than the slots
+/// Many threads leasing at three priorities against a driver thread, never more than the slots
 /// at once, and everything back at the end. The fast path, the scheduler's grants, and the
 /// rings between them, under real contention.
 #[test]

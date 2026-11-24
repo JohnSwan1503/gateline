@@ -87,7 +87,7 @@ fn main() {
             caller.await.unwrap();
         }
 
-        // They ran in order of urgency, not of arrival.
+        // They ran in order of priority, not of arrival.
         let ran = ran.lock().unwrap().clone();
         println!("arrived: {arrivals:?}");
         println!("ran:     {ran:?}");

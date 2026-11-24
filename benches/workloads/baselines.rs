@@ -3,7 +3,7 @@
 //! build that compiles them: see `Cargo.toml`.
 //!
 //! In place of `Pool::acquire`, a permit: `async-lock`, `asyncband` and `saa`, each a semaphore
-//! that orders nothing by urgency, and `tower`'s concurrency limit around a service. In place
+//! that orders nothing by priority, and `tower`'s concurrency limit around a service. In place
 //! of `Pool::enter`, `asyncband`'s single-flight group with the work under a permit of its
 //! semaphore. In place of a batched `Pool::submit`, the `dataloader` crate's loader.
 

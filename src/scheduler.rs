@@ -18,7 +18,7 @@
 //! a request's key names an open group that admits its kind, it joins, riding if the work is
 //! identical or batching if it is merely to the same group, and is a follower or member of that
 //! group. Otherwise it leads a new group, which waits for a slot in the order it came, by
-//! urgency. A promotion is a request pushed again into a
+//! priority. A promotion is a request pushed again into a
 //! higher ring: when it comes round, its group moves up. An explicit ride, from
 //! [`Pool::follow`](crate::pool::Pool::follow), names the request it rides instead of a key. It is
 //! followed to the cell that request reads, and attached to the group of the request whose cell
@@ -42,7 +42,7 @@
 //! refused, never as done.
 //!
 //! A caller under a driver may form a dispatch of its own, with no group. Work that shares
-//! nothing does when nothing is left to decide: room, and nothing waiting at its urgency or
+//! nothing does when nothing is left to decide: room, and nothing waiting at its priority or
 //! above; see `acquire::dispatch_direct`. The scheduler hears of it only if a request rides it by
 //! name, and then gives it a group as it stands, whose end is retired as any group's is; see
 //! `adopt`.
@@ -328,7 +328,7 @@ enum Attempt {
 }
 
 impl GroupInfo {
-    /// The group moves up to `urgency`, from below it. Work that becomes deferred, as only
+    /// The group moves up to `priority`, from below it. Work that becomes deferred, as only
     /// opportunistic work can, counts its patience from here, unless it was timed already.
     fn move_up<Req, Res>(
         &mut self,
@@ -345,7 +345,7 @@ impl GroupInfo {
 }
 
 /// What the scheduler publishes for callers that take a slot or join a flight without it:
-/// each urgency's limit and `accepts`, for leases, and each urgency's ride window in
+/// each priority's limit and `accepts`, for leases, and each priority's ride window in
 /// nanoseconds, for flights.
 type Published = (
     [Limit; 4],
@@ -366,7 +366,7 @@ pub struct Scheduler<Req, Res> {
     open: Keys,
     /// By group index.
     groups: Vec<Option<GroupInfo>>,
-    /// Groups waiting for a slot, by urgency, in order, each with room for every group from the
+    /// Groups waiting for a slot, by priority, in order, each with room for every group from the
     /// start. Entries may be stale; see `dispatch_waiting`.
     waiting: [VecDeque<u16>; 4],
     /// Where `dispatch_waiting` parks what it keeps while it scans a queue. Empty between passes, and
@@ -380,7 +380,7 @@ pub struct Scheduler<Req, Res> {
     /// Rides put off while what they ride is attached first, the last put off the first attached;
     /// see `attach`. Empty between seats, with room for every request from the start.
     first: Vec<u16>,
-    /// By urgency: the most a pass takes from that ring, its capacity. See `attach_queued`.
+    /// By priority: the most a pass takes from that ring, its capacity. See `attach_queued`.
     shares: [usize; 4],
     /// The ranks this scheduler has marked queued in the ledger, which it alone moves.
     queued: u8,
@@ -475,7 +475,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// The time comes from `clock`: an [`Instant`], or a function such as `Instant::now` that
     /// the pass reads only if it has something timed to decide; see [`Clock`].
     ///
-    /// A pass is bounded. It takes at most a ring's capacity from each urgency's ring, which is
+    /// A pass is bounded. It takes at most a ring's capacity from each priority's ring, which is
     /// all a ring can hold, so it sweeps everything that was waiting when it began, stale
     /// entries included, and only entries pushed while it runs can reach the bound: a flood
     /// of requests submitted and dropped as fast as the pass frees their indices. Then it
@@ -848,15 +848,15 @@ impl<Req, Res> Scheduler<Req, Res> {
         group
     }
 
-    /// A request of `urgency` is aboard the flight `seen` shows in `key`'s slot, which waits
+    /// A request of `priority` is aboard the flight `seen` shows in `key`'s slot, which waits
     /// for its slot of the pool; `seen` is the word as it stands, under this scheduler's
-    /// hold. The flight moves up to that urgency if it is higher: in its word, and on the
+    /// hold. The flight moves up to that priority if it is higher: in its word, and on the
     /// group its leader waits on, if it has come for one.
     ///
     /// The word is what every party goes by. A leader that has yet to come for its place in
-    /// the queue is given a group at the urgency its word says ([`lead_flight`]). A leader
+    /// the queue is given a group at the priority its word says ([`lead_flight`]). A leader
     /// that waits alone, where whoever gives a slot back hands it that slot, is taken from
-    /// there by the pass that moved it up and attached at that urgency (`settle_sole`), or
+    /// there by the pass that moved it up and attached at that priority (`settle_sole`), or
     /// finds its word moved up as it comes to rest there, and rings. And a caller no more
     /// urgent than the flight now waits at joins it by the word, with no pass.
     ///
@@ -877,7 +877,7 @@ impl<Req, Res> Scheduler<Req, Res> {
 
     /// The request at `index`, which the scheduler joined to a flight
     /// ([`follow_flight`](Scheduler::ride_flight)) and which is in no group, was promoted to
-    /// `urgency`: the flight moves up, if it still waits. Which flight, the scheduler noted
+    /// `priority`: the flight moves up, if it still waits. Which flight, the scheduler noted
     /// as it joined the request, by its leader; the note may be of a flight that is over,
     /// so the list of the flight the hold shows is walked for the request first, and the
     /// move is a swap from the word the hold returned, as for a ride put beside it
@@ -903,7 +903,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// flight's list: it will read its leader's answer, and nothing says whose yet. The ride
     /// is joined to the same flight, beside it, as one more request on the list for whoever
     /// ends the flight to answer and wake; with no window, as a ride of a request in a group
-    /// has none, and moving a flight that waits up to its own urgency. It keeps its claim
+    /// has none, and moving a flight that waits up to its own priority. It keeps its claim
     /// on `target`, and the word of it, until whoever ends the flight moves it to the
     /// leader's cell (`acquire::land`); so a ride that is sent back with a flight that will
     /// not carry it is a ride of `target` still.
@@ -1063,7 +1063,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
-    /// The lease at `index` waited alone, and has just been attached at `urgency`: its group
+    /// The lease at `index` waited alone, and has just been attached at `priority`: its group
     /// goes to the front of that rank. A waiter writes itself in only while the scheduler
     /// sleeps with nothing rung, no rank marked and no fence up (see
     /// [`acquire`](crate::acquire)), so nothing the rings have held since, and nothing left
@@ -1090,7 +1090,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         self.exclusive.is_none() && self.queued == 0 && self.waiting.iter().all(VecDeque::is_empty)
     }
 
-    /// Is the request `entry` names, popped or adopted at `urgency`, a lease or the leader of
+    /// Is the request `entry` names, popped or adopted at `priority`, a lease or the leader of
     /// a flight that would be the only thing waiting, and one the scheduler would simply
     /// hold until a slot came:
     /// interactive or critical, under a driver? Then it is not attached out of hand; see
@@ -1120,8 +1120,8 @@ impl<Req, Res> Scheduler<Req, Res> {
     ///
     /// `true` if the lease has its slot or waits alone. `false` if it is the scheduler's to
     /// seat after all: one of two; stale, cancelled, exclusive, or work the policy will not
-    /// take; the leader of a flight that was moved up past its own urgency, which waits on
-    /// a group at the urgency its word says, as the scheduler orders it;
+    /// take; the leader of a flight that was moved up past its own priority, which waits on
+    /// a group at the priority its word says, as the scheduler orders it;
     /// or not something a slot given back would serve, with the floor over it or more
     /// weight in flight than one holder leaving would clear, which the scheduler waits out as
     /// it always has; or a request that found the place taken, or a rank marked as it was
@@ -1207,7 +1207,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         false
     }
 
-    /// Does the request at `index`, whose own urgency is `urgency`, lead a flight that waits
+    /// Does the request at `index`, whose own priority is `priority`, lead a flight that waits
     /// at a higher one: moved up, for a more urgent request joined to it? One look at its
     /// key's word, for the leader of a flight, and nothing for a lease.
     #[cold]
@@ -1423,7 +1423,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// for a slot of the pool? Work that rides and does not batch, that the scheduler would
     /// simply hold until a slot came: interactive or critical, not exclusive. Under a
     /// driver, whose clock the callers that join a flight read, and a policy that lets a
-    /// follower of every urgency join a group in flight. What `acquire::fly` asks of a caller.
+    /// follower of every priority join a group in flight. What `acquire::fly` asks of a caller.
     fn leads_flights(&self, profile: crate::profile::Profile) -> bool {
         // The clock first: a scheduler passed by hand has none, and asks nothing more.
         self.shared.clock.get().is_some()
@@ -1440,7 +1440,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// When the group departs the slot it took is handed to the leader, whose dispatch is
     /// then as one it formed itself, and the group is forgotten ([`hand_flight`]).
     ///
-    /// Queued at the urgency the flight's word says it waits at: the leader's, or that of
+    /// Queued at the priority the flight's word says it waits at: the leader's, or that of
     /// the most urgent request the scheduler joined to the flight before the leader came
     /// round ([`raise_flight`](Scheduler::raise_flight)).
     ///
@@ -1510,9 +1510,9 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// flight is not its to ride, or ended first, and the request leads a group instead.
     ///
     /// What `join` asks of a group in flight: the same key, whole; work that rides; nothing
-    /// capped; and the ride window of the request's own urgency, from the moment the flight
+    /// capped; and the ride window of the request's own priority, from the moment the flight
     /// left. A flight whose leader still waits for a slot is joined whatever the window, as
-    /// a group that waits is, and moves up to the request's urgency if that is higher
+    /// a group that waits is, and moves up to the request's priority if that is higher
     /// ([`raise_flight`](Scheduler::raise_flight)).
     ///
     /// The swap is from a word read under the hold, and no caller joins a held slot, so it
@@ -1754,7 +1754,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// followed to the cell `target` reads, if that is another's; see `resolve_target`. Then it goes by
     /// the request whose cell it reads now. If that request is attached, its group stands: the
     /// ride joins it as a follower, with no ticket in the group word, no weight and no window, to
-    /// be finished with it, and moves it up to its own urgency if that is higher, as a follower
+    /// be finished with it, and moves it up to its own priority if that is higher, as a follower
     /// by key does. If it is done, its answer is in the cell already: the ride is attached to
     /// the group it took, long since retired, and finished at once, so it reads done. If it
     /// was refused, it has no answer to read, and the ride is refused, as it is for a cancel
@@ -1832,7 +1832,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                 return true;
             }
             link(shared, info, index);
-            // A ride queues at the urgency of what it rides, so it is above its group only if
+            // A ride queues at the priority of what it rides, so it is above its group only if
             // it was promoted since, and that promotion's entry found it waiting and did
             // nothing.
             let priority = word.profile().priority();
@@ -1844,7 +1844,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         true
     }
 
-    /// A member of `group` was promoted to `urgency`: the group moves up if it is still waiting.
+    /// A member of `group` was promoted to `priority`: the group moves up if it is still waiting.
     fn raise(&mut self, group: u16, priority: Priority, now: &mut Now<'_>) {
         if let Some(info) = self.groups[group as usize].as_mut()
             && info.started_at.is_none()
@@ -1999,7 +1999,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         (dispatched, next)
     }
 
-    /// The group, if it still waits in `urgency`'s queue. An entry is stale, and `None`, once its
+    /// The group, if it still waits in `priority`'s queue. An entry is stale, and `None`, once its
     /// group is gone, has departed, or has moved up to a higher queue.
     fn live(&self, group: u16, priority: Priority) -> Option<&GroupInfo> {
         self.groups[group as usize]
@@ -2111,7 +2111,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
-    /// The ranks a group waiting at `urgency` marks queued: its own, which a give-back that could
+    /// The ranks a group waiting at `priority` marks queued: its own, which a give-back that could
     /// let its take through rings for, and holds back leases at that rank and below. An
     /// `overdue` deferred group goes before interactive work, so it marks the interactive rank
     /// too, holding back interactive leases as well, but only while it is next in line: while one
@@ -2138,7 +2138,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
-    /// A group at `urgency` is left waiting: if the ledger has room for it after all, ring the
+    /// A group at `priority` is left waiting: if the ledger has room for it after all, ring the
     /// bell, so the driver passes again rather than sleeping. One load.
     ///
     /// The take adds before it looks closely and undoes what it should not have taken, as a
@@ -2172,7 +2172,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         true
     }
 
-    /// Try to send `group`, waiting at `urgency`: take an ordinary slot, with the weight the
+    /// Try to send `group`, waiting at `priority`: take an ordinary slot, with the weight the
     /// group has gathered, or a passing one past a raised fence if the policy lets the leader's
     /// profile past, then a slot index.
     fn attempt(

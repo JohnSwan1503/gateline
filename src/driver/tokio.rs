@@ -25,7 +25,7 @@
 //! scheduler is one task, as it is without combining, and nobody queues for it.
 //!
 //! Under it a submission that leaves nothing to decide makes no pass at all: with room, and
-//! nothing waiting at its urgency or above, its caller takes the slot and calls the dispatch
+//! nothing waiting at its priority or above, its caller takes the slot and calls the dispatch
 //! closure itself, whoever else is calling it; see [`Pool::submit`]. So the closure is one any
 //! number of threads may call at once, `Fn` and `Sync`, and takes no lock of the driver's.
 //! The runner that completes such a submission finishes its request, which otherwise only the

@@ -23,7 +23,7 @@
 //!           0b100   the caller, not the resource, ends the hold
 //! sharing   0b001   the request wants to ride                                 (needs RIDE)
 //!           0b010   the request wants to batch                                (needs BATCH)
-//! urgency   0b001   it must run
+//! priority   0b001   it must run
 //!           0b010   someone is waiting
 //!           0b100   it is the pool's own
 //! ```
@@ -32,7 +32,7 @@
 //! withhold there and sharing says what it needs, so a profile holds together exactly when
 //! nothing it needs is withheld, `sharing & (effect | hold) == 0`. [`Profile::try_new`] and
 //! [`Profile::from_bits`] are that one mask. Bit 2 is each knob's own property. Access and
-//! urgency are thermometer codes: each level keeps the bits of the one below, so the OR of two
+//! priority are thermometer codes: each level keeps the bits of the one below, so the OR of two
 //! is the higher and `>=` is "at least". Hold is not a chain, so its bits are plain properties.
 //!
 //! Access, hold and sharing are fixed for the life of a request. Priority only rises, by one
@@ -54,7 +54,7 @@ pub use priority::Priority;
 pub use sharing::Sharing;
 
 /// What a request does with a slot, and how urgently it wants one. Four bytes: effect, hold,
-/// sharing, urgency, in that order in memory, so [`Profile::to_bits`] is free and a request
+/// sharing, priority, in that order in memory, so [`Profile::to_bits`] is free and a request
 /// word can hold one and move it in place.
 ///
 /// A profile exists only if what its effect and hold grant covers what its sharing needs, so
@@ -196,13 +196,13 @@ impl Profile {
         )
     }
 
-    /// The same work at `urgency`, higher or lower.
+    /// The same work at `priority`, higher or lower.
     #[inline]
     pub const fn with_priority(self, priority: Priority) -> Profile {
         Profile { priority, ..self }
     }
 
-    /// Raise urgency to `urgency` if that is higher. Never lowers it.
+    /// Raise priority to `priority` if that is higher. Never lowers it.
     #[inline]
     pub const fn promoted(self, priority: Priority) -> Profile {
         if priority.discriminant() > self.priority.discriminant() {
@@ -230,7 +230,7 @@ impl Profile {
 
 // Bits
 impl Profile {
-    /// The profile's bytes as one 32bit word. memory order: effect, hold, sharing, urgency.
+    /// The profile's bytes as one 32bit word. memory order: effect, hold, sharing, priority.
     #[inline(always)]
     pub const fn to_bits(self) -> u32 {
         u32::from_ne_bytes([
@@ -265,7 +265,7 @@ impl Profile {
     ///
     /// `bits` must decode under [`Profile::from_bits`]: every byte a variant, and nothing the
     /// sharing needs withheld. A word from [`Profile::to_bits`] qualifies, and so does one that
-    /// has since had urgency bits OR'd in, which is all a request word ever does to one short
+    /// has since had priority bits OR'd in, which is all a request word ever does to one short
     /// of swapping in another whole profile.
     #[inline(always)]
     pub const unsafe fn from_bits_unchecked(bits: u32) -> Profile {
@@ -305,7 +305,7 @@ impl Profile {
     }
 }
 
-/// The word with only the urgency byte set, to OR into a packed profile.
+/// The word with only the priority byte set, to OR into a packed profile.
 pub(crate) const fn priority_bits(priority: Priority) -> u32 {
     u32::from_ne_bytes([0, 0, 0, priority.discriminant()])
 }

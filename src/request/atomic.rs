@@ -24,7 +24,7 @@ use crate::{
 /// A request that can change while others read it. Every lane moves by one instruction, and
 /// every word ever stored is a valid request.
 ///
-/// The profile lane only rises in urgency: [`promote`] is one `fetch_or`. The history lane only
+/// The profile lane only rises in priority: [`promote`] is one `fetch_or`. The history lane only
 /// records: [`cancel`] is one `fetch_or`. The seat is written once, by [`attach`], which is one
 /// compare-and-swap against the word the scheduler decided from, and cleared at most once,
 /// by [`detach`], which is one `fetch_and`. All of these commute or fail cleanly, and because
@@ -58,7 +58,7 @@ impl AtomicRequest {
 
 // Profile lane
 impl AtomicRequest {
-    /// Raise urgency to at least `urgency`. One `fetch_or`; never lowers. Returns the request
+    /// Raise priority to at least `priority`. One `fetch_or`; never lowers. Returns the request
     /// as it was.
     #[inline]
     pub fn promote(&self, priority: Priority) -> Request {
@@ -131,8 +131,8 @@ impl AtomicRequest {
 
     fn decode(bits: u64) -> Request {
         // SAFETY: the word was written by `new` or `reset` from a `Request`, then only ever had
-        // urgency bits or the cancelled bit OR'd in, the role and group cleared together, or a
-        // whole `Request` swapped in. The profile lane stays a profile, since urgency is a
+        // priority bits or the cancelled bit OR'd in, the role and group cleared together, or a
+        // whole `Request` swapped in. The profile lane stays a profile, since priority is a
         // thermometer code and no sharing needs it; the history lane is closed under OR, and the
         // seat is only ever swapped in whole or cleared whole, and no role with group zero is a
         // request.

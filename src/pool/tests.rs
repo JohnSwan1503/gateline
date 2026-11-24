@@ -2337,7 +2337,7 @@ fn a_ride_of_a_ride_dropped_before_it_is_attached_reads_the_answer() {
 }
 
 /// A ride promoted past its target is popped while the target still waits in a lower ring. The
-/// scheduler attaches the target first and the ride in its group, and the ride's urgency moves the
+/// scheduler attaches the target first and the ride in its group, and the ride's priority moves the
 /// group up, past work that was ahead of the target.
 #[test]
 fn a_ride_promoted_past_its_target_is_attached_after_it() {
@@ -2365,7 +2365,7 @@ fn a_ride_promoted_past_its_target_is_attached_after_it() {
     assert_eq!(
         dispatches[0].leader,
         target.index(),
-        "the ride's urgency took the group past the interactive one"
+        "the ride's priority took the group past the interactive one"
     );
     assert_eq!(
         pool.members(&dispatches[0]).collect::<Vec<_>>(),
@@ -2379,7 +2379,7 @@ fn a_ride_promoted_past_its_target_is_attached_after_it() {
     assert_eq!(ahead.state(), State::Scheduled);
 }
 
-/// The window [`Ticket::promote`] leaves open, by hand: the urgency is raised in the word, a
+/// The window [`Ticket::promote`] leaves open, by hand: the priority is raised in the word, a
 /// ride is taken at it, and the scheduler passes before the promotion's push. The ride is
 /// popped from a ring its target is not in yet, and attached after it all the same.
 #[test]
@@ -2403,7 +2403,7 @@ fn a_ride_taken_mid_promotion_of_its_target_is_attached_after_it() {
     assert_eq!(
         dispatches.len(),
         1,
-        "the target leads, at the urgency it has"
+        "the target leads, at the priority it has"
     );
     assert_eq!(dispatches[0].leader, target.index());
     assert_eq!(follower.state(), State::Scheduled);
@@ -2417,7 +2417,7 @@ fn a_ride_taken_mid_promotion_of_its_target_is_attached_after_it() {
 }
 
 /// The same window, with the ride taken before it opens: the ride sits behind its target in the
-/// ring they share, the target's urgency is raised in the word, and the scheduler passes before
+/// ring they share, the target's priority is raised in the word, and the scheduler passes before
 /// the promotion's push. The target's entry is left to the ring above, and the ride behind it is
 /// attached after the target all the same.
 #[test]
@@ -2452,7 +2452,7 @@ fn a_ride_popped_mid_promotion_of_its_target_is_attached_after_it() {
     assert_eq!(responded(follower.poll(&mut cx)), Some(42));
 }
 
-/// A ride's promotion, the other way round, by hand: the urgency is raised in the word, the
+/// A ride's promotion, the other way round, by hand: the priority is raised in the word, the
 /// scheduler pops the ride's first entry and leaves it to the ring above, and the promotion's
 /// push comes after the target is attached. The ride is attached from that entry, above its group,
 /// and takes the group up with it: no entry of it is left to.

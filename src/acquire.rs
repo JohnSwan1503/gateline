@@ -1,7 +1,7 @@
 //! Leases: the caller runs its own work under a slot, with no runner between.
 //!
 //! [`Pool::acquire`](crate::Pool::acquire) asks for a slot at a [`Profile`]. If the ledger admits
-//! the profile's urgency and nothing at that urgency or above is queued, the caller takes the
+//! the profile's priority and nothing at that priority or above is queued, the caller takes the
 //! slot there and then: one `fetch_add` on the ledger and one `fetch_or` on the slot arena, at
 //! the caller's home, on a line other threads seldom touch, with no load before either, no
 //! request index, no queue, no scheduler pass and no wake. That is the fast path. The
@@ -10,8 +10,8 @@
 //! a rank it has marked whose take the slot would let through.
 //!
 //! Otherwise the request goes through the scheduler as whatever waits does: it queues at its
-//! urgency, is attached to a group of its own, and departs when the scheduler finds it a slot, in
-//! urgency order with everything else that waits. The dispatch is handed to the caller rather
+//! priority, is attached to a group of its own, and departs when the scheduler finds it a slot, in
+//! priority order with everything else that waits. The dispatch is handed to the caller rather
 //! than to the dispatch closure: the scheduler writes it into the request's lease word and
 //! wakes the caller, whose [`Acquire`] future resolves to a [`Permit`] that completes the group
 //! when it drops.
@@ -38,7 +38,7 @@
 //! under `enter` never meet the scheduler either.
 //!
 //! The scheduler would have decided the same. The slot is handed on only if the pool, with
-//! that slot counted back, admits the waiter's urgency under the limit the scheduler last
+//! that slot counted back, admits the waiter's priority under the limit the scheduler last
 //! published; and only work the scheduler would simply hold until a slot came waits here at
 //! all: interactive or critical, and not exclusive. Deferred work, which is timed,
 //! opportunistic work, which is turned away, and exclusive jobs go to the scheduler as they
@@ -525,21 +525,21 @@ pub(crate) struct Concluded {
 /// bits    lane      meaning
 ///  0..16  request   the waiter's request
 /// 16..32  weight    what its work weighs
-/// 32..34  urgency   its urgency's index
+/// 32..34  priority   its priority's index
 /// 48..64  serial    which claim of the request's index this is
 /// ```
 ///
 /// Everything a give-back decides by is in the word, and the serial makes the word one
 /// waiter's: a compare-and-swap from a word read claims the waiter that was read, in the
 /// place the whole time between, and not another that came since for the same index, of the
-/// same urgency and weight. A give-back decides by a look at the pool it takes between its
+/// same priority and weight. A give-back decides by a look at the pool it takes between its
 /// read and its compare-and-swap, and that look is good for the waiter that was waiting when
 /// it was taken, not for one that came after.
 ///
 /// The serial is the node's, sixteen bits, as a queue entry carries it
 /// ([`Node::state_for`]). So a give-back that stood between its read and its
 /// compare-and-swap while the index was claimed 65,536 times, and then found it waiting
-/// alone again with the same urgency and weight, would hand that waiter a slot by a look
+/// alone again with the same priority and weight, would hand that waiter a slot by a look
 /// taken before it came: a slot the pool had room for then, and perhaps not since. Logic
 /// only, as for the entry.
 ///
@@ -565,7 +565,7 @@ impl SoleWaiter {
             | u64::from(generation) << 48
     }
 
-    /// The request, the urgency and the weight of the waiter in `word`.
+    /// The request, the priority and the weight of the waiter in `word`.
     #[inline]
     fn read(word: u64) -> (u16, Priority, u16) {
         (
@@ -606,17 +606,17 @@ impl SoleWaiter {
 /// go through `sync`, so loom checks that a give-back reads the ones its ring decision needs;
 /// see [`wanted`].
 pub(crate) struct PublishedPolicy {
-    /// `Policy::limit` for each urgency, by its index, each packed into a word of its own: a
+    /// `Policy::limit` for each priority, by its index, each packed into a word of its own: a
     /// lease loads its own rank's, and a give-back those of the ranks that wait.
     limits: [AtomicU64; 4],
     /// `Policy::accepts`, as a pointer.
     accepts: AtomicPtr<()>,
-    /// Does the policy let a follower of every urgency join a group in flight, for some while?
+    /// Does the policy let a follower of every priority join a group in flight, for some while?
     /// Only then may work that is ridden depart without the scheduler: whoever asks for the
     /// same while it flies can still join it.
     coalesces_in_flight: AtomicBool,
-    /// `Policy::coalesce_window` for each urgency, by its index, in nanoseconds: how long after a
-    /// flight left a caller at that urgency may still join it.
+    /// `Policy::coalesce_window` for each priority, by its index, in nanoseconds: how long after a
+    /// flight left a caller at that priority may still join it.
     windows: [core::sync::atomic::AtomicU64; 4],
     /// Does the policy hold a batch back to grow? Then a batch's hold counts from the pass
     /// that attaches its first request, and a request that batches rings for that pass.
@@ -665,8 +665,8 @@ impl PublishedPolicy {
             .load(core::sync::atomic::Ordering::Relaxed)
     }
 
-    /// What a flight goes by besides: each urgency's ride window, in nanoseconds, and with
-    /// them whether the policy lets followers of every urgency join in flight at all. Stored as
+    /// What a flight goes by besides: each priority's ride window, in nanoseconds, and with
+    /// them whether the policy lets followers of every priority join in flight at all. Stored as
     /// the limits are.
     pub(crate) fn publish_coalesce_windows(&self, windows: [u64; 4]) {
         for (stored, window) in self.windows.iter().zip(windows) {
@@ -678,7 +678,7 @@ impl PublishedPolicy {
         );
     }
 
-    /// How long after a flight left a caller at `urgency` may still join it, in nanoseconds.
+    /// How long after a flight left a caller at `priority` may still join it, in nanoseconds.
     #[inline]
     fn window(&self, priority: Priority) -> u64 {
         self.windows[priority.index()].load(core::sync::atomic::Ordering::Relaxed)
@@ -701,7 +701,7 @@ impl PublishedPolicy {
             .store(may_take as *mut (), core::sync::atomic::Ordering::Release);
     }
 
-    /// `urgency`'s limit: one load.
+    /// `priority`'s limit: one load.
     #[inline]
     pub(crate) fn limit(&self, priority: Priority) -> Limit {
         Limit::from_bits(self.limits[priority.index()].load(Ordering::Relaxed))
@@ -718,7 +718,7 @@ impl PublishedPolicy {
 }
 
 /// The fast path: a slot for `profile`, for work weighing `weight`, straight from the ledger, if
-/// it admits the profile's urgency with nothing queued at or above it, and a slot index: one
+/// it admits the profile's priority with nothing queued at or above it, and a slot index: one
 /// `fetch_add` and one `fetch_or`, with no load before either. An exclusive job never takes it:
 /// the fence is the scheduler's to raise.
 ///
@@ -779,7 +779,7 @@ fn hand_back<Req, Res>(shared: &Shared<Req, Res>, slot: u16, weight: u16) -> Opt
 /// but, at most, a waiter that gave up finished.
 ///
 /// What the scheduler would grant, with one waiter and nothing else to order: the pool admits
-/// the waiter's urgency once this slot is counted back, under the limit the scheduler last
+/// the waiter's priority once this slot is counted back, under the limit the scheduler last
 /// published, with no fence up and no rank marked. A marked rank means the scheduler holds
 /// groups of its own, and which goes first is its to say. The slot goes on with the weight it
 /// was taken with, so only to work that weighs the same. The pool is read once, with a load:
@@ -1036,7 +1036,7 @@ fn settle(
     }
 }
 
-/// The scheduler takes whoever waits alone: its request, its urgency and its serial, as an
+/// The scheduler takes whoever waits alone: its request, its priority and its serial, as an
 /// entry of its rank's ring would carry them, or `None` if nobody waits, or if somebody else
 /// took the waiter first. One load, and one compare-and-swap if somebody waits. The request
 /// is the scheduler's from here, to attach as one popped from its ring, and its caller cannot
@@ -1137,13 +1137,13 @@ const TRIES: usize = 16;
 ///
 /// What the scheduler would have decided, each from words published for it:
 ///
-/// - a leader takes its slot as a lease does, [`take`]: room under its urgency's limit,
-///   nothing waiting at its urgency or above, no fence. With no room it waits its turn with
+/// - a leader takes its slot as a lease does, [`take`]: room under its priority's limit,
+///   nothing waiting at its priority or above, no fence. With no room it waits its turn with
 ///   the scheduler, while its flight gathers whoever comes for the key meanwhile;
 /// - a request joins a flight in the air only within the policy's ride window for its own
-///   urgency, counted from the moment the flight left, by the clock the driver handed over;
+///   priority, counted from the moment the flight left, by the clock the driver handed over;
 /// - a request joins a flight that still waits for its slot whatever the window, but only
-///   at an urgency no higher than its leader's: a more urgent one moves the flight up the
+///   at a priority no higher than its leader's: a more urgent one moves the flight up the
 ///   scheduler's queue, which is the scheduler's to do;
 /// - work the policy will not take, and a request capped in how many it will share with,
 ///   are the scheduler's to decide, and so is any key the scheduler holds a group of its
@@ -1153,7 +1153,7 @@ const TRIES: usize = 16;
 /// batch forms before its group departs, among requests the scheduler attaches together, and
 /// work that batches and does not ride is the scheduler's whatever flies for its key, as
 /// the scheduler itself joins no such request to a flight. Only once a driver has handed the
-/// pool its clock, and only while the policy lets a follower of every urgency join a group in
+/// pool its clock, and only while the policy lets a follower of every priority join a group in
 /// flight for some while.
 #[inline]
 pub(crate) fn enter_flight<Req, Res>(
@@ -1335,9 +1335,9 @@ fn wait_or_finish<Req, Res>(
 ///
 /// The scheduler moves a flight up for a more urgent request it joins to it, in the
 /// flight's word, and the pass that does so takes the leader out of the place to attach it at
-/// that urgency. A leader that was not there yet for that pass to find looks at its word
+/// that priority. A leader that was not there yet for that pass to find looks at its word
 /// once it is, and rings if it was moved up: one of the two sees the other, so no flight
-/// rests alone at an urgency below the one it waits at.
+/// rests alone at a priority below the one it waits at.
 fn wait_alone_or_finish<Req, Res>(
     shared: &Shared<Req, Res>,
     index: u16,
@@ -1367,7 +1367,7 @@ fn wait_alone_or_finish<Req, Res>(
     }
 }
 
-/// Does the flight in `key`'s slot, whose leader's own urgency is `urgency`, wait at a
+/// Does the flight in `key`'s slot, whose leader's own priority is `priority`, wait at a
 /// higher one: moved up by the scheduler, for a more urgent request it joined to it? For
 /// the flight's leader, and for the scheduler of a leader it has to itself; the flight is
 /// that leader's for as long as it waits.
@@ -1665,7 +1665,7 @@ pub(crate) struct Inbox<'a> {
     pub(crate) status: &'a AtomicPoolStatus,
 }
 
-/// Queue `entry` for the scheduler at `urgency`, whose limit is `limit`: `true` if nobody
+/// Queue `entry` for the scheduler at `priority`, whose limit is `limit`: `true` if nobody
 /// need ring for it. With room, somebody must. With none, and if `may` says the request is
 /// one that may wait unseen, in the pool as this found it, the request marks its rank and
 /// waits ([`waits_marked`]). And with room or without, a request that `boards` a batch the
@@ -1703,7 +1703,7 @@ pub(crate) fn push_quietly(
         })
 }
 
-/// A request that was pushed for the scheduler, and found no room for `urgency` under
+/// A request that was pushed for the scheduler, and found no room for `priority` under
 /// `limit`, marks its rank: `true` if it may wait without ringing. One `fetch_or`. It
 /// returns the pool as it was, so a slot given back before the mark is in that word, and
 /// the request rings for it; one given back after it finds the mark, and whoever gave it
@@ -2930,7 +2930,7 @@ mod loom_tests {
     /// the flight's leader comes to rest where it waits alone. The pass that moved it up
     /// looks in the place afterwards, and the leader looks at its flight's word once it is
     /// in the place: one of the two sees the other. So a leader left there under a flight
-    /// that waits at a higher urgency than its own has rung for a pass to attach it.
+    /// that waits at a higher priority than its own has rung for a pass to attach it.
     #[test]
     fn loom_a_flight_moved_up_as_its_leader_comes_to_rest_is_found_or_rung_for() {
         loom::model(|| {

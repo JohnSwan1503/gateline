@@ -18,7 +18,7 @@
 //!                   itself to the one before through its node, and swaps itself in
 //! 32..48  held      how many keys that hash here the scheduler holds groups of its own
 //!                   open for; fetch_add, fetch_sub
-//! 48..50  waits     the urgency the flight waits at, as its place in `Priority::ALL`,
+//! 48..50  waits     the priority the flight waits at, as its place in `Priority::ALL`,
 //!                   while its leader waits for a slot of the pool, or zero; fetch_or by a
 //!                   leader that found no room, or set with a leader the scheduler gives
 //!                   the slot to; moved up by the scheduler, from a word it knows, for a
@@ -41,10 +41,10 @@
 //! whoever serves the list, before a request is given an answer.
 //!
 //! Whether a caller may join is the policy's to say, and it is said of the word the caller
-//! swaps from. A flight that waits says so there, with the urgency it waits at, so a caller
+//! swaps from. A flight that waits says so there, with the priority it waits at, so a caller
 //! that may join only a flight no less urgent than itself has judged the very flight its
 //! swap puts it on: a request index led another flight a moment ago, perhaps, and the words
-//! of the two differ if their urgencies do. A flight that has left is judged by the second
+//! of the two differ if their priorities do. A flight that has left is judged by the second
 //! word, read between the look and the swap. That read may be of an earlier flight whose
 //! word was the same, bit for bit; it left no later than the one joined, so a caller in
 //! time for it is in time for this one.
@@ -68,7 +68,7 @@
 //! A slot with no flight in it has its leader's lane at zero, and the scheduler, which holds
 //! the key of every group it has open, may say more there of one such group: a batch it is
 //! holding back to grow. The lane of the latest joiner then counts the seats the batch has
-//! left, in its low byte, with the batch's cap in its high byte; the lane of the urgency a
+//! left, in its low byte, with the batch's cap in its high byte; the lane of the priority a
 //! flight waits at says the batch's; and the tag is its key's.
 //!
 //! A pass could do nothing for a request that joins such a batch but seat it. So the
@@ -106,7 +106,7 @@ const RESERVED_SHIFT: u32 = 32;
 /// One key held by the scheduler.
 const RESERVED: u64 = 1 << RESERVED_SHIFT;
 const RESERVED_FIELD: u64 = 0xFFFF << RESERVED_SHIFT;
-/// Where the urgency a waiting leader waits at begins.
+/// Where the priority a waiting leader waits at begins.
 const WAITS_SHIFT: u32 = 48;
 const WAITS: u64 = 0b11 << WAITS_SHIFT;
 /// Where the key's tag begins.
@@ -152,7 +152,7 @@ impl FlightView {
         ((self.word & RESERVED_FIELD) >> RESERVED_SHIFT) as u16
     }
 
-    /// The urgency the flight's leader waits for a slot of the pool at, as its place in
+    /// The priority the flight's leader waits for a slot of the pool at, as its place in
     /// `Priority::ALL`, or zero: the flight has left, or its leader has yet to learn whether
     /// it must wait, which the moment in the slot tells apart.
     #[inline]
@@ -355,13 +355,13 @@ impl Flights {
             .map_err(|word| FlightView { word, tag })
     }
 
-    /// The flight `seen` shows in `key`'s slot, which waits, waits from here at the urgency
+    /// The flight `seen` shows in `key`'s slot, which waits, waits from here at the priority
     /// whose place is `rank`, a higher one: says the scheduler, which holds the key and has
     /// joined a request that urgent to the flight. One compare-and-swap from that word, so
     /// it takes only on a flight that waited all the while. `false` if the word moved on:
     /// the flight left or ended at that instant, and has nothing to move up.
     ///
-    /// The word is where the flight's urgency is kept because every party reads it there. A
+    /// The word is where the flight's priority is kept because every party reads it there. A
     /// caller joins by it; the scheduler queues the leader's group by it, when the leader
     /// comes for one; and a leader that waits where no pass finds it looks at it once it is
     /// there ([`look_after`](Flights::look_after)), and rings if it was moved up meanwhile.
@@ -378,7 +378,7 @@ impl Flights {
             .is_ok()
     }
 
-    /// May a request whose urgency has the place `rank` in `Priority::ALL` join the flight
+    /// May a request whose priority has the place `rank` in `Priority::ALL` join the flight
     /// `seen` shows in `key`'s slot, which is [open](FlightView::open) to it? What a caller asks
     /// between its look and its swap from that word, and the answer is good for the flight
     /// the swap puts it on; see the module's words on who may do what.
@@ -456,8 +456,8 @@ impl Flights {
     }
 
     /// The leader of the flight in `key`'s slot found no slot of the pool, it says, and
-    /// waits for one at the urgency whose place in `Priority::ALL` is `rank`, which is not
-    /// the first. One `fetch_or`. From here a caller joins the flight by that urgency, and
+    /// waits for one at the priority whose place in `Priority::ALL` is `rank`, which is not
+    /// the first. One `fetch_or`. From here a caller joins the flight by that priority, and
     /// not by a moment: the slot's still reads [`CLOSED`].
     #[inline]
     pub(crate) fn wait(&self, key: u64, rank: u8) {
@@ -510,7 +510,7 @@ impl Flights {
 
     /// The scheduler, whose one hold is all `key`'s slot has, gives the slot to `leader`, a
     /// request it is attaching: that request leads the flight kept there, which waits at the
-    /// urgency whose place is `rank` ([`wait`](Flights::wait)), and the hold is gone, in one
+    /// priority whose place is `rank` ([`wait`](Flights::wait)), and the hold is gone, in one
     /// compare-and-swap. `false` if anything else is there, with nothing changed.
     #[inline]
     pub(crate) fn yield_to(&self, key: u64, leader: u16, rank: u8) -> bool {
@@ -530,7 +530,7 @@ impl Flights {
     }
 
     /// A batch for `key` boards, says the scheduler, which holds the key for the group it is
-    /// holding back to grow: one that waits at the urgency whose place is `rank`, carries at
+    /// holding back to grow: one that waits at the priority whose place is `rank`, carries at
     /// most `cap`, and has `seats` of those left. One compare-and-swap, from a word with
     /// nothing in it but holds. `false`, with nothing changed, if a flight for another key
     /// is in the slot, or the batch is one the word cannot say: capped past a byte.
@@ -578,7 +578,7 @@ impl Flights {
     }
 
     /// Take a seat in the batch that boards for `key`, for a request already pushed for
-    /// the scheduler: one whose urgency has the place `rank`, and which will share with
+    /// the scheduler: one whose priority has the place `rank`, and which will share with
     /// `max_batch_size` at most. One compare-and-swap from the word it read, again while others
     /// take theirs.
     ///
@@ -771,7 +771,7 @@ mod tests {
     /// A flight is judged by its word while it waits, and by its moment once it has left;
     /// between a claim and either, and from its end on, there is nothing to judge it by.
     #[test]
-    fn a_flight_admits_by_its_urgency_while_it_waits_and_by_its_moment_once_it_left() {
+    fn a_flight_admits_by_its_priority_while_it_waits_and_by_its_moment_once_it_left() {
         let flights = Flights::for_requests(8);
         let never = |_: u64| -> bool { unreachable!("no moment to ask about") };
         assert!(flights.claim(7, 3).is_ok());
@@ -867,7 +867,7 @@ mod loom_tests {
         Sent,
     }
 
-    /// `acquire::enter_flight_by`, less everything but the words: a caller of urgency `rank` comes for
+    /// `acquire::enter_flight_by`, less everything but the words: a caller of priority `rank` comes for
     /// key 7, to lead if `leads` and the slot is free, or to join the flight there if the
     /// flight admits it, looking at the slot `tries` times after its first look.
     fn come(
@@ -1047,7 +1047,7 @@ mod loom_tests {
                 thread::spawn(move || enter(&flights, 4, &links[4]))
             };
             let seen = flights.reserve(7);
-            // To a leader that waits where the caller's urgency may join it.
+            // To a leader that waits where the caller's priority may join it.
             let ceded = seen.leader() == 0 && flights.yield_to(7, 3, 2);
             if !ceded {
                 flights.unreserve(7);
@@ -1094,7 +1094,7 @@ mod loom_tests {
 
     /// A caller comes for a key while one flight for it ends and the next is claimed, waits
     /// for a slot, and leaves. Whatever the caller joins, it was admitted by that flight:
-    /// by the urgency the flight waited at, read in the word its swap was from, or by the
+    /// by the priority the flight waited at, read in the word its swap was from, or by the
     /// moment that flight left, and never by the moment of the flight before, nor in the
     /// instructions between a claim and the leader's learning whether it must wait.
     ///
@@ -1158,7 +1158,7 @@ mod loom_tests {
                     assert_eq!(
                         by,
                         (seen.waits() == 0).then_some(9),
-                        "by its urgency while the flight waited, by the moment after"
+                        "by its priority while the flight waited, by the moment after"
                     );
                     assert_eq!(served, [5]);
                 }
@@ -1169,7 +1169,7 @@ mod loom_tests {
 
     /// The scheduler moves a flight up while whoever gives a slot back sends it off. The
     /// flight ends up not waiting, whichever came first, and a caller that comes meanwhile
-    /// joins it by the word it swapped from: by an urgency while that word waited, the one
+    /// joins it by the word it swapped from: by a priority while that word waited, the one
     /// it waited at, and by the moment it left once it had.
     #[test]
     fn loom_a_flight_moved_up_as_it_leaves_does_not_wait_again() {
@@ -1208,7 +1208,7 @@ mod loom_tests {
                     match seen.waits() {
                         0 => assert_eq!(by, Some(9), "by the moment it left"),
                         waits => {
-                            assert!(raised && waits == 3, "by the urgency it was moved up to");
+                            assert!(raised && waits == 3, "by the priority it was moved up to");
                             assert_eq!(by, None);
                         }
                     }

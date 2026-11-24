@@ -46,7 +46,7 @@ fn main() {
 | `priority_semaphore` | A semaphore that serves the most urgent caller first, and turns nice-to-have work away. |
 | `single_flight` | Three hundred callers, three cache misses, three fetches, two at a time. |
 | `dataloader` | Fifty `load(id)` calls answered by one or two queries. |
-| `overload` | A tower service under overload: latency by class with and without urgency, and shedding. |
+| `overload` | A tower service under overload: latency by class with and without priority, and shedding. |
 | `database` | Slots as connections: shared reads, a migration that runs alone, a health check let past it. |
 
 ## What the pool decides
@@ -56,7 +56,7 @@ fn main() {
   starved: once it has waited the policy's patience it goes ahead of interactive work.
   Opportunistic work that finds no room is turned away, not queued. A request that waits can
   be promoted.
-- **Weight.** A request can weigh more than one. Each urgency stops being admitted once the
+- **Weight.** A request can weigh more than one. Each priority stops being admitted once the
   weight in flight reaches its mark, so a few heavy jobs do not count the same as a few light
   ones.
 - **Sharing.** Identical requests, by key, ride one group and read one answer, in place and
@@ -65,7 +65,7 @@ fn main() {
 - **Exclusion.** An exclusive job fences the pool: admission stops for all but what the policy
   lets past, the work in flight drains, the job runs, and the fence comes down. By default
   brief critical work may pass, in one slot beside the job.
-- **Shedding.** A floor holds back everything below an urgency until it is lowered again.
+- **Shedding.** A floor holds back everything below a priority until it is lowered again.
 
 ## Three ways to run work
 
@@ -80,7 +80,7 @@ came of it: a slot or an answer, or that the pool turned the work away, or had n
 to wait. `Pool::enter` is `share` with the turns taken by hand: it returns an `Entered`, to lead
 the work or to read the leader's answer where it was put, uncopied.
 
-All of them wait in one order. A lease takes its turn by urgency with everything submitted and
+All of them wait in one order. A lease takes its turn by priority with everything submitted and
 entered, and stops at a fence like the rest. With room and nothing waiting, it is two atomic
 instructions and never reaches the scheduler. An entry that finds room, nothing waiting and
 no group open for its key leads at once the same way, and an entry that finds its key in
@@ -215,7 +215,7 @@ process draws at random: nobody outside can choose keys that collide, and two di
 in flight together share an answer once in 2^64.
 
 The scheduler decides by a `Policy`: plain data, with a default for every field. `Pool::builder`
-sets the common ones by name, and `Builder::policy` reaches the rest. It holds each urgency's share of the slots and its weight mark, the patience
+sets the common ones by name, and `Builder::policy` reaches the rest. It holds each priority's share of the slots and its weight mark, the patience
 deferred work is owed, how long after a group departs an identical request may still ride it,
 how long a batch is held to grow, and what may pass a fence.
 
@@ -334,7 +334,7 @@ away part way, the next request aboard calls, for a read.
   takes whole, and each is woken through its own waker. A runner that ends a group nothing can
   still board finishes and wakes whoever it was sent with itself, and rings only if a slot is
   wanted, so a submission costs one pass and not two. A caller that leaves it nothing to
-  decide, with room, nothing waiting at its urgency or above and no group open for its key,
+  decide, with room, nothing waiting at its priority or above and no group open for its key,
   takes its own slot, as a lease always has, and writes its request into its key's word. A
   caller that finds its key in flight there, and may ride it by the policy, puts itself on
   the flight's list by one compare-and-swap, and the leader answers it and wakes it as the
@@ -472,7 +472,7 @@ tokio's semaphore:
   permit held for nanoseconds and not one held across a yield: on one worker every acquire
   that waits costs about 45,000 ns.
 
-The crates are there for scale: none of them orders anything by urgency, and only
+The crates are there for scale: none of them orders anything by priority, and only
 `asyncband`'s group and `dataloader` share anything. They are tokio 1.54.1, async-lock 3.5.0,
 asyncband 0.7.4, saa 5.6.4, tower 0.5.3 and dataloader 0.18.0, and all but tokio are compiled
 only into a build made with `--cfg gateline_baselines`, which

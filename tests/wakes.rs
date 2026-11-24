@@ -435,7 +435,7 @@ fn cross_claim_race_check() {
 }
 
 /// A promotion after the ticket saw its request finished does nothing: a finished request goes
-/// nowhere, and the word keeps the urgency it finished with.
+/// nowhere, and the word keeps the priority it finished with.
 #[test]
 fn promote_after_a_finish_is_a_no_op() {
     let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 2, Policy::for_slots(1));

@@ -28,12 +28,12 @@ use crate::{
     scheduler::still,
 };
 
-type P = &'static str;
-type A = u32;
+type Req = &'static str;
+type Res = u32;
 
 /// Four slots, every urgency free to hold all of them, and each urgency's weight mark as given,
 /// by its index.
-fn marked(weights: [u32; 4]) -> (Pool<P, A>, Scheduler<P, A>) {
+fn marked(weights: [u32; 4]) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
     let policy = Policy {
         slot_limits: [4; 4],
         weight_limits: weights,
@@ -43,7 +43,7 @@ fn marked(weights: [u32; 4]) -> (Pool<P, A>, Scheduler<P, A>) {
 }
 
 /// A pass by a clock that stands still: a rider is in its window however long the test took.
-fn tick(scheduler: &mut Scheduler<P, A>) -> Vec<Dispatch> {
+fn tick(scheduler: &mut Scheduler<Req, Res>) -> Vec<Dispatch> {
     let mut dispatches = Vec::new();
     scheduler.tick(still(), &mut |dispatch| dispatches.push(dispatch));
     dispatches
@@ -53,7 +53,7 @@ fn cx() -> Context<'static> {
     Context::from_waker(Waker::noop())
 }
 
-fn work(weight: u16) -> Submission<P> {
+fn work(weight: u16) -> Submission<Req> {
     Submission::new(Profile::write(), "work").with_weight(weight)
 }
 
@@ -62,7 +62,7 @@ fn at(urgency: Priority) -> Profile {
 }
 
 /// A lease the fast path took at once.
-fn fast(pool: &Pool<P, A>, profile: Profile, weight: u16) -> Permit<'_, P, A> {
+fn fast(pool: &Pool<Req, Res>, profile: Profile, weight: u16) -> Permit<'_, Req, Res> {
     match pool.acquire_weighted(profile, weight).poll(&mut cx()) {
         Poll::Ready(Ok(lease)) => {
             assert!(!lease.queued(), "the fast path took it");
@@ -73,14 +73,14 @@ fn fast(pool: &Pool<P, A>, profile: Profile, weight: u16) -> Permit<'_, P, A> {
 }
 
 /// A lease request the fast path turned to the scheduler.
-fn queued(pool: &Pool<P, A>, profile: Profile, weight: u16) -> Acquire<'_, P, A> {
+fn queued(pool: &Pool<Req, Res>, profile: Profile, weight: u16) -> Acquire<'_, Req, Res> {
     let mut leasing = pool.acquire_weighted(profile, weight);
     assert_ne!(leasing.index(), 0, "sent to the scheduler");
     assert!(leasing.poll(&mut cx()).is_pending(), "waiting for a grant");
     leasing
 }
 
-fn granted<'a>(leasing: &mut Acquire<'a, P, A>) -> Permit<'a, P, A> {
+fn granted<'a>(leasing: &mut Acquire<'a, Req, Res>) -> Permit<'a, Req, Res> {
     match leasing.poll(&mut cx()) {
         Poll::Ready(Ok(lease)) => lease,
         other => panic!("{other:?}"),
@@ -425,7 +425,7 @@ fn what_passes_a_fence_and_the_job_behind_it_move_no_weight() {
 #[test]
 fn work_a_caller_leads_is_weighed_as_it_is_for_a_runner() {
     let (pool, mut scheduler) = marked([10; 4]);
-    fn poll<'a>(entering: &mut Enter<'a, P, A>) -> Option<crate::enter::Leader<'a, P, A>> {
+    fn poll<'a>(entering: &mut Enter<'a, Req, Res>) -> Option<crate::enter::Leader<'a, Req, Res>> {
         match entering.poll(&mut cx()) {
             Poll::Ready(Entered::Leader(lead)) => Some(lead),
             _ => None,

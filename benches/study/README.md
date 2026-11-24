@@ -292,7 +292,7 @@ stacks 103 to 350.
     the closure the lock, the lock the scheduler, and the scheduler the pool, so no pool
     that driver had driven was freed, whatever its dispatch owned. The task now takes its
     scheduler out of the lock as it ends. Not built, for the first: a dispatch that is
-    handed the pool it is called for, `Fn(&Pool<P, A>, Dispatch)`, and so owns nothing,
+    handed the pool it is called for, `Fn(&Pool<Req, Res>, Dispatch)`, and so owns nothing,
     which changes every driver's signature; or a weak handle for it to hold, which costs
     each call an add and a subtract on a word all callers share. Until one is built the
     tokio drivers' tests run under Miri with leaks ignored: five of them have such a

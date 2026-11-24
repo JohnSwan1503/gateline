@@ -34,15 +34,15 @@ use crate::{
     scheduler::Scheduler,
 };
 
-type P = &'static str;
-type A = u32;
+type Req = &'static str;
+type Res = u32;
 
 /// A pool a driver has handed its clock, whose scheduler sleeps.
-fn pool(slots: u16) -> (Pool<P, A>, Scheduler<P, A>) {
+fn pool(slots: u16) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
     pool_of(slots, 32)
 }
 
-fn pool_of(slots: u16, requests: u16) -> (Pool<P, A>, Scheduler<P, A>) {
+fn pool_of(slots: u16, requests: u16) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
     let (pool, scheduler) = Pool::new(slots, requests, Policy::for_slots(slots));
     pool.hand_clock(Instant::now);
     assert!(scheduler.park());
@@ -51,7 +51,7 @@ fn pool_of(slots: u16, requests: u16) -> (Pool<P, A>, Scheduler<P, A>) {
 
 /// A pass, and the park a driver follows it with. If the pass rang for itself, the park
 /// fails and the scheduler stays awake, as a driver's would, to pass again.
-fn tick(scheduler: &mut Scheduler<P, A>) {
+fn tick(scheduler: &mut Scheduler<Req, Res>) {
     scheduler.tick(Instant::now(), &mut |dispatch| {
         panic!("{dispatch:?}: leases are not dispatched")
     });
@@ -63,7 +63,7 @@ fn cx() -> Context<'static> {
 }
 
 /// A lease the fast path took at once.
-fn fast<'a>(pool: &'a Pool<P, A>, profile: Profile) -> Permit<'a, P, A> {
+fn fast<'a>(pool: &'a Pool<Req, Res>, profile: Profile) -> Permit<'a, Req, Res> {
     match pool.acquire(profile).poll(&mut cx()) {
         Poll::Ready(Ok(lease)) => lease,
         other => panic!("{other:?}"),
@@ -71,18 +71,18 @@ fn fast<'a>(pool: &'a Pool<P, A>, profile: Profile) -> Permit<'a, P, A> {
 }
 
 /// A lease that found no room, polled once.
-fn waiting<'a>(pool: &'a Pool<P, A>, profile: Profile) -> Acquire<'a, P, A> {
+fn waiting<'a>(pool: &'a Pool<Req, Res>, profile: Profile) -> Acquire<'a, Req, Res> {
     let mut leasing = pool.acquire(profile);
     assert!(leasing.poll(&mut cx()).is_pending(), "no room");
     leasing
 }
 
 /// The request that waits alone in `pool`, or zero.
-fn alone(pool: &Pool<P, A>) -> u16 {
+fn alone(pool: &Pool<Req, Res>) -> u16 {
     pool.shared().alone.waiter() as u16
 }
 
-fn nothing_claimed(pool: &Pool<P, A>) -> bool {
+fn nothing_claimed(pool: &Pool<Req, Res>) -> bool {
     (1..=32).all(|index| !pool.shared().requests.is_claimed(index))
 }
 
@@ -303,7 +303,7 @@ fn a_waiter_the_slot_would_not_let_through_is_not_handed_it() {
         weight_limits: [4; 4],
         ..Policy::for_slots(3)
     };
-    let (pool, mut scheduler) = Pool::<P, A>::new(3, 32, policy);
+    let (pool, mut scheduler) = Pool::<Req, Res>::new(3, 32, policy);
     pool.hand_clock(Instant::now);
     assert!(scheduler.park());
     let weighing = |weight| match pool
@@ -407,7 +407,7 @@ fn only_work_the_scheduler_would_simply_hold_waits_alone() {
 /// alone, and a give-back hands nothing on, parked or not.
 #[test]
 fn without_a_driver_every_waiter_is_the_schedulers() {
-    let (pool, mut scheduler) = Pool::<P, A>::new(1, 32, Policy::for_slots(1));
+    let (pool, mut scheduler) = Pool::<Req, Res>::new(1, 32, Policy::for_slots(1));
     assert!(scheduler.park());
     let held = fast(&pool, Profile::write());
     let mut leasing = waiting(&pool, Profile::write());
@@ -952,7 +952,7 @@ fn callers_that_wait_alone_and_give_up(slots: u16, callers: usize, spin: Option<
         thread,
     };
 
-    let (pool, scheduler) = Pool::<P, A>::new(slots, 64, Policy::for_slots(slots));
+    let (pool, scheduler) = Pool::<Req, Res>::new(slots, 64, Policy::for_slots(slots));
     let handle = crate::driver::spawn(pool.clone(), scheduler, |_| unreachable!());
     // A waiter comes to the place only while the driver's thread sleeps, and a thread that
     // spins between passes seldom does under callers in a loop.

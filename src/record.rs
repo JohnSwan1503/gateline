@@ -43,17 +43,17 @@ use crate::{
 
 /// One request index: its node, its answer cell, its payload cell, in that order.
 #[repr(C)]
-pub(crate) struct Record<P, A> {
+pub(crate) struct Record<Req, Res> {
     pub(crate) node: Node,
     /// What the runner hands the request back. Second: every reader of the answer reads it in
     /// place, beside the node's reader word it counts itself on.
-    pub(crate) answer: Handoff<A>,
+    pub(crate) answer: Handoff<Res>,
     /// What the request carries to the runner.
-    pub(crate) payload: Handoff<P>,
+    pub(crate) payload: Handoff<Req>,
 }
 
-impl<P, A> Record<P, A> {
-    fn new() -> Record<P, A> {
+impl<Req, Res> Record<Req, Res> {
+    fn new() -> Record<Req, Res> {
         Record {
             node: Node::new(),
             answer: Handoff::new(),
@@ -64,19 +64,19 @@ impl<P, A> Record<P, A> {
 
 /// The request arena: a [`Record`] per index, each on lines of its own, and the arena's bitmap
 /// to claim and free them.
-pub(crate) struct Records<P, A> {
-    arena: Arena<Line<Record<P, A>>>,
+pub(crate) struct Records<Req, Res> {
+    arena: Arena<Line<Record<Req, Res>>>,
 }
 
-impl<P, A> Records<P, A> {
+impl<Req, Res> Records<Req, Res> {
     /// What an index costs, in bytes: its record padded to whole lines, and its bit of the
     /// claim bitmap, which is a line per 64 indices.
     #[cfg(all(test, not(loom)))]
     pub(crate) const BYTES_PER_INDEX: usize =
-        size_of::<Line<Record<P, A>>>() + Line::<u8>::SIZE / 64;
+        size_of::<Line<Record<Req, Res>>>() + Line::<u8>::SIZE / 64;
 
     /// `capacity` records, at indices `1..=capacity`.
-    pub(crate) fn new(capacity: u16) -> Records<P, A> {
+    pub(crate) fn new(capacity: u16) -> Records<Req, Res> {
         Records {
             arena: Arena::new(capacity, |_| Line(Record::new())),
         }
@@ -92,7 +92,7 @@ impl<P, A> Records<P, A> {
     ///
     /// Panics if `index` is zero or past the capacity.
     #[inline]
-    pub(crate) fn record(&self, index: u16) -> &Record<P, A> {
+    pub(crate) fn record(&self, index: u16) -> &Record<Req, Res> {
         &self.arena.get(index).0
     }
 
@@ -112,7 +112,7 @@ impl<P, A> Records<P, A> {
     ///
     /// Panics if `index` is zero or past the capacity.
     #[inline]
-    pub(crate) fn payload(&self, index: u16) -> &Handoff<P> {
+    pub(crate) fn payload(&self, index: u16) -> &Handoff<Req> {
         &self.record(index).payload
     }
 
@@ -122,7 +122,7 @@ impl<P, A> Records<P, A> {
     ///
     /// Panics if `index` is zero or past the capacity.
     #[inline]
-    pub(crate) fn answer(&self, index: u16) -> &Handoff<A> {
+    pub(crate) fn answer(&self, index: u16) -> &Handoff<Res> {
         &self.record(index).answer
     }
 
@@ -262,8 +262,11 @@ mod tests {
     ))]
     #[test]
     fn the_figures_the_docs_give() {
-        fn costs<P, A>() -> (usize, usize) {
-            (size_of::<Record<P, A>>(), size_of::<Line<Record<P, A>>>())
+        fn costs<Req, Res>() -> (usize, usize) {
+            (
+                size_of::<Record<Req, Res>>(),
+                size_of::<Line<Record<Req, Res>>>(),
+            )
         }
         assert_eq!(size_of::<Node>(), 64, "half a line");
         assert_eq!(costs::<u64, u64>(), (96, 128));

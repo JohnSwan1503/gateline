@@ -255,7 +255,7 @@ impl<'c> Now<'c> {
 
     /// Nanoseconds since the pool began.
     #[inline]
-    fn nanos<P, A>(&mut self, shared: &Shared<P, A>) -> u64 {
+    fn nanos<Req, Res>(&mut self, shared: &Shared<Req, Res>) -> u64 {
         match self.nanos {
             Some(nanos) => nanos,
             None => {
@@ -330,7 +330,12 @@ enum Attempt {
 impl Standing {
     /// The trip moves up to `urgency`, from below it. Work that becomes deferred, as only
     /// opportunistic work can, counts its patience from here, unless it was timed already.
-    fn move_up<P, A>(&mut self, urgency: Priority, now: &mut Now<'_>, shared: &Shared<P, A>) {
+    fn move_up<Req, Res>(
+        &mut self,
+        urgency: Priority,
+        now: &mut Now<'_>,
+        shared: &Shared<Req, Res>,
+    ) {
         debug_assert!(urgency > self.urgency, "a trip only moves up");
         self.urgency = urgency;
         if urgency == Priority::Background && self.since.is_none() {
@@ -352,8 +357,8 @@ type Published = (
 /// Owned by the one scheduler thread. Drive it with [`Scheduler::tick`], and between passes
 /// [`Scheduler::park`] says whether it may sleep. [`driver`](crate::driver) has that loop
 /// ready made, for a thread and for a tokio task.
-pub struct Scheduler<P, A> {
-    shared: Arc<Shared<P, A>>,
+pub struct Scheduler<Req, Res> {
+    shared: Arc<Shared<Req, Res>>,
     policy: Policy,
     consumer: Consumer,
     retired: Taker,
@@ -404,13 +409,13 @@ pub struct Scheduler<P, A> {
     riding: Vec<u16>,
 }
 
-impl<P, A> Scheduler<P, A> {
+impl<Req, Res> Scheduler<Req, Res> {
     pub(crate) fn new(
-        shared: Arc<Shared<P, A>>,
+        shared: Arc<Shared<Req, Res>>,
         policy: Policy,
         consumer: Consumer,
         retired: Taker,
-    ) -> Scheduler<P, A> {
+    ) -> Scheduler<Req, Res> {
         let capacity = shared.trips.capacity();
         let trips = (0..=capacity).map(|_| None).collect();
         let queue = || VecDeque::with_capacity(capacity as usize);
@@ -2292,8 +2297,8 @@ impl<P, A> Scheduler<P, A> {
 /// lease word takes the grant and who is woken to run it. A caller that gave up before the
 /// grant left `GONE` there, and nobody will run the trip, so the scheduler completes it here,
 /// as a runner with nothing to do: the slot goes straight back.
-fn hand_over<P, A>(
-    shared: &Shared<P, A>,
+fn hand_over<Req, Res>(
+    shared: &Shared<Req, Res>,
     work: Dispatch,
     leased: bool,
     dispatch: &mut dyn FnMut(Dispatch),
@@ -2343,8 +2348,8 @@ fn reseat(node: &crate::node::Node, trip: u16) -> crate::profile::Profile {
 
 /// Seat `index` as `role` on `trip`, retrying past promotions. `false` if the
 /// request was cancelled or is no longer waiting.
-fn seat_word<P, A>(
-    shared: &Shared<P, A>,
+fn seat_word<Req, Res>(
+    shared: &Shared<Req, Res>,
     index: u16,
     mut word: Request,
     role: Role,
@@ -2391,8 +2396,8 @@ fn seat_word<P, A>(
 /// releases. The leader's word and state are the scheduler's to move, so they stay as read;
 /// but for a leader whose caller dispatched it, which its runner may finish meanwhile, and
 /// `seat_ride` asks its lease word which came first.
-fn resolve_target<P, A>(
-    shared: &Shared<P, A>,
+fn resolve_target<Req, Res>(
+    shared: &Shared<Req, Res>,
     index: u16,
     target: u16,
     refused: bool,
@@ -2442,7 +2447,7 @@ fn pop(consumer: &mut Consumer, left: &mut [usize; 4]) -> Option<(Priority, Entr
 /// the scheduler's hands: a second waiter's push, a release it could not be handed, a floor
 /// lowered.
 #[inline]
-fn adopt_alone<P, A>(shared: &Shared<P, A>) -> Option<(Priority, Entry)> {
+fn adopt_alone<Req, Res>(shared: &Shared<Req, Res>) -> Option<(Priority, Entry)> {
     let (index, urgency, serial) = adopt(&shared.alone)?;
     Some((urgency, Entry { index, serial }))
 }
@@ -2451,7 +2456,7 @@ fn adopt_alone<P, A>(shared: &Shared<P, A>) -> Option<(Priority, Entry)> {
 /// list a hold's word shows. The links are read as they stand, and the flight may end
 /// meanwhile, its list turned round and its requests claimed again: the answer is good
 /// only if a swap from that word then takes, and the walk is no longer than the arena.
-fn listed<P, A>(shared: &Shared<P, A>, top: u16, request: u16) -> bool {
+fn listed<Req, Res>(shared: &Shared<Req, Res>, top: u16, request: u16) -> bool {
     let mut at = top;
     for _ in 0..shared.requests.capacity() {
         if at == request {
@@ -2469,7 +2474,7 @@ fn listed<P, A>(shared: &Shared<P, A>, top: u16, request: u16) -> bool {
 /// one's link: but the first to board a trip that has left for a runner that finishes whom it
 /// was sent with heads a list of its own, since the one before it is that runner's to finish,
 /// and its index may be another request's by now.
-fn link<P, A>(shared: &Shared<P, A>, standing: &mut Standing, index: u16) {
+fn link<Req, Res>(shared: &Shared<Req, Res>, standing: &mut Standing, index: u16) {
     if standing.runs && standing.late == 0 {
         standing.late = index;
     } else {
@@ -2481,7 +2486,12 @@ fn link<P, A>(shared: &Shared<P, A>, standing: &mut Standing, index: u16) {
 /// Hand `act` each member of a trip, from `leader` to `last`, in the order they joined. Each
 /// member's link is read before `act` has the member, since finishing it may free its index
 /// for a caller to claim, and a claim clears the link.
-fn each_member<P, A>(shared: &Shared<P, A>, leader: u16, last: u16, mut act: impl FnMut(u16)) {
+fn each_member<Req, Res>(
+    shared: &Shared<Req, Res>,
+    leader: u16,
+    last: u16,
+    mut act: impl FnMut(u16),
+) {
     let mut member = leader;
     loop {
         let next = shared.requests.get(member).next();
@@ -2496,7 +2506,7 @@ fn each_member<P, A>(shared: &Shared<P, A>, leader: u16, last: u16, mut act: imp
 /// Turn a request away before any trip: a finish with no seat, which reads refused. The
 /// scheduler is the one party that seats or refuses, so nothing can seat it meanwhile, and no
 /// loop is needed to make sure.
-fn refuse<P, A>(shared: &Shared<P, A>, index: u16) {
+fn refuse<Req, Res>(shared: &Shared<Req, Res>, index: u16) {
     debug_assert!(
         !shared.requests.get(index).word().load().role().on_trip(),
         "a refusal is a finish with no seat"

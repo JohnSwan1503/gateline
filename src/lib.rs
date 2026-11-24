@@ -116,7 +116,7 @@
 //! it, are in [`driver::tokio`](crate::driver). A submission is one index claim, a few stores, one
 //! push and one ring, or no ring if it finds no room while the scheduler sleeps, and the
 //! scheduler moves what it shares by single atomic instructions. An
-//! answer is read where the runner put it, so `A` need not be `Clone`. The benchmarks in
+//! answer is read where the runner put it, so `Res` need not be `Clone`. The benchmarks in
 //! `benches/` measure each word and the whole round trip.
 //!
 //! ## Features

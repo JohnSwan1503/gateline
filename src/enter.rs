@@ -78,11 +78,11 @@ use crate::{
 };
 
 /// What an entered request resolves to.
-pub enum Entered<'a, P, A> {
+pub enum Entered<'a, Req, Res> {
     /// This caller leads: it holds the slot and runs the work for everyone aboard.
-    Leader(Leader<'a, P, A>),
+    Leader(Leader<'a, Req, Res>),
     /// A leader ran it: its answer, read in place.
-    Done(Response<'a, P, A>),
+    Done(Response<'a, Req, Res>),
     /// A leader ran it and answered nothing for this request, or every leader went away.
     NoResponse,
     /// Turned away before any trip.
@@ -92,8 +92,8 @@ pub enum Entered<'a, P, A> {
     Full,
 }
 
-// Written out rather than derived: a derive would ask the same of `P`, which no turn shows.
-impl<P, A: fmt::Debug> fmt::Debug for Entered<'_, P, A> {
+// Written out rather than derived: a derive would ask the same of `Req`, which no turn shows.
+impl<Req, Res: fmt::Debug> fmt::Debug for Entered<'_, Req, Res> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Entered::Leader(lead) => f.debug_tuple("Leader").field(lead).finish(),
@@ -115,8 +115,8 @@ impl<P, A: fmt::Debug> fmt::Debug for Entered<'_, P, A> {
 /// Forgetting it keeps the slot for ever, and its members waiting, as forgetting a
 /// [`Permit`](crate::Permit) keeps its slot.
 #[must_use = "dropping a lead without `finish` loses the trip"]
-pub struct Leader<'a, P, A> {
-    pool: &'a Pool<P, A>,
+pub struct Leader<'a, Req, Res> {
+    pool: &'a Pool<Req, Res>,
     /// The trip as granted. Its `leader` is this caller's own request.
     dispatch: Dispatch,
     /// The trip's first member, whose cell its riders read. This caller's own request unless
@@ -125,7 +125,7 @@ pub struct Leader<'a, P, A> {
     finished: bool,
 }
 
-impl<P, A> Leader<'_, P, A> {
+impl<Req, Res> Leader<'_, Req, Res> {
     /// The slot held, `1..=slots`: which connection, say, the work goes through. Nothing else
     /// holds it until the trip is finished, however many times it is led.
     pub fn slot(&self) -> u16 {
@@ -140,7 +140,7 @@ impl<P, A> Leader<'_, P, A> {
     /// The members aboard, the first first, in the order they joined, this caller's own
     /// request among them. A member whose caller has gone is still aboard: its work was asked
     /// for, and a rider may be reading its answer.
-    pub fn members(&self) -> impl Iterator<Item = Member<'_, P, A>> + '_ {
+    pub fn members(&self) -> impl Iterator<Item = Member<'_, Req, Res>> + '_ {
         let pool = self.pool;
         pool.members(&Dispatch {
             leader: self.head,
@@ -151,9 +151,9 @@ impl<P, A> Leader<'_, P, A> {
 
     /// What this caller itself asked for, lent; see [`Member::payload`]. For work every member
     /// asked for alike, as riders of one read did, it is all a leader needs.
-    pub fn payload(&self) -> Option<&P>
+    pub fn payload(&self) -> Option<&Req>
     where
-        P: Sync,
+        Req: Sync,
     {
         // SAFETY: as for a member's, in `Member::payload`: the leader's own request is aboard
         // the trip it leads.
@@ -163,7 +163,7 @@ impl<P, A> Leader<'_, P, A> {
     /// The answer the trip's riders read, in the first member's cell: for a ride, every member's
     /// answer. `Err` hands it back if one is there already, as when a leader before this one
     /// answered and then went away.
-    pub fn respond(&self, answer: A) -> Result<(), A> {
+    pub fn respond(&self, answer: Res) -> Result<(), Res> {
         self.pool.respond(self.head, answer)
     }
 
@@ -192,7 +192,7 @@ pub(crate) struct RawLeader {
 }
 
 #[cfg(feature = "tower")]
-impl<'a, P, A> Leader<'a, P, A> {
+impl<'a, Req, Res> Leader<'a, Req, Res> {
     /// Take the borrow off. The trip is neither finished nor lost: whoever has the raw lead
     /// owes one or the other.
     pub(crate) fn into_raw(self) -> RawLeader {
@@ -210,7 +210,10 @@ impl<'a, P, A> Leader<'a, P, A> {
     ///
     /// `raw` came from [`into_raw`](Leader::into_raw) on a lead of `pool`, and is put back
     /// together once: a trip is finished or lost once.
-    pub(crate) unsafe fn from_raw(pool: &'a Pool<P, A>, raw: RawLeader) -> Leader<'a, P, A> {
+    pub(crate) unsafe fn from_raw(
+        pool: &'a Pool<Req, Res>,
+        raw: RawLeader,
+    ) -> Leader<'a, Req, Res> {
         Leader {
             pool,
             dispatch: raw.dispatch,
@@ -220,7 +223,7 @@ impl<'a, P, A> Leader<'a, P, A> {
     }
 }
 
-impl<P, A> Drop for Leader<'_, P, A> {
+impl<Req, Res> Drop for Leader<'_, Req, Res> {
     fn drop(&mut self) {
         if self.finished {
             return;
@@ -238,7 +241,7 @@ impl<P, A> Drop for Leader<'_, P, A> {
     }
 }
 
-impl<P, A> fmt::Debug for Leader<'_, P, A> {
+impl<Req, Res> fmt::Debug for Leader<'_, Req, Res> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Leader")
             .field("slot", &self.dispatch.slot)
@@ -249,12 +252,12 @@ impl<P, A> fmt::Debug for Leader<'_, P, A> {
 
 /// One request aboard a trip, as its [`Leader`] sees it: what it asked for, and where its answer
 /// goes. It borrows the lead, so nothing of a trip is touched once it is finished or lost.
-pub struct Member<'l, P, A> {
-    pool: &'l Pool<P, A>,
+pub struct Member<'l, Req, Res> {
+    pool: &'l Pool<Req, Res>,
     index: u16,
 }
 
-impl<'l, P, A> Member<'l, P, A> {
+impl<'l, Req, Res> Member<'l, Req, Res> {
     /// The request's index, as [`Ticket::index`] and [`Leader::index`] name requests.
     pub fn index(&self) -> u16 {
         self.index
@@ -266,11 +269,11 @@ impl<'l, P, A> Member<'l, P, A> {
     /// took by index with [`Pool::payload`] before it was lent. One compare-and-swap.
     ///
     /// The leader's thread reads what the member's put, and a lead shared between threads lends
-    /// to each, hence `P: Sync`. A leader that wants a payload whole may take it instead, with
+    /// to each, hence `Req: Sync`. A leader that wants a payload whole may take it instead, with
     /// [`Pool::payload`], and leave nothing for a leader after it.
-    pub fn payload(&self) -> Option<&'l P>
+    pub fn payload(&self) -> Option<&'l Req>
     where
-        P: Sync,
+        Req: Sync,
     {
         // SAFETY: nothing clears the cell while the reference lives. A cell is cleared only as
         // its request is released, after the scheduler finishes it. This request is aboard a
@@ -284,12 +287,12 @@ impl<'l, P, A> Member<'l, P, A> {
     /// The answer for this member alone: for a batch, where each member reads its own. `Err`
     /// hands it back if one is there already. A rider reads the trip's
     /// [`respond`](Leader::respond) instead, and one put here for it is never read.
-    pub fn respond(&self, answer: A) -> Result<(), A> {
+    pub fn respond(&self, answer: Res) -> Result<(), Res> {
         self.pool.respond(self.index, answer)
     }
 }
 
-impl<P, A> fmt::Debug for Member<'_, P, A> {
+impl<Req, Res> fmt::Debug for Member<'_, Req, Res> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Member")
             .field("index", &self.index)
@@ -297,7 +300,7 @@ impl<P, A> fmt::Debug for Member<'_, P, A> {
     }
 }
 
-impl<P, A> Pool<P, A> {
+impl<Req, Res> Pool<Req, Res> {
     /// Work that is the same whoever asks, done once however many ask at once: the first
     /// caller for a key runs `work`, holding a slot, and everyone who asks for that key while
     /// it runs is handed a clone of what it returned. Single-flight, in the pool's order and
@@ -381,14 +384,14 @@ impl<P, A> Pool<P, A> {
     /// ```
     pub fn share<F, Fut>(
         &self,
-        asked: Submission<P>,
+        asked: Submission<Req>,
         work: F,
-    ) -> impl Future<Output = Result<A, Error>>
+    ) -> impl Future<Output = Result<Res, Error>>
     where
-        P: Clone,
-        A: Clone + Sync,
+        Req: Clone,
+        Res: Clone + Sync,
         F: FnOnce(u16) -> Fut,
-        Fut: Future<Output = A>,
+        Fut: Future<Output = Res>,
     {
         // Entered here, so callers wait in the order they asked.
         let mut entering = self.enter(asked.clone());
@@ -403,7 +406,7 @@ impl<P, A> Pool<P, A> {
                         lead.finish();
                         return Ok(answer);
                     }
-                    Entered::Done(answer) => return Ok(A::clone(&answer)),
+                    Entered::Done(answer) => return Ok(Res::clone(&answer)),
                     // Whoever ran it went away before answering, and the policy ended the
                     // work there: ask again, and perhaps run it.
                     Entered::NoResponse => entering = self.enter(asked.clone()),
@@ -419,12 +422,12 @@ impl<P, A> Pool<P, A> {
 /// gives up: a request still waiting is cancelled, and a trip granted to it meanwhile is lost,
 /// to be led by the next member or ended, by the policy.
 #[must_use = "an entered request does nothing unless polled; dropping it gives up"]
-pub struct Enter<'a, P, A> {
-    ticket: Option<Ticket<'a, P, A>>,
+pub struct Enter<'a, Req, Res> {
+    ticket: Option<Ticket<'a, Req, Res>>,
 }
 
-impl<'a, P, A> Enter<'a, P, A> {
-    pub(crate) fn new(ticket: Ticket<'a, P, A>) -> Enter<'a, P, A> {
+impl<'a, Req, Res> Enter<'a, Req, Res> {
+    pub(crate) fn new(ticket: Ticket<'a, Req, Res>) -> Enter<'a, Req, Res> {
         Enter {
             ticket: Some(ticket),
         }
@@ -444,9 +447,9 @@ impl<'a, P, A> Enter<'a, P, A> {
     /// ## Panics
     ///
     /// Panics if polled again after it resolved, or if the answer has 2^30 readers already.
-    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Entered<'a, P, A>>
+    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Entered<'a, Req, Res>>
     where
-        A: Sync,
+        Res: Sync,
     {
         let ticket = self.ticket.as_mut().expect("polled after it resolved");
         let (pool, index) = (ticket.pool(), ticket.index());
@@ -551,7 +554,7 @@ impl<'a, P, A> Enter<'a, P, A> {
 pub(crate) struct RawEnter(Option<crate::pool::RawTicket>);
 
 #[cfg(feature = "tower")]
-impl<'a, P, A> Enter<'a, P, A> {
+impl<'a, Req, Res> Enter<'a, Req, Res> {
     /// Take the borrow off. Nothing is given up: the request keeps its place, and whoever has
     /// the raw entering owes its poll or its drop.
     pub(crate) fn into_raw(mut self) -> RawEnter {
@@ -565,7 +568,7 @@ impl<'a, P, A> Enter<'a, P, A> {
     ///
     /// `raw` came from [`into_raw`](Enter::into_raw) on an entering of `pool`, and is put
     /// back together once.
-    pub(crate) unsafe fn from_raw(pool: &'a Pool<P, A>, raw: RawEnter) -> Enter<'a, P, A> {
+    pub(crate) unsafe fn from_raw(pool: &'a Pool<Req, Res>, raw: RawEnter) -> Enter<'a, Req, Res> {
         Enter {
             // SAFETY: a raw ticket inside a raw entering came from that entering's own, of
             // `pool`.
@@ -576,21 +579,21 @@ impl<'a, P, A> Enter<'a, P, A> {
     }
 }
 
-impl<'a, P, A: Sync> Future for Enter<'a, P, A> {
-    type Output = Entered<'a, P, A>;
+impl<'a, Req, Res: Sync> Future for Enter<'a, Req, Res> {
+    type Output = Entered<'a, Req, Res>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Entered<'a, P, A>> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Entered<'a, Req, Res>> {
         Enter::poll(self.get_mut(), cx)
     }
 }
 
-impl<P, A> Drop for Enter<'_, P, A> {
+impl<Req, Res> Drop for Enter<'_, Req, Res> {
     fn drop(&mut self) {
         self.release();
     }
 }
 
-impl<P, A> fmt::Debug for Enter<'_, P, A> {
+impl<Req, Res> fmt::Debug for Enter<'_, Req, Res> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Enter")
             .field("index", &self.ticket.as_ref().map(Ticket::index))

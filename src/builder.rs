@@ -90,12 +90,12 @@ use crate::{
 /// - [`build`](Builder::build) starts nothing, and returns the scheduler to drive by hand or
 ///   to give to a [`driver`].
 #[must_use = "a builder makes nothing until `build` or one of the `spawn` methods is called"]
-pub struct Builder<P = (), A = ()> {
+pub struct Builder<Req = (), Res = ()> {
     slots: u16,
     /// `None` until set: the default is worked out from the slots.
     max_requests: Option<u16>,
     policy: Policy,
-    _carries: PhantomData<fn(P) -> A>,
+    _carries: PhantomData<fn(Req) -> Res>,
 }
 
 /// Requests in flight for each slot, when nobody says: the README's eight slots and 256.
@@ -104,13 +104,13 @@ const REQUESTS_PER_SLOT: u16 = 32;
 /// And at least this many, however few the slots.
 const MIN_REQUESTS: u16 = 64;
 
-impl<P, A> Pool<P, A> {
+impl<Req, Res> Pool<Req, Res> {
     /// Start setting up a pool of `slots` slots: the most work that runs at once. See
     /// [`Builder`] for the settings, all optional, and for the ways to finish.
     ///
     /// A pool nothing is submitted to carries nothing, so its types are `()`: write
     /// `Pool::<(), ()>::builder(8)`, or let a `&Pool` it is passed to say so.
-    pub fn builder(slots: u16) -> Builder<P, A> {
+    pub fn builder(slots: u16) -> Builder<Req, Res> {
         Builder {
             slots,
             max_requests: None,
@@ -120,7 +120,7 @@ impl<P, A> Pool<P, A> {
     }
 }
 
-impl<P, A> Builder<P, A> {
+impl<Req, Res> Builder<Req, Res> {
     /// How many requests the pool has room for at once, counting those that hold a slot and
     /// those that wait for one. Past it, a caller is told the pool is full at once rather
     /// than queued: [`Outcome::Full`](crate::Outcome::Full),
@@ -130,7 +130,7 @@ impl<P, A> Builder<P, A> {
     ///
     /// By default thirty-two for each slot, and at least sixty-four. A request keeps its
     /// place until its caller has dropped its answer, so leave room to spare.
-    pub fn max_requests(mut self, requests: u16) -> Builder<P, A> {
+    pub fn max_requests(mut self, requests: u16) -> Builder<Req, Res> {
         self.max_requests = Some(requests);
         self
     }
@@ -140,7 +140,7 @@ impl<P, A> Builder<P, A> {
     ///
     /// By default opportunistic work stops at half the slots, deferred work at three
     /// quarters, and interactive and critical work use them all.
-    pub fn slot_limit(mut self, urgency: Priority, slots: u16) -> Builder<P, A> {
+    pub fn slot_limit(mut self, urgency: Priority, slots: u16) -> Builder<Req, Res> {
         self.policy.slot_limits[urgency.index()] = slots;
         self
     }
@@ -152,14 +152,14 @@ impl<P, A> Builder<P, A> {
     /// the total can pass it by one piece of work.
     ///
     /// By default weight limits nothing.
-    pub fn weight_limit(mut self, urgency: Priority, weight: u32) -> Builder<P, A> {
+    pub fn weight_limit(mut self, urgency: Priority, weight: u32) -> Builder<Req, Res> {
         self.policy.weight_limits[urgency.index()] = weight;
         self
     }
 
     /// How long deferred work can be kept waiting by a steady stream of interactive work.
     /// Once it has waited this long it goes first. By default a tenth of a second.
-    pub fn starvation_timeout(mut self, patience: Duration) -> Builder<P, A> {
+    pub fn starvation_timeout(mut self, patience: Duration) -> Builder<Req, Res> {
         self.policy.starvation_timeout = patience;
         self
     }
@@ -170,28 +170,28 @@ impl<P, A> Builder<P, A> {
     /// the work began. By default a millisecond.
     ///
     /// The policy keeps one window for each urgency, and this sets all four.
-    pub fn coalesce_window(mut self, window: Duration) -> Builder<P, A> {
+    pub fn coalesce_window(mut self, window: Duration) -> Builder<Req, Res> {
         self.policy.coalesce_window = [window; 4];
         self
     }
 
     /// How long a batch that could still grow is kept back to let more work join it. By
     /// default not at all: a batch is whatever gathered while it waited for a slot.
-    pub fn batch_linger(mut self, hold: Duration) -> Builder<P, A> {
+    pub fn batch_linger(mut self, hold: Duration) -> Builder<Req, Res> {
         self.policy.batch_linger = hold;
         self
     }
 
     /// Change anything else: `change` is handed the [`Policy`] as set up so far, with every
     /// field open to it.
-    pub fn policy(mut self, change: impl FnOnce(&mut Policy)) -> Builder<P, A> {
+    pub fn policy(mut self, change: impl FnOnce(&mut Policy)) -> Builder<Req, Res> {
         change(&mut self.policy);
         self
     }
 
     /// The pool, and its scheduler with nothing driving it: for a
     /// [`driver`] function, or to call [`Scheduler::tick`] by hand, as a test does.
-    pub fn build(self) -> (Pool<P, A>, Scheduler<P, A>) {
+    pub fn build(self) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
         let room = self.max_requests.unwrap_or_else(|| {
             self.slots
                 .saturating_mul(REQUESTS_PER_SLOT)
@@ -201,10 +201,10 @@ impl<P, A> Builder<P, A> {
     }
 }
 
-impl<P, A> Builder<P, A>
+impl<Req, Res> Builder<Req, Res>
 where
-    P: Send + 'static,
-    A: Send + 'static,
+    Req: Send + 'static,
+    Res: Send + 'static,
 {
     /// The pool, with its scheduler running on a thread of its own, for callers that do their
     /// own work under [`Pool::acquire`] and [`Pool::enter`]. Nothing performs what is
@@ -213,7 +213,7 @@ where
     ///
     /// The handle stops the thread. Dropping it leaves the thread running for as long as the
     /// process does.
-    pub fn spawn(self) -> (Pool<P, A>, driver::Handle) {
+    pub fn spawn(self) -> (Pool<Req, Res>, driver::Handle) {
         self.spawn_with(answer_nothing)
     }
 
@@ -228,8 +228,8 @@ where
     /// aboard asked for and takes its answer, and gives the slot back as it is dropped.
     pub fn spawn_with(
         self,
-        mut dispatch: impl FnMut(&Pool<P, A>, Dispatch) + Send + 'static,
-    ) -> (Pool<P, A>, driver::Handle) {
+        mut dispatch: impl FnMut(&Pool<Req, Res>, Dispatch) + Send + 'static,
+    ) -> (Pool<Req, Res>, driver::Handle) {
         let (pool, scheduler) = self.build();
         let handed = pool.clone();
         let handle = driver::spawn(pool.clone(), scheduler, move |work| {
@@ -248,7 +248,7 @@ where
     ///
     /// Panics outside a tokio runtime, or in one built without `enable_time`.
     #[cfg(feature = "tokio")]
-    pub fn spawn_tokio(self) -> (Pool<P, A>, driver::tokio::Handle) {
+    pub fn spawn_tokio(self) -> (Pool<Req, Res>, driver::tokio::Handle) {
         self.spawn_tokio_with(answer_nothing)
     }
 
@@ -300,8 +300,8 @@ where
     #[cfg(feature = "tokio")]
     pub fn spawn_tokio_with(
         self,
-        mut dispatch: impl FnMut(&Pool<P, A>, Dispatch) + Send + 'static,
-    ) -> (Pool<P, A>, driver::tokio::Handle) {
+        mut dispatch: impl FnMut(&Pool<Req, Res>, Dispatch) + Send + 'static,
+    ) -> (Pool<Req, Res>, driver::tokio::Handle) {
         let (pool, scheduler) = self.build();
         let handed = pool.clone();
         let handle = driver::tokio::spawn(pool.clone(), scheduler, move |work| {
@@ -314,7 +314,7 @@ where
 /// What a pool with no runner does with submitted work: ends it at once, with no answer, so
 /// its caller reads [`Outcome::NoResponse`](crate::Outcome::NoResponse) and its slot goes
 /// back.
-fn answer_nothing<P, A>(pool: &Pool<P, A>, dispatch: Dispatch) {
+fn answer_nothing<Req, Res>(pool: &Pool<Req, Res>, dispatch: Dispatch) {
     pool.complete(&dispatch);
 }
 

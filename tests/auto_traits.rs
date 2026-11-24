@@ -56,13 +56,13 @@ macro_rules! row {
 }
 
 macro_rules! matrix {
-    ($out:ident, $p:ty, $a:ty, $label:expr) => {
-        row!($out, format!("Pool<{}>", $label), Pool<$p, $a>);
-        row!($out, format!("Ticket<{}>", $label), Ticket<'static, $p, $a>);
-        row!($out, format!("Response<{}>", $label), Response<'static, $p, $a>);
-        row!($out, format!("Outcome<{}>", $label), Outcome<'static, $p, $a>);
-        row!($out, format!("Scheduler<{}>", $label), Scheduler<$p, $a>);
-        row!($out, format!("Shared<{}>", $label), Shared<$p, $a>);
+    ($out:ident, $req:ty, $res:ty, $label:expr) => {
+        row!($out, format!("Pool<{}>", $label), Pool<$req, $res>);
+        row!($out, format!("Ticket<{}>", $label), Ticket<'static, $req, $res>);
+        row!($out, format!("Response<{}>", $label), Response<'static, $req, $res>);
+        row!($out, format!("Outcome<{}>", $label), Outcome<'static, $req, $res>);
+        row!($out, format!("Scheduler<{}>", $label), Scheduler<$req, $res>);
+        row!($out, format!("Shared<{}>", $label), Shared<$req, $res>);
     };
 }
 

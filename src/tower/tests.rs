@@ -142,8 +142,8 @@ fn admit(pool: &Pooled) -> (Admitting, Arc<Seen>) {
         seen: Arc::clone(&seen),
         ready: false,
     };
-    let describe: fn(&u32) -> Profile = |_| Profile::write();
-    (AdmitLayer::new(pool.clone(), describe).layer(inner), seen)
+    let classify: fn(&u32) -> Profile = |_| Profile::write();
+    (AdmitLayer::new(pool.clone(), classify).layer(inner), seen)
 }
 
 /// Poll the service ready and call it.

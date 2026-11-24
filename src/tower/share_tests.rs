@@ -57,7 +57,7 @@ fn tick(scheduler: &mut Scheduler<(), u32>) {
 
 /// What a request asks: a read, keyed by its tens, so forty to forty-nine are one piece of
 /// work. A thousand and over carries no key, and nine hundred and over is opportunistic.
-fn describe(request: &u32) -> Submission<()> {
+fn classify(request: &u32) -> Submission<()> {
     let profile = match *request {
         900..1_000 => Profile::read().with_priority(Priority::BestEffort),
         _ => Profile::read(),
@@ -77,8 +77,8 @@ fn share(pool: &Pooled) -> (Sharing, Arc<Seen>) {
         seen: Arc::clone(&seen),
         ready: false,
     };
-    let describe: fn(&u32) -> Submission<()> = describe;
-    (ShareLayer::new(pool.clone(), describe).layer(inner), seen)
+    let classify: fn(&u32) -> Submission<()> = classify;
+    (ShareLayer::new(pool.clone(), classify).layer(inner), seen)
 }
 
 #[test]

@@ -7,7 +7,7 @@ use crate::{
     scheduler::Dispatch,
 };
 
-impl<P, A> Pool<P, A> {
+impl<Req, Res> Pool<Req, Res> {
     /// The work `departure` names, for the runner that performs it: what each request aboard
     /// asked for, somewhere to put each one's answer, and the slot, which goes back when the
     /// [`Job`] is dropped. Once for each departure the dispatch closure is handed.
@@ -59,7 +59,7 @@ impl<P, A> Pool<P, A> {
     ///
     /// Under a driver the dispatch closure is handed each departure, and passes it to
     /// whatever makes the job of it; [`Builder::spawn_tokio_with`](crate::Builder) has that.
-    pub fn job(&self, dispatch: Dispatch) -> Job<'_, P, A> {
+    pub fn job(&self, dispatch: Dispatch) -> Job<'_, Req, Res> {
         Job {
             pool: self,
             dispatch,
@@ -79,12 +79,12 @@ impl<P, A> Pool<P, A> {
 /// It borrows the pool, as a [`Ticket`](crate::Ticket) does. A task that owns a handle to the
 /// pool can hold a job across its awaits.
 #[must_use = "dropping a job ends it at once: whoever it has not answered reads unanswered"]
-pub struct Job<'a, P, A> {
-    pool: &'a Pool<P, A>,
+pub struct Job<'a, Req, Res> {
+    pool: &'a Pool<Req, Res>,
     dispatch: Dispatch,
 }
 
-impl<P, A> Job<'_, P, A> {
+impl<Req, Res> Job<'_, Req, Res> {
     /// The slot held, `1..=slots`: which connection or worker, say, the work goes through.
     /// Nothing else holds it until the job is dropped.
     pub fn slot(&self) -> u16 {
@@ -99,20 +99,20 @@ impl<P, A> Job<'_, P, A> {
     /// The requests aboard, in the order they joined. One, for work that shares nothing; each
     /// request of a batch; and for identical requests that ride together, each of them,
     /// though only the first's answer is read: the rest read that one.
-    pub fn members(&self) -> impl Iterator<Item = JobMember<'_, P, A>> + '_ {
+    pub fn members(&self) -> impl Iterator<Item = JobMember<'_, Req, Res>> + '_ {
         let pool = self.pool;
         pool.members(&self.dispatch)
             .map(move |index| JobMember { pool, index })
     }
 }
 
-impl<P, A> Drop for Job<'_, P, A> {
+impl<Req, Res> Drop for Job<'_, Req, Res> {
     fn drop(&mut self) {
         self.pool.complete(&self.dispatch);
     }
 }
 
-impl<P, A> fmt::Debug for Job<'_, P, A> {
+impl<Req, Res> fmt::Debug for Job<'_, Req, Res> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Job")
             .field("dispatch", &self.dispatch)
@@ -122,12 +122,12 @@ impl<P, A> fmt::Debug for Job<'_, P, A> {
 
 /// One request of a [`Job`], as its runner sees it: what it asked for, and where its answer
 /// goes. It borrows the job, so nothing of the work is touched once the job has ended.
-pub struct JobMember<'j, P, A> {
-    pool: &'j Pool<P, A>,
+pub struct JobMember<'j, Req, Res> {
+    pool: &'j Pool<Req, Res>,
     index: u16,
 }
 
-impl<P, A> JobMember<'_, P, A> {
+impl<Req, Res> JobMember<'_, Req, Res> {
     /// The request's index, as [`Ticket::index`](crate::Ticket::index) names it.
     pub fn index(&self) -> u16 {
         self.index
@@ -135,17 +135,17 @@ impl<P, A> JobMember<'_, P, A> {
 
     /// What the request asked for, taken out to work on: `None` the second time, and for a
     /// [ride](Pool::follow), which carries nothing.
-    pub fn payload(&self) -> Option<P> {
+    pub fn payload(&self) -> Option<Req> {
         self.pool.payload(self.index)
     }
 
     /// The answer for this request. One a request: `Err` hands a second one back.
-    pub fn respond(&self, answer: A) -> Result<(), A> {
+    pub fn respond(&self, answer: Res) -> Result<(), Res> {
         self.pool.respond(self.index, answer)
     }
 }
 
-impl<P, A> fmt::Debug for JobMember<'_, P, A> {
+impl<Req, Res> fmt::Debug for JobMember<'_, Req, Res> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JobMember")
             .field("index", &self.index)
@@ -177,11 +177,11 @@ mod tests {
         profile::Profile,
     };
 
-    type P = &'static str;
-    type A = usize;
+    type Req = &'static str;
+    type Res = usize;
 
     /// One pass, and the departures it sent.
-    fn tick(scheduler: &mut Scheduler<P, A>) -> Vec<Dispatch> {
+    fn tick(scheduler: &mut Scheduler<Req, Res>) -> Vec<Dispatch> {
         let mut dispatches = Vec::new();
         scheduler.tick(Instant::now(), &mut |dispatch| dispatches.push(dispatch));
         dispatches
@@ -193,7 +193,7 @@ mod tests {
 
     #[test]
     fn a_job_answers_its_member_and_gives_the_slot_back_as_it_drops() {
-        let (pool, mut scheduler) = Pool::<P, A>::new(1, 8, Policy::for_slots(1));
+        let (pool, mut scheduler) = Pool::<Req, Res>::new(1, 8, Policy::for_slots(1));
         let mut ticket = pool.submit(Submission::new(Profile::write(), "hello"));
         let dispatches = tick(&mut scheduler);
         let job = pool.job(dispatches[0]);
@@ -221,7 +221,7 @@ mod tests {
     #[test]
     fn a_job_has_every_member_of_a_batch_and_an_answer_for_each() {
         const BATCHED: Profile = Profile::read_batched();
-        let (pool, mut scheduler) = Pool::<P, A>::new(1, 8, Policy::for_slots(1));
+        let (pool, mut scheduler) = Pool::<Req, Res>::new(1, 8, Policy::for_slots(1));
         // The slot is held, so the three gather into one batch while they wait.
         let mut held = pool.submit(Submission::new(Profile::write(), "held"));
         let first = tick(&mut scheduler);
@@ -262,7 +262,7 @@ mod tests {
 
     #[test]
     fn a_runner_that_panics_holds_no_slot_and_leaves_nobody_waiting() {
-        let (pool, mut scheduler) = Pool::<P, A>::new(1, 8, Policy::for_slots(1));
+        let (pool, mut scheduler) = Pool::<Req, Res>::new(1, 8, Policy::for_slots(1));
         let mut ticket = pool.submit(Submission::new(Profile::write(), "hello"));
         let dispatches = tick(&mut scheduler);
         let ran = catch_unwind(AssertUnwindSafe(|| {

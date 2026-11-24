@@ -89,14 +89,14 @@ impl Control {
 /// soon rings come, up to a ceiling of 50 microseconds unless [`Handle::spin_up_to`] says
 /// otherwise. The pool's ring is wired to the thread's `unpark` before its first pass, so no
 /// ring is lost. Keep a clone of `pool` to submit with; this one is only used to wire the ring.
-pub fn spawn<P, A>(
-    pool: Pool<P, A>,
-    scheduler: Scheduler<P, A>,
+pub fn spawn<Req, Res>(
+    pool: Pool<Req, Res>,
+    scheduler: Scheduler<Req, Res>,
     dispatch: impl FnMut(Dispatch) + Send + 'static,
 ) -> Handle
 where
-    P: Send + 'static,
-    A: Send + 'static,
+    Req: Send + 'static,
+    Res: Send + 'static,
 {
     let control = Arc::new(Control {
         stop: AtomicBool::new(false),
@@ -132,8 +132,8 @@ where
 
 /// The loop. A pass, then a wait if nothing rang during it, until a pass after `stop` sends
 /// nothing. The pass reads the clock only if it has something timed to decide.
-fn serve<P, A>(
-    mut scheduler: Scheduler<P, A>,
+fn serve<Req, Res>(
+    mut scheduler: Scheduler<Req, Res>,
     control: &Control,
     mut dispatch: impl FnMut(Dispatch),
 ) {
@@ -228,9 +228,9 @@ impl Spin {
     /// between looks. A yield with nobody else to run costs a few hundred nanoseconds and
     /// spins on; with somebody, it hands them the core, so a spinning scheduler does not
     /// starve the callers and runners it is waiting for when the machine is oversubscribed.
-    fn wait<P, A>(
+    fn wait<Req, Res>(
         &mut self,
-        scheduler: &Scheduler<P, A>,
+        scheduler: &Scheduler<Req, Res>,
         stop: &AtomicBool,
         ceiling: Duration,
         idle: Instant,

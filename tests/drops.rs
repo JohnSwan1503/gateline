@@ -104,7 +104,7 @@ impl Drop for OverAns {
     }
 }
 
-fn poll_now<'a, A: MakeAns>(t: &mut gateline::Ticket<'a, Pay, A>) -> Outcome<'a, Pay, A> {
+fn poll_now<'a, Res: MakeAns>(t: &mut gateline::Ticket<'a, Pay, Res>) -> Outcome<'a, Pay, Res> {
     let mut cx = Context::from_waker(Waker::noop());
     match t.poll(&mut cx) {
         Poll::Ready(o) => o,
@@ -112,10 +112,10 @@ fn poll_now<'a, A: MakeAns>(t: &mut gateline::Ticket<'a, Pay, A>) -> Outcome<'a,
     }
 }
 
-fn scenario<A: MakeAns>() {
+fn scenario<Res: MakeAns>() {
     let c = Arc::new(Counts::default());
     {
-        let (pool, mut scheduler) = Pool::<Pay, A>::new(2, 16, Policy::for_slots(2));
+        let (pool, mut scheduler) = Pool::<Pay, Res>::new(2, 16, Policy::for_slots(2));
         let now = Instant::now();
         let mut a = pool.submit(Submission::new(Profile::write(), Pay::new(&c, 1)));
         let mut b = pool.submit(Submission::new(Profile::write(), Pay::new(&c, 2)));
@@ -138,7 +138,7 @@ fn scenario<A: MakeAns>() {
                     let p = pool.payload(m).expect("the leader's payload");
                     if m != b_index {
                         let v = *p.v + 100;
-                        assert!(pool.respond(m, A::make(&c, v)).is_ok());
+                        assert!(pool.respond(m, Res::make(&c, v)).is_ok());
                     }
                     drop(p);
                 }

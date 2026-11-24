@@ -75,7 +75,7 @@ impl Drop for Stop<'_> {
 }
 
 #[test]
-fn threaded_keyed_riders_read_in_place() {
+fn threaded_keyed_followers_read_in_place() {
     let (pool, scheduler) = Pool::<u64, Box<u64>>::new(2, 64, Policy::for_slots(2));
     let stop = AtomicBool::new(false);
     let (pool, stop) = (&pool, &stop);
@@ -130,7 +130,7 @@ fn threaded_keyed_riders_read_in_place() {
 /// pushed at yet, or is promoted past it, so a pass can come to the ride first: it seats the
 /// target before it, and the ride reads the target's answer, never refused.
 #[test]
-fn threaded_rides_of_requests_being_promoted_are_never_refused() {
+fn threaded_follows_of_requests_being_promoted_are_never_rejected() {
     const BATCH: u64 = 16;
     let (pool, scheduler) = Pool::<u64, Box<u64>>::new(2, 64, Policy::for_slots(2));
     let stop = AtomicBool::new(false);
@@ -139,30 +139,30 @@ fn threaded_rides_of_requests_being_promoted_are_never_refused() {
         s.spawn(move || serve(pool, scheduler, stop, Duration::from_micros(50)));
         let _stop = Stop(stop);
         let mut cx = Context::from_waker(Waker::noop());
-        let deferred = Profile::read().with_priority(Priority::Background);
+        let background = Profile::read().with_priority(Priority::Background);
         for base in (0..ROUNDS).step_by(BATCH as usize) {
             let mut targets: Vec<_> = (base..ROUNDS.min(base + BATCH))
-                .map(|i| pool.submit(Submission::new(deferred, i)))
+                .map(|i| pool.submit(Submission::new(background, i)))
                 .collect();
-            let mut rides = thread::scope(|batch| {
+            let mut followers = thread::scope(|batch| {
                 let targets = &targets;
                 batch.spawn(move || {
                     for target in targets {
                         target.promote(Priority::Critical);
                     }
                 });
-                let rider = batch.spawn(move || {
-                    let ride = |target| {
-                        let ride = pool.follow(target);
-                        ride.promote(Priority::Critical);
-                        ride
+                let follower = batch.spawn(move || {
+                    let follow = |target| {
+                        let ticket = pool.follow(target);
+                        ticket.promote(Priority::Critical);
+                        ticket
                     };
-                    targets.iter().map(ride).collect::<Vec<_>>()
+                    targets.iter().map(follow).collect::<Vec<_>>()
                 });
-                rider.join().unwrap()
+                follower.join().unwrap()
             });
-            let rides = (base..).zip(&mut rides);
-            for (i, ticket) in rides.chain((base..).zip(&mut targets)) {
+            let followers = (base..).zip(&mut followers);
+            for (i, ticket) in followers.chain((base..).zip(&mut targets)) {
                 let out = loop {
                     match ticket.poll(&mut cx) {
                         Poll::Ready(o) => break o,

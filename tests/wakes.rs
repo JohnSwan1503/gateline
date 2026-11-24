@@ -101,8 +101,8 @@ fn park_caller(
     let kept = unparker();
     for i in 0..iters {
         let payload = (id << 32) | i;
-        let riding = keyed && i % 2 == 0;
-        let submission = if riding {
+        let following = keyed && i % 2 == 0;
+        let submission = if following {
             Submission::new(Profile::read(), payload).with_key(1 + (i % 3))
         } else {
             Submission::new(Profile::write(), payload)
@@ -120,9 +120,9 @@ fn park_caller(
         let began = Instant::now();
         loop {
             match ticket.poll(&mut cx) {
-                Poll::Ready(Outcome::Done(answer)) => {
-                    if !riding {
-                        assert_eq!(*answer, payload.wrapping_add(1), "someone else's answer");
+                Poll::Ready(Outcome::Done(response)) => {
+                    if !following {
+                        assert_eq!(*response, payload.wrapping_add(1), "someone else's answer");
                     }
                     break;
                 }
@@ -262,7 +262,7 @@ fn tokio_driver_tasks_lose_no_wake() {
                             tokio::task::yield_now().await;
                         };
                         match tokio::time::timeout(Duration::from_secs(2), ticket).await {
-                            Ok(Outcome::Done(answer)) => assert_eq!(*answer, payload + 1),
+                            Ok(Outcome::Done(response)) => assert_eq!(*response, payload + 1),
                             Ok(_) => panic!("not done"),
                             Err(_) => {
                                 timeouts.fetch_add(1, Ordering::Relaxed);
@@ -297,7 +297,7 @@ fn tokio_driver_tasks_lose_no_wake() {
 #[cfg(feature = "tokio")]
 #[test]
 #[cfg_attr(miri, ignore)]
-fn tokio_driver_rung_by_plain_threads_at_once_loses_no_ring() {
+fn tokio_driver_notified_by_plain_threads_at_once_loses_no_notification() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -321,8 +321,8 @@ fn tokio_driver_rung_by_plain_threads_at_once_loses_no_ring() {
                         let deadline = Instant::now() + Duration::from_secs(10);
                         loop {
                             match ticket.poll(&mut cx) {
-                                Poll::Ready(Outcome::Done(answer)) => {
-                                    assert_eq!(*answer, payload + 1);
+                                Poll::Ready(Outcome::Done(response)) => {
+                                    assert_eq!(*response, payload + 1);
                                     break;
                                 }
                                 Poll::Ready(_) => panic!("not done"),
@@ -411,8 +411,8 @@ fn cross_claim_race_check() {
                         let mut spins = 0u64;
                         loop {
                             match ticket.poll(&mut cx) {
-                                Poll::Ready(Outcome::Done(answer)) => {
-                                    assert_eq!(*answer, payload + 1);
+                                Poll::Ready(Outcome::Done(response)) => {
+                                    assert_eq!(*response, payload + 1);
                                     break;
                                 }
                                 Poll::Ready(_) => panic!("not done"),

@@ -57,7 +57,7 @@ fn alike(_: &Request) -> Profile {
 }
 
 /// Each request by what it is.
-fn by_urgency(request: &Request) -> Profile {
+fn by_priority(request: &Request) -> Profile {
     match request {
         // Must never wait behind users, or a busy service looks like a dead one.
         Request::Health => Profile::read().with_priority(Priority::Critical),
@@ -157,8 +157,8 @@ fn main() {
         .unwrap();
     runtime.block_on(async {
         let mut alike = run(alike, false).await;
-        let mut urgent = run(by_urgency, false).await;
-        let mut shed = run(by_urgency, true).await;
+        let mut urgent = run(by_priority, false).await;
+        let mut shed = run(by_priority, true).await;
 
         println!("                         health p99    page p99    pages    reports");
         for (name, measured) in [

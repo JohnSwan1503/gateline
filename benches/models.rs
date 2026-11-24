@@ -680,14 +680,14 @@ type Part = Mutex<HashMap<u64, Arc<OnceCell<u64>>>>;
 struct Flights {
     permits: Semaphore,
     /// The keys in flight, in as many parts as the row asks: one, or a part by key.
-    flying: Box<[Part]>,
+    in_flight: Box<[Part]>,
 }
 
 impl Flights {
     fn new(slots: u16, parts: usize) -> Flights {
         Flights {
             permits: Semaphore::new(usize::from(slots)),
-            flying: (0..parts).map(|_| Mutex::new(HashMap::new())).collect(),
+            in_flight: (0..parts).map(|_| Mutex::new(HashMap::new())).collect(),
         }
     }
 
@@ -699,10 +699,16 @@ impl Flights {
     /// task spawned for it, and awaited under the permit, if `spawned`.
     async fn lookup_noting(&self, key: u64, spawned: bool, ran: &mut u64) -> u64 {
         // By the key's high bits after a multiply, as a hash map picks a bucket.
-        let part = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize % self.flying.len();
-        let flying = &self.flying[part];
-        let flight = Arc::clone(flying.lock().expect("unpoisoned").entry(key).or_default());
-        let answer = *flight
+        let part = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize % self.in_flight.len();
+        let in_flight = &self.in_flight[part];
+        let flight = Arc::clone(
+            in_flight
+                .lock()
+                .expect("unpoisoned")
+                .entry(key)
+                .or_default(),
+        );
+        let response = *flight
             .get_or_init(|| async {
                 let _permit = self.permits.acquire().await.expect("open");
                 *ran += 1;
@@ -720,14 +726,14 @@ impl Flights {
             })
             .await;
         // Landed: the next caller for the key flies again.
-        let mut flying = flying.lock().expect("unpoisoned");
-        if flying
+        let mut in_flight = in_flight.lock().expect("unpoisoned");
+        if in_flight
             .get(&key)
             .is_some_and(|now| Arc::ptr_eq(now, &flight))
         {
-            flying.remove(&key);
+            in_flight.remove(&key);
         }
-        answer
+        response
     }
 }
 
@@ -815,8 +821,8 @@ fn share_sharing(tasks: u64, slots: u16, combining: bool, per: u64) -> Round {
                             }
                         };
                         match pool.share(asked, work).await {
-                            Ok(answer) => {
-                                assert_eq!(answer, key);
+                            Ok(response) => {
+                                assert_eq!(response, key);
                                 break;
                             }
                             Err(Error::Full) => yield_now().await,
@@ -905,13 +911,13 @@ fn stack_oneshot(tasks: u64, slots: u16, _: bool) -> Round {
             async move {
                 for _ in 0..ops() {
                     let permit = Arc::clone(&permits).acquire_owned().await.expect("open");
-                    let (answer, answered) = oneshot::channel();
+                    let (response, responded) = oneshot::channel();
                     tokio::spawn(async move {
                         yield_now().await;
-                        let _ = answer.send(task);
+                        let _ = response.send(task);
                         drop(permit);
                     });
-                    assert_eq!(answered.await.expect("answered"), task);
+                    assert_eq!(responded.await.expect("answered"), task);
                 }
             }
         })
@@ -1034,7 +1040,7 @@ fn dispatch_kept(tasks: u64, slots: u16, combining: bool) -> Round {
     dispatch_with(tasks, slots, combining, Runner::Kept)
 }
 
-fn lease(tasks: u64, slots: u16, combining: bool) -> Round {
+fn acquire(tasks: u64, slots: u16, combining: bool) -> Round {
     runtime().block_on(async {
         let (pool, scheduler) = Pool::<(), ()>::new(slots, 256, Policy::for_slots(slots));
         let handle = drive(combining, pool.clone(), scheduler, |_| {
@@ -1044,15 +1050,15 @@ fn lease(tasks: u64, slots: u16, combining: bool) -> Round {
             let pool = pool.clone();
             async move {
                 for _ in 0..ops() {
-                    let lease = loop {
+                    let permit = loop {
                         match pool.acquire(Profile::write()).await {
-                            Ok(lease) => break lease,
+                            Ok(permit) => break permit,
                             Err(Error::Full) => yield_now().await,
                             Err(Error::Rejected) => panic!("not refused"),
                         }
                     };
                     yield_now().await;
-                    drop(lease);
+                    drop(permit);
                 }
             }
         })
@@ -1078,10 +1084,10 @@ fn enter_with(tasks: u64, slots: u16, combining: bool, keyed: bool) -> Round {
                         let asked = Submission::new(Profile::read(), key);
                         let asked = if keyed { asked.with_key(key) } else { asked };
                         match pool.enter(asked).await {
-                            Entered::Leader(lead) => {
+                            Entered::Leader(leader) => {
                                 yield_now().await;
-                                let _ = lead.respond(key);
-                                lead.finish();
+                                let _ = leader.respond(key);
+                                leader.finish();
                                 break;
                             }
                             Entered::Full => yield_now().await,
@@ -1136,15 +1142,15 @@ fn enter_sharing(tasks: u64, slots: u16, combining: bool, per: u64) -> Round {
                             .enter(Submission::new(Profile::read(), key).with_key(key))
                             .await
                         {
-                            Entered::Leader(lead) => {
+                            Entered::Leader(leader) => {
                                 led += 1;
                                 yield_now().await;
-                                let _ = lead.respond(key);
-                                lead.finish();
+                                let _ = leader.respond(key);
+                                leader.finish();
                                 break;
                             }
-                            Entered::Done(answer) => {
-                                assert_eq!(*answer, key);
+                            Entered::Done(response) => {
+                                assert_eq!(*response, key);
                                 break;
                             }
                             Entered::Full => yield_now().await,
@@ -1169,9 +1175,9 @@ fn dispatch_pairs(tasks: u64, slots: u16, combining: bool) -> Round {
         let (pool, scheduler) = Pool::<u64, u64>::new(slots, 256, Policy::for_slots(slots));
         let run = pool.clone();
         let ran = Ran::default();
-        let trips = ran.clone();
+        let groups = ran.clone();
         let handle = drive(combining, pool.clone(), scheduler, move |dispatch| {
-            trips.add(1);
+            groups.add(1);
             let pool = run.clone();
             tokio::spawn(async move {
                 yield_now().await;
@@ -1198,7 +1204,7 @@ fn dispatch_pairs(tasks: u64, slots: u16, combining: bool) -> Round {
                         yield_now().await;
                     };
                     match ticket.await {
-                        Outcome::Done(answer) => assert_eq!(*answer, key),
+                        Outcome::Done(response) => assert_eq!(*response, key),
                         other => panic!("answered: {other:?}"),
                     }
                 }
@@ -1224,7 +1230,7 @@ const BATCHED: Profile = Profile::new(
 const GROUP: u64 = 1;
 
 /// How long a `full` row holds a batch that is not full yet.
-const HOLD: Duration = Duration::from_millis(1);
+const LINGER: Duration = Duration::from_millis(1);
 
 fn batch(tasks: u64, slots: u16, combining: bool) -> Round {
     batch_with(tasks, slots, combining, false)
@@ -1237,19 +1243,19 @@ fn batch_full(tasks: u64, slots: u16, combining: bool) -> Round {
 /// Batched reads through `Pool::submit`: every task asks for an id of its own, under one group
 /// key, and a runner answers everyone aboard after one yield. With nothing held, a batch is
 /// whoever came while its trip waited for a slot. If `full`, the policy holds a trip until
-/// every task is aboard, or [`HOLD`] has gone.
+/// every task is aboard, or [`LINGER`] has gone.
 fn batch_with(tasks: u64, slots: u16, combining: bool, full: bool) -> Round {
     runtime().block_on(async {
         let mut policy = Policy::for_slots(slots);
         if full {
-            policy.batch_linger = HOLD;
+            policy.batch_linger = LINGER;
         }
         let (pool, scheduler) = Pool::<u64, u64>::new(slots, 256, policy);
         let run = pool.clone();
         let ran = Ran::default();
-        let trips = ran.clone();
+        let groups = ran.clone();
         let handle = drive(combining, pool.clone(), scheduler, move |dispatch| {
-            trips.add(1);
+            groups.add(1);
             let pool = run.clone();
             tokio::spawn(async move {
                 // The one read, for everyone aboard.
@@ -1282,7 +1288,7 @@ fn batch_with(tasks: u64, slots: u16, combining: bool, full: bool) -> Round {
                         yield_now().await;
                     };
                     match ticket.await {
-                        Outcome::Done(answer) => assert_eq!(*answer, task),
+                        Outcome::Done(response) => assert_eq!(*response, task),
                         other => panic!("answered: {other:?}"),
                     }
                 }
@@ -1307,7 +1313,7 @@ fn stack_batcher_full(tasks: u64, slots: u16, _: bool) -> Round {
 /// takes a permit, then whatever is waiting by then, and runs that as one batch in a task of
 /// its own, with a oneshot back to each caller. So a batch grows while it waits for its
 /// permit, as a trip does while it waits for a slot. If `full`, it waits for every task to
-/// ask, or for [`HOLD`].
+/// ask, or for [`LINGER`].
 fn stack_batcher_with(tasks: u64, slots: u16, full: bool) -> Round {
     runtime().block_on(async {
         let (ask, mut asked) = mpsc::unbounded_channel::<(u64, oneshot::Sender<u64>)>();
@@ -1320,7 +1326,7 @@ fn stack_batcher_with(tasks: u64, slots: u16, full: bool) -> Round {
                 let permit = Arc::clone(&permits).acquire_owned().await.expect("open");
                 let mut batch = vec![first];
                 if full {
-                    let mut held = std::pin::pin!(tokio::time::sleep(HOLD));
+                    let mut held = std::pin::pin!(tokio::time::sleep(LINGER));
                     while batch.len() < tasks as usize {
                         let next = poll_fn(|cx| match asked.poll_recv(cx) {
                             Poll::Ready(next) => Poll::Ready(next),
@@ -1340,8 +1346,8 @@ fn stack_batcher_with(tasks: u64, slots: u16, full: bool) -> Round {
                 tokio::spawn(async move {
                     // The one read, for everyone in the batch.
                     yield_now().await;
-                    for (id, answer) in batch {
-                        let _ = answer.send(id);
+                    for (id, response) in batch {
+                        let _ = response.send(id);
                     }
                     drop(permit);
                 });
@@ -1352,9 +1358,9 @@ fn stack_batcher_with(tasks: u64, slots: u16, full: bool) -> Round {
             let ask = ask.clone();
             async move {
                 for _ in 0..ops() {
-                    let (answer, answered) = oneshot::channel();
-                    ask.send((task, answer)).expect("the batcher runs");
-                    assert_eq!(answered.await.expect("answered"), task);
+                    let (response, responded) = oneshot::channel();
+                    ask.send((task, response)).expect("the batcher runs");
+                    assert_eq!(responded.await.expect("answered"), task);
                 }
             }
         })
@@ -1444,7 +1450,7 @@ fn layered_share(tasks: u64, slots: u16, combining: bool) -> Round {
                     loop {
                         let ready = service.ready().await.expect("ready");
                         match ready.call(key).await {
-                            Ok(answer) => break assert_eq!(answer, key),
+                            Ok(response) => break assert_eq!(response, key),
                             Err(gateline::tower::Error::Full) => yield_now().await,
                             Err(other) => panic!("{other:?}"),
                         }
@@ -1471,8 +1477,8 @@ const ROWS: [(&str, bool, Model); 23] = [
     ("bare", false, bare),
     ("semaphore", false, semaphore),
     ("baton", false, baton),
-    ("lease", false, lease),
-    ("lease, combining", true, lease),
+    ("lease", false, acquire),
+    ("lease, combining", true, acquire),
     ("stack: flight", false, stack_flight),
     ("stack: flight, sharded", false, stack_flight_sharded),
     ("enter", false, enter),
@@ -1491,7 +1497,7 @@ const ROWS: [(&str, bool, Model); 23] = [
     // Kept last, so the rows above stand where they stood in a build without them.
     ("bare, again", false, bare),
     ("semaphore, again", false, semaphore),
-    ("lease, again", false, lease),
+    ("lease, again", false, acquire),
 ];
 
 /// More rows with the `tower` feature: the pool as a tower layer.
@@ -1507,7 +1513,7 @@ const LAYERED: [(&str, bool, Model); 0] = [];
 
 /// More rows in a build made with `--cfg rivals`: a crate in place of a way in.
 #[cfg(rivals)]
-const RIVALS: [(&str, bool, Model); 6] = [
+const BASELINES: [(&str, bool, Model); 6] = [
     ("crate: async-lock", false, rivals::async_lock),
     ("crate: asyncband", false, rivals::asyncband),
     ("crate: saa", false, rivals::saa),
@@ -1520,7 +1526,7 @@ const RIVALS: [(&str, bool, Model); 6] = [
     ),
 ];
 #[cfg(not(rivals))]
-const RIVALS: [(&str, bool, Model); 0] = [];
+const BASELINES: [(&str, bool, Model); 0] = [];
 
 /// Rows whose callers share, two tasks to a key. After every other row, so that each of those
 /// runs where it ran in a build without these.
@@ -1566,7 +1572,7 @@ const SHARED: [(&str, bool, Model); 16] = [
 
 /// The crates in those shapes, in a build made with `--cfg rivals`.
 #[cfg(rivals)]
-const RIVALS_SHARED: [(&str, bool, Model); 4] = [
+const BASELINES_SHARED: [(&str, bool, Model); 4] = [
     (
         "crate: asyncband flight, fours",
         false,
@@ -1581,7 +1587,7 @@ const RIVALS_SHARED: [(&str, bool, Model); 4] = [
     ("crate: dataloader, full", false, rivals::dataloader_full),
 ];
 #[cfg(not(rivals))]
-const RIVALS_SHARED: [(&str, bool, Model); 0] = [];
+const BASELINES_SHARED: [(&str, bool, Model); 0] = [];
 
 /// `Pool::share`, the pool's own single-flight, in the loops of `enter` and `enter, pairs`.
 /// After every other row, so that each of those runs where it ran in a build without these.
@@ -1599,13 +1605,13 @@ fn measure(name: &str, tasks: u64, slots: u16, combining: bool, model: Model, ro
     let total = tasks * ops();
     let per = |time: Duration| time.as_nanos() as f64 / total as f64;
     let median = &rounds[rounds.len() / 2];
-    let aboard = match median.ran {
+    let joined = match median.ran {
         0 => String::from("-"),
         ran => format!("{:.2}", total as f64 / ran as f64),
     };
     println!(
         "{name:<30} {tasks:>5} {slots:>5} {:>8.1} {:>8.1} {:>8.1} {:>8.1} {:>7.1} {:>7.3} {:>6.2} \
-         {aboard:>6}",
+         {joined:>6}",
         per(median.wall),
         per(rounds[0].wall),
         per(rounds[rounds.len() - 1].wall),
@@ -1663,10 +1669,10 @@ fn main() {
         let rows = ROWS
             .into_iter()
             .chain(LAYERED)
-            .chain(RIVALS)
+            .chain(BASELINES)
             .chain(PAIRS)
             .chain(SHARED)
-            .chain(RIVALS_SHARED)
+            .chain(BASELINES_SHARED)
             .chain(HELPERS);
         for (name, combining, model) in rows {
             if picked(name) {

@@ -113,8 +113,8 @@ impl Database {
 
     /// A write: a connection of its own, for as long as the lease is held.
     async fn write(&self, sql: &str) -> Result<String, Unavailable> {
-        let lease = self.pool.acquire(Profile::write()).await?;
-        Ok(self.run(lease.slot(), sql).await)
+        let permit = self.pool.acquire(Profile::write()).await?;
+        Ok(self.run(permit.slot(), sql).await)
     }
 
     /// A read: callers asking the same query at the same moment share one run of it.
@@ -127,7 +127,7 @@ impl Database {
 
     /// A migration: alone in the database from the moment the lease is granted.
     async fn migrate(&self, sql: &str) -> Result<String, Unavailable> {
-        let lease = self.pool.acquire(MIGRATION).await?;
+        let permit = self.pool.acquire(MIGRATION).await?;
         assert_eq!(
             self.running.load(Ordering::SeqCst),
             0,
@@ -135,7 +135,7 @@ impl Database {
         );
         self.migrating.store(true, Ordering::SeqCst);
         let done = self
-            .connection(lease.slot())
+            .connection(permit.slot())
             .query(sql, Duration::from_millis(40))
             .await;
         self.migrating.store(false, Ordering::SeqCst);
@@ -145,8 +145,8 @@ impl Database {
 
     /// A health check. Says whether it ran while a migration did.
     async fn ping(&self) -> Result<bool, Unavailable> {
-        let lease = self.pool.acquire(PING).await?;
-        self.connection(lease.slot())
+        let permit = self.pool.acquire(PING).await?;
+        self.connection(permit.slot())
             .query("SELECT 1", Duration::from_millis(1))
             .await;
         Ok(self.migrating.load(Ordering::SeqCst))
@@ -216,9 +216,9 @@ fn main() {
         // A write that comes now waits for the migration to end: `run` checks.
         writers.push(spawn_write(8));
         // A health check does not.
-        let beside = database.ping().await.unwrap();
-        println!("the health check ran beside the migration: {beside}");
-        assert!(beside);
+        let bypassed = database.ping().await.unwrap();
+        println!("the health check ran beside the migration: {bypassed}");
+        assert!(bypassed);
 
         migration.await.unwrap();
         for writer in writers {

@@ -1,5 +1,5 @@
-//! Weight: what a group takes its slot with and gives back, the marks a policy holds the weight in
-//! flight to, and the cap a batch is held to by what it carries.
+//! Weight: what a group takes its slot with and gives back, the weight limits a policy holds the
+//! weight in flight to, and the cap a batch is held to by what it carries.
 
 use std::{
     task::Waker,
@@ -31,8 +31,8 @@ use crate::{
 type Req = &'static str;
 type Res = u32;
 
-/// Four slots, every priority free to hold all of them, and each priority's weight mark as given,
-/// by its index.
+/// Four slots, every priority free to hold all of them, and each priority's weight limit as
+/// given, by its index.
 fn with_weight_limits(weights: [u32; 4]) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
     let policy = Policy {
         slot_limits: [4; 4],
@@ -61,7 +61,7 @@ fn at(priority: Priority) -> Profile {
     Profile::write().with_priority(priority)
 }
 
-/// A lease the fast path took at once.
+/// A permit the fast path took at once.
 fn fast(pool: &Pool<Req, Res>, profile: Profile, weight: u16) -> Permit<'_, Req, Res> {
     match pool.acquire_weighted(profile, weight).poll(&mut cx()) {
         Poll::Ready(Ok(permit)) => {
@@ -72,7 +72,7 @@ fn fast(pool: &Pool<Req, Res>, profile: Profile, weight: u16) -> Permit<'_, Req,
     }
 }
 
-/// A lease request the fast path turned to the scheduler.
+/// An acquire the fast path turned to the scheduler.
 fn queued(pool: &Pool<Req, Res>, profile: Profile, weight: u16) -> Acquire<'_, Req, Res> {
     let mut acquire = pool.acquire_weighted(profile, weight);
     assert_ne!(acquire.index(), 0, "sent to the scheduler");
@@ -107,7 +107,7 @@ fn a_group_takes_its_slot_with_its_weight_and_gives_both_back() {
 }
 
 #[test]
-fn work_waits_while_the_weight_in_flight_is_at_its_mark_and_goes_when_it_is_under() {
+fn work_waits_while_the_weight_in_flight_is_at_its_weight_limit_and_goes_when_it_is_under() {
     let (pool, mut scheduler) = with_weight_limits([10; 4]);
     let _a = pool.submit(work(6));
     let _b = pool.submit(work(6));
@@ -116,7 +116,7 @@ fn work_waits_while_the_weight_in_flight_is_at_its_mark_and_goes_when_it_is_unde
     assert_eq!(
         dispatches.len(),
         2,
-        "six in flight is under the mark, so the second goes whole; twelve is not"
+        "six in flight is under the weight limit, so the second goes whole; twelve is not"
     );
     let status = pool.status();
     assert_eq!((status.busy(), status.weight()), (2, 12));
@@ -128,7 +128,8 @@ fn work_waits_while_the_weight_in_flight_is_at_its_mark_and_goes_when_it_is_unde
     assert_eq!(c.state(), State::Scheduled);
     assert!(scheduler.try_park());
 
-    // The completion that brings the weight under the mark is the one the scheduler hears of.
+    // The completion that brings the weight under the weight limit is the one the scheduler
+    // hears of.
     pool.complete(&dispatches[0]);
     assert_eq!(pool.status().weight(), 6);
     let dispatches = tick(&mut scheduler);
@@ -139,7 +140,7 @@ fn work_waits_while_the_weight_in_flight_is_at_its_mark_and_goes_when_it_is_unde
 }
 
 #[test]
-fn each_priority_goes_by_its_own_mark() {
+fn each_priority_goes_by_its_own_weight_limit() {
     // Background work goes while less than five is in flight, interactive while less than twenty,
     // critical whatever is, and best-effort work never.
     let (pool, mut scheduler) = with_weight_limits([0, 5, 20, u32::MAX]);
@@ -153,7 +154,7 @@ fn each_priority_goes_by_its_own_mark() {
     assert_eq!(
         dispatches[0].leader,
         interactive.index(),
-        "six in flight is under interactive work's mark, and over background work's"
+        "six in flight is under interactive work's weight limit, and over background work's"
     );
     assert_eq!(
         background.state(),
@@ -162,12 +163,12 @@ fn each_priority_goes_by_its_own_mark() {
     );
     assert!(
         matches!(shed.poll(&mut cx()), Poll::Ready(Outcome::Rejected)),
-        "best-effort work at its mark is rejected, as with no slot"
+        "best-effort work at its weight limit is rejected, as with no slot"
     );
     assert_eq!(pool.status().weight(), 36);
     assert_eq!(pool.status().queued(), queued_bit(Priority::Background));
 
-    // Thirty-six is over interactive work's mark too. Critical work has none.
+    // Thirty-six is over interactive work's weight limit too. Critical work has none.
     let next = pool.submit(work(1));
     let critical =
         pool.submit(Submission::new(at(Priority::Critical), "work").with_weight(u16::MAX));
@@ -183,9 +184,9 @@ fn each_priority_goes_by_its_own_mark() {
 }
 
 #[test]
-fn a_give_back_rings_only_when_it_brings_the_weight_under_a_waiting_ranks_mark() {
+fn a_give_back_notifies_the_scheduler_only_when_it_brings_a_waiting_rank_under_its_weight_limit() {
     // Background work goes while less than five is in flight. Nine is, in three interactive
-    // leases, with a slot free.
+    // permits, with a slot free.
     let (pool, mut scheduler) = with_weight_limits([u32::MAX, 5, u32::MAX, u32::MAX]);
     let four = fast(&pool, Profile::write(), 4);
     let three = fast(&pool, Profile::write(), 3);
@@ -201,14 +202,14 @@ fn a_give_back_rings_only_when_it_brings_the_weight_under_a_waiting_ranks_mark()
         !pool.park_state().is_notified(),
         "seven in flight: nothing background work can use"
     );
-    // An interactive lease is not held back by the mark below it, nor by background work's weight
-    // mark; its give-back leaves seven again.
+    // An interactive acquire is not held back by the mark below it, nor by background work's weight
+    // limit; its give-back leaves seven again.
     drop(fast(&pool, Profile::write(), 50));
     assert!(!pool.park_state().is_notified());
     drop(three);
     assert!(
         pool.park_state().is_notified(),
-        "four in flight: under the mark"
+        "four in flight: under the weight limit"
     );
     tick(&mut scheduler);
     let permit = granted(&mut background);
@@ -220,7 +221,7 @@ fn a_give_back_rings_only_when_it_brings_the_weight_under_a_waiting_ranks_mark()
 }
 
 #[test]
-fn a_lease_the_scheduler_grants_gives_back_the_weight_it_asked_with() {
+fn an_acquire_the_scheduler_grants_gives_back_the_weight_it_asked_with() {
     let (pool, mut scheduler) = with_weight_limits([10; 4]);
     let held = fast(&pool, Profile::write(), 10);
     let mut waiting = queued(&pool, Profile::write(), 7);
@@ -375,7 +376,7 @@ fn a_batch_never_outgrows_its_weight_field() {
 }
 
 #[test]
-fn a_batch_full_by_weight_is_not_held_back_to_grow() {
+fn a_batch_full_by_weight_does_not_linger_to_grow() {
     let (pool, mut scheduler) = with_weight_limits([u32::MAX; 4]);
     scheduler.policy_mut().batch_linger = Duration::from_secs(1);
     let write = Submission::new(Profile::write_batched(), "work");
@@ -391,12 +392,12 @@ fn a_batch_full_by_weight_is_not_held_back_to_grow() {
     assert_eq!(
         room.state(),
         State::Scheduled,
-        "room for one more unit: held"
+        "room for one more unit: it lingers"
     );
 }
 
 #[test]
-fn what_passes_a_fence_and_the_job_behind_it_move_no_weight() {
+fn what_bypasses_the_exclusive_state_and_the_job_behind_it_move_no_weight() {
     let (pool, mut scheduler) = with_weight_limits([10; 4]);
     let _held = pool.submit(work(3));
     let before = tick(&mut scheduler);
@@ -407,13 +408,10 @@ fn what_passes_a_fence_and_the_job_behind_it_move_no_weight() {
         Priority::Interactive,
     );
     let _job = pool.submit(Submission::new(exclusive, "job").with_weight(500));
-    assert!(
-        tick(&mut scheduler).is_empty(),
-        "the fence is up, and drains"
-    );
+    assert!(tick(&mut scheduler).is_empty(), "the drain has started");
     let _probe = pool.submit(Submission::new(at(Priority::Critical), "probe").with_weight(700));
     let bypassing = tick(&mut scheduler);
-    assert_eq!(bypassing.len(), 1, "the probe passes the fence");
+    assert_eq!(bypassing.len(), 1, "the probe bypasses the exclusive state");
     assert!(bypassing[0].bypass);
     assert_eq!(pool.status().weight(), 3, "unweighed");
     pool.complete(&bypassing[0]);
@@ -426,7 +424,7 @@ fn what_passes_a_fence_and_the_job_behind_it_move_no_weight() {
     assert_eq!(
         pool.status().weight(),
         0,
-        "the fence is its hold on the pool"
+        "the exclusive state is its hold on the pool"
     );
     pool.complete(&job[0]);
     tick(&mut scheduler);
@@ -450,8 +448,8 @@ fn work_a_caller_leads_is_weighed_as_it_is_for_a_runner() {
     let leader = poll(&mut a).expect("the first leads the batch");
     assert_eq!(leader.members().count(), 2);
     assert_eq!(pool.status().weight(), 11);
-    assert!(poll(&mut b).is_none(), "aboard, and not leading");
-    assert!(poll(&mut c).is_none(), "over the mark: it waits");
+    assert!(poll(&mut b).is_none(), "joined, and not leading");
+    assert!(poll(&mut c).is_none(), "over the weight limit: it waits");
     leader.finish();
     assert_eq!(pool.status().weight(), 0);
     tick(&mut scheduler);
@@ -464,7 +462,7 @@ fn work_a_caller_leads_is_weighed_as_it_is_for_a_runner() {
 }
 
 #[test]
-fn new_marks_reach_leases_at_the_next_tick() {
+fn new_weight_limits_reach_acquires_at_the_next_tick() {
     let (pool, mut scheduler) = with_weight_limits([10; 4]);
     let held = fast(&pool, Profile::write(), 10);
     let mut waiting = queued(&pool, Profile::write(), 1);

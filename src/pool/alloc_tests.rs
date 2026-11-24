@@ -101,7 +101,7 @@ unsafe impl GlobalAlloc for Counting {
 type Req = &'static str;
 type Res = u32;
 
-/// One unshared write, start to finish, on this thread: submit; a tick, which departs it and
+/// One unshared write, start to finish, on this thread: submit; a tick, which dispatches it and
 /// whose dispatch is the runner, completing it on the spot; a tick, which finishes it; and
 /// the drop of the ticket, which frees the index.
 fn unshared(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Instant) {
@@ -113,7 +113,7 @@ fn unshared(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Ins
 }
 
 /// Three identical keyed reads, start to finish, on this thread: the first leads a group and
-/// the other two ride it, which the dispatch checks before completing it as `unshared` does.
+/// the other two follow it, which the dispatch checks before completing it as `unshared` does.
 fn coalesce(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Instant) {
     let read = Submission::new(Profile::read(), "ride").with_key(7);
     let tickets = [(); 3].map(|()| pool.submit(read));
@@ -164,7 +164,7 @@ fn a_warm_pool_allocates_nothing_per_unshared_request_or_per_group_of_three() {
     );
 }
 
-/// One lease the fast path takes, start to finish: take it, poll it out, drop it.
+/// One permit the fast path takes, start to finish: take it, poll it out, drop it.
 fn fast_permit(pool: &Pool<Req, Res>) {
     let mut acquire = pool.acquire(Profile::write());
     let Poll::Ready(Ok(permit)) = acquire.poll(&mut Context::from_waker(std::task::Waker::noop()))
@@ -174,7 +174,7 @@ fn fast_permit(pool: &Pool<Req, Res>) {
     drop(permit);
 }
 
-/// One lease the scheduler grants, start to finish, with every slot held: queue it; a tick,
+/// One permit the scheduler grants, start to finish, with every slot held: queue for it; a tick,
 /// which finds no room and marks its rank; give a slot back; a tick, which grants it; poll it
 /// out and drop it, which completes the group; a tick, which retires it.
 fn granted_permit(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Instant) {
@@ -198,10 +198,10 @@ fn granted_permit(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, no
     scheduler.tick(now, &mut |_| unreachable!("nothing else waits"));
 }
 
-/// A lease costs nothing on the heap either way: the fast path touches two words and a slot,
+/// A permit costs nothing on the heap either way: the fast path touches two words and a slot,
 /// and the scheduler's grant travels in the request's grant word.
 #[test]
-fn a_warm_pool_allocates_nothing_per_lease_taken_at_once_or_granted() {
+fn a_warm_pool_allocates_nothing_per_permit_taken_at_once_or_granted() {
     let (pool, mut scheduler) = Pool::<Req, Res>::new(4, 64, Policy::for_slots(4));
     let now = Instant::now();
     for _ in 0..4 {
@@ -215,7 +215,7 @@ fn a_warm_pool_allocates_nothing_per_lease_taken_at_once_or_granted() {
     assert_eq!(
         tally().since(before),
         Tally::ZERO,
-        "nothing per lease taken at once"
+        "nothing per permit taken at once"
     );
     let before = tally();
     for _ in 0..8 {
@@ -224,7 +224,7 @@ fn a_warm_pool_allocates_nothing_per_lease_taken_at_once_or_granted() {
     assert_eq!(
         tally().since(before),
         Tally::ZERO,
-        "nothing per lease granted"
+        "nothing per permit granted"
     );
     assert_eq!(pool.status(), PoolStatus::new(4));
 }

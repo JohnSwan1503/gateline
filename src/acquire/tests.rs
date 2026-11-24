@@ -50,7 +50,7 @@ fn at(priority: Priority) -> Profile {
     Profile::write().with_priority(priority)
 }
 
-/// A pass, collecting what it dispatches. By a clock that stands still: deferred work is
+/// A pass, collecting what it dispatches. By a clock that stands still: background work is
 /// overdue when a test says so, not when the machine was slow.
 fn tick(scheduler: &mut Scheduler<Req, Res>) -> Vec<Dispatch> {
     let mut dispatches = Vec::new();
@@ -187,7 +187,7 @@ fn a_lease_with_no_room_is_granted_by_the_scheduler_when_a_slot_comes_back() {
 
 #[test]
 fn a_lease_does_not_jump_a_group_waiting_at_its_rank_or_above() {
-    // Eight slots: deferred work may hold six of them, interactive and critical all eight.
+    // Eight slots: background work may hold six of them, interactive and critical all eight.
     let (pool, mut scheduler) = pool(8);
     let mut held: Vec<_> = (0..8).map(|_| fast(&pool, Profile::write())).collect();
     // A dispatched request at interactive finds no room, and waits.
@@ -196,13 +196,13 @@ fn a_lease_does_not_jump_a_group_waiting_at_its_rank_or_above() {
     assert_eq!(pool.status().queued(), queued_bit(INTERACTIVE));
     held.truncate(5);
     assert_eq!(pool.status().busy(), 5, "three free, under every limit");
-    // Interactive and deferred leases do not take them ahead of the waiting group...
+    // Interactive and background leases do not take them ahead of the waiting group...
     let mut interactive = queued(&pool, Profile::write());
     let mut background = queued(&pool, at(Priority::Background));
     // ...but critical outranks it, as at the scheduler.
     let critical = fast(&pool, at(Priority::Critical));
     assert_eq!(pool.status().busy(), 6);
-    // The waiting group goes first, then the interactive lease; deferred finds its six held.
+    // The waiting group goes first, then the interactive lease; background finds its six held.
     let dispatches = tick(&mut scheduler);
     assert_eq!(dispatches.len(), 1);
     assert_eq!(dispatches[0].leader, ticket.index());
@@ -263,22 +263,22 @@ fn priority_order_holds_under_contention() {
 }
 
 #[test]
-fn an_overdue_deferred_group_holds_back_interactive_leases_too() {
+fn an_overdue_background_group_holds_back_interactive_leases_too() {
     let (pool, mut scheduler) = pool(4);
-    // Deferred may hold three of the four slots; fill those three.
+    // Background may hold three of the four slots; fill those three.
     let held = [(); 3].map(|()| fast(&pool, Profile::write()));
     let mut background = queued(&pool, at(Priority::Background));
     tick(&mut scheduler);
     assert_eq!(pool.status().queued(), queued_bit(Priority::Background));
-    // An interactive lease may pass a deferred group.
+    // An interactive lease may pass a background group.
     drop(fast(&pool, Profile::write()));
-    // Once the deferred group has waited past the policy's patience, it goes first.
+    // Once the background group has waited past the policy's patience, it goes first.
     let later = still() + scheduler.policy().starvation_timeout * 2;
     scheduler.tick(later, &mut |_| unreachable!());
     assert_eq!(
         pool.status().queued(),
         queued_bit(INTERACTIVE) | queued_bit(Priority::Background),
-        "ranked with interactive work, and still a deferred group, which a give-back that would \
+        "ranked with interactive work, and still a background group, which a give-back that would \
          let it through rings for"
     );
     let interactive = queued(&pool, Profile::write());
@@ -466,7 +466,7 @@ fn a_leasing_dropped_after_its_grant_completes_it() {
 #[test]
 fn a_refused_lease_resolves_to_none() {
     let (pool, mut scheduler) = pool(1);
-    // Opportunistic work with no room is turned away.
+    // Best-effort work with no room is turned away.
     let held = fast(&pool, Profile::write());
     let mut best_effort = queued(&pool, at(Priority::BestEffort));
     tick(&mut scheduler);
@@ -664,7 +664,7 @@ fn leases_from_many_threads_never_hold_more_than_the_slots() {
     );
 }
 
-/// Deferred work may hold six of eight slots, and a deferred lease waits for one of them. An
+/// Background work may hold six of eight slots, and a background lease waits for one of them. An
 /// interactive lease given back with the count still at six or more cannot serve it, so it
 /// rings nobody, and a parked scheduler stays parked; the give-back that brings the count
 /// under six rings.
@@ -680,13 +680,13 @@ fn a_give_back_rings_only_if_the_slot_could_serve_what_waits() {
         drop(fast(&pool, Profile::write()));
         assert!(
             !pool.park_state().is_notified(),
-            "six of eight still busy: nothing deferred work could take"
+            "six of eight still busy: nothing background work could take"
         );
     }
     drop(held.pop());
     assert!(
         pool.park_state().is_notified(),
-        "five busy: deferred work fits"
+        "five busy: background work fits"
     );
     tick(&mut scheduler);
     let permit = granted(&mut background);
@@ -698,31 +698,31 @@ fn a_give_back_rings_only_if_the_slot_could_serve_what_waits() {
 /// A fast path turned away owes a ring only if its undo leaves room for a rank that waits.
 #[test]
 fn an_undo_owes_a_ring_only_if_it_leaves_room_for_what_waits() {
-    // Four slots, deferred work admitted while fewer than three are busy. All four held: a
-    // deferred lease waits, and marks.
+    // Four slots, background work admitted while fewer than three are busy. All four held: a
+    // background lease waits, and marks.
     let (pool, mut scheduler) = pool(4);
     let mut held: Vec<_> = (0..4).map(|_| fast(&pool, Profile::write())).collect();
     let mut background = queued(&pool, at(Priority::Background));
     tick(&mut scheduler);
     assert_eq!(pool.status().queued(), queued_bit(Priority::Background));
     assert!(scheduler.try_park());
-    // An interactive lease finds no room, and its undo leaves four busy: deferred work cannot
+    // An interactive lease finds no room, and its undo leaves four busy: background work cannot
     // use that, so no ring is owed.
     assert_eq!(take(pool.shared(), Profile::write(), 1), Err(false));
-    // One given back leaves three busy: still nothing for deferred work, and no ring.
+    // One given back leaves three busy: still nothing for background work, and no ring.
     drop(held.pop());
     assert!(
         !pool.park_state().is_notified(),
-        "three busy: deferred work does not fit"
+        "three busy: background work does not fit"
     );
     // A second leaves two: room, and the give-back rings for it.
     drop(held.pop());
     assert!(
         pool.park_state().is_notified(),
-        "two busy: deferred work fits"
+        "two busy: background work fits"
     );
-    // Before the scheduler looks, a deferred lease is turned away by the mark; its undo leaves
-    // the room it found, which the waiting deferred work could use, so it owes a ring.
+    // Before the scheduler looks, a background lease is turned away by the mark; its undo leaves
+    // the room it found, which the waiting background work could use, so it owes a ring.
     assert_eq!(take(pool.shared(), at(Priority::Background), 1), Err(true));
     tick(&mut scheduler);
     let permit = granted(&mut background);
@@ -731,7 +731,7 @@ fn an_undo_owes_a_ring_only_if_it_leaves_room_for_what_waits() {
     assert_eq!(pool.status(), crate::status::PoolStatus::new(4));
 }
 
-/// A give-back decides by the limits the scheduler published last: here deferred work's limit
+/// A give-back decides by the limits the scheduler published last: here background work's limit
 /// rises from six to seven of eight while it waits with seven busy, so a give-back to six rings,
 /// which under the old limit it would not.
 #[test]
@@ -758,13 +758,13 @@ fn a_give_back_rings_by_the_limits_published_last() {
     tick(&mut scheduler);
 }
 
-/// An overdue deferred group holds interactive leases back only while it is next in line, one
-/// slot given back from going: while deferred work's share is over-full, the slot an
-/// interactive lease takes is one the deferred group could not use, so the lease keeps the fast
+/// An overdue background group holds interactive leases back only while it is next in line, one
+/// slot given back from going: while background work's share is over-full, the slot an
+/// interactive lease takes is one the background group could not use, so the lease keeps the fast
 /// path.
 #[test]
-fn an_overdue_deferred_group_holds_back_interactive_leases_only_when_next_in_line() {
-    // Eight slots; deferred work is admitted while fewer than six are busy. Seven held.
+fn an_overdue_background_group_holds_back_interactive_leases_only_when_next_in_line() {
+    // Eight slots; background work is admitted while fewer than six are busy. Seven held.
     let (pool, mut scheduler) = pool(8);
     let mut held: Vec<_> = (0..7).map(|_| fast(&pool, Profile::write())).collect();
     let mut background = queued(&pool, at(Priority::Background));
@@ -780,7 +780,7 @@ fn an_overdue_deferred_group_holds_back_interactive_leases_only_when_next_in_lin
     drop(held.pop());
     assert!(
         !pool.park_state().is_notified(),
-        "six busy: still nothing deferred work could take"
+        "six busy: still nothing background work could take"
     );
     // Six busy: the next slot back lets it through, so interactive leases now wait behind it.
     scheduler.tick(later, &mut |_| unreachable!());
@@ -792,7 +792,7 @@ fn an_overdue_deferred_group_holds_back_interactive_leases_only_when_next_in_lin
     drop(held.pop());
     assert!(
         pool.park_state().is_notified(),
-        "five busy: room for the deferred group"
+        "five busy: room for the background group"
     );
     scheduler.tick(later, &mut |_| unreachable!());
     let first = granted(&mut background);

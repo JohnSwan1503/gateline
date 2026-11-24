@@ -140,8 +140,8 @@ fn work_waits_while_the_weight_in_flight_is_at_its_mark_and_goes_when_it_is_unde
 
 #[test]
 fn each_priority_goes_by_its_own_mark() {
-    // Deferred work goes while less than five is in flight, interactive while less than twenty,
-    // critical whatever is, and opportunistic work never.
+    // Background work goes while less than five is in flight, interactive while less than twenty,
+    // critical whatever is, and best-effort work never.
     let (pool, mut scheduler) = with_weight_limits([0, 5, 20, u32::MAX]);
     let _held = pool.submit(work(6));
     assert_eq!(tick(&mut scheduler).len(), 1);
@@ -153,12 +153,16 @@ fn each_priority_goes_by_its_own_mark() {
     assert_eq!(
         dispatches[0].leader,
         interactive.index(),
-        "six in flight is under interactive work's mark, and over deferred work's"
+        "six in flight is under interactive work's mark, and over background work's"
     );
-    assert_eq!(background.state(), State::Scheduled, "deferred work waits");
+    assert_eq!(
+        background.state(),
+        State::Scheduled,
+        "background work waits"
+    );
     assert!(
         matches!(shed.poll(&mut cx()), Poll::Ready(Outcome::Rejected)),
-        "opportunistic work at its mark is turned away, as with no slot"
+        "best-effort work at its mark is turned away, as with no slot"
     );
     assert_eq!(pool.status().weight(), 36);
     assert_eq!(pool.status().queued(), queued_bit(Priority::Background));
@@ -180,7 +184,7 @@ fn each_priority_goes_by_its_own_mark() {
 
 #[test]
 fn a_give_back_rings_only_when_it_brings_the_weight_under_a_waiting_ranks_mark() {
-    // Deferred work goes while less than five is in flight. Nine is, in three interactive
+    // Background work goes while less than five is in flight. Nine is, in three interactive
     // leases, with a slot free.
     let (pool, mut scheduler) = with_weight_limits([u32::MAX, 5, u32::MAX, u32::MAX]);
     let four = fast(&pool, Profile::write(), 4);
@@ -195,9 +199,9 @@ fn a_give_back_rings_only_when_it_brings_the_weight_under_a_waiting_ranks_mark()
     drop(two);
     assert!(
         !pool.park_state().is_notified(),
-        "seven in flight: nothing deferred work can use"
+        "seven in flight: nothing background work can use"
     );
-    // An interactive lease is not held back by the mark below it, nor by deferred work's weight
+    // An interactive lease is not held back by the mark below it, nor by background work's weight
     // mark; its give-back leaves seven again.
     drop(fast(&pool, Profile::write(), 50));
     assert!(!pool.park_state().is_notified());

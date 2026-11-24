@@ -37,7 +37,7 @@
 //! which the pool status tells the scheduler on its next pass, or when the policy's patience for
 //! the drain runs out, beside whatever is still busy; brief critical work may pass the fence
 //! meanwhile. A batch with room is held back for the policy's hold to let it grow, and the
-//! queue behind it is not. Opportunistic work that finds no room is turned away rather than queued:
+//! queue behind it is not. Best-effort work that finds no room is turned away rather than queued:
 //! its group is abandoned and every request on it is detached and refused, so each reads as
 //! refused, never as done.
 //!
@@ -67,10 +67,10 @@
 //!   hold, and given a group, to be led again or ended as the policy says; see `adopt_lost`.
 //!
 //! Time is the pass's to read, not the caller's: a pass reads its [`Clock`] at most once, and
-//! only for a decision that needs it. Deferred work's patience and a batch's hold count from
+//! only for a decision that needs it. Background work's patience and a batch's hold count from
 //! the pass that attaches the group's leader, which stamps the group only if one of them will be
-//! asked of it: a deferred group, or a batch while the policy holds batches. A group that becomes
-//! deferred by a promotion is stamped by the pass that moves it, unless it was already. So
+//! asked of it: a background group, or a batch while the policy holds batches. A group that becomes
+//! background by a promotion is stamped by the pass that moves it, unless it was already. So
 //! unkeyed, undeferred, unheld work costs no clock read anywhere, and a pass that has only such
 //! work reads none. The one read a caller makes is of the clock its driver handed the pool:
 //! as it leads a flight, for when the flight left, or as it joins one that has left, for the
@@ -168,7 +168,7 @@ pub struct Dispatch {
 }
 
 /// What a pass did, and when the scheduler next has something timed to do: a batch hold
-/// expiring, deferred work running out of patience, a fence running out of patience. A
+/// expiring, background work running out of patience, a fence running out of patience. A
 /// driver sleeps until `next` or the next ring, whichever comes first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tick {
@@ -181,7 +181,7 @@ pub struct Tick {
 /// Where a pass gets the time. The core reads no clock of its own: a driver hands one to
 /// [`Scheduler::tick`]. An [`Instant`] is a clock stopped there. A function, such as
 /// `Instant::now`, is read at most once a pass, and only if the pass has something timed to
-/// decide: a ride window, a batch hold, deferred work's patience, or the fence's. Unkeyed,
+/// decide: a ride window, a batch hold, background work's patience, or the fence's. Unkeyed,
 /// undeferred, unheld work, and an idle pass, read nothing.
 ///
 /// Those two are the only clocks: the trait is sealed, so it names what `tick` accepts and
@@ -278,9 +278,9 @@ struct GroupInfo {
     last: u16,
     priority: Priority,
     /// When the pass that attached the leader read its clock, in nanoseconds since the pool
-    /// began, for a group that something counts time from: deferred work, whose patience runs
+    /// began, for a group that something counts time from: background work, whose patience runs
     /// from here, and a batch while the policy holds batches, whose hold does. A group that
-    /// becomes deferred later is stamped then. `None` for any other group, which is attached with
+    /// becomes background later is stamped then. `None` for any other group, which is attached with
     /// no clock read and is never asked.
     since: Option<u64>,
     started_at: Option<Instant>,
@@ -323,13 +323,13 @@ enum Attempt {
     Dispatched(Dispatch, RunBy),
     /// It cannot take a slot now, and waits.
     Blocked,
-    /// Opportunistic work with no room: turn it away.
+    /// Best-effort work with no room: turn it away.
     Reject,
 }
 
 impl GroupInfo {
-    /// The group moves up to `priority`, from below it. Work that becomes deferred, as only
-    /// opportunistic work can, counts its patience from here, unless it was timed already.
+    /// The group moves up to `priority`, from below it. Work that becomes background, as only
+    /// best-effort work can, counts its patience from here, unless it was timed already.
     fn move_up<Req, Res>(
         &mut self,
         priority: Priority,
@@ -469,7 +469,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     }
 
     /// One pass: look, retire, admit, depart. `next` is the soonest moment something changes
-    /// with no ring to say so: a batch hold expiring, deferred work running out of patience,
+    /// with no ring to say so: a batch hold expiring, background work running out of patience,
     /// an exclusive job running out of patience for the drain.
     ///
     /// The time comes from `clock`: an [`Instant`], or a function such as `Instant::now` that
@@ -566,7 +566,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     }
 
     /// Could a pass ever name a time to pass again? Only if the policy times something: a
-    /// batch hold, deferred work's patience, or the fence's, short enough to name a moment;
+    /// batch hold, background work's patience, or the fence's, short enough to name a moment;
     /// a hold or a patience as long as `Duration::MAX` never runs out. A driver with no timer
     /// of its own may ask before it relies on not needing one.
     #[cfg(feature = "tokio")]
@@ -1296,7 +1296,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// Seat a waiting request that rides nothing: join an open group for its key, or lead a
     /// new one. A cancelled request, or one the policy will not take, is refused. A new group
     /// is stamped with the pass's time if anything will count from it: its patience, if it is
-    /// deferred, or its hold, if it is a batch and the policy holds batches. Nothing else
+    /// background, or its hold, if it is a batch and the policy holds batches. Nothing else
     /// reads the clock here.
     fn join_or_lead(&mut self, index: u16, word: Request, now: &mut Now<'_>) {
         let profile = word.profile();
@@ -1855,7 +1855,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
-    /// Give waiting groups slots, most urgent first, deferred first when it has waited long
+    /// Give waiting groups slots, most urgent first, background first when it has waited long
     /// enough. Each queue is scanned in order: stale entries go as they are met, a batch held
     /// back to grow is passed over, and the scan stops at the first group that cannot take a
     /// slot. The scan pops the front and puts back what it keeps, so nothing is removed from
@@ -1902,7 +1902,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         let mut blocked = 0;
         for priority in order {
             let queue = priority.index();
-            // An overdue deferred group goes before interactive work; see `ranks`.
+            // An overdue background group goes before interactive work; see `ranks`.
             let overdue_here = overdue && priority == Priority::Background;
             // What stays, a batch held back or the first group that cannot go, is parked in
             // the scratch and put back in front of the rest at the end, in order.
@@ -1943,7 +1943,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                         ranks = self.ranks(priority, overdue_here);
                         self.mark(ranks)
                     }
-                    // Opportunistic work found no room. A lease taken without the scheduler adds
+                    // Best-effort work found no room. A lease taken without the scheduler adds
                     // before it looks and undoes what it should not have taken, so the count may
                     // have been one over for that moment: look once more before turning the
                     // work away. A lessee stopped between its add and its undo for longer still
@@ -1989,7 +1989,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                 self.shared.park_state.notify();
             }
         }
-        // Deferred work still waiting after all that: when its patience runs out is timed.
+        // Background work still waiting after all that: when its patience runs out is timed.
         if let Some(since) = self.oldest_background() {
             let deadline = since.saturating_add(starvation_timeout);
             if now.nanos(&self.shared) < deadline {
@@ -2113,14 +2113,14 @@ impl<Req, Res> Scheduler<Req, Res> {
 
     /// The ranks a group waiting at `priority` marks queued: its own, which a give-back that could
     /// let its take through rings for, and holds back leases at that rank and below. An
-    /// `overdue` deferred group goes before interactive work, so it marks the interactive rank
+    /// `overdue` background group goes before interactive work, so it marks the interactive rank
     /// too, holding back interactive leases as well, but only while it is next in line: while one
     /// slot given back would let its take through, at the weight in flight as it stands, since
     /// what a give-back will weigh is not known ahead. Otherwise the slot an interactive lease
-    /// takes is one it could not use, as when deferred work's share is full of deferred work,
+    /// takes is one it could not use, as when background work's share is full of background work,
     /// and sending interactive leases through the scheduler would cost them two hops each for
-    /// no change in order: the scheduler admits interactive groups past a deferred group it
-    /// cannot send. One load, for an overdue deferred group only.
+    /// no change in order: the scheduler admits interactive groups past a background group it
+    /// cannot send. One load, for an overdue background group only.
     fn ranks(&self, priority: Priority, overdue: bool) -> u8 {
         let own = queued_bit(priority);
         if !overdue {
@@ -2224,15 +2224,15 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
-    /// When the deferred group at the front of its queue began to count its patience, in
-    /// nanoseconds since the pool began, dropping stale entries ahead of it. Every deferred group
-    /// is stamped, as it is attached or as it becomes deferred, so `None` is an empty queue.
+    /// When the background group at the front of its queue began to count its patience, in
+    /// nanoseconds since the pool began, dropping stale entries ahead of it. Every background group
+    /// is stamped, as it is attached or as it becomes background, so `None` is an empty queue.
     fn oldest_background(&mut self) -> Option<u64> {
         let priority = Priority::Background;
         let queue = priority.index();
         while let Some(&group) = self.waiting[queue].front() {
             if let Some(info) = self.live(group, priority) {
-                debug_assert!(info.since.is_some(), "deferred work is timed");
+                debug_assert!(info.since.is_some(), "background work is timed");
                 return info.since;
             }
             self.waiting[queue].pop_front();
@@ -2298,7 +2298,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         Some((dispatch, runs))
     }
 
-    /// Opportunistic work that found no room: the group is abandoned and each member taken
+    /// Best-effort work that found no room: the group is abandoned and each member taken
     /// off it and refused, so it reads as refused, not done; the group's progress says it
     /// never went. Unseating is the scheduler's alone, and comes first, so the finish that
     /// follows reads refused.

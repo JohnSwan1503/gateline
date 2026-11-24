@@ -352,7 +352,7 @@ fn a_waiter_the_slot_would_not_let_through_is_not_handed_it() {
     assert!(nothing_claimed(&pool));
 }
 
-/// Deferred work is timed and opportunistic work with no room is turned away: both are the
+/// Background work is timed and best-effort work with no room is turned away: both are the
 /// scheduler's to do, so neither waits alone. Nor does an exclusive job, whose fence is the
 /// scheduler's to raise. Interactive and critical work, which the scheduler would simply hold
 /// until a slot came, does.

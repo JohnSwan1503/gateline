@@ -134,7 +134,7 @@ pub struct Handle {
 /// ## Panics
 ///
 /// Here and now, rather than at the first deadline, if the scheduler's policy times anything
-/// (a batch hold, deferred work's patience, the fence's: every policy but one with no hold and
+/// (a batch hold, background work's patience, the fence's: every policy but one with no hold and
 /// both patiences `Duration::MAX`) and the runtime has no timer: build it with `enable_time`.
 pub fn spawn<Req, Res>(
     pool: Pool<Req, Res>,

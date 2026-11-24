@@ -762,7 +762,7 @@ mod tests {
         assert_eq!(first.as_mut().poll(&mut cx()), Poll::Ready(Ok(1)));
         tick(&mut scheduler);
 
-        // Opportunistic work does not wait for a busy pool.
+        // Best-effort work does not wait for a busy pool.
         let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
         let Poll::Ready(Ok(held)) = pool.acquire(Profile::write()).poll(&mut cx()) else {
             panic!("the pool is empty")

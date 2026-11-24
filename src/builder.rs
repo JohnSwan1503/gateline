@@ -138,7 +138,7 @@ impl<Req, Res> Builder<Req, Res> {
     /// Let work at `priority` in only while fewer than `slots` of the pool's slots are busy,
     /// which keeps the rest free for work that is more urgent.
     ///
-    /// By default opportunistic work stops at half the slots, deferred work at three
+    /// By default best-effort work stops at half the slots, background work at three
     /// quarters, and interactive and critical work use them all.
     pub fn slot_limit(mut self, priority: Priority, slots: u16) -> Builder<Req, Res> {
         self.policy.slot_limits[priority.index()] = slots;
@@ -157,7 +157,7 @@ impl<Req, Res> Builder<Req, Res> {
         self
     }
 
-    /// How long deferred work can be kept waiting by a steady stream of interactive work.
+    /// How long background work can be kept waiting by a steady stream of interactive work.
     /// Once it has waited this long it goes first. By default a tenth of a second.
     pub fn starvation_timeout(mut self, starvation_timeout: Duration) -> Builder<Req, Res> {
         self.policy.starvation_timeout = starvation_timeout;

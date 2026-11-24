@@ -43,7 +43,7 @@
 //!
 //! A caller under a driver may form a departure of its own, with no trip. Work that shares
 //! nothing does when nothing is left to decide: room, and nothing waiting at its urgency or
-//! above; see `lease::depart_direct`. The scheduler hears of it only if a request rides it by
+//! above; see `lease::dispatch_direct`. The scheduler hears of it only if a request rides it by
 //! name, and then gives it a trip as it stands, whose end is retired as any trip's is; see
 //! `adopt`.
 //!
@@ -99,7 +99,7 @@ use crate::{
         Settled,
         adopt,
         hand_slot,
-        leave_alone,
+        leave_sole_waiter,
         offer,
     },
     ledger::{
@@ -395,7 +395,7 @@ pub struct Scheduler<Req, Res> {
     /// The keys of the batches this scheduler has said board, in their keys' words, since
     /// its last pass began; see `board`.
     boarding: Vec<u64>,
-    /// What this scheduler last said in `Terms::boards`, which it alone stores.
+    /// What this scheduler last said in `PublishedPolicy::open_batches`, which it alone stores.
     boarded: bool,
     /// By request index: the trip the scheduler gave the direct departure that request leads,
     /// when it adopted it, or zero; see `adopt`. Whoever ends the departure names the request.
@@ -511,7 +511,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         let boards = !self.boarding.is_empty();
         if boards != self.boarded {
             self.boarded = boards;
-            self.shared.terms.publish_boards(boards);
+            self.shared.terms.publish_open_batches(boards);
         }
         #[cfg(probe)]
         if did() == before {
@@ -607,8 +607,8 @@ impl<Req, Res> Scheduler<Req, Res> {
             || holds != self.published.3
         {
             self.shared.terms.publish(limits, may_take);
-            self.shared.terms.publish_rides(windows);
-            self.shared.terms.publish_holds(holds);
+            self.shared.terms.publish_coalesce_windows(windows);
+            self.shared.terms.publish_lingers(holds);
             self.published = (limits, may_take, windows, holds);
             if self.queued != 0 {
                 self.shared.ledger.queue(self.queued);
@@ -720,7 +720,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         let node = shared.requests.get(leader);
         // Every trip has a leader, and no request leads two, so there is one for this leader.
         let trip = shared.trips.claim().expect("a trip for every leader");
-        let (slot, runner) = node.grant().standing();
+        let (slot, runner) = node.grant().adopted_slot();
         let profile = reseat(node, trip);
         shared
             .trips
@@ -777,7 +777,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         let shared = &self.shared;
         let node = shared.requests.get(leader);
         let trip = shared.trips.claim().expect("a trip for every leader");
-        let (slot, passing) = node.grant().flown();
+        let (slot, passing) = node.grant().flight_lost();
         let (key, weight) = (node.key(), node.weight());
         let profile = reseat(node, trip);
         shared
@@ -1191,8 +1191,8 @@ impl<Req, Res> Scheduler<Req, Res> {
             {
                 return false;
             }
-            match leave_alone(&self.shared, entry.index, urgency, weight, entry.generation) {
-                Settled::Alone => return true,
+            match leave_sole_waiter(&self.shared, entry.index, urgency, weight, entry.generation) {
+                Settled::SoleWaiter => return true,
                 // A slot went back in between, and the lease is out of the place again.
                 Settled::Room => {}
                 Settled::Queue => return false,
@@ -1208,7 +1208,8 @@ impl<Req, Res> Scheduler<Req, Res> {
     #[inline(never)]
     fn moved_up(&self, index: u16, urgency: Priority) -> bool {
         let node = self.shared.requests.get(index);
-        node.grant().flies() && lease::moved_up(&self.shared.flights, node.key(), urgency)
+        node.grant().leads_waiting_flight()
+            && lease::moved_up(&self.shared.flights, node.key(), urgency)
     }
 
     /// Seat one popped entry, act on its promotion, or skip it as stale.
@@ -1300,12 +1301,18 @@ impl<Req, Res> Scheduler<Req, Res> {
                 node.weight(),
                 node.max_batch_size(),
                 node.max_batch_weight(),
-                node.grant().leased(),
+                node.grant().caller_runs(),
             )
         };
         // The leader of its key's flight, come for a slot of the pool; see `lead_flight`.
         // Only a request its caller runs leads one, so nothing more is read for the rest.
-        let flies = leased && self.shared.requests.get(index).grant().flies();
+        let flies = leased
+            && self
+                .shared
+                .requests
+                .get(index)
+                .grant()
+                .leads_waiting_flight();
         if word.history().cancelled() || !self.policy.accepts(profile) {
             if flies {
                 self.abandon(index);
@@ -1637,7 +1644,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         } else {
             shared.ledger.release(weight);
         }
-        lease::land(shared, leader, key, riders);
+        lease::finish_flight(shared, leader, key, riders);
         finish(shared, leader);
         // A slot is back that a trip passed over in this pass may want.
         shared.bell.notify();

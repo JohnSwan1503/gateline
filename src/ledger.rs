@@ -820,7 +820,7 @@ mod loom_tests {
     use super::*;
     use crate::{
         lease::{
-            Terms,
+            PublishedPolicy,
             wanted_under,
         },
         queue::AtomicParkState,
@@ -834,7 +834,7 @@ mod loom_tests {
     fn give_back(
         status: &AtomicPoolStatus,
         park_state: &AtomicParkState,
-        published: &Terms,
+        published: &PublishedPolicy,
     ) -> bool {
         give_back_weighing(status, park_state, published, 1)
     }
@@ -843,7 +843,7 @@ mod loom_tests {
     fn give_back_weighing(
         status: &AtomicPoolStatus,
         park_state: &AtomicParkState,
-        published: &Terms,
+        published: &PublishedPolicy,
         weight: u16,
     ) -> bool {
         let prior = status.release(weight);
@@ -874,8 +874,8 @@ mod loom_tests {
         (false, park_state.park())
     }
 
-    fn terms(limits: [u16; 4]) -> Arc<Terms> {
-        Arc::new(Terms::new(limits.map(Limit::slots), |_| true))
+    fn terms(limits: [u16; 4]) -> Arc<PublishedPolicy> {
+        Arc::new(PublishedPolicy::new(limits.map(Limit::slots), |_| true))
     }
 
     /// A lessee gives the one slot back while the scheduler is turned away for want of it:
@@ -990,7 +990,7 @@ mod loom_tests {
             let status = Arc::new(AtomicPoolStatus::new(PoolStatus::new(4).taken(2).taken(3)));
             let park_state = Arc::new(AtomicParkState::new());
             let limit = Limit::new(4, 3);
-            let published = Arc::new(Terms::new([limit; 4], |_| true));
+            let published = Arc::new(PublishedPolicy::new([limit; 4], |_| true));
             let holders: Vec<_> = [2, 3]
                 .into_iter()
                 .map(|weight| {

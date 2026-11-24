@@ -23,14 +23,14 @@
 //! looked, no rank is marked and no fence is up, then it holds nothing this request would
 //! have to be ordered against, and nothing has been pushed that it has yet to see; and the
 //! request is not pushed. It writes itself into the pool's one place for such a waiter, a
-//! word of its own ([`Alone`]), and whoever next gives a slot back hands that slot straight on
+//! word of its own ([`SoleWaiter`]), and whoever next gives a slot back hands that slot straight on
 //! ([`hand_on`]): the count and the slot's index stay taken, the waiter's lease word is
 //! swapped to say which slot, and its caller is woken. One load, one compare-and-swap and one
 //! swap for the give-back; no push, no ring and no pass; and no moment between the release
 //! and the grant in which a newcomer could take the slot. The lease that comes of it is as
 //! one the fast path took, and hands its slot on in turn.
 //!
-//! The leader of a key's flight that found no room waits the same way ([`fly`]), and is
+//! The leader of a key's flight that found no room waits the same way ([`enter_flight`]), and is
 //! handed its slot the same way: the flight leaves there and then, on the hander's thread,
 //! and its leader is granted a departure with no trip, to end as one it formed itself
 //! ([`hand_flight`]). Whoever came for the key while it waited joined the flight in its
@@ -187,9 +187,9 @@ const BARE: u64 = 3;
 /// A grant is in the word.
 const GRANTED: u64 = 0b100;
 const EXCLUSIVE: u64 = 0b1000;
-const PASSING: u64 = 0b1_0000;
+const BYPASS: u64 = 0b1_0000;
 /// The grant is of a departure the request's own caller formed, with no trip; see
-/// [`depart_direct`].
+/// [`dispatch_direct`].
 const DIRECT: u64 = 0b10_0000;
 /// That departure is over: whoever ran it has ended it. The rest of the word stays, for a
 /// scheduler that adopted the departure to read its slot from.
@@ -212,7 +212,7 @@ const FLIGHT: u64 = 0b100_0000_0000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Granted {
     /// A trip the scheduler formed and sent, which the caller completes.
-    Trip(Dispatch),
+    Group(Dispatch),
     /// A slot handed over with no trip: the caller's as one the fast path took is.
     Slot(u16),
 }
@@ -222,7 +222,7 @@ fn granted_as(word: u64, leader: u16) -> Option<Granted> {
     if word & HANDED != 0 {
         Some(Granted::Slot((word >> 32) as u16))
     } else {
-        decode(word, leader).map(Granted::Trip)
+        decode(word, leader).map(Granted::Group)
     }
 }
 
@@ -231,7 +231,7 @@ fn granted_as(word: u64, leader: u16) -> Option<Granted> {
 fn encode(dispatch: &Dispatch) -> u64 {
     GRANTED
         | if dispatch.exclusive { EXCLUSIVE } else { 0 }
-        | if dispatch.bypass { PASSING } else { 0 }
+        | if dispatch.bypass { BYPASS } else { 0 }
         | u64::from(dispatch.group) << 16
         | u64::from(dispatch.slot) << 32
         | u64::from(dispatch.last) << 48
@@ -245,30 +245,32 @@ fn decode(word: u64, leader: u16) -> Option<Dispatch> {
         leader,
         last: (word >> 48) as u16,
         exclusive: word & EXCLUSIVE != 0,
-        bypass: word & PASSING != 0,
+        bypass: word & BYPASS != 0,
     })
 }
 
 /// A request's lease word; see the module docs. Every move is one store, one load or one swap.
-pub(crate) struct AtomicLease(AtomicU64);
+pub(crate) struct AtomicGrant(AtomicU64);
 
-impl AtomicLease {
-    pub(crate) fn new() -> AtomicLease {
-        AtomicLease(AtomicU64::new(DISPATCH))
+impl AtomicGrant {
+    pub(crate) fn new() -> AtomicGrant {
+        AtomicGrant(AtomicU64::new(DISPATCH))
     }
 
     /// Start over: the caller runs the request, or the dispatch closure does. For the arena's
     /// claimer only, before the index is published. One store.
     #[inline]
-    pub(crate) fn reset(&self, leased: bool) {
-        self.0
-            .store(if leased { WANTED } else { DISPATCH }, Ordering::Relaxed);
+    pub(crate) fn reset(&self, caller_runs: bool) {
+        self.0.store(
+            if caller_runs { WANTED } else { DISPATCH },
+            Ordering::Relaxed,
+        );
     }
 
     /// Does the caller run this request? For the scheduler as it seats it: the push and pop
     /// order the claimer's reset before this. One load.
     #[inline]
-    pub(crate) fn leased(&self) -> bool {
+    pub(crate) fn caller_runs(&self) -> bool {
         self.0.load(Ordering::Relaxed) != DISPATCH
     }
 
@@ -314,7 +316,7 @@ impl AtomicLease {
     /// caller's word, or did it until its caller gave up? For the scheduler, of a request it
     /// has popped and not seated, which orders the claimer's stores before this. One load.
     #[inline]
-    pub(crate) fn flies(&self) -> bool {
+    pub(crate) fn leads_waiting_flight(&self) -> bool {
         let word = self.0.load(Ordering::Relaxed);
         word == WANTED | FLIGHT || word == GONE | FLIGHT
     }
@@ -325,10 +327,10 @@ impl AtomicLease {
     /// there, to be woken; `false` if it gave up first, and the flight is the scheduler's
     /// to end.
     #[inline]
-    pub(crate) fn grant_flight(&self, slot: u16, leader: u16, passing: bool) -> bool {
-        let passing = if passing { PASSING } else { 0 };
+    pub(crate) fn grant_flight(&self, slot: u16, leader: u16, bypass: bool) -> bool {
+        let bypass = if bypass { BYPASS } else { 0 };
         let word =
-            GRANTED | DIRECT | FLIGHT | passing | u64::from(slot) << 32 | u64::from(leader) << 48;
+            GRANTED | DIRECT | FLIGHT | bypass | u64::from(slot) << 32 | u64::from(leader) << 48;
         let prior = self.0.swap(word, Ordering::AcqRel);
         debug_assert!(
             prior & !FLIGHT == WANTED || prior & !FLIGHT == GONE,
@@ -376,14 +378,14 @@ impl AtomicLease {
         prior != GONE
     }
 
-    /// [`granted`](AtomicLease::granted), for a lease, which may be handed a slot with no
+    /// [`granted`](AtomicGrant::granted), for a lease, which may be handed a slot with no
     /// trip. One load.
     #[inline]
     pub(crate) fn taken(&self, leader: u16) -> Option<Granted> {
         granted_as(self.0.load(Ordering::Acquire), leader)
     }
 
-    /// [`leave`](AtomicLease::leave), for a lease. One swap. A slot found handed is the
+    /// [`leave`](AtomicGrant::leave), for a lease. One swap. A slot found handed is the
     /// caller's to give back, and the request its to finish.
     #[inline]
     pub(crate) fn leave_as(&self, leader: u16) -> Option<Granted> {
@@ -400,7 +402,7 @@ impl AtomicLease {
         self.0.store(word, Ordering::Release);
     }
 
-    /// [`reset_direct`](AtomicLease::reset_direct), for a caller that leads its key's flight
+    /// [`reset_direct`](AtomicGrant::reset_direct), for a caller that leads its key's flight
     /// and has just taken `slot` for it. By that caller alone: nobody else moves the lease
     /// word of a request that was never pushed. One store.
     #[inline]
@@ -419,7 +421,7 @@ impl AtomicLease {
     /// until the scheduler ends it: the slot it holds, and whether a runner performs it. One
     /// load. Its end, which may come meanwhile, leaves both in the word.
     #[inline]
-    pub(crate) fn standing(&self) -> (u16, bool) {
+    pub(crate) fn adopted_slot(&self) -> (u16, bool) {
         let word = self.0.load(Ordering::Acquire);
         debug_assert!(
             word & (GRANTED | DIRECT) == GRANTED | DIRECT,
@@ -428,17 +430,17 @@ impl AtomicLease {
         ((word >> 32) as u16, word & RUNNER != 0)
     }
 
-    /// The grant of a flight that [`leave`](AtomicLease::leave) took out of the word goes
+    /// The grant of a flight that [`leave`](AtomicGrant::leave) took out of the word goes
     /// back in, marked over: for the caller that found it there as it gave up, and ends the
     /// flight itself. One store, by the one party the word then belongs to.
     #[inline]
     pub(crate) fn restore_ended(&self, dispatch: &Dispatch) {
-        let passing = if dispatch.bypass { PASSING } else { 0 };
+        let bypass = if dispatch.bypass { BYPASS } else { 0 };
         let word = GRANTED
             | DIRECT
             | FLIGHT
             | ENDED
-            | passing
+            | bypass
             | u64::from(dispatch.slot) << 32
             | u64::from(dispatch.leader) << 48;
         self.0.store(word, Ordering::Release);
@@ -448,13 +450,13 @@ impl AtomicLease {
     /// scheduler ends it: the slot it holds, and whether that slot was a passing one. One
     /// load.
     #[inline]
-    pub(crate) fn flown(&self) -> (u16, bool) {
+    pub(crate) fn flight_lost(&self) -> (u16, bool) {
         let word = self.0.load(Ordering::Acquire);
         debug_assert!(
             word & (GRANTED | DIRECT | FLIGHT | ENDED) == GRANTED | DIRECT | FLIGHT | ENDED,
             "a flight that is over"
         );
-        ((word >> 32) as u16, word & PASSING != 0)
+        ((word >> 32) as u16, word & BYPASS != 0)
     }
 
     /// For the scheduler, for a ride of work that shares nothing: adopt the direct departure
@@ -500,14 +502,14 @@ impl AtomicLease {
     }
 }
 
-impl Default for AtomicLease {
-    fn default() -> AtomicLease {
-        AtomicLease::new()
+impl Default for AtomicGrant {
+    fn default() -> AtomicGrant {
+        AtomicGrant::new()
     }
 }
 
 /// What the end of a direct departure found in its lease word; see
-/// [`AtomicLease::conclude`].
+/// [`AtomicGrant::conclude`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Concluded {
     /// The scheduler gave it a trip, for a ride of work that shares nothing, and ends it.
@@ -545,22 +547,22 @@ pub(crate) struct Concluded {
 /// already known, with no read ahead of a write in one thread: loom orders what it explores
 /// by the last access to a word, and a thread's own read before its write would hide that
 /// write's race with another thread's earlier read.
-pub(crate) struct Alone(AtomicU64);
+pub(crate) struct SoleWaiter(AtomicU64);
 
-impl Alone {
-    pub(crate) fn new() -> Alone {
-        Alone(AtomicU64::new(0))
+impl SoleWaiter {
+    pub(crate) fn new() -> SoleWaiter {
+        SoleWaiter(AtomicU64::new(0))
     }
 
     /// The word for the lease whose request is `index`, on the claim of it that `serial`
     /// names.
     #[inline]
-    fn word(index: u16, urgency: Priority, weight: u16, serial: u16) -> u64 {
+    fn word(index: u16, priority: Priority, weight: u16, generation: u16) -> u64 {
         debug_assert!(index != 0, "request zero is nobody");
         u64::from(index)
             | u64::from(weight) << 16
-            | (urgency.index() as u64) << 32
-            | u64::from(serial) << 48
+            | (priority.index() as u64) << 32
+            | u64::from(generation) << 48
     }
 
     /// The request, the urgency and the weight of the waiter in `word`.
@@ -603,73 +605,74 @@ impl Alone {
 /// as of its last pass. Plain atomics; the scheduler stores them, callers load them. The limits
 /// go through `sync`, so loom checks that a give-back reads the ones its ring decision needs;
 /// see [`wanted`].
-pub(crate) struct Terms {
+pub(crate) struct PublishedPolicy {
     /// `Policy::limit` for each urgency, by its index, each packed into a word of its own: a
     /// lease loads its own rank's, and a give-back those of the ranks that wait.
     limits: [AtomicU64; 4],
     /// `Policy::accepts`, as a pointer.
-    may_take: AtomicPtr<()>,
+    accepts: AtomicPtr<()>,
     /// Does the policy let a rider of every urgency join a trip in flight, for some while?
     /// Only then may work that is ridden depart without the scheduler: whoever asks for the
     /// same while it flies can still join it.
-    rides: AtomicBool,
+    coalesces_in_flight: AtomicBool,
     /// `Policy::coalesce_window` for each urgency, by its index, in nanoseconds: how long after a
     /// flight left a caller at that urgency may still join it.
     windows: [core::sync::atomic::AtomicU64; 4],
     /// Does the policy hold a batch back to grow? Then a batch's hold counts from the pass
     /// that seats its first request, and a request that batches rings for that pass.
     /// `true` until the scheduler has said.
-    holds: AtomicBool,
+    lingers: AtomicBool,
     /// Does some batch say in its key's word that it boards? A hint, for a request that
     /// batches to go by before it looks at that word, which the scheduler moves for every
     /// trip of the key: the scheduler stores it as a pass ends, when it has changed.
-    boards: AtomicBool,
+    open_batches: AtomicBool,
 }
 
-impl Terms {
-    pub(crate) fn new(limits: [Limit; 4], may_take: fn(Profile) -> bool) -> Terms {
-        Terms {
+impl PublishedPolicy {
+    pub(crate) fn new(limits: [Limit; 4], may_take: fn(Profile) -> bool) -> PublishedPolicy {
+        PublishedPolicy {
             limits: limits.map(|limit| AtomicU64::new(limit.to_bits())),
-            may_take: AtomicPtr::new(may_take as *mut ()),
-            rides: AtomicBool::new(false),
+            accepts: AtomicPtr::new(may_take as *mut ()),
+            coalesces_in_flight: AtomicBool::new(false),
             windows: [const { core::sync::atomic::AtomicU64::new(0) }; 4],
-            holds: AtomicBool::new(true),
-            boards: AtomicBool::new(false),
+            lingers: AtomicBool::new(true),
+            open_batches: AtomicBool::new(false),
         }
     }
 
     /// Whether the policy holds batches back to grow. Stored as the limits are.
-    pub(crate) fn publish_holds(&self, holds: bool) {
-        self.holds
-            .store(holds, core::sync::atomic::Ordering::Relaxed);
+    pub(crate) fn publish_lingers(&self, lingers: bool) {
+        self.lingers
+            .store(lingers, core::sync::atomic::Ordering::Relaxed);
     }
 
     #[inline]
-    pub(crate) fn holds(&self) -> bool {
-        self.holds.load(core::sync::atomic::Ordering::Relaxed)
+    pub(crate) fn lingers(&self) -> bool {
+        self.lingers.load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether some batch may say in its key's word that it boards. Stored by the scheduler
     /// as a pass ends, when it has changed; a request that reads it wrong only rings where
     /// it need not have, or looks where it need not have.
-    pub(crate) fn publish_boards(&self, boards: bool) {
-        self.boards
-            .store(boards, core::sync::atomic::Ordering::Relaxed);
+    pub(crate) fn publish_open_batches(&self, open_batches: bool) {
+        self.open_batches
+            .store(open_batches, core::sync::atomic::Ordering::Relaxed);
     }
 
     #[inline]
-    pub(crate) fn boards(&self) -> bool {
-        self.boards.load(core::sync::atomic::Ordering::Relaxed)
+    pub(crate) fn open_batches(&self) -> bool {
+        self.open_batches
+            .load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// What a flight goes by besides: each urgency's ride window, in nanoseconds, and with
     /// them whether the policy lets riders of every urgency join in flight at all. Stored as
     /// the limits are.
-    pub(crate) fn publish_rides(&self, windows: [u64; 4]) {
+    pub(crate) fn publish_coalesce_windows(&self, windows: [u64; 4]) {
         for (stored, window) in self.windows.iter().zip(windows) {
             stored.store(window, core::sync::atomic::Ordering::Relaxed);
         }
-        self.rides.store(
+        self.coalesces_in_flight.store(
             windows.iter().all(|&window| window != 0),
             core::sync::atomic::Ordering::Relaxed,
         );
@@ -677,13 +680,14 @@ impl Terms {
 
     /// How long after a flight left a caller at `urgency` may still join it, in nanoseconds.
     #[inline]
-    fn window(&self, urgency: Priority) -> u64 {
-        self.windows[urgency.index()].load(core::sync::atomic::Ordering::Relaxed)
+    fn window(&self, priority: Priority) -> u64 {
+        self.windows[priority.index()].load(core::sync::atomic::Ordering::Relaxed)
     }
 
     #[inline]
-    fn rides(&self) -> bool {
-        self.rides.load(core::sync::atomic::Ordering::Relaxed)
+    fn coalesces_in_flight(&self) -> bool {
+        self.coalesces_in_flight
+            .load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// Store new terms. For the scheduler, at the start of a pass that finds its policy
@@ -693,19 +697,19 @@ impl Terms {
         for (stored, limit) in self.limits.iter().zip(limits) {
             stored.store(limit.to_bits(), Ordering::Relaxed);
         }
-        self.may_take
+        self.accepts
             .store(may_take as *mut (), core::sync::atomic::Ordering::Release);
     }
 
     /// `urgency`'s limit: one load.
     #[inline]
-    pub(crate) fn limit(&self, urgency: Priority) -> Limit {
-        Limit::from_bits(self.limits[urgency.index()].load(Ordering::Relaxed))
+    pub(crate) fn limit(&self, priority: Priority) -> Limit {
+        Limit::from_bits(self.limits[priority.index()].load(Ordering::Relaxed))
     }
 
     #[inline]
-    pub(crate) fn may_take(&self, profile: Profile) -> bool {
-        let may_take = self.may_take.load(core::sync::atomic::Ordering::Acquire);
+    pub(crate) fn accepts(&self, profile: Profile) -> bool {
+        let may_take = self.accepts.load(core::sync::atomic::Ordering::Acquire);
         // SAFETY: only `new` and `publish` store here, each a `fn(Profile) -> bool` cast to a
         // pointer, so this is that function pointer back.
         let may_take = unsafe { core::mem::transmute::<*mut (), fn(Profile) -> bool>(may_take) };
@@ -727,12 +731,12 @@ pub(crate) fn take<Req, Res>(
     profile: Profile,
     weight: u16,
 ) -> Result<u16, bool> {
-    if matches!(profile.access(), Access::Exclusive) || !shared.terms.may_take(profile) {
+    if matches!(profile.access(), Access::Exclusive) || !shared.terms.accepts(profile) {
         return Err(false);
     }
-    let urgency = profile.priority();
-    let limit = shared.terms.limit(urgency);
-    if let Err(undone) = shared.ledger.take_fast(urgency, weight, limit) {
+    let priority = profile.priority();
+    let limit = shared.terms.limit(priority);
+    if let Err(undone) = shared.ledger.take_fast(priority, weight, limit) {
         return Err(owed(shared, undone, weight));
     }
     match shared.slots.claim_home() {
@@ -794,7 +798,7 @@ fn hand_on<Req, Res>(shared: &Shared<Req, Res>, slot: u16, weight: u16, waiter: 
     if !claim_for(&shared.alone, &shared.ledger, &shared.terms, weight, waiter) {
         return false;
     }
-    let (index, ..) = Alone::read(waiter);
+    let (index, ..) = SoleWaiter::read(waiter);
     hand_slot(shared, index, slot)
 }
 
@@ -808,7 +812,7 @@ fn hand_on<Req, Res>(shared: &Shared<Req, Res>, slot: u16, weight: u16, waiter: 
 #[inline]
 pub(crate) fn hand_slot<Req, Res>(shared: &Shared<Req, Res>, index: u16, slot: u16) -> bool {
     let node = shared.requests.get(index);
-    if node.grant().flies() {
+    if node.grant().leads_waiting_flight() {
         return hand_flight(shared, index, slot);
     }
     if node.grant().hand(slot) {
@@ -854,8 +858,8 @@ fn hand_flight<Req, Res>(shared: &Shared<Req, Res>, leader: u16, slot: u16) -> b
         node.wake();
         return true;
     }
-    let riders = shared.flights.end(key);
-    land(shared, leader, key, riders);
+    let followers = shared.flights.end(key);
+    finish_flight(shared, leader, key, followers);
     finish(shared, leader);
     false
 }
@@ -863,20 +867,20 @@ fn hand_flight<Req, Res>(shared: &Shared<Req, Res>, leader: u16, slot: u16) -> b
 /// For the scheduler, of a lease it has popped or adopted and not seated, which is the only
 /// thing waiting and has no slot to take: leave it in the place for a waiter of one, as it
 /// would have written itself in, by the same writing in and the same look ([`settle`]), and
-/// with the same three ends. [`Settled::Alone`] if it waits there now, and whoever gives a
+/// with the same three ends. [`Settled::SoleWaiter`] if it waits there now, and whoever gives a
 /// slot back hands it that slot. Otherwise it is out of the place again:
 /// [`Settled::Room`] if the look found a slot back in the pool, which the scheduler may take
 /// for it, and [`Settled::Queue`] if the place is taken or there is something to order, and
 /// the lease is the scheduler's to seat.
 #[inline]
-pub(crate) fn leave_alone<Req, Res>(
+pub(crate) fn leave_sole_waiter<Req, Res>(
     shared: &Shared<Req, Res>,
     index: u16,
-    urgency: Priority,
+    priority: Priority,
     weight: u16,
-    serial: u16,
+    generation: u16,
 ) -> Settled {
-    let word = Alone::word(index, urgency, weight, serial);
+    let word = SoleWaiter::word(index, priority, weight, generation);
     settle(&shared.alone, &shared.ledger, &shared.terms, word)
 }
 
@@ -885,25 +889,27 @@ pub(crate) fn leave_alone<Req, Res>(
 /// to be claimed? One load of the pool, its rank's limit, and one compare-and-swap.
 #[inline]
 fn claim_for(
-    alone: &Alone,
-    ledger: &AtomicPoolStatus,
-    terms: &Terms,
+    sole_waiter: &SoleWaiter,
+    status: &AtomicPoolStatus,
+    published: &PublishedPolicy,
     weight: u16,
     waiter: u64,
 ) -> bool {
-    let (_, urgency, wants) = Alone::read(waiter);
-    let pool = ledger.load();
+    let (_, priority, wants) = SoleWaiter::read(waiter);
+    let pool = status.load();
     wants == weight
         && !pool.awaited()
-        && pool.released(weight).admits(urgency, terms.limit(urgency))
-        && alone.claim(waiter)
+        && pool
+            .released(weight)
+            .admits(priority, published.limit(priority))
+        && sole_waiter.claim(waiter)
 }
 
-/// How a lease that found no room waits; see [`wait_alone`].
+/// How a lease that found no room waits; see [`wait_as_sole_waiter`].
 pub(crate) enum Wait {
     /// In the pool's place for a waiter of one, or claimed from it already: whoever gives a
     /// slot back, or the scheduler, sees it through.
-    Alone,
+    SoleWaiter,
     /// Room came as it wrote itself in, and it took this slot itself. Nobody ever saw the
     /// request.
     Took(u16),
@@ -931,7 +937,7 @@ pub(crate) enum Wait {
 /// and finds the waiter; see [`owed`]. So no slot goes back unseen beside a waiter asleep.
 /// A rank marked or a fence raised meanwhile is in the same word, and the waiter queues.
 #[inline]
-pub(crate) fn wait_alone<Req, Res>(
+pub(crate) fn wait_as_sole_waiter<Req, Res>(
     shared: &Shared<Req, Res>,
     index: u16,
     profile: Profile,
@@ -946,7 +952,7 @@ pub(crate) fn wait_alone<Req, Res>(
     write_in(shared, index, profile, weight)
 }
 
-/// [`wait_alone`], once the pool looks quiet. Out of line: the waiter that queues goes
+/// [`wait_as_sole_waiter`], once the pool looks quiet. Out of line: the waiter that queues goes
 /// nowhere near it.
 #[inline(never)]
 fn write_in<Req, Res>(
@@ -955,23 +961,23 @@ fn write_in<Req, Res>(
     profile: Profile,
     weight: u16,
 ) -> Wait {
-    let urgency = profile.priority();
-    if urgency < Priority::Interactive
+    let priority = profile.priority();
+    if priority < Priority::Interactive
         || matches!(profile.access(), Access::Exclusive)
         || shared.clock.get().is_none()
-        || !shared.terms.may_take(profile)
+        || !shared.terms.accepts(profile)
         || !shared.bell.is_asleep()
     {
         return Wait::Queue;
     }
-    let word = Alone::word(
+    let word = SoleWaiter::word(
         index,
-        urgency,
+        priority,
         weight,
         shared.requests.get(index).generation(),
     );
     match settle(&shared.alone, &shared.ledger, &shared.terms, word) {
-        Settled::Alone => Wait::Alone,
+        Settled::SoleWaiter => Wait::SoleWaiter,
         // Taken back out, so the request is this caller's alone again, to free or to push.
         Settled::Room => match take(shared, profile, weight) {
             Ok(slot) => Wait::Took(slot),
@@ -986,7 +992,7 @@ fn write_in<Req, Res>(
 pub(crate) enum Settled {
     /// Written in, with no room and nothing for the scheduler to order: it waits there. Or
     /// claimed from there already, by a give-back or by the scheduler, which see it through.
-    Alone,
+    SoleWaiter,
     /// Written in and taken back out: a slot went back in between, and is in the pool.
     Room,
     /// Not written in, because somebody waits there already; or written in and taken back
@@ -994,21 +1000,26 @@ pub(crate) enum Settled {
     Queue,
 }
 
-/// [`wait_alone`]'s writing in and its look, on the words they move: `word` goes in if the
+/// [`wait_as_sole_waiter`]'s writing in and its look, on the words they move: `word` goes in if the
 /// place is empty, and then the pool is looked at by a move on the ledger, so that every
 /// release is before the look, and in the word it returns, or after it, and finds the waiter.
 /// One compare-and-swap and one `fetch_or`, and one compare-and-swap more to take the word
 /// back out if the look says this is not a wait for one after all.
 #[inline]
-fn settle(alone: &Alone, ledger: &AtomicPoolStatus, terms: &Terms, word: u64) -> Settled {
-    if !alone.publish(word) {
+fn settle(
+    sole_waiter: &SoleWaiter,
+    status: &AtomicPoolStatus,
+    published: &PublishedPolicy,
+    word: u64,
+) -> Settled {
+    if !sole_waiter.publish(word) {
         return Settled::Queue;
     }
-    let (_, urgency, _) = Alone::read(word);
-    let pool = ledger.look();
-    let room = pool.admits(urgency, terms.limit(urgency));
-    if !(room || pool.awaited()) || !alone.claim(word) {
-        return Settled::Alone;
+    let (_, priority, _) = SoleWaiter::read(word);
+    let pool = status.look();
+    let room = pool.admits(priority, published.limit(priority));
+    if !(room || pool.awaited()) || !sole_waiter.claim(word) {
+        return Settled::SoleWaiter;
     }
     // A fence or a marked rank comes first: what the scheduler holds goes in its order, room
     // or no room.
@@ -1026,13 +1037,13 @@ fn settle(alone: &Alone, ledger: &AtomicPoolStatus, terms: &Terms, word: u64) ->
 /// free it: one that gives up now leaves word in the lease word and cancels, as the caller
 /// of any lease the scheduler holds does.
 #[inline]
-pub(crate) fn adopt(alone: &Alone) -> Option<(u16, Priority, u16)> {
-    let waiter = alone.waiter();
-    if waiter == 0 || !alone.claim(waiter) {
+pub(crate) fn adopt(sole_waiter: &SoleWaiter) -> Option<(u16, Priority, u16)> {
+    let waiter = sole_waiter.waiter();
+    if waiter == 0 || !sole_waiter.claim(waiter) {
         return None;
     }
-    let (index, urgency, _) = Alone::read(waiter);
-    Some((index, urgency, (waiter >> 48) as u16))
+    let (index, priority, _) = SoleWaiter::read(waiter);
+    Some((index, priority, (waiter >> 48) as u16))
 }
 
 /// May a request with this key and profile share a trip: join one open for its key, or be
@@ -1057,9 +1068,9 @@ pub(crate) fn shares(profile: Profile, key: u64) -> bool {
 ///
 /// The request is seated as it stands, the leader of trip zero: no trip. The scheduler gives
 /// it one only for an explicit [ride](Pool::follow) of it, by its lease word; see
-/// [`end_direct`]. Work that may share a trip by its key departs by [`fly`] instead.
+/// [`end_direct`]. Work that may share a trip by its key departs by [`enter_flight`] instead.
 #[inline]
-pub(crate) fn depart_direct<Req, Res>(
+pub(crate) fn dispatch_direct<Req, Res>(
     shared: &Shared<Req, Res>,
     index: u16,
     profile: Profile,
@@ -1067,15 +1078,15 @@ pub(crate) fn depart_direct<Req, Res>(
     runner: bool,
 ) -> Result<u16, bool> {
     match shared.clock.get() {
-        Some(_) => depart_by(shared, index, profile, weight, runner),
+        Some(_) => dispatch_direct_by(shared, index, profile, weight, runner),
         None => Err(false),
     }
 }
 
-/// What [`depart_direct`] does once a driver drives the pool. Out of line: [`take`] is a
+/// What [`dispatch_direct`] does once a driver drives the pool. Out of line: [`take`] is a
 /// lease's fast path first, and is inlined there.
 #[inline(never)]
-fn depart_by<Req, Res>(
+fn dispatch_direct_by<Req, Res>(
     shared: &Shared<Req, Res>,
     index: u16,
     profile: Profile,
@@ -1089,9 +1100,9 @@ fn depart_by<Req, Res>(
     // leads its own work does not look: its undone take costs it under 10 ns, less than the
     // look costs it with room, where the load and the add are two visits to a contended line.
     if runner {
-        let urgency = profile.priority();
-        let limit = shared.terms.limit(urgency);
-        if !shared.ledger.load().admits_fast(urgency, limit) {
+        let priority = profile.priority();
+        let limit = shared.terms.limit(priority);
+        if !shared.ledger.load().admits_fast(priority, limit) {
             return Err(false);
         }
     }
@@ -1139,7 +1150,7 @@ const TRIES: usize = 16;
 /// pool its clock, and only while the policy lets a rider of every urgency join a trip in
 /// flight for some while.
 #[inline]
-pub(crate) fn fly<Req, Res>(
+pub(crate) fn enter_flight<Req, Res>(
     shared: &Shared<Req, Res>,
     index: u16,
     profile: Profile,
@@ -1147,14 +1158,14 @@ pub(crate) fn fly<Req, Res>(
     weight: u16,
 ) -> Result<(), ()> {
     match shared.clock.get() {
-        Some(&clock) => fly_by(shared, index, profile, key, weight, clock),
+        Some(&clock) => enter_flight_by(shared, index, profile, key, weight, clock),
         None => Err(()),
     }
 }
 
-/// What [`fly`] does once it has the driver's clock.
+/// What [`enter_flight`] does once it has the driver's clock.
 #[inline(never)]
-fn fly_by<Req, Res>(
+fn enter_flight_by<Req, Res>(
     shared: &Shared<Req, Res>,
     index: u16,
     profile: Profile,
@@ -1166,7 +1177,7 @@ fn fly_by<Req, Res>(
     let sharing = profile.sharing();
     // Work that only batches rides nothing: each member of a batch reads an answer of its
     // own, and a flight has one answer for everyone on it.
-    if !shared.terms.rides()
+    if !shared.terms.coalesces_in_flight()
         || !sharing.coalesces()
         || node.max_batch_size() != u16::MAX
         || matches!(profile.access(), Access::Exclusive)
@@ -1180,25 +1191,25 @@ fn fly_by<Req, Res>(
     // leader it turns away is refused by the scheduler, and its flight ended with it.
     let mut seen = if leads {
         match flights.claim(key, index) {
-            Ok(claimed) => return lead(shared, index, profile, key, weight, clock, claimed),
+            Ok(claimed) => return lead_flight(shared, index, profile, key, weight, clock, claimed),
             Err(seen) => seen,
         }
     } else {
         flights.look(key)
     };
     // Nobody rides a flight with work the policy will not take: the scheduler refuses it.
-    if !shared.terms.may_take(profile) {
+    if !shared.terms.accepts(profile) {
         return Err(());
     }
-    let urgency = profile.priority();
+    let priority = profile.priority();
     // The clock is read once, for the first flight that asks it: a later look in this call
     // goes by the same moment, as every request a pass seats goes by the pass's one read.
     let mut now = None;
     // Seated as a rider of no trip while it tries to join, and as it was before it leaves
     // here any other way: nobody reads the word of a request that is on no list.
-    let mut seated = false;
-    let unseat = |seated: bool| {
-        if seated {
+    let mut attached = false;
+    let detach = |attached: bool| {
+        if attached {
             node.word().reset(Request::new(profile));
             node.set_next(0);
         }
@@ -1208,10 +1219,12 @@ fn fly_by<Req, Res>(
             if !leads {
                 break;
             }
-            unseat(seated);
-            seated = false;
+            detach(attached);
+            attached = false;
             match flights.claim(key, index) {
-                Ok(claimed) => return lead(shared, index, profile, key, weight, clock, claimed),
+                Ok(claimed) => {
+                    return lead_flight(shared, index, profile, key, weight, clock, claimed);
+                }
                 Err(now) => seen = now,
             }
             continue;
@@ -1220,9 +1233,9 @@ fn fly_by<Req, Res>(
         if !seen.open() {
             break;
         }
-        match flights.admits(key, seen, urgency.index() as u8, |left| {
+        match flights.admits(key, seen, priority.index() as u8, |left| {
             let now = *now.get_or_insert_with(|| shared.nanos(clock()));
-            now.saturating_sub(left) <= shared.terms.window(urgency)
+            now.saturating_sub(left) <= shared.terms.window(priority)
         }) {
             Admits::Join => {}
             Admits::Look => {
@@ -1233,10 +1246,10 @@ fn fly_by<Req, Res>(
             Admits::No => break,
         }
         // Seated, and linked to whoever joined last, before the swap that publishes both.
-        if !seated {
+        if !attached {
             node.word()
                 .reset(Request::new(profile).attached(Role::Follower, 0));
-            seated = true;
+            attached = true;
         }
         node.set_next(seen.top());
         match flights.join(key, seen, index) {
@@ -1247,7 +1260,7 @@ fn fly_by<Req, Res>(
             Err(now) => seen = now,
         }
     }
-    unseat(seated);
+    detach(attached);
     Err(())
 }
 
@@ -1259,7 +1272,7 @@ fn fly_by<Req, Res>(
 /// on whoever joined in that moment, and goes to the scheduler as any request does. Both
 /// are `Err`: the caller pushes the request.
 #[inline]
-fn lead<Req, Res>(
+fn lead_flight<Req, Res>(
     shared: &Shared<Req, Res>,
     index: u16,
     profile: Profile,
@@ -1277,11 +1290,11 @@ fn lead<Req, Res>(
             node.grant().reset_flight(slot, index);
             Ok(())
         }
-        Err(owes) => wait_or_land(shared, index, profile, key, weight, owes, clock),
+        Err(owes) => wait_or_finish(shared, index, profile, key, weight, owes, clock),
     }
 }
 
-/// [`lead`], for a leader that found no room. Out of line: a leader with room goes nowhere
+/// [`lead_flight`], for a leader that found no room. Out of line: a leader with room goes nowhere
 /// near it. `Ok` if nothing is left for its caller to do but poll: it waits alone, where
 /// whoever gives a slot back hands it that slot, or room came as it wrote itself in and it
 /// leads after all. `Err` if the request is the scheduler's, by a push, which also rings
@@ -1291,7 +1304,7 @@ fn lead<Req, Res>(
 /// a flight to send off ([`hand_flight`]).
 #[cold]
 #[inline(never)]
-fn wait_or_land<Req, Res>(
+fn wait_or_finish<Req, Res>(
     shared: &Shared<Req, Res>,
     index: u16,
     profile: Profile,
@@ -1308,10 +1321,10 @@ fn wait_or_land<Req, Res>(
     }
     shared.flights.wait(key, profile.priority().index() as u8);
     shared.requests.get(index).grant().wait_flight();
-    rest_or_land(shared, index, profile, key, weight, owes, clock)
+    wait_alone_or_finish(shared, index, profile, key, weight, owes, clock)
 }
 
-/// [`wait_or_land`], for a leader whose flight says that it waits: alone if it may, where
+/// [`wait_or_finish`], for a leader whose flight says that it waits: alone if it may, where
 /// whoever gives a slot back hands it that slot, and otherwise with the scheduler.
 ///
 /// The scheduler moves a flight up for a more urgent request it joins to it, in the
@@ -1319,7 +1332,7 @@ fn wait_or_land<Req, Res>(
 /// that urgency. A leader that was not there yet for that pass to find looks at its word
 /// once it is, and rings if it was moved up: one of the two sees the other, so no flight
 /// rests alone at an urgency below the one it waits at.
-fn rest_or_land<Req, Res>(
+fn wait_alone_or_finish<Req, Res>(
     shared: &Shared<Req, Res>,
     index: u16,
     profile: Profile,
@@ -1329,8 +1342,8 @@ fn rest_or_land<Req, Res>(
     clock: fn() -> Instant,
 ) -> Result<(), ()> {
     let node = shared.requests.get(index);
-    match wait_alone(shared, index, profile, weight, owes) {
-        Wait::Alone => {
+    match wait_as_sole_waiter(shared, index, profile, weight, owes) {
+        Wait::SoleWaiter => {
             if moved_up(&shared.flights, key, profile.priority()) {
                 shared.ring();
             }
@@ -1354,13 +1367,13 @@ fn rest_or_land<Req, Res>(
 /// that leader's for as long as it waits.
 ///
 /// One look at the slot's word, by a move and not a load, as a waiter of one looks at the
-/// pool ([`wait_alone`]): the leader wrote itself into the place for one before it, and
+/// pool ([`wait_as_sole_waiter`]): the leader wrote itself into the place for one before it, and
 /// the scheduler looks in that place after it has moved the word. A move that came first
 /// is in the word this returns; one that comes after has acquired the leader's writing in,
 /// and finds the leader.
 #[inline]
-pub(crate) fn moved_up(flights: &crate::flights::Flights, key: u64, urgency: Priority) -> bool {
-    usize::from(flights.look_after(key).waits()) > urgency.index()
+pub(crate) fn moved_up(flights: &crate::flights::Flights, key: u64, priority: Priority) -> bool {
+    usize::from(flights.look_after(key).waits()) > priority.index()
 }
 
 /// A moment a flight left at, as its slot keeps it: never the value that means no moment.
@@ -1375,34 +1388,34 @@ pub(crate) fn stamp(nanos: u64) -> u64 {
 #[cold]
 #[inline(never)]
 pub(crate) fn send_on<Req, Res>(shared: &Shared<Req, Res>, top: u16) {
-    let mut rider = reversed(shared, top);
-    while rider != 0 {
-        let next = shared.requests.get(rider).next();
-        send_one_on(shared, rider);
-        rider = next;
+    let mut follower = reversed(shared, top);
+    while follower != 0 {
+        let next = shared.requests.get(follower).next();
+        send_one_on(shared, follower);
+        follower = next;
     }
 }
 
 /// [`send_on`], for one request, whose link has been read.
 #[cold]
 #[inline(never)]
-fn send_one_on<Req, Res>(shared: &Shared<Req, Res>, rider: u16) {
-    let node = shared.requests.get(rider);
+fn send_one_on<Req, Res>(shared: &Shared<Req, Res>, follower: u16) {
+    let node = shared.requests.get(follower);
     node.set_next(0);
-    let urgency = node.word().detach().profile().priority();
-    shared.push(rider, urgency);
+    let priority = node.word().detach().profile().priority();
+    shared.push(follower, priority);
 }
 
 /// The list `top` heads, latest first, turned round in place: returns its head, the first
 /// to have joined. By whoever closed the list, to which the links are then private.
 pub(crate) fn reversed<Req, Res>(shared: &Shared<Req, Res>, top: u16) -> u16 {
-    let (mut rider, mut before) = (top, 0);
-    while rider != 0 {
-        let node = shared.requests.get(rider);
+    let (mut follower, mut before) = (top, 0);
+    while follower != 0 {
+        let node = shared.requests.get(follower);
         let next = node.next();
         node.set_next(before);
-        before = rider;
-        rider = next;
+        before = follower;
+        follower = next;
     }
     before
 }
@@ -1425,31 +1438,31 @@ pub(crate) fn reversed<Req, Res>(shared: &Shared<Req, Res>, top: u16) -> u16 {
 /// then whose answer the request reads; then its finish, which is what its caller's poll
 /// reads first. Its link is read before that, since the finish may free its index for a
 /// claimer to reset.
-pub(crate) fn land<Req, Res>(shared: &Shared<Req, Res>, leader: u16, key: u64, top: u16) {
+pub(crate) fn finish_flight<Req, Res>(shared: &Shared<Req, Res>, leader: u16, key: u64, top: u16) {
     let cell = shared.requests.get(leader);
-    let mut rider = top;
-    while rider != 0 {
-        let node = shared.requests.get(rider);
+    let mut follower = top;
+    while follower != 0 {
+        let node = shared.requests.get(follower);
         let next = node.next();
         let own = node.key();
         if own != key && own != 0 {
-            send_one_on(shared, rider);
+            send_one_on(shared, follower);
         } else {
             // Read before the finish, which may free the rider's index for a claimer.
             let rode = if own == 0 { node.leader() } else { 0 };
-            let readers = answer(cell, node, leader);
+            let readers = share_response(cell, node, leader);
             if rode != 0 {
                 leave(shared, rode);
             }
             if readers.deserted() {
                 // Its caller had gone: nobody reads it, and it is released here.
-                release(shared, rider);
+                release(shared, follower);
             } else {
                 probe!(WakeFinish);
                 node.wake();
             }
         }
-        rider = next;
+        follower = next;
     }
 }
 
@@ -1462,12 +1475,12 @@ pub(crate) fn land<Req, Res>(shared: &Shared<Req, Res>, leader: u16, key: u64, t
 /// By whoever holds the leader's request claimed and has the rider to itself: the party that
 /// closed the list the rider was on.
 #[inline]
-pub(crate) fn answer(cell: &Node, rider: &Node, leader: u16) -> crate::readers::Readers {
+pub(crate) fn share_response(cell: &Node, follower: &Node, leader: u16) -> crate::readers::Readers {
     // SAFETY: for the rider's one claim through its leader, which it has not had: it read
     // its own cell until now. Made under a claim on the leader's request.
     unsafe { cell.readers().add_unchecked() };
-    rider.set_leader(leader);
-    rider.readers().finish()
+    follower.set_leader(leader);
+    follower.readers().finish()
 }
 
 /// A direct departure is over: finished or completed, or `lost` by a caller that led it and
@@ -1475,7 +1488,7 @@ pub(crate) fn answer(cell: &Node, rider: &Node, leader: u16) -> crate::readers::
 ///
 /// A departure that led its key's flight ends the flight: the list of whoever joined is
 /// closed in the instruction that frees the key's slot, and each request on it is answered
-/// and woken here ([`land`]), after the slot of the pool has gone back, so that one of them
+/// and woken here ([`finish_flight`]), after the slot of the pool has gone back, so that one of them
 /// that asks again at once finds room. No pass is made at all. A ring only if the scheduler
 /// waits for the slot; see [`wanted`].
 ///
@@ -1490,12 +1503,12 @@ pub(crate) fn end_direct<Req, Res>(
     shared: &Shared<Req, Res>,
     dispatch: &Dispatch,
     runner: bool,
-    lost: bool,
-    ringer: Ringer,
+    leader_lost: bool,
+    notifier: Ringer,
 ) {
     let node = shared.requests.get(dispatch.leader);
     if let Some(ended) = node.grant().conclude(runner) {
-        end_concluded(shared, dispatch, runner, lost, ringer, ended);
+        end_concluded(shared, dispatch, runner, leader_lost, notifier, ended);
     }
 }
 
@@ -1506,44 +1519,44 @@ pub(crate) fn end_concluded<Req, Res>(
     shared: &Shared<Req, Res>,
     dispatch: &Dispatch,
     runner: bool,
-    lost: bool,
-    ringer: Ringer,
+    leader_lost: bool,
+    notifier: Ringer,
     ended: Concluded,
 ) {
     let leader = dispatch.leader;
     let node = shared.requests.get(leader);
     let (key, weight) = (node.key(), node.weight());
-    let mut riders = 0;
+    let mut followers = 0;
     let handed = ended.adopted
         || (ended.flight && {
-            if lost {
-                riders = shared.flights.lose(key);
-                if riders == 0 {
+            if leader_lost {
+                followers = shared.flights.lose(key);
+                if followers == 0 {
                     // Nobody aboard: over, as a flight that ends is.
                     shared.flights.stamp(key, crate::flights::CLOSED);
                     shared.flights.unreserve(key);
                 }
             } else {
-                riders = shared.flights.end(key);
+                followers = shared.flights.end(key);
             }
-            lost && riders != 0
+            leader_lost && followers != 0
         });
     if handed {
         let mut entry = u32::from(leader) | RETIRED_DIRECT;
         if !runner {
-            if riders != 0 {
+            if followers != 0 {
                 // Whoever joined, for the scheduler to seat on the trip it gives the flight.
-                node.set_next(riders);
+                node.set_next(followers);
             }
             // Out of the request first, as a lease is; see `Permit`'s drop.
             leave(shared, leader);
             entry |= LED;
         }
-        if lost {
+        if leader_lost {
             entry |= LOST;
         }
         shared.retire(entry);
-        shared.ring_as(ringer);
+        shared.ring_as(notifier);
         return;
     }
     probe!(Direct);
@@ -1551,13 +1564,13 @@ pub(crate) fn end_concluded<Req, Res>(
         // Admitted past a raised fence, which the scheduler waits behind.
         shared.slots.release(dispatch.slot);
         shared.ledger.release_bypass();
-        shared.ring_as(ringer);
+        shared.ring_as(notifier);
         None
     } else {
         hand_back(shared, dispatch.slot, weight)
     };
-    if riders != 0 {
-        land(shared, leader, key, riders);
+    if followers != 0 {
+        finish_flight(shared, leader, key, followers);
     }
     if runner {
         finish(shared, leader);
@@ -1568,7 +1581,7 @@ pub(crate) fn end_concluded<Req, Res>(
         leave(shared, leader);
     }
     if prior.is_some_and(|prior| owed(shared, prior, weight)) {
-        shared.ring_as(ringer);
+        shared.ring_as(notifier);
     }
 }
 
@@ -1596,8 +1609,8 @@ pub(crate) fn end_concluded<Req, Res>(
 /// one whose word came before is seen by the take. One load for each rank that waits, and only
 /// when something is marked or fenced.
 #[inline]
-fn wanted(prior: PoolStatus, weight: u16, terms: &Terms) -> bool {
-    prior.awaited() && wanted_under(prior, weight, terms)
+fn wanted(prior: PoolStatus, weight: u16, published: &PublishedPolicy) -> bool {
+    prior.awaited() && wanted_under(prior, weight, published)
 }
 
 /// Does a slot that went back to the pool owe the scheduler a ring? `prior` is the word the
@@ -1606,7 +1619,7 @@ fn wanted(prior: PoolStatus, weight: u16, terms: &Terms) -> bool {
 /// as the slot went back, or one this slot could not be handed to. The scheduler adopts it
 /// on its next pass, and from then on it waits as anything waits.
 ///
-/// That second read is what [`wait_alone`]'s look pairs with, and it is one load of a line
+/// That second read is what [`wait_as_sole_waiter`]'s look pairs with, and it is one load of a line
 /// nobody writes while nobody waits alone. Whoever gives a count back and does not come here,
 /// or does not push after, strands such a waiter beside a free slot.
 #[inline]
@@ -1616,29 +1629,34 @@ pub(crate) fn owed<Req, Res>(shared: &Shared<Req, Res>, prior: PoolStatus, weigh
 
 /// [`owed`], on the words it reads.
 #[inline]
-fn owed_by(alone: &Alone, terms: &Terms, prior: PoolStatus, weight: u16) -> bool {
-    wanted(prior, weight, terms) || alone.waiter() != 0
+fn owed_by(
+    sole_waiter: &SoleWaiter,
+    published: &PublishedPolicy,
+    prior: PoolStatus,
+    weight: u16,
+) -> bool {
+    wanted(prior, weight, published) || sole_waiter.waiter() != 0
 }
 
 /// [`wanted`], once the word says the scheduler may be waiting: the fence, or a marked rank the
 /// slot and the weight would let through under the limit `terms` holds for it.
 #[inline]
-pub(crate) fn wanted_under(prior: PoolStatus, weight: u16, terms: &Terms) -> bool {
+pub(crate) fn wanted_under(prior: PoolStatus, weight: u16, published: &PublishedPolicy) -> bool {
     if prior.exclusive().is_active() {
         return true;
     }
     let (queued, after) = (prior.queued(), prior.released(weight));
-    Priority::ALL.into_iter().any(|urgency| {
-        queued & queued_bit(urgency) != 0 && after.admits(urgency, terms.limit(urgency))
+    Priority::ALL.into_iter().any(|priority| {
+        queued & queued_bit(priority) != 0 && after.admits(priority, published.limit(priority))
     })
 }
 
 /// The words a request goes to the scheduler by: its rings, its bell, and the ledger.
 #[derive(Clone, Copy)]
-pub(crate) struct Door<'a> {
+pub(crate) struct Inbox<'a> {
     pub(crate) queue: &'a crate::queue::Queue,
-    pub(crate) bell: &'a crate::queue::AtomicParkState,
-    pub(crate) ledger: &'a AtomicPoolStatus,
+    pub(crate) park_state: &'a crate::queue::AtomicParkState,
+    pub(crate) status: &'a AtomicPoolStatus,
 }
 
 /// Queue `entry` for the scheduler at `urgency`, whose limit is `limit`: `true` if nobody
@@ -1662,18 +1680,20 @@ pub(crate) struct Door<'a> {
 /// one the marks are for.
 #[inline]
 pub(crate) fn push_quietly(
-    door: Door<'_>,
-    urgency: Priority,
+    inbox: Inbox<'_>,
+    priority: Priority,
     entry: crate::queue::Entry,
     limit: Limit,
     may: impl FnOnce(PoolStatus) -> bool,
-    boards: impl FnOnce() -> bool,
+    joined_open_batch: impl FnOnce() -> bool,
 ) -> bool {
-    door.queue.push(urgency, entry);
-    boards()
-        || (door.bell.is_asleep() && {
-            let seen = door.ledger.load();
-            !seen.admits(urgency, limit) && may(seen) && waits_marked(door.ledger, urgency, limit)
+    inbox.queue.push(priority, entry);
+    joined_open_batch()
+        || (inbox.park_state.is_asleep() && {
+            let seen = inbox.status.load();
+            !seen.admits(priority, limit)
+                && may(seen)
+                && waits_marked(inbox.status, priority, limit)
         })
 }
 
@@ -1684,9 +1704,9 @@ pub(crate) fn push_quietly(
 /// back rings ([`wanted`]). A fence raised meanwhile is in the word too, and is the
 /// scheduler's to decide by.
 #[inline]
-fn waits_marked(ledger: &AtomicPoolStatus, urgency: Priority, limit: Limit) -> bool {
-    let prior = ledger.queue(queued_bit(urgency));
-    !prior.exclusive().is_active() && !prior.admits(urgency, limit)
+fn waits_marked(status: &AtomicPoolStatus, priority: Priority, limit: Limit) -> bool {
+    let prior = status.queue(queued_bit(priority));
+    !prior.exclusive().is_active() && !prior.admits(priority, limit)
 }
 
 /// The scheduler clears `stale`, the marks of ranks it holds nothing at: `true` if it must
@@ -1696,14 +1716,14 @@ fn waits_marked(ledger: &AtomicPoolStatus, urgency: Priority, limit: Limit) -> b
 /// marks after the clearing keeps its mark.
 #[inline]
 pub(crate) fn unmark(
-    ledger: &AtomicPoolStatus,
+    status: &AtomicPoolStatus,
     stale: u8,
     mut pushed: impl FnMut(Priority) -> bool,
 ) -> bool {
-    ledger.dequeue(stale);
+    status.dequeue(stale);
     Priority::ALL
         .into_iter()
-        .any(|urgency| stale & queued_bit(urgency) != 0 && pushed(urgency))
+        .any(|priority| stale & queued_bit(priority) != 0 && pushed(priority))
 }
 
 /// Offer `departure`, a trip whose leader went away, to the member at `node`: if its caller
@@ -1716,7 +1736,7 @@ pub(crate) fn unmark(
 /// lost again, or left `GONE` first and the grant's swap finds it: the trip is some one
 /// caller's to lead, or nobody's, and never two's.
 pub(crate) fn offer(node: &Node, dispatch: &Dispatch) -> bool {
-    node.grant().leased()
+    node.grant().caller_runs()
         && !node.word().load().history().cancelled()
         && node.grant().grant(dispatch)
 }
@@ -1727,7 +1747,7 @@ pub(crate) fn offer(node: &Node, dispatch: &Dispatch) -> bool {
 /// will run that trip, so it is the caller's to complete, or to report lost.
 pub(crate) fn give_up<Req, Res>(shared: &Shared<Req, Res>, index: u16) -> Option<Dispatch> {
     let node = shared.requests.get(index);
-    if node.grant().flies() && withdraw(shared, index) {
+    if node.grant().leads_waiting_flight() && withdraw(shared, index) {
         return None;
     }
     node.word().cancel();
@@ -1764,10 +1784,10 @@ fn withdraw<Req, Res>(shared: &Shared<Req, Res>, index: u16) -> bool {
     // The request's own fields, read while the index is this claim's: they make the word it
     // wrote, if it wrote itself in.
     let weight = node.weight();
-    let urgency = node.word().load().profile().priority();
+    let priority = node.word().load().profile().priority();
     if !shared
         .alone
-        .claim(Alone::word(index, urgency, weight, node.generation()))
+        .claim(SoleWaiter::word(index, priority, weight, node.generation()))
     {
         return false;
     }
@@ -1946,7 +1966,7 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
             // SAFETY: a raw lease inside a raw leasing came from that leasing's own, of `pool`.
             ready: raw
                 .ready
-                .map(|lease| unsafe { Permit::from_raw(pool, lease) }),
+                .map(|permit| unsafe { Permit::from_raw(pool, permit) }),
             index: raw.index,
             full: raw.full,
         }
@@ -2031,8 +2051,8 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
     ///
     /// Panics if polled again after it resolved.
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Permit<'a, Req, Res>, Error>> {
-        if let Some(lease) = self.ready.take() {
-            return Poll::Ready(Ok(lease));
+        if let Some(permit) = self.ready.take() {
+            return Poll::Ready(Ok(permit));
         }
         let index = self.index;
         if index == 0 {
@@ -2043,7 +2063,7 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
         // SAFETY: the one poller of this index: the `Acquire` that claimed it, by `&mut self`.
         unsafe { node.register(cx.waker()) };
         match node.grant().taken(index) {
-            Some(Granted::Trip(dispatch)) => {
+            Some(Granted::Group(dispatch)) => {
                 self.index = 0;
                 return Poll::Ready(Ok(Permit::granted(shared, dispatch)));
             }
@@ -2112,10 +2132,10 @@ impl<Req, Res> Drop for Acquire<'_, Req, Res> {
         // The request's own fields, read while the index is this claim's: they make the
         // word it wrote, if it wrote itself in.
         let weight = node.weight();
-        let urgency = node.word().load().profile().priority();
+        let priority = node.word().load().profile().priority();
         if shared
             .alone
-            .claim(Alone::word(index, urgency, weight, node.generation()))
+            .claim(SoleWaiter::word(index, priority, weight, node.generation()))
         {
             // Nobody ever saw it: finished, then out, which frees the index.
             node.readers().finish();
@@ -2124,7 +2144,7 @@ impl<Req, Res> Drop for Acquire<'_, Req, Res> {
         }
         node.word().cancel();
         match node.grant().leave_as(index) {
-            Some(Granted::Trip(dispatch)) => {
+            Some(Granted::Group(dispatch)) => {
                 leave(shared, index);
                 complete(shared, &dispatch, Ringer::RunsOn);
             }
@@ -2186,11 +2206,11 @@ mod loom_tests {
     #[test]
     fn loom_a_direct_departure_ends_once_and_keeps_its_slot() {
         loom::model(|| {
-            let word = Arc::new(AtomicLease::new());
+            let word = Arc::new(AtomicGrant::new());
             word.reset_direct(2, 5, false);
             let scheduler = {
                 let word = Arc::clone(&word);
-                thread::spawn(move || word.standing())
+                thread::spawn(move || word.adopted_slot())
             };
             let again = {
                 let word = Arc::clone(&word);
@@ -2210,7 +2230,7 @@ mod loom_tests {
                 word.conclude(true).is_none(),
                 "and never from the runner's side"
             );
-            assert_eq!(word.standing(), (2, false));
+            assert_eq!(word.adopted_slot(), (2, false));
         });
     }
 
@@ -2220,7 +2240,7 @@ mod loom_tests {
     #[test]
     fn loom_a_ridden_departure_is_adopted_or_ended_alone_never_both() {
         loom::model(|| {
-            let word = Arc::new(AtomicLease::new());
+            let word = Arc::new(AtomicGrant::new());
             word.reset_direct(2, 5, true);
             let scheduler = {
                 let word = Arc::clone(&word);
@@ -2230,7 +2250,7 @@ mod loom_tests {
             let adopted = scheduler.join().unwrap();
             assert_eq!(ended, Some(adopted), "ended {ended:?}, adopted {adopted}");
             assert!(!word.adopt(), "over: nothing to adopt");
-            assert_eq!(word.standing(), (2, true));
+            assert_eq!(word.adopted_slot(), (2, true));
         });
     }
 
@@ -2242,18 +2262,18 @@ mod loom_tests {
     #[test]
     fn loom_a_flight_granted_as_its_leader_gives_up_is_ended_by_one_of_them() {
         loom::model(|| {
-            let word = Arc::new(AtomicLease::new());
+            let word = Arc::new(AtomicGrant::new());
             word.wait_flight();
             let scheduler = {
                 let word = Arc::clone(&word);
                 thread::spawn(move || {
-                    let flies = word.flies();
-                    (flies, word.grant_flight(2, 5, true))
+                    let leads = word.leads_waiting_flight();
+                    (leads, word.grant_flight(2, 5, true))
                 })
             };
             let found = word.leave(5);
-            let (flies, there) = scheduler.join().unwrap();
-            assert!(flies, "a leader that gave up is still its flight's leader");
+            let (leads, there) = scheduler.join().unwrap();
+            assert!(leads, "a leader that gave up is still its flight's leader");
             assert_eq!(
                 there,
                 found.is_some(),
@@ -2271,7 +2291,7 @@ mod loom_tests {
                     "the grant whole"
                 );
                 word.restore_ended(&dispatch);
-                assert_eq!(word.flown(), (2, true));
+                assert_eq!(word.flight_lost(), (2, true));
                 assert!(word.conclude(false).is_none(), "over: ended once");
             }
         });
@@ -2330,8 +2350,8 @@ mod loom_tests {
                 let (nodes, freed) = (Arc::clone(&nodes), Arc::clone(&freed));
                 thread::spawn(move || {
                     use loom::sync::atomic::Ordering::Relaxed;
-                    // `land`, for the one request on the list, then the leader's own end.
-                    if answer(&nodes[0], &nodes[1], 1).deserted() {
+                    // `finish_flight`, for the one request on the list, then the leader's own end.
+                    if share_response(&nodes[0], &nodes[1], 1).deserted() {
                         // Its caller had gone: released here, which leaves the leader's cell.
                         freed[1].fetch_add(1, Relaxed);
                         if nodes[0].readers().leave_frees() {
@@ -2389,7 +2409,7 @@ mod loom_tests {
             let leader = {
                 let (nodes, freed) = (Arc::clone(&nodes), Arc::clone(&freed));
                 thread::spawn(move || {
-                    if answer(&nodes[0], &nodes[1], 1).deserted() {
+                    if share_response(&nodes[0], &nodes[1], 1).deserted() {
                         release(&nodes, &freed);
                     }
                     nodes[0].readers().finish();
@@ -2413,7 +2433,7 @@ mod loom_tests {
     #[test]
     fn loom_a_grant_and_a_leave_complete_once() {
         loom::model(|| {
-            let word = Arc::new(AtomicLease::new());
+            let word = Arc::new(AtomicGrant::new());
             word.reset(true);
             let completed = Arc::new(AtomicUsize::new(0));
             let scheduler = {
@@ -2510,9 +2530,9 @@ mod loom_tests {
                 })
             };
             let took = offer(&node, &dispatch());
-            let lost_again = caller.join().unwrap();
+            let leader_lost_again = caller.join().unwrap();
             assert_eq!(
-                took, lost_again,
+                took, leader_lost_again,
                 "a grant taken is a grant found, and reported"
             );
             // The scheduler ends the trip when an offer finds nobody: the first, or the one
@@ -2544,7 +2564,7 @@ mod loom_tests {
         }
 
         loom::model(|| {
-            let word = Arc::new(AtomicLease::new());
+            let word = Arc::new(AtomicGrant::new());
             word.reset(true);
             let waker = Arc::new(UniqueWaker::new());
             let scheduler = {
@@ -2571,12 +2591,12 @@ mod loom_tests {
     /// The words a waiter of one, a give-back and the scheduler move between them, for a pool
     /// of one slot that is held, and one request that wants a lease.
     struct Words {
-        ledger: AtomicPoolStatus,
-        alone: Alone,
-        bell: crate::queue::AtomicParkState,
-        terms: Terms,
+        status: AtomicPoolStatus,
+        sole_waiter: SoleWaiter,
+        park_state: crate::queue::AtomicParkState,
+        published: PublishedPolicy,
         /// The waiter's lease word.
-        lease: AtomicLease,
+        grant: AtomicGrant,
         /// How often the waiter's request was finished.
         finished: AtomicUsize,
     }
@@ -2597,27 +2617,27 @@ mod loom_tests {
 
     /// How a lease came out.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Leased {
+    enum Acquired {
         /// It took a slot itself: the fast path, or room that came as it wrote itself in.
         Took,
         /// It waits in the place for a waiter of one, or was claimed from it.
-        Alone,
+        SoleWaiter,
         /// It was pushed for the scheduler, and its push rang: `woke` as above.
         Queued { woke: bool },
     }
 
     impl Words {
         fn new() -> Arc<Words> {
-            assert_eq!(WAITER, Alone::word(5, I, 1, 9));
-            let lease = AtomicLease::new();
-            lease.reset(true);
-            lease.want_slot();
+            assert_eq!(WAITER, SoleWaiter::word(5, I, 1, 9));
+            let grant = AtomicGrant::new();
+            grant.reset(true);
+            grant.want_slot();
             Arc::new(Words {
-                ledger: AtomicPoolStatus::new(PoolStatus::new(1).taken(1)),
-                alone: Alone::new(),
-                bell: crate::queue::AtomicParkState::new(),
-                terms: Terms::new([Limit::slots(1); 4], |_| true),
-                lease,
+                status: AtomicPoolStatus::new(PoolStatus::new(1).taken(1)),
+                sole_waiter: SoleWaiter::new(),
+                park_state: crate::queue::AtomicParkState::new(),
+                published: PublishedPolicy::new([Limit::slots(1); 4], |_| true),
+                grant,
                 finished: AtomicUsize::new(0),
             })
         }
@@ -2625,44 +2645,48 @@ mod loom_tests {
         /// As `give_back` does: on to the waiter if it may, and otherwise back to the pool,
         /// with a ring if one is owed.
         fn give_back(&self) -> Gave {
-            let waiter = self.alone.waiter();
-            if waiter != 0 && claim_for(&self.alone, &self.ledger, &self.terms, 1, waiter) {
-                if self.lease.hand(1) {
+            let waiter = self.sole_waiter.waiter();
+            if waiter != 0 && claim_for(&self.sole_waiter, &self.status, &self.published, 1, waiter)
+            {
+                if self.grant.hand(1) {
                     return Gave::On;
                 }
                 // It gave up as it was claimed: finished here, and the slot goes back.
                 self.finished.fetch_add(1, Ordering::AcqRel);
             }
-            let prior = self.ledger.release(1);
+            let prior = self.status.release(1);
             Gave::Back {
-                woke: owed_by(&self.alone, &self.terms, prior, 1) && self.bell.notify(),
+                woke: owed_by(&self.sole_waiter, &self.published, prior, 1)
+                    && self.park_state.notify(),
             }
         }
 
         /// As `lease` does for a request that may wait alone: the fast path, and with no room
         /// the place for a waiter of one, or a push, which rings.
-        fn lease(&self) -> Leased {
-            let limit = self.terms.limit(I);
-            let Err(undone) = self.ledger.take_fast(I, 1, limit) else {
-                return Leased::Took;
+        fn lease(&self) -> Acquired {
+            let limit = self.published.limit(I);
+            let Err(undone) = self.status.take_fast(I, 1, limit) else {
+                return Acquired::Took;
             };
-            if owed_by(&self.alone, &self.terms, undone, 1) || self.ledger.load().awaited() {
-                return Leased::Queued {
-                    woke: self.bell.notify(),
+            if owed_by(&self.sole_waiter, &self.published, undone, 1)
+                || self.status.load().awaited()
+            {
+                return Acquired::Queued {
+                    woke: self.park_state.notify(),
                 };
             }
-            match settle(&self.alone, &self.ledger, &self.terms, WAITER) {
-                Settled::Alone => Leased::Alone,
-                Settled::Room if self.ledger.take_fast(I, 1, limit).is_ok() => Leased::Took,
-                Settled::Room | Settled::Queue => Leased::Queued {
-                    woke: self.bell.notify(),
+            match settle(&self.sole_waiter, &self.status, &self.published, WAITER) {
+                Settled::SoleWaiter => Acquired::SoleWaiter,
+                Settled::Room if self.status.take_fast(I, 1, limit).is_ok() => Acquired::Took,
+                Settled::Room | Settled::Queue => Acquired::Queued {
+                    woke: self.park_state.notify(),
                 },
             }
         }
 
         /// Does the waiter hold the slot: taken by itself, handed on, or granted?
-        fn has(&self, leased: Leased) -> bool {
-            leased == Leased::Took || self.lease.taken(5).is_some()
+        fn has(&self, acquired: Acquired) -> bool {
+            acquired == Acquired::Took || self.grant.taken(5).is_some()
         }
     }
 
@@ -2679,30 +2703,30 @@ mod loom_tests {
                 let words = Arc::clone(&words);
                 thread::spawn(move || words.give_back())
             };
-            let leased = words.lease();
+            let acquired = words.lease();
             let gave = holder.join().unwrap();
-            let busy = words.ledger.load().busy();
-            match (gave, leased) {
-                (Gave::On, Leased::Alone) => {
-                    assert_eq!(words.lease.taken(5), Some(Granted::Slot(1)));
+            let busy = words.status.load().busy();
+            match (gave, acquired) {
+                (Gave::On, Acquired::SoleWaiter) => {
+                    assert_eq!(words.grant.taken(5), Some(Granted::Slot(1)));
                     assert_eq!(busy, 1, "handed on with its count");
-                    assert_eq!(words.alone.waiter(), 0);
+                    assert_eq!(words.sole_waiter.waiter(), 0);
                 }
-                (Gave::On, leased) => panic!("handed on to a lease that {leased:?}"),
-                (Gave::Back { .. }, Leased::Took) => {
+                (Gave::On, acquired) => panic!("handed on to a lease that {acquired:?}"),
+                (Gave::Back { .. }, Acquired::Took) => {
                     assert_eq!(busy, 1);
-                    assert_eq!(words.alone.waiter(), 0, "taken back out");
+                    assert_eq!(words.sole_waiter.waiter(), 0, "taken back out");
                 }
-                (Gave::Back { .. }, Leased::Queued { .. }) => {
+                (Gave::Back { .. }, Acquired::Queued { .. }) => {
                     assert_eq!(busy, 0);
-                    assert_eq!(words.alone.waiter(), 0, "taken back out, or never in");
-                    assert!(words.bell.is_notified(), "its push rang");
+                    assert_eq!(words.sole_waiter.waiter(), 0, "taken back out, or never in");
+                    assert!(words.park_state.is_notified(), "its push rang");
                 }
-                (Gave::Back { .. }, Leased::Alone) => {
+                (Gave::Back { .. }, Acquired::SoleWaiter) => {
                     assert_eq!(busy, 0);
-                    assert_eq!(words.alone.waiter(), WAITER);
+                    assert_eq!(words.sole_waiter.waiter(), WAITER);
                     assert!(
-                        words.bell.is_notified(),
+                        words.park_state.is_notified(),
                         "it waits alone beside a free slot, and nobody told the scheduler"
                     );
                 }
@@ -2727,40 +2751,40 @@ mod loom_tests {
                 let words = Arc::clone(&words);
                 thread::spawn(move || {
                     let limit = Limit::slots(1);
-                    words.bell.begin_tick();
-                    let waiter = words.alone.waiter();
-                    if waiter == 0 || !words.alone.claim(waiter) {
-                        return (false, words.bell.park());
+                    words.park_state.begin_tick();
+                    let waiter = words.sole_waiter.waiter();
+                    if waiter == 0 || !words.sole_waiter.claim(waiter) {
+                        return (false, words.park_state.park());
                     }
-                    let mut took = words.ledger.take(I, 1, limit).is_ok();
+                    let mut took = words.status.take(I, 1, limit).is_ok();
                     if !took {
-                        words.ledger.queue(queued_bit(I));
-                        took = words.ledger.take(I, 1, limit).is_ok();
-                        if !took && words.ledger.load().admits(I, limit) {
-                            words.bell.notify();
+                        words.status.queue(queued_bit(I));
+                        took = words.status.take(I, 1, limit).is_ok();
+                        if !took && words.status.load().admits(I, limit) {
+                            words.park_state.notify();
                         }
                     }
                     if took {
-                        assert!(words.lease.grant(&dispatch()), "its caller is there");
+                        assert!(words.grant.grant(&dispatch()), "its caller is there");
                     }
-                    (true, !took && words.bell.park())
+                    (true, !took && words.park_state.park())
                 })
             };
-            let leased = words.lease();
+            let acquired = words.lease();
             let gave = holder.join().unwrap();
             let (adopted, parked) = scheduler.join().unwrap();
-            let busy = words.ledger.load().busy();
+            let busy = words.status.load().busy();
             let woke = matches!(gave, Gave::Back { woke: true })
-                || matches!(leased, Leased::Queued { woke: true });
-            if words.has(leased) {
+                || matches!(acquired, Acquired::Queued { woke: true });
+            if words.has(acquired) {
                 assert_eq!(busy, 1, "the one slot, once");
-                assert_eq!(words.alone.waiter(), 0);
+                assert_eq!(words.sole_waiter.waiter(), 0);
             } else {
                 assert_eq!(busy, 0);
                 assert_ne!(gave, Gave::On);
                 // A push is the ring's to deliver. A waiter alone, or one the scheduler
                 // adopted and could find no slot for, must not be slept beside.
-                if !matches!(leased, Leased::Queued { .. }) {
+                if !matches!(acquired, Acquired::Queued { .. }) {
                     assert!(
                         !parked || woke,
                         "the scheduler sleeps beside a free slot and a waiter: adopted \
@@ -2782,58 +2806,58 @@ mod loom_tests {
             let (queue, mut consumer) = crate::queue::Queue::new(2);
             let limit = Limit::slots(1);
             // The scheduler sleeps, as it does when a request comes that may wait unseen.
-            assert!(words.bell.park());
+            assert!(words.park_state.park());
             let holder = {
                 let words = Arc::clone(&words);
                 thread::spawn(move || {
-                    let prior = words.ledger.release(1);
-                    wanted(prior, 1, &words.terms) && words.bell.notify()
+                    let prior = words.status.release(1);
+                    wanted(prior, 1, &words.published) && words.park_state.notify()
                 })
             };
             let scheduler = {
                 let words = Arc::clone(&words);
                 thread::spawn(move || {
                     // A pass, in the order `Scheduler::tick` has: the rings, then the marks.
-                    words.bell.begin_tick();
+                    words.park_state.begin_tick();
                     let popped = consumer.pop_from(I).is_some();
-                    let mut queued = words.ledger.load().queued();
+                    let mut queued = words.status.load().queued();
                     let mut sent = false;
                     if popped {
-                        sent = words.ledger.take(I, 1, limit).is_ok();
+                        sent = words.status.take(I, 1, limit).is_ok();
                         if !sent {
                             // A trip left waiting: its rank marked, and one more look.
-                            words.ledger.queue(queued_bit(I));
+                            words.status.queue(queued_bit(I));
                             queued |= queued_bit(I);
-                            sent = words.ledger.take(I, 1, limit).is_ok();
+                            sent = words.status.take(I, 1, limit).is_ok();
                         }
                     }
                     let blocked = if popped && !sent { queued_bit(I) } else { 0 };
                     let stale = queued & !blocked;
                     if stale != 0
-                        && unmark(&words.ledger, stale, |urgency| {
-                            consumer.peek_from(urgency).is_some()
+                        && unmark(&words.status, stale, |priority| {
+                            consumer.peek_from(priority).is_some()
                         })
                     {
-                        words.bell.notify();
+                        words.park_state.notify();
                     }
-                    (sent, words.bell.park())
+                    (sent, words.park_state.park())
                 })
             };
             let entry = crate::queue::Entry {
                 index: 5,
                 generation: 9,
             };
-            let door = Door {
+            let inbox = Inbox {
                 queue: &queue,
-                bell: &words.bell,
-                ledger: &words.ledger,
+                park_state: &words.park_state,
+                status: &words.status,
             };
-            let quiet = push_quietly(door, I, entry, limit, |_| true, || false);
-            let mut woke = !quiet && words.bell.notify();
+            let quiet = push_quietly(inbox, I, entry, limit, |_| true, || false);
+            let mut woke = !quiet && words.park_state.notify();
             woke |= holder.join().unwrap();
             let (sent, parked) = scheduler.join().unwrap();
             if !sent {
-                assert_eq!(words.ledger.load().busy(), 0, "the slot went back");
+                assert_eq!(words.status.load().busy(), 0, "the slot went back");
                 assert!(
                     !parked || woke,
                     "asleep beside a free slot and a request nobody rang for: quiet {quiet}"
@@ -2856,37 +2880,37 @@ mod loom_tests {
             let flights = Arc::new(Flights::for_requests(1));
             let (queue, mut consumer) = crate::queue::Queue::new(2);
             let limit = Limit::slots(1);
-            assert!(words.bell.park());
+            assert!(words.park_state.park());
             flights.reserve(7);
             assert!(flights.open_batch(7, I.index() as u8, 3, 2));
             let scheduler = {
                 let (words, flights) = (Arc::clone(&words), Arc::clone(&flights));
                 thread::spawn(move || {
                     // A pass, in the order `Scheduler::tick` has.
-                    words.bell.begin_tick();
+                    words.park_state.begin_tick();
                     flights.close_batch(7);
                     let popped = consumer.pop_from(I).is_some();
-                    (popped, words.bell.park())
+                    (popped, words.park_state.park())
                 })
             };
             let entry = crate::queue::Entry {
                 index: 5,
                 generation: 9,
             };
-            let door = Door {
+            let inbox = Inbox {
                 queue: &queue,
-                bell: &words.bell,
-                ledger: &words.ledger,
+                park_state: &words.park_state,
+                status: &words.status,
             };
             let quiet = push_quietly(
-                door,
+                inbox,
                 I,
                 entry,
                 limit,
                 |_| false,
                 || flights.join_batch(7, I.index() as u8, 3) == BatchJoin::Joined,
             );
-            let woke = !quiet && words.bell.notify();
+            let woke = !quiet && words.park_state.notify();
             let (popped, parked) = scheduler.join().unwrap();
             if quiet {
                 assert!(popped, "it took a seat, and the pass did not find it");
@@ -2914,13 +2938,13 @@ mod loom_tests {
                     let seen = flights.reserve(7);
                     let raised = flights.raise(7, seen, Priority::Critical.index() as u8);
                     flights.unreserve(7);
-                    let waiter = words.alone.waiter();
-                    (raised, waiter != 0 && words.alone.claim(waiter))
+                    let waiter = words.sole_waiter.waiter();
+                    (raised, waiter != 0 && words.sole_waiter.claim(waiter))
                 })
             };
-            // The leader, as `rest_or_land` has it.
-            let rested =
-                settle(&words.alone, &words.ledger, &words.terms, WAITER) == Settled::Alone;
+            // The leader, as `wait_alone_or_finish` has it.
+            let rested = settle(&words.sole_waiter, &words.status, &words.published, WAITER)
+                == Settled::SoleWaiter;
             let rang = rested && moved_up(&flights, 7, I);
             let (raised, found) = scheduler.join().unwrap();
             assert!(raised, "nothing else moves the word");
@@ -2940,24 +2964,24 @@ mod loom_tests {
     fn loom_a_waiter_of_one_that_gives_up_is_finished_once_and_keeps_no_slot() {
         loom::model(|| {
             let words = Words::new();
-            assert!(words.alone.publish(WAITER));
+            assert!(words.sole_waiter.publish(WAITER));
             let holder = {
                 let words = Arc::clone(&words);
                 thread::spawn(move || words.give_back())
             };
             // As an `Acquire` dropped does.
-            if words.alone.claim(WAITER) {
+            if words.sole_waiter.claim(WAITER) {
                 words.finished.fetch_add(1, Ordering::AcqRel);
-            } else if let Some(granted) = words.lease.leave_as(5) {
+            } else if let Some(granted) = words.grant.leave_as(5) {
                 assert_eq!(granted, Granted::Slot(1));
                 words.finished.fetch_add(1, Ordering::AcqRel);
                 // Its own give-back, with nobody waiting alone now.
-                words.ledger.release(1);
+                words.status.release(1);
             }
             let gave = holder.join().unwrap();
             assert_eq!(words.finished.load(Ordering::Acquire), 1, "{gave:?}");
-            assert_eq!(words.ledger.load().busy(), 0, "{gave:?}");
-            assert_eq!(words.alone.waiter(), 0);
+            assert_eq!(words.status.load().busy(), 0, "{gave:?}");
+            assert_eq!(words.sole_waiter.waiter(), 0);
         });
     }
 
@@ -2974,32 +2998,32 @@ mod loom_tests {
                 let words = Arc::clone(&words);
                 thread::spawn(move || words.give_back())
             };
-            let turned_away = {
+            let rejected = {
                 let words = Arc::clone(&words);
                 thread::spawn(move || {
-                    let Err(undone) = words.ledger.take_fast(I, 1, words.terms.limit(I)) else {
+                    let Err(undone) = words.status.take_fast(I, 1, words.published.limit(I)) else {
                         return true;
                     };
                     // `Full`: no push, so the ring the undo owes is rung here.
-                    if owed_by(&words.alone, &words.terms, undone, 1) {
-                        words.bell.notify();
+                    if owed_by(&words.sole_waiter, &words.published, undone, 1) {
+                        words.park_state.notify();
                     }
                     false
                 })
             };
-            let leased = words.lease();
+            let acquired = words.lease();
             let gave = holder.join().unwrap();
-            let other = turned_away.join().unwrap();
-            let busy = words.ledger.load().busy();
+            let other = rejected.join().unwrap();
+            let busy = words.status.load().busy();
             assert_eq!(
                 busy,
-                u16::from(other) + u16::from(words.has(leased)),
-                "{gave:?}, {leased:?}"
+                u16::from(other) + u16::from(words.has(acquired)),
+                "{gave:?}, {acquired:?}"
             );
             assert!(busy <= 1, "the one slot, once");
-            if leased == Leased::Alone && busy == 0 {
+            if acquired == Acquired::SoleWaiter && busy == 0 {
                 assert!(
-                    words.bell.is_notified(),
+                    words.park_state.is_notified(),
                     "it waits alone beside a free slot, and nobody told the scheduler: {gave:?}"
                 );
             }
@@ -3017,7 +3041,7 @@ mod loom_tests {
     /// The request pushed beside the waiter: before it came, or once it was in.
     const OTHER: usize = 1;
     /// The waiter, however it reaches the scheduler: pushed, or adopted.
-    const LEASE: usize = 2;
+    const ACQUIRER: usize = 2;
 
     impl Pushed {
         fn new() -> Arc<Pushed> {
@@ -3043,14 +3067,14 @@ mod loom_tests {
 
     /// The scheduler's side of the order: its passes, and what waits with it, in the order it
     /// would be given slots.
-    struct Seats {
+    struct Attachments {
         popped: usize,
         order: Vec<usize>,
     }
 
-    impl Seats {
-        fn new() -> Seats {
-            Seats {
+    impl Attachments {
+        fn new() -> Attachments {
+            Attachments {
                 popped: 0,
                 order: Vec::new(),
             }
@@ -3062,40 +3086,40 @@ mod loom_tests {
         /// waits, and its rank is marked before the scheduler sleeps.
         fn tick(&mut self, words: &Words, ring: &Pushed) {
             for _ in 0..2 {
-                words.bell.begin_tick();
+                words.park_state.begin_tick();
                 while let Some(request) = ring.pop(&mut self.popped) {
                     self.order.push(request);
                 }
-                if adopt(&words.alone).is_some() {
-                    self.order.insert(0, LEASE);
+                if adopt(&words.sole_waiter).is_some() {
+                    self.order.insert(0, ACQUIRER);
                 }
                 if !self.order.is_empty() {
-                    words.ledger.queue(queued_bit(I));
+                    words.status.queue(queued_bit(I));
                 }
-                if words.bell.park() {
+                if words.park_state.park() {
                     return;
                 }
             }
         }
 
-        fn seated(&self, request: usize) -> Option<usize> {
-            self.order.iter().position(|&seated| seated == request)
+        fn attached(&self, request: usize) -> Option<usize> {
+            self.order.iter().position(|&attached| attached == request)
         }
     }
 
     impl Words {
-        /// As `wait_alone` does for a lease that found no room: into the place for a waiter
+        /// As `wait_as_sole_waiter` does for a lease that found no room: into the place for a waiter
         /// of one if no rank is marked and the scheduler sleeps with nothing rung, and
         /// otherwise a push, which rings.
         fn wait(&self, ring: &Pushed) -> Settled {
-            let settled = if !self.ledger.load().awaited() && self.bell.is_asleep() {
-                settle(&self.alone, &self.ledger, &self.terms, WAITER)
+            let settled = if !self.status.load().awaited() && self.park_state.is_asleep() {
+                settle(&self.sole_waiter, &self.status, &self.published, WAITER)
             } else {
                 Settled::Queue
             };
-            if settled != Settled::Alone {
-                ring.push(LEASE);
-                self.bell.notify();
+            if settled != Settled::SoleWaiter {
+                ring.push(ACQUIRER);
+                self.park_state.notify();
             }
             settled
         }
@@ -3113,26 +3137,28 @@ mod loom_tests {
                 let words = Words::new();
                 let ring = Pushed::new();
                 if asleep {
-                    assert!(words.bell.park());
+                    assert!(words.park_state.park());
                 }
                 ring.push(OTHER);
-                words.bell.notify();
-                let lease = {
+                words.park_state.notify();
+                let waiter = {
                     let (words, ring) = (Arc::clone(&words), Arc::clone(&ring));
                     thread::spawn(move || words.wait(&ring))
                 };
-                let mut seats = Seats::new();
-                seats.tick(&words, &ring);
-                let settled = lease.join().unwrap();
+                let mut attachments = Attachments::new();
+                attachments.tick(&words, &ring);
+                let settled = waiter.join().unwrap();
                 // The pass its push rang for, if it was pushed.
-                seats.tick(&words, &ring);
-                let other = seats.seated(OTHER).expect("pushed before any pass looked");
-                match seats.seated(LEASE) {
-                    Some(lease) => assert!(
-                        other < lease,
+                attachments.tick(&words, &ring);
+                let other = attachments
+                    .attached(OTHER)
+                    .expect("pushed before any pass looked");
+                match attachments.attached(ACQUIRER) {
+                    Some(waiter) => assert!(
+                        other < waiter,
                         "seated ahead of what was pushed before it came: {settled:?}"
                     ),
-                    None => assert_eq!(settled, Settled::Alone, "pushed, and never popped"),
+                    None => assert_eq!(settled, Settled::SoleWaiter, "pushed, and never popped"),
                 }
             });
         }
@@ -3147,9 +3173,9 @@ mod loom_tests {
         loom::model(|| {
             let words = Words::new();
             let ring = Pushed::new();
-            assert!(words.bell.park());
+            assert!(words.park_state.park());
             let came = Arc::new(loom::sync::atomic::AtomicBool::new(false));
-            let lease = {
+            let waiter = {
                 let (words, ring, came) =
                     (Arc::clone(&words), Arc::clone(&ring), Arc::clone(&came));
                 thread::spawn(move || {
@@ -3166,24 +3192,24 @@ mod loom_tests {
                     let after = came.load(Ordering::Acquire);
                     if after {
                         ring.push(OTHER);
-                        words.bell.notify();
+                        words.park_state.notify();
                     }
                     after
                 })
             };
-            let mut seats = Seats::new();
-            seats.tick(&words, &ring);
-            let settled = lease.join().unwrap();
+            let mut attachments = Attachments::new();
+            attachments.tick(&words, &ring);
+            let settled = waiter.join().unwrap();
             let after = later.join().unwrap();
             // The pass the push rang for.
-            seats.tick(&words, &ring);
-            if let Some(other) = seats.seated(OTHER) {
+            attachments.tick(&words, &ring);
+            if let Some(other) = attachments.attached(OTHER) {
                 assert!(after);
-                let lease = seats.seated(LEASE);
+                let waiter = attachments.attached(ACQUIRER);
                 assert!(
-                    lease.is_some_and(|lease| lease < other),
+                    waiter.is_some_and(|waiter| waiter < other),
                     "what came after the lease is seated ahead of it: {settled:?}, {:?}",
-                    seats.order
+                    attachments.order
                 );
             }
         });

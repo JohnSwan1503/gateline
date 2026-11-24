@@ -436,7 +436,7 @@ fn room_that_came_as_it_wrote_itself_in_is_taken_by_the_waiter() {
         .requests
         .get(index)
         .reset_as(&Submission::new(Profile::write(), ()), 0, true);
-    let Wait::Took(slot) = wait_alone(shared, index, Profile::write(), 1, false) else {
+    let Wait::Took(slot) = wait_as_sole_waiter(shared, index, Profile::write(), 1, false) else {
         panic!("room")
     };
     assert_eq!(alone(&pool), 0, "taken back out");
@@ -460,7 +460,7 @@ fn room_that_came_as_a_flights_leader_wrote_itself_in_sends_the_flight_off() {
     let (pool, scheduler) = pool(1);
     let shared = pool.shared();
     let profile = Profile::read();
-    // A request as `enter` makes one, at the point `fly` has claimed its key's slot and
+    // A request as `enter` makes one, at the point `enter_flight` has claimed its key's slot and
     // the take has turned it away, and the slot it was turned away for given back since.
     let index = shared.requests.claim().unwrap();
     shared
@@ -469,7 +469,7 @@ fn room_that_came_as_a_flights_leader_wrote_itself_in_sends_the_flight_off() {
         .reset_as(&Submission::new(profile, ()).with_key(7), 0, true);
     assert!(shared.flights.claim(7, index).is_ok());
     assert_eq!(
-        wait_or_land(shared, index, profile, 7, 1, false, Instant::now),
+        wait_or_finish(shared, index, profile, 7, 1, false, Instant::now),
         Ok(())
     );
     assert_eq!(alone(&pool), 0, "taken back out");
@@ -504,7 +504,7 @@ fn a_rank_marked_as_it_wrote_itself_in_sends_the_waiter_to_the_scheduler() {
     let shared = pool.shared();
     let held = fast(&pool, Profile::write());
     shared.ledger.queue(queued_bit(Priority::Background));
-    let word = Alone::word(7, Priority::Interactive, 1, 3);
+    let word = SoleWaiter::word(7, Priority::Interactive, 1, 3);
     assert_eq!(
         settle(&shared.alone, &shared.ledger, &shared.terms, word),
         Settled::Queue
@@ -513,7 +513,7 @@ fn a_rank_marked_as_it_wrote_itself_in_sends_the_waiter_to_the_scheduler() {
     shared.ledger.dequeue(queued_bit(Priority::Background));
     assert_eq!(
         settle(&shared.alone, &shared.ledger, &shared.terms, word),
-        Settled::Alone,
+        Settled::SoleWaiter,
         "nothing marked, no room: it waits there"
     );
     assert!(shared.alone.claim(word));
@@ -902,13 +902,13 @@ fn a_word_read_before_a_waiter_left_claims_nobody_who_came_after() {
     let index = first.index();
     // A give-back's read.
     let read = shared.alone.waiter();
-    assert_eq!(Alone::read(read), (index, Priority::Interactive, 1));
+    assert_eq!(SoleWaiter::read(read), (index, Priority::Interactive, 1));
     // The waiter gives up, and another comes for the same index, urgency and weight.
     drop(first);
     let second = waiting(&pool, Profile::write());
     assert_eq!(second.index(), index, "the index is claimed again");
     let now = shared.alone.waiter();
-    assert_eq!(Alone::read(now), Alone::read(read));
+    assert_eq!(SoleWaiter::read(now), SoleWaiter::read(read));
     assert_ne!(now, read, "on another claim of it");
     assert!(
         !shared.alone.claim(read),
@@ -938,12 +938,12 @@ fn the_waiters_word_keeps_each_lane_whole() {
         (0x1234, Priority::Interactive, 0xabcd, 0x8001),
     ];
     for (index, urgency, weight, serial) in cases {
-        let alone = Alone::new();
-        let word = Alone::word(index, urgency, weight, serial);
+        let alone = SoleWaiter::new();
+        let word = SoleWaiter::word(index, urgency, weight, serial);
         assert_ne!(word, 0, "never nobody");
         assert!(alone.publish(word));
         assert!(!alone.publish(word), "one place");
-        assert_eq!(Alone::read(alone.waiter()), (index, urgency, weight));
+        assert_eq!(SoleWaiter::read(alone.waiter()), (index, urgency, weight));
         assert_eq!(adopt(&alone), Some((index, urgency, serial)));
         assert_eq!(alone.waiter(), 0);
         assert!(!alone.claim(word), "once");
@@ -1117,7 +1117,7 @@ fn a_leader_that_comes_to_rest_under_a_flight_moved_up_rings_to_be_seated() {
     shared.flights.unreserve(7);
 
     assert_eq!(
-        rest_or_land(shared, index, profile, 7, 1, false, Instant::now),
+        wait_alone_or_finish(shared, index, profile, 7, 1, false, Instant::now),
         Ok(())
     );
     assert_eq!(alone(&pool), index, "it waits alone");

@@ -18,14 +18,14 @@
 //!   flight behind a mutex, each a shared once-cell. `stack: flight, sharded` is the same with
 //!   the map in sixty-four parts, a mutex each, as a concurrent map has.
 //! - `stack: oneshot` and `stack: join`: what a user writes in place of `submit`: a semaphore, a
-//!   task spawned to do the work under the permit, and its answer back through a oneshot channel
+//!   task spawned to do the work under the permit, and its response back through a oneshot channel
 //!   or the task's own handle.
 //! - `spawn, join`: a task spawned to do the work and awaited, with no permit: the floor for
 //!   work that a runner performs.
 //!
 //! And rows whose callers share: `enter, pairs`, `stack: flight, pairs` and `stack: flight,
 //! sharded, pairs` are the same loops with two tasks for each key, so a caller finds its key in
-//! flight about as often as not, and then waits for that flight's answer in place of running
+//! flight about as often as not, and then waits for that flight's response in place of running
 //! the work. The pool gives a caller that leads at once no group, and the scheduler gives it
 //! one when the other comes to share: a counting build says how often, as `adopted`. The
 //! `fours` rows have four tasks for each key, and the `herd` rows every task on one key.
@@ -34,7 +34,7 @@
 //! in a spawned task.
 //!
 //! And batched reads, the dataloader shape: every task asks for an id of its own under one
-//! group key, with a profile that batches, and a runner answers everyone aboard after one
+//! group key, with a profile that batches, and a runner responds to everyone aboard after one
 //! yield. `batch` leaves the policy's hold at zero, so a batch is whoever came while a group
 //! waited for a slot; `batch, full` holds a group until every task is aboard or a millisecond
 //! has gone. `stack: batcher` is what a user writes instead: a channel into one task that
@@ -50,7 +50,7 @@
 //! combining driver with a dispatch closure any number of callers may call at once.
 //!
 //! `share` and `share, pairs` are `enter` and `enter, pairs` through `Pool::share`, which takes
-//! the turns for the caller and hands each a clone of the answer.
+//! the turns for the caller and hands each a clone of the response.
 //!
 //! With the `tower` feature too, `lease, tower layer` and `enter, tower layer`: the same loops
 //! through `gateline::tower::Admit` and `gateline::tower::Share` around a service that yields
@@ -796,7 +796,7 @@ fn share_pairs(tasks: u64, slots: u16, combining: bool) -> Round {
 }
 
 /// `Pool::share` in the loop of `enter`, with `per` tasks for each key: the same turns, taken
-/// by the pool, and a clone of the answer for each caller.
+/// by the pool, and a clone of the response for each caller.
 fn share_sharing(tasks: u64, slots: u16, combining: bool, per: u64) -> Round {
     runtime().block_on(async {
         let (pool, scheduler) = Pool::<u64, u64>::new(slots, 256, Policy::for_slots(slots));
@@ -902,7 +902,7 @@ fn spawn_join(tasks: u64, _: u16, _: bool) -> Round {
 }
 
 /// What a user writes in place of `Pool::submit`: take a permit, spawn a task to do the work
-/// under it, and await the answer it sends back.
+/// under it, and await the response it sends back.
 fn stack_oneshot(tasks: u64, slots: u16, _: bool) -> Round {
     runtime().block_on(async {
         let permits = Arc::new(Semaphore::new(usize::from(slots)));
@@ -925,7 +925,7 @@ fn stack_oneshot(tasks: u64, slots: u16, _: bool) -> Round {
     })
 }
 
-/// The same, with the answer back through the task's own handle.
+/// The same, with the response back through the task's own handle.
 fn stack_join(tasks: u64, slots: u16, _: bool) -> Round {
     runtime().block_on(async {
         let permits = Arc::new(Semaphore::new(usize::from(slots)));
@@ -952,7 +952,7 @@ fn stack_join(tasks: u64, slots: u16, _: bool) -> Round {
 enum Runner {
     /// A task spawned per dispatch, which yields under the slot.
     Spawned,
-    /// No runner: the dispatch closure answers and completes, with no yield.
+    /// No runner: the dispatch closure responds and completes, with no yield.
     Inline,
     /// Tasks that live as long as the pool, a dispatch sent to each in turn.
     Kept,
@@ -1169,7 +1169,7 @@ fn enter_sharing(tasks: u64, slots: u16, combining: bool, per: u64) -> Round {
 }
 
 /// `Pool::submit` with two tasks for each key: a runner does the work once for whoever is
-/// aboard, and a caller that finds its key in flight reads that answer.
+/// aboard, and a caller that finds its key in flight reads that response.
 fn dispatch_pairs(tasks: u64, slots: u16, combining: bool) -> Round {
     runtime().block_on(async {
         let (pool, scheduler) = Pool::<u64, u64>::new(slots, 256, Policy::for_slots(slots));
@@ -1181,7 +1181,7 @@ fn dispatch_pairs(tasks: u64, slots: u16, combining: bool) -> Round {
             let pool = run.clone();
             tokio::spawn(async move {
                 yield_now().await;
-                // One answer, in the leader's cell, which its followers read.
+                // One response, in the leader's cell, which its followers read.
                 if let Some(key) = pool.payload(dispatch.leader) {
                     let _ = pool.respond(dispatch.leader, key);
                 }
@@ -1241,7 +1241,7 @@ fn batch_full(tasks: u64, slots: u16, combining: bool) -> Round {
 }
 
 /// Batched reads through `Pool::submit`: every task asks for an id of its own, under one group
-/// key, and a runner answers everyone aboard after one yield. With nothing held, a batch is
+/// key, and a runner responds to everyone aboard after one yield. With nothing held, a batch is
 /// whoever came while its group waited for a slot. If `full`, the policy holds a group until
 /// every task is aboard, or [`LINGER`] has gone.
 fn batch_with(tasks: u64, slots: u16, combining: bool, full: bool) -> Round {

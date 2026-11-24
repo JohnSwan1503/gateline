@@ -15,7 +15,7 @@
 //!
 //! ```text
 //! byte      bit     set when
-//! effect    0b001   the pool is needed whole, so the answer cannot be shared  (withholds RIDE)
+//! effect    0b001   the pool is needed whole, so the response cannot be shared  (withholds RIDE)
 //!           0b010   the pool is needed whole, so nor can the group             (withholds BATCH)
 //!           0b100   state changes
 //! hold      0b001   the slot cannot be ridden                                 (withholds RIDE)
@@ -59,7 +59,7 @@ pub use sharing::Sharing;
 ///
 /// A profile exists only if what its effect and hold grant covers what its sharing needs, so
 /// a batchable table scan or a shared exclusive cannot be built. A rideable write can: it is
-/// the caller's word that identical writes may share one answer.
+/// the caller's word that identical writes may share one response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(C)]
 pub struct Profile {
@@ -173,8 +173,8 @@ impl Profile {
     }
 
     /// A read someone is waiting on that may share a group with other reads to the same key,
-    /// each with an answer of its own: lookups by id that one query can serve together.
-    /// [`read`](Profile::read) is for callers who all want the same answer.
+    /// each with a response of its own: lookups by id that one query can serve together.
+    /// [`read`](Profile::read) is for callers who all want the same response.
     #[inline]
     pub const fn read_batched() -> Profile {
         Profile::new(

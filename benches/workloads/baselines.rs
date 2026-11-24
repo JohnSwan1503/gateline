@@ -158,7 +158,7 @@ pub fn asyncband_flight_herd(tasks: u64, slots: u16, _: bool) -> Round {
 }
 
 /// The same with `per` tasks for each key, or one key for them all, as in the `enter, pairs`
-/// rows and those after: a caller that finds its key in flight waits for that flight's answer.
+/// rows and those after: a caller that finds its key in flight waits for that flight's response.
 fn asyncband_flight_sharing(tasks: u64, slots: u16, per: u64) -> Round {
     runtime().block_on(async {
         let permits = Arc::new(asyncband::semaphore::Semaphore::new(usize::from(slots)));

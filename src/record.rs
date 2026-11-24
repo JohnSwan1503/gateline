@@ -1,4 +1,4 @@
-//! A request index's state, on cache lines of its own: its [`Node`], then the cell its answer
+//! A request index's state, on cache lines of its own: its [`Node`], then the cell its response
 //! comes back in, then the cell its payload goes out in. One record per index, aligned to the
 //! line, so a request's state moves between the caller, the scheduler and the runner as one
 //! line at each turn, and no other request's traffic lands on it.
@@ -6,24 +6,24 @@
 //! ## Why one line
 //!
 //! Every party touches all three at its turn. The caller writes the node and puts the payload
-//! at submit, then reads the node and the answer at its last poll, clears both cells and frees
+//! at submit, then reads the node and the response at its last poll, clears both cells and frees
 //! the index. The scheduler reads and attaches the node as it admits the request, and finishes
-//! and wakes it as it retires the group. The runner takes the payload and puts the answer in
+//! and wakes it as it retires the group. The runner takes the payload and puts the response in
 //! between. In a slab of nodes and one of each cell, packed side by side, every turn would
 //! move three lines, each of which also held other requests' state. Together, a turn moves
 //! one.
 //!
 //! ## Big payloads and answers
 //!
-//! The node comes first and each cell's state comes before its value, so the answer cell's
+//! The node comes first and each cell's state comes before its value, so the response cell's
 //! state sits right after the node. On a 64-bit target the node is 64 bytes: half of a
-//! 128-byte line, which the answer cell's state then shares with it for any answer aligned to
+//! 128-byte line, which the response cell's state then shares with it for any response aligned to
 //! 64 bytes or less, and the whole of a 64-byte line, where the cells start the next. An
 //! answer aligned more strictly than the line starts its cell, state and all, on a later one,
-//! and the record pads to its alignment: an answer aligned to 256 puts the cell at byte 256 and
-//! makes the record 1,024 bytes. A payload or an answer too big to share the first line spills
+//! and the record pads to its alignment: a response aligned to 256 puts the cell at byte 256 and
+//! makes the record 1,024 bytes. A payload or a response too big to share the first line spills
 //! onto the lines after it, which only that value's giver and consumer touch. The payload cell's
-//! state shares the first line only while the answer cell fits in what the node leaves of it.
+//! state shares the first line only while the response cell fits in what the node leaves of it.
 //!
 //! ## What an index costs
 //!
@@ -41,11 +41,11 @@ use crate::{
     slab::Slab,
 };
 
-/// One request index: its node, its answer cell, its payload cell, in that order.
+/// One request index: its node, its response cell, its payload cell, in that order.
 #[repr(C)]
 pub(crate) struct Record<Req, Res> {
     pub(crate) node: Node,
-    /// What the runner hands the request back. Second: every reader of the answer reads it in
+    /// What the runner hands the request back. Second: every reader of the response reads it in
     /// place, beside the node's reader word it counts itself on.
     pub(crate) response: Handoff<Res>,
     /// What the request carries to the runner.
@@ -116,7 +116,7 @@ impl<Req, Res> Records<Req, Res> {
         &self.record(index).payload
     }
 
-    /// The answer cell at `index`.
+    /// The response cell at `index`.
     ///
     /// ## Panics
     ///
@@ -212,7 +212,7 @@ mod tests {
         );
         assert!(
             offset_of!(R, response) < line,
-            "the answer's state on the node's line"
+            "the response's state on the node's line"
         );
         if line >= 128 {
             assert!(
@@ -220,8 +220,8 @@ mod tests {
                 "both cells whole on the node's line"
             );
         }
-        // A big payload spills past the first line; the answer's state stays on it, and so
-        // does the payload's, where the line is long enough for the answer cell too.
+        // A big payload spills past the first line; the response's state stays on it, and so
+        // does the payload's, where the line is long enough for the response cell too.
         type Big = Record<[u64; 64], u64>;
         assert!(offset_of!(Big, response) < line);
         if line >= 128 {
@@ -272,7 +272,7 @@ mod tests {
         assert_eq!(costs::<u64, u64>(), (96, 128));
         assert_eq!(costs::<String, String>(), (128, 128), "which fill it");
         assert_eq!(costs::<[u64; 6], u64>(), (136, 256), "a byte more");
-        // An answer aligned past the line leaves the node's.
+        // A response aligned past the line leaves the node's.
         #[repr(align(256))]
         struct Over(#[allow(dead_code)] u64);
         type R = Record<u64, Over>;

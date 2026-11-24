@@ -175,7 +175,7 @@ where
 /// called at all, and this is the driver to use.
 ///
 /// The pool keeps `dispatch` for as long as the pool lives, since a caller may call it at any
-/// time. So a `dispatch` that owns a handle to the pool, as one that answers and completes
+/// time. So a `dispatch` that owns a handle to the pool, as one that responds and completes
 /// there and then does, keeps the pool that keeps it: neither is freed when the last handle
 /// outside it goes, nor anything a request still held. A pool that lasts as long as its
 /// process loses nothing by that. For one that is made and dropped again, have `dispatch` send

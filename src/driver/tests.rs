@@ -20,7 +20,7 @@ use crate::{
     profile::Profile,
 };
 
-/// A pool of `slots` slots driven by a thread. Its runner answers each member with twice its
+/// A pool of `slots` slots driven by a thread. Its runner responds to each member with twice its
 /// payload and completes the group the moment it departs.
 fn serve(slots: u16) -> (Pool<u64, u64>, Handle) {
     let (pool, scheduler) = Pool::new(slots, 64, Policy::for_slots(slots));
@@ -49,11 +49,11 @@ fn settled<'a>(ticket: &mut Ticket<'a, u64, u64>) -> Outcome<'a, u64, u64> {
     }
 }
 
-/// The answer in `outcome`, by value; a panic if there is none.
+/// The response in `outcome`, by value; a panic if there is none.
 fn response(outcome: Outcome<'_, u64, u64>) -> u64 {
     match outcome {
         Outcome::Done(response) => *response,
-        other => panic!("{other:?}: no answer"),
+        other => panic!("{other:?}: no response"),
     }
 }
 
@@ -68,7 +68,7 @@ fn wait_until_parked(pool: &Pool<u64, u64>) {
 #[test]
 fn a_driver_serves_callers_until_stopped() {
     let (pool, handle) = serve(2);
-    // Identical reads ride one another and share one answer, so a read's payload is its key.
+    // Identical reads ride one another and share one response, so a read's payload is its key.
     let mut tickets: Vec<Ticket<'_, u64, u64>> = (0..20u64)
         .map(|i| pool.submit(Submission::new(Profile::read(), i % 4).with_key(i % 4)))
         .collect();

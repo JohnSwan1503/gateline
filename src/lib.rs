@@ -9,8 +9,8 @@
 //!   background work is not starved: past the policy's starvation timeout it goes ahead of interactive work.
 //! - **Weight.** Work may weigh more than one, and each priority stops being admitted at its
 //!   weight mark, so a few heavy jobs do not count the same as a few light ones.
-//! - **Sharing.** Identical requests, by key, ride one group and read one answer, in place and
-//!   uncopied. Distinct requests to the same key batch into one group with an answer each.
+//! - **Sharing.** Identical requests, by key, ride one group and read one response, in place and
+//!   uncopied. Distinct requests to the same key batch into one group with a response each.
 //! - **Exclusion.** An exclusive job fences the pool: admission stops for all but what the
 //!   policy lets past, the work in flight drains, the job runs, and the fence comes down.
 //! - **Shedding.** A floor holds back everything below a priority while it is raised.
@@ -24,10 +24,10 @@
 //!   but in priority order with everything else, and behind a fence. With room and nothing
 //!   waiting it is two atomic instructions and never reaches the scheduler.
 //! - [`Pool::enter`] is keyed work the callers run themselves: the first caller for a key leads
-//!   and runs it once for everyone waiting on that key, and the rest read its answer. With
+//!   and runs it once for everyone waiting on that key, and the rest read its response. With
 //!   room, nothing waiting and no group open for its key, the caller leads at once, as a lease
 //!   would, and never reaches the scheduler either. [`Pool::share`] takes those turns for
-//!   the caller: it is handed a key and the work, and returns the answer.
+//!   the caller: it is handed a key and the work, and returns the response.
 //!
 //! ## Example
 //!

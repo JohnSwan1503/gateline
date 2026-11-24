@@ -9,7 +9,7 @@
 //! have completed, then admit what callers have pushed, then send what can go.
 //!
 //! Retiring a group finishes its members, in order, the leader first. A follower reads its
-//! leader's answer in place, as one more reader of the leader's cell, counted on the leader
+//! leader's response in place, as one more reader of the leader's cell, counted on the leader
 //! when the follower joined; the cell lives while any reader count holds it, whatever the order
 //! of finishing, so the plain order asks nothing special of the common unshared group.
 //!
@@ -48,7 +48,7 @@
 //! `adopt`.
 //!
 //! Work that rides by its key leads or joins its key's *flight*, in the key's slot of the
-//! pool's [`flights`](crate::flights), and a flight's leader answers and wakes whoever
+//! pool's [`flights`](crate::flights), and a flight's leader responds and wakes whoever
 //! joined it, with no tick; see `acquire::fly`. The scheduler hears of a flight three ways:
 //!
 //! - Its leader found no room and comes for a slot. It is queued in a group that is only its
@@ -159,7 +159,7 @@ pub struct Dispatch {
     pub leader: u16,
     /// The last request aboard when it departed. The members are the leader, then each one
     /// that joined after it, to here. A follower that joins in flight joins after this one and is
-    /// not among them: it reads the leader's answer, in the leader's cell.
+    /// not among them: it reads the leader's response, in the leader's cell.
     pub last: u16,
     /// The exclusive job. It holds the fence until completed.
     pub exclusive: bool,
@@ -767,7 +767,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// flight for the key has begun since, the moment this one left is still in the slot,
     /// and the group is named for the key under that hold, as any group the scheduler leads
     /// for a key is. Each request on the list is attached to the group as a follower, as the
-    /// scheduler attaches any follower: one more reader of the leader's cell, whose answer it
+    /// scheduler attaches any follower: one more reader of the leader's cell, whose response it
     /// reads, and a link from the member before. One whose key is not the leader's, two
     /// keys with one tag, is sent back to be attached afresh.
     #[cold]
@@ -900,7 +900,7 @@ impl<Req, Res> Scheduler<Req, Res> {
 
     /// `index` is an explicit ride of `target`, a request the scheduler joined to the flight
     /// in its key's slot ([`follow_flight`](Scheduler::ride_flight)), which is still on that
-    /// flight's list: it will read its leader's answer, and nothing says whose yet. The ride
+    /// flight's list: it will read its leader's response, and nothing says whose yet. The ride
     /// is joined to the same flight, beside it, as one more request on the list for whoever
     /// ends the flight to answer and wake; with no window, as a ride of a request in a group
     /// has none, and moving a flight that waits up to its own priority. It keeps its claim
@@ -1755,9 +1755,9 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// the request whose cell it reads now. If that request is attached, its group stands: the
     /// ride joins it as a follower, with no ticket in the group word, no weight and no window, to
     /// be finished with it, and moves it up to its own priority if that is higher, as a follower
-    /// by key does. If it is done, its answer is in the cell already: the ride is attached to
+    /// by key does. If it is done, its response is in the cell already: the ride is attached to
     /// the group it took, long since retired, and finished at once, so it reads done. If it
-    /// was rejected, it has no answer to read, and the ride is rejected, as it is for a cancel
+    /// was rejected, it has no response to read, and the ride is rejected, as it is for a cancel
     /// and by the policy. A rejection for anything but a cancel is marked in `rejected`, for a
     /// ride of this one: one plain store per ride, and no atomic.
     ///
@@ -1785,7 +1785,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             return true;
         }
         let cancelled = word.history().cancelled();
-        // A request with an answer of its own is in a group: attached or done, never rejected.
+        // A request with a response of its own is in a group: attached or done, never rejected.
         let rejected = !cancelled
             && (!self.policy.accepts(word.profile()) || !target_word.role().own_response());
         self.rejected[usize::from(index)] = rejected;
@@ -1800,7 +1800,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             finish(shared, index);
         } else {
             // Attached to group zero is a direct dispatch, which has no group until something
-            // comes to ride it: this does. If its end came first, its answer is in its cell
+            // comes to ride it: this does. If its end came first, its response is in its cell
             // already, put before the completion that ended it, and the ride reads it as the
             // ride of a finished request does.
             let group = match target_word.group() {
@@ -2397,7 +2397,7 @@ fn attach_word<Req, Res>(
 }
 
 /// `index`, an explicit ride the scheduler has come to, reads `target`'s cell. If `target` has
-/// no answer of its own, a follower or a request off a group, and reads another's cell, move the
+/// no response of its own, a follower or a request off a group, and reads another's cell, move the
 /// ride's claim there: one add, one store, one leave, and no loop. Returns the word and state
 /// of the request whose cell the ride reads now. Done before the ride is attached or finished,
 /// so a caller that reads the ride in a group, or finished, reads the new leader.
@@ -2483,7 +2483,7 @@ fn adopt_sole_waiter<Req, Res>(shared: &Shared<Req, Res>) -> Option<(Priority, E
 
 /// Is `request` on the list `top` heads, the latest to join first? For the scheduler, of the
 /// list a hold's word shows. The links are read as they stand, and the flight may end
-/// meanwhile, its list turned round and its requests claimed again: the answer is good
+/// meanwhile, its list turned round and its requests claimed again: the response is good
 /// only if a swap from that word then takes, and the walk is no longer than the slab.
 fn listed<Req, Res>(shared: &Shared<Req, Res>, top: u16, request: u16) -> bool {
     let mut at = top;

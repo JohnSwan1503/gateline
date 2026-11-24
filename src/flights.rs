@@ -4,7 +4,7 @@
 //! it can: it writes its request into the key's slot here, takes a slot of the pool as a
 //! lease does, and runs the work, with no group, no tick and no wake. A caller that finds a
 //! flight for its key in the slot joins it there, by one compare-and-swap, and the leader
-//! answers it and wakes it as the flight ends. The scheduler's own table of open groups is its
+//! responds to it and wakes it as the flight ends. The scheduler's own table of open groups is its
 //! alone, so what both sides need to know is kept here: two words for each of a fixed number
 //! of slots, a key's slot picked by a hash of the key.
 //!
@@ -38,7 +38,7 @@
 //! nothing: by a compare-and-swap from the word it read, so it is on the list exactly if
 //! the flight had not ended, and nothing had been held, between its read and its swap. The
 //! tag only saves a caller a wait on another key's flight: keys are compared whole by
-//! whoever serves the list, before a request is given an answer.
+//! whoever serves the list, before a request is given a response.
 //!
 //! Whether a caller may join is the policy's to say, and it is said of the word the caller
 //! swaps from. A flight that waits says so there, with the priority it waits at, so a caller
@@ -380,7 +380,7 @@ impl Flights {
 
     /// May a request whose priority has the place `rank` in `Priority::ALL` join the flight
     /// `seen` shows in `key`'s slot, which is [open](FlightView::open) to it? What a caller asks
-    /// between its look and its swap from that word, and the answer is good for the flight
+    /// between its look and its swap from that word, and the response is good for the flight
     /// the swap puts it on; see the module's words on who may do what.
     ///
     /// A flight that waits for its slot of the pool takes whoever is no more urgent than it

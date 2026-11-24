@@ -128,7 +128,7 @@ fn threaded_keyed_followers_read_in_place() {
 /// Requests promoted on one thread while another rides each and promotes the ride, and a
 /// scheduler that passes now and then. A ride is pushed at a priority its target has not been
 /// pushed at yet, or is promoted past it, so a tick can come to the ride first: it attaches the
-/// target before it, and the ride reads the target's answer, never rejected.
+/// target before it, and the ride reads the target's response, never rejected.
 #[test]
 fn threaded_follows_of_requests_being_promoted_are_never_rejected() {
     const BATCH: u64 = 16;

@@ -129,7 +129,7 @@ impl<Req, Res> Builder<Req, Res> {
     /// bounds the queue.
     ///
     /// By default thirty-two for each slot, and at least sixty-four. A request keeps its
-    /// place until its caller has dropped its answer, so leave room to spare.
+    /// place until its caller has dropped its response, so leave room to spare.
     pub fn max_requests(mut self, requests: u16) -> Builder<Req, Res> {
         self.max_requests = Some(requests);
         self
@@ -165,7 +165,7 @@ impl<Req, Res> Builder<Req, Res> {
     }
 
     /// How long after shared work has started a caller asking for the same thing may still
-    /// be handed its answer, rather than start the work again. The answer can then be this
+    /// be handed its response, rather than start the work again. The response can then be this
     /// much older than the question. Zero shares only among callers that were waiting when
     /// the work began. By default a millisecond.
     ///
@@ -225,7 +225,7 @@ where
     /// It must not do the work itself, which would hold up everyone else's turn: it ticks
     /// the dispatch to whatever does, a channel or a thread pool, and returns. That runner
     /// makes a [`Job`](crate::Job) of it with [`Pool::job`], which has what each request
-    /// aboard asked for and takes its answer, and gives the slot back as it is dropped.
+    /// aboard asked for and takes its response, and gives the slot back as it is dropped.
     pub fn spawn_with(
         self,
         mut dispatch: impl FnMut(&Pool<Req, Res>, Dispatch) + Send + 'static,
@@ -311,7 +311,7 @@ where
     }
 }
 
-/// What a pool with no runner does with submitted work: ends it at once, with no answer, so
+/// What a pool with no runner does with submitted work: ends it at once, with no response, so
 /// its caller reads [`Outcome::NoResponse`](crate::Outcome::NoResponse) and its slot goes
 /// back.
 fn complete_without_response<Req, Res>(pool: &Pool<Req, Res>, dispatch: Dispatch) {

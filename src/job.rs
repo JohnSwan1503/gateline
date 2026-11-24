@@ -9,7 +9,7 @@ use crate::{
 
 impl<Req, Res> Pool<Req, Res> {
     /// The work `dispatch` names, for the runner that performs it: what each request aboard
-    /// asked for, somewhere to put each one's answer, and the slot, which goes back when the
+    /// asked for, somewhere to put each one's response, and the slot, which goes back when the
     /// [`Job`] is dropped. Once for each dispatch the dispatch closure is handed.
     ///
     /// It stands for [`members`](Pool::members), [`payload`](Pool::payload),
@@ -39,7 +39,7 @@ impl<Req, Res> Pool<Req, Res> {
     /// let mut dispatches = Vec::new();
     /// scheduler.tick(Instant::now(), &mut |dispatch| dispatches.push(dispatch));
     ///
-    /// // The runner: what each request asked for, and an answer for each.
+    /// // The runner: what each request asked for, and a response for each.
     /// let job = pool.job(dispatches[0]);
     /// for member in job.members() {
     ///     if let Some(text) = member.payload() {
@@ -71,7 +71,7 @@ impl<Req, Res> Pool<Req, Res> {
 /// slot as a batch. From [`Pool::job`].
 ///
 /// The runner reads what each [member](Job::members) asked for, does the work, and answers
-/// them. Dropping the job ends it: every member reads its answer, or
+/// them. Dropping the job ends it: every member reads its response, or
 /// [`Outcome::NoResponse`](crate::Outcome::NoResponse) if it was given none, and the slot
 /// goes back to the pool. That happens however the runner leaves, so work that panics or
 /// returns early holds no slot and leaves nobody waiting.
@@ -98,7 +98,7 @@ impl<Req, Res> Job<'_, Req, Res> {
 
     /// The requests aboard, in the order they joined. One, for work that shares nothing; each
     /// request of a batch; and for identical requests that ride together, each of them,
-    /// though only the first's answer is read: the rest read that one.
+    /// though only the first's response is read: the rest read that one.
     pub fn members(&self) -> impl Iterator<Item = JobMember<'_, Req, Res>> + '_ {
         let pool = self.pool;
         pool.members(&self.dispatch)
@@ -120,7 +120,7 @@ impl<Req, Res> fmt::Debug for Job<'_, Req, Res> {
     }
 }
 
-/// One request of a [`Job`], as its runner sees it: what it asked for, and where its answer
+/// One request of a [`Job`], as its runner sees it: what it asked for, and where its response
 /// goes. It borrows the job, so nothing of the work is touched once the job has ended.
 pub struct JobMember<'j, Req, Res> {
     pool: &'j Pool<Req, Res>,
@@ -139,7 +139,7 @@ impl<Req, Res> JobMember<'_, Req, Res> {
         self.pool.payload(self.index)
     }
 
-    /// The answer for this request. One a request: `Err` hands a second one back.
+    /// The response for this request. One a request: `Err` hands a second one back.
     pub fn respond(&self, response: Res) -> Result<(), Res> {
         self.pool.respond(self.index, response)
     }
@@ -219,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn a_job_has_every_member_of_a_batch_and_an_answer_for_each() {
+    fn a_job_has_every_member_of_a_batch_and_a_response_for_each() {
         const BATCHED: Profile = Profile::read_batched();
         let (pool, mut scheduler) = Pool::<Req, Res>::new(1, 8, Policy::for_slots(1));
         // The slot is held, so the three gather into one batch while they wait.

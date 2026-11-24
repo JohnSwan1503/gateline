@@ -12,7 +12,7 @@ use crate::bitfield::{
 pub enum History {
     /// Nothing has happened yet.
     Empty = 0b0,
-    /// The caller gave up: nobody wants the answer.
+    /// The caller gave up: nobody wants the response.
     Cancelled = 0b1,
 }
 

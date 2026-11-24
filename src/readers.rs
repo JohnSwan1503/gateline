@@ -1,4 +1,4 @@
-//! Who is still reading a request's answer, and whether the scheduler is done with the
+//! Who is still reading a request's response, and whether the scheduler is done with the
 //! request. The index is freed by whoever makes the word read finished with nobody reading:
 //! a [`leave`] whose prior word was one reader and finished, or a [`finish`] whose prior
 //! word had no readers. Exactly one party sees that, so the release is exactly once with no
@@ -6,7 +6,7 @@
 //!
 //! ## The count
 //!
-//! Nothing bounds it but this. A clone of an answer or another poll of a ticket is one more
+//! Nothing bounds it but this. A clone of a response or another poll of a ticket is one more
 //! reader, and a reader forgotten never leaves, so a caller can count as high as it likes at no
 //! cost in memory; and if the count came round to one, the word would say last out with a live
 //! answer in the cell. So [`add`] looks at the word its `fetch_add` returns, as `Arc::clone`
@@ -15,7 +15,7 @@
 //! themselves back: one per thread, and no machine has 2^30 threads.
 //!
 //! The field is thirty-one bits because a limit a real fan-out can reach is no use: 32,768 followers
-//! each holding an answer is 65,536 readers, with nothing forgotten.
+//! each holding a response is 65,536 readers, with nothing forgotten.
 //!
 //! Only a clone, a poll or a [`Pool::follow`] looks for the limit. The scheduler's adds do not:
 //! a panic there would take the pool down. Each of them is for a request index that takes a
@@ -33,7 +33,7 @@ use crate::sync::{
     Ordering,
 };
 
-/// How many are reading the answer cell, and whether the scheduler has finished the request.
+/// How many are reading the response cell, and whether the scheduler has finished the request.
 /// Thirty-two bits: finished in the lowest and the count above it, so every move is one
 /// instruction on a `u32`, and no carry or borrow reaches finished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -185,7 +185,7 @@ impl AtomicReaders {
     #[inline(never)]
     fn overflow(&self) -> ! {
         self.0.fetch_sub(ONE, Ordering::AcqRel);
-        panic!("too many readers of one answer");
+        panic!("too many readers of one response");
     }
 
     /// One reader out. One `fetch_sub`. Returns the word as it was: if that was
@@ -451,7 +451,7 @@ mod loom_tests {
                 count: 2,
                 finished: false,
             }));
-            // The answer cell: each reader reads it before it leaves, and whoever frees the
+            // The response cell: each reader reads it before it leaves, and whoever frees the
             // index empties it, which loom checks comes after every read.
             let cell = Arc::new(UnsafeCell::new(7u64));
             let free = |cell: &UnsafeCell<u64>| {

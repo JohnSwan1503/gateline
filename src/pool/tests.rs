@@ -60,7 +60,7 @@ fn timed<Req, Res>(scheduler: &mut Scheduler<Req, Res>, now: Instant) -> (Tick, 
     (ticked, dispatches)
 }
 
-/// The answer `poll` carries, by value; `None` for anything else. The reader it hands out is
+/// The response `poll` carries, by value; `None` for anything else. The reader it hands out is
 /// dropped here.
 fn responded(poll: Poll<Outcome<'_, Req, Res>>) -> Option<Res> {
     match poll {
@@ -1346,7 +1346,7 @@ fn the_pool_fills_and_frees() {
         Priority::Background,
         "as submitted"
     );
-    // A ride of it has no answer to come either, and takes nothing.
+    // A ride of it has no response to come either, and takes nothing.
     let mut follower = pool.follow(&full);
     assert_eq!(follower.index(), 0);
     assert_eq!(follower.profile().priority(), Priority::Background);
@@ -1421,7 +1421,7 @@ fn a_ticket_wakes_its_waker_once_when_finished() {
     assert_eq!(
         responded(Pin::new(&mut ticket).poll(&mut cx)),
         Some(7),
-        "the answer stays put: polling again reads it again"
+        "the response stays put: polling again reads it again"
     );
     drop(ticket);
     assert_eq!(
@@ -1658,7 +1658,7 @@ fn answers_reach_callers_as_done() {
     assert_eq!(
         pool.respond(dispatches[0].leader, 43),
         Err(43),
-        "one answer per request"
+        "one response per request"
     );
     assert!(
         ticket.poll(&mut cx).is_pending(),
@@ -1718,7 +1718,7 @@ fn followers_read_the_leaders_answer_in_place() {
     assert_eq!(
         readers(&pool, index).count,
         6,
-        "three tickets' claims and three answers"
+        "three tickets' claims and three responses"
     );
     assert!(
         !pool.shared().requests.response(follower.index()).is_full(),
@@ -1735,7 +1735,7 @@ fn followers_read_the_leaders_answer_in_place() {
 }
 
 #[test]
-fn try_unwrap_takes_the_answer_only_for_the_sole_reader() {
+fn try_unwrap_takes_the_response_only_for_the_sole_reader() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -1755,7 +1755,7 @@ fn try_unwrap_takes_the_answer_only_for_the_sole_reader() {
     };
     let b = b
         .try_unwrap()
-        .expect_err("the leader's answer and both tickets read it too");
+        .expect_err("the leader's response and both tickets read it too");
     drop(a);
     drop(leader);
     let b = b
@@ -1771,7 +1771,7 @@ fn try_unwrap_takes_the_answer_only_for_the_sole_reader() {
 }
 
 /// `try_unwrap` frees the index while it runs, and another thread claims it at once and has an
-/// answer written into the very cell the value came out of. Nothing of the answer is borrowed
+/// answer written into the very cell the value came out of. Nothing of the response is borrowed
 /// into the cell by then, so under Miri this is neither a protector violation nor a race.
 #[test]
 fn try_unwrap_frees_the_index_with_nothing_borrowed_from_the_cell() {
@@ -1858,7 +1858,7 @@ fn a_follower_dropped_in_flight_leaves_the_count_exact() {
 }
 
 #[test]
-fn a_leader_dropped_in_flight_leaves_its_answer_to_its_followers() {
+fn a_leader_dropped_in_flight_leaves_its_response_to_its_followers() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -1882,7 +1882,7 @@ fn a_leader_dropped_in_flight_leaves_its_answer_to_its_followers() {
     drop(follower);
     assert!(
         pool.shared().requests.is_claimed(index),
-        "and so does the answer"
+        "and so does the response"
     );
     drop(response);
     assert!(
@@ -1936,18 +1936,18 @@ fn the_index_is_freed_when_the_last_answer_drops() {
     );
     assert!(
         !pool.shared().requests.response(index).is_full(),
-        "and drops the answer"
+        "and drops the response"
     );
 }
 
-/// The ticket, an answer and 2^17 - 1 clones of it: more readers than sixteen bits hold, none of
-/// them forgotten, and as many as would have read as last out with a live answer in the cell.
+/// The ticket, a response and 2^17 - 1 clones of it: more readers than sixteen bits hold, none of
+/// them forgotten, and as many as would have read as last out with a live response in the cell.
 #[test]
 #[cfg_attr(
     miri,
     ignore = "ten minutes of Miri for a count: the cell is freed the way a fan-out of two frees it"
 )]
-fn a_fan_out_past_sixteen_bits_keeps_its_answer_and_frees_it_once() {
+fn a_fan_out_past_sixteen_bits_keeps_its_response_and_frees_it_once() {
     let (pool, mut scheduler) = Pool::<(), Box<u64>>::new(1, 1, Policy::for_slots(1));
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -1974,7 +1974,7 @@ fn a_fan_out_past_sixteen_bits_keeps_its_answer_and_frees_it_once() {
     );
 }
 
-/// 2^30 readers, the cheap way, of a request with one ticket and one answer. A clone, a poll and
+/// 2^30 readers, the cheap way, of a request with one ticket and one response. A clone, a poll and
 /// a ride are each rejected on the thread that asked, and leave the word as they found it.
 #[test]
 fn a_request_at_the_limit_turns_readers_away_and_carries_on() {
@@ -2054,7 +2054,7 @@ fn a_second_complete_is_nothing_and_a_made_up_one_is_wrong_counts_and_nothing_wo
     assert!(tick(&mut scheduler, now).is_empty());
 }
 
-/// A group completed under its runner: its members read unanswered, the runner's answer lands
+/// A group completed under its runner: its members read unanswered, the runner's response lands
 /// late in a cell that still holds readers, and its own complete comes second. Each value is
 /// still dropped once, and each index freed once, with boxes in the cells to show it.
 #[test]
@@ -2097,7 +2097,7 @@ fn a_complete_under_the_runner_finishes_early_and_frees_each_index_once() {
 }
 
 #[test]
-fn a_ride_of_a_ticket_in_flight_resolves_with_its_answer() {
+fn a_ride_of_a_ticket_in_flight_resolves_with_its_response() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -2256,7 +2256,7 @@ fn a_ride_of_a_waiting_ride_targets_the_ride() {
 /// A ride of a ride not yet attached, of a request already done: the scheduler finishes the first
 /// ride at once and follows the second through it to the cell it reads.
 #[test]
-fn a_ride_of_a_waiting_ride_of_a_finished_request_reads_the_answer() {
+fn a_ride_of_a_waiting_ride_of_a_finished_request_reads_the_response() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -2288,7 +2288,7 @@ fn a_ride_of_a_waiting_ride_of_a_finished_request_reads_the_answer() {
 /// The same with both rides taken while the group is in flight, and the group retired in the
 /// tick that attaches them: retiring comes before admitting, so both find the leader done.
 #[test]
-fn a_ride_of_a_waiting_ride_of_a_group_that_retires_first_reads_the_answer() {
+fn a_ride_of_a_waiting_ride_of_a_group_that_retires_first_reads_the_response() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -2318,7 +2318,7 @@ fn a_ride_of_a_waiting_ride_of_a_group_that_retires_first_reads_the_answer() {
 /// A ride of a ride not yet attached, whose ticket drops before the scheduler pops it: the first
 /// ride is rejected, and the second still follows it to the cell it read.
 #[test]
-fn a_ride_of_a_ride_dropped_before_it_is_attached_reads_the_answer() {
+fn a_ride_of_a_ride_dropped_before_it_is_attached_reads_the_response() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -2585,7 +2585,7 @@ fn a_ride_promoted_past_a_long_chain_is_attached_to_a_small_stack() {
         tick(&mut scheduler, now);
         for follower in &mut followers {
             let Poll::Ready(Outcome::Done(response)) = follower.poll(&mut cx) else {
-                panic!("every ride reads the answer")
+                panic!("every ride reads the response")
             };
             assert_eq!(**response, 42);
         }
@@ -2762,7 +2762,7 @@ fn a_long_chain_of_rides_drops_on_a_small_stack() {
         tick(&mut scheduler, now);
         let mut last = followers.pop().expect("one at least");
         let Poll::Ready(Outcome::Done(response)) = last.poll(&mut cx) else {
-            panic!("the last reads the leader's answer")
+            panic!("the last reads the leader's response")
         };
         assert_eq!(**response, 42);
         drop(response);
@@ -2932,7 +2932,7 @@ fn a_ride_with_no_room_leaves_its_target_as_it_was() {
 }
 
 #[test]
-fn a_batch_member_gets_its_own_answer() {
+fn a_batch_member_gets_its_own_response() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -3002,7 +3002,7 @@ fn a_ticket_dropped_while_waiting_frees_its_payload_when_rejected() {
 }
 
 #[test]
-fn a_ticket_dropped_with_its_answer_untaken_frees_the_answer() {
+fn a_ticket_dropped_with_its_response_untaken_frees_the_response() {
     let (pool, mut scheduler) = Pool::<Arc<()>, Arc<()>>::new(1, 1, Policy::for_slots(1));
     let now = Instant::now();
     let payload = Arc::new(());
@@ -3011,7 +3011,7 @@ fn a_ticket_dropped_with_its_answer_untaken_frees_the_answer() {
     let index = ticket.index();
     let dispatches = tick(&mut scheduler, now);
     assert_eq!(dispatches.len(), 1);
-    // The runner answers without ever taking the payload.
+    // The runner responds without ever taking the payload.
     assert_eq!(pool.respond(index, Arc::clone(&response)), Ok(()));
     pool.complete(&dispatches[0]);
     tick(&mut scheduler, now);
@@ -3104,7 +3104,7 @@ fn an_untaken_payload_is_dropped_by_the_time_the_last_answer_drops() {
     let mut ticket = pool.submit(Submission::new(Profile::write(), Arc::clone(&payload)));
     let index = ticket.index();
     let dispatches = tick(&mut scheduler, now);
-    // The runner answers without ever taking the payload.
+    // The runner responds without ever taking the payload.
     assert_eq!(pool.respond(index, 42), Ok(()));
     pool.complete(&dispatches[0]);
     tick(&mut scheduler, now);
@@ -3114,7 +3114,7 @@ fn an_untaken_payload_is_dropped_by_the_time_the_last_answer_drops() {
     drop(ticket);
     assert!(
         pool.shared().requests.is_claimed(index),
-        "the answer still reads it"
+        "the response still reads it"
     );
     assert_eq!(*response, 42);
     drop(response);

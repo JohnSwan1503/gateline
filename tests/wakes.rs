@@ -122,7 +122,11 @@ fn park_caller(
             match ticket.poll(&mut cx) {
                 Poll::Ready(Outcome::Done(response)) => {
                     if !following {
-                        assert_eq!(*response, payload.wrapping_add(1), "someone else's answer");
+                        assert_eq!(
+                            *response,
+                            payload.wrapping_add(1),
+                            "someone else's response"
+                        );
                     }
                     break;
                 }

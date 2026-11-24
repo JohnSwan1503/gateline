@@ -22,12 +22,12 @@ use crate::bitfield::bitfield;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Sharing {
-    /// One request, one group, one answer.
+    /// One request, one group, one response.
     Unshared = 0b00,
-    /// Identical requests (same key, same kind of work) share one group *and one answer*.
+    /// Identical requests (same key, same kind of work) share one group *and one response*.
     /// Callers who join while it waits share a group that starts after all of them arrived. A
     /// later caller may ride a group already under way if the policy lets its priority
-    /// ([`Policy::coalesce_window`](crate::Policy::coalesce_window)); its answer can then predate its
+    /// ([`Policy::coalesce_window`](crate::Policy::coalesce_window)); its response can then predate its
     /// arrival by up to that window, and for a read, miss a write acknowledged just before it
     /// asked.
     ///

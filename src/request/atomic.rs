@@ -71,7 +71,7 @@ impl AtomicRequest {
 
 // History field
 impl AtomicRequest {
-    /// Nobody wants the answer any more. One `fetch_or`.
+    /// Nobody wants the response any more. One `fetch_or`.
     ///
     /// Returns the request as it was: with no seat, the scheduler will reject it, if it has
     /// not already; with one, the group runs regardless.

@@ -3,21 +3,21 @@
 //! The first caller to enter for a key leads its group: the scheduler grants it the dispatch,
 //! slot and all, as it grants a [`Permit`](crate::Permit), and its [`Enter`] resolves to a
 //! [`Leader`]. It runs the work for everyone aboard, with their payloads lent to it where they
-//! lie, puts their answers, and finishes. The rest resolve to their answers, read in place.
+//! lie, puts their responses, and finishes. The rest resolve to their responses, read in place.
 //! There is no runner and no dispatch closure, and the work never leaves the caller's task.
 //!
 //! Under a driver, work that rides by its key does not wait for the scheduler at all while
 //! there is room. The first caller for a key takes the key's *flight*, in a word the callers
 //! share, takes its slot itself as a lease's fast path does, and leads at once. A caller
 //! that comes for the key while it flies, within the policy's ride window, puts itself on
-//! the flight's list by one swap, and the leader answers and wakes it as it finishes. No
+//! the flight's list by one swap, and the leader responds and wakes it as it finishes. No
 //! tick is made for any of them; see `flights` and `acquire::fly`. A leader that finds no room
 //! keeps its flight and waits for a slot with the scheduler, which hands it one as a grant,
 //! and whoever comes for the key meanwhile joins the flight all the same. Work that shares
 //! nothing leads the same way, with room and nothing waiting at its priority or above, and
 //! has no flight; see `acquire::dispatch_direct`.
 //!
-//! Whoever joins a flight reads its leader's answer and is no [`Member`] of the lead: the
+//! Whoever joins a flight reads its leader's response and is no [`Member`] of the lead: the
 //! leader is handed nobody's payload but its own. The scheduler attaches a request to a group
 //! of its own, with its members for the leader to walk, when the request must be decided
 //! there: work that batches, work that caps what it shares a group with, a pool with no
@@ -81,7 +81,7 @@ use crate::{
 pub enum Entered<'a, Req, Res> {
     /// This caller leads: it holds the slot and runs the work for everyone aboard.
     Leader(Leader<'a, Req, Res>),
-    /// A leader ran it: its answer, read in place.
+    /// A leader ran it: its response, read in place.
     Done(Response<'a, Req, Res>),
     /// A leader ran it and answered nothing for this request, or every leader went away.
     NoResponse,
@@ -139,7 +139,7 @@ impl<Req, Res> Leader<'_, Req, Res> {
 
     /// The members aboard, the first first, in the order they joined, this caller's own
     /// request among them. A member whose caller has gone is still aboard: its work was asked
-    /// for, and a follower may be reading its answer.
+    /// for, and a follower may be reading its response.
     pub fn members(&self) -> impl Iterator<Item = Member<'_, Req, Res>> + '_ {
         let pool = self.pool;
         pool.members(&Dispatch {
@@ -160,14 +160,14 @@ impl<Req, Res> Leader<'_, Req, Res> {
         unsafe { self.pool.shared().requests.payload(self.index()).lend() }
     }
 
-    /// The answer the group's followers read, in the first member's cell: for a ride, every member's
+    /// The response the group's followers read, in the first member's cell: for a ride, every member's
     /// answer. `Err` hands it back if one is there already, as when a leader before this one
     /// answered and then went away.
     pub fn respond(&self, response: Res) -> Result<(), Res> {
         self.pool.respond(self.head, response)
     }
 
-    /// The group is done: its members read their answers, and the slot goes back. A member
+    /// The group is done: its members read their responses, and the slot goes back. A member
     /// nothing was put for reads unanswered.
     pub fn finish(mut self) {
         self.finished = true;
@@ -250,7 +250,7 @@ impl<Req, Res> fmt::Debug for Leader<'_, Req, Res> {
     }
 }
 
-/// One request aboard a group, as its [`Leader`] sees it: what it asked for, and where its answer
+/// One request aboard a group, as its [`Leader`] sees it: what it asked for, and where its response
 /// goes. It borrows the lead, so nothing of a group is touched once it is finished or lost.
 pub struct Member<'l, Req, Res> {
     pool: &'l Pool<Req, Res>,
@@ -284,7 +284,7 @@ impl<'l, Req, Res> Member<'l, Req, Res> {
         unsafe { self.pool.shared().requests.payload(self.index).lend() }
     }
 
-    /// The answer for this member alone: for a batch, where each member reads its own. `Err`
+    /// The response for this member alone: for a batch, where each member reads its own. `Err`
     /// hands it back if one is there already. A follower reads the group's
     /// [`respond`](Leader::respond) instead, and one put here for it is never read.
     pub fn respond(&self, response: Res) -> Result<(), Res> {
@@ -313,18 +313,18 @@ impl<Req, Res> Pool<Req, Res> {
     /// its place in line here, not when the future is first polled.
     ///
     /// - A caller that asks up to the policy's [`coalesce_window`](crate::Policy::coalesce_window)
-    ///   after the work began is still handed its answer, which may then be that much older
+    ///   after the work began is still handed its response, which may then be that much older
     ///   than the question. A caller that asks later runs the work again.
     /// - If the caller running the work goes away before it is done, its future dropped or
     ///   `work` panicking, one of those waiting runs its own `work` in its place, or they all
     ///   ask again, as the policy's [`on_leader_lost`](crate::Policy::on_leader_lost) says. Nobody is left
     ///   waiting.
-    /// - Nothing is kept once the work is done and its answer read: this shares work under
+    /// - Nothing is kept once the work is done and its response read: this shares work under
     ///   way, and is not a cache.
     /// - With no key, or a profile that does not ride, nothing is shared: each caller runs
     ///   its own `work`, under a slot.
     ///
-    /// The future resolves to the answer, or to why the pool gave none: [`Error::Full`] if it
+    /// The future resolves to the response, or to why the pool gave none: [`Error::Full`] if it
     /// had no room for another request in flight, [`Error::Rejected`] if it turned the caller
     /// away.
     ///
@@ -359,7 +359,7 @@ impl<Req, Res> Pool<Req, Res> {
     /// # }
     ///
     /// let (pool, scheduler) = Pool::<(), String>::builder(4)
-    ///     // A caller may be handed the answer of work that began up to a second before.
+    ///     // A caller may be handed the response of work that began up to a second before.
     ///     .coalesce_window(std::time::Duration::from_secs(1))
     ///     .spawn();
     /// let fetches = &AtomicUsize::new(0);
@@ -446,7 +446,7 @@ impl<'a, Req, Res> Enter<'a, Req, Res> {
     ///
     /// ## Panics
     ///
-    /// Panics if polled again after it resolved, or if the answer has 2^30 readers already.
+    /// Panics if polled again after it resolved, or if the response has 2^30 readers already.
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Entered<'a, Req, Res>>
     where
         Res: Sync,
@@ -487,7 +487,7 @@ impl<'a, Req, Res> Enter<'a, Req, Res> {
         // Finished, the request has nothing left to cancel and nothing granted to lose, so
         // it is left as a ticket that saw it finished is: with no word of going. And the
         // answer it resolves to takes over the claim the request holds on the cell it reads,
-        // its own or its leader's, so that a caller that reads its leader's answer costs
+        // its own or its leader's, so that a caller that reads its leader's response costs
         // that leader's line no reader in and none out.
         let shared = pool.shared();
         let entered = match node.state() {
@@ -498,7 +498,7 @@ impl<'a, Req, Res> Enter<'a, Req, Res> {
                 let at = if leader == 0 { index } else { leader };
                 // SAFETY: the request holds a claim on its own cell, by its ticket, and one
                 // on its leader's, given it by whoever finished it, before the finish that
-                // `state` acquired. Whichever it reads goes to the answer, and the other,
+                // `state` acquired. Whichever it reads goes to the response, and the other,
                 // if there is one, is left below.
                 match unsafe { Response::inheriting(shared, at) } {
                     Some(response) => {
@@ -750,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_work_says_why_the_pool_gave_no_answer() {
+    fn shared_work_says_why_the_pool_gave_no_response() {
         // One slot, and room for one request.
         let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 1, Policy::for_slots(1));
         let work = |_| async { 1 };
@@ -814,7 +814,7 @@ mod tests {
     }
 
     #[test]
-    fn the_first_caller_leads_and_the_rest_read_its_answer() {
+    fn the_first_caller_leads_and_the_rest_read_its_response() {
         let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
         let mut a = pool.enter(read());
         let mut b = pool.enter(read());
@@ -827,7 +827,7 @@ mod tests {
         leader.finish();
         tick(&mut scheduler);
         let Poll::Ready(Entered::Done(response)) = poll(&mut b) else {
-            panic!("the follower reads the leader's answer")
+            panic!("the follower reads the leader's response")
         };
         assert_eq!(*response, 8);
         drop(response);
@@ -854,7 +854,7 @@ mod tests {
         second.finish();
         tick(&mut scheduler);
         let Poll::Ready(Entered::Done(response)) = poll(&mut c) else {
-            panic!("the last follower reads the second leader's answer")
+            panic!("the last follower reads the second leader's response")
         };
         assert_eq!(*response, 9);
         drop(response);
@@ -926,7 +926,7 @@ mod tests {
     }
 
     #[test]
-    fn a_leader_is_lent_each_members_payload_and_answers_each() {
+    fn a_leader_is_lent_each_members_payload_and_responds_to_each() {
         let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
         let write = |payload| Submission::new(Profile::write_batched(), payload).with_key(5);
         let mut a = pool.enter(write(10));
@@ -948,12 +948,12 @@ mod tests {
             let payload = *member.payload().expect("lent again: still there");
             assert_eq!(member.respond(payload + 1), Ok(()));
         }
-        assert_eq!(members[1].respond(0), Err(0), "one answer each");
+        assert_eq!(members[1].respond(0), Err(0), "one response each");
         leader.finish();
         tick(&mut scheduler);
         for (enter, responded) in [(&mut b, 21), (&mut c, 31)] {
             let Poll::Ready(Entered::Done(response)) = poll(enter) else {
-                panic!("each member reads its own answer")
+                panic!("each member reads its own response")
             };
             assert_eq!(*response, responded);
         }
@@ -1072,7 +1072,7 @@ mod tests {
         leader.finish();
         tick(&mut scheduler);
         let Poll::Ready(crate::Outcome::Done(response)) = submitted.poll(cx) else {
-            panic!("a ticket reads the leader's answer")
+            panic!("a ticket reads the leader's response")
         };
         assert_eq!(*response, 8);
         drop((response, submitted, a));
@@ -1110,7 +1110,7 @@ mod tests {
         pool.complete(&dispatches[0]);
         tick(&mut scheduler);
         let Poll::Ready(Entered::Done(response)) = poll(&mut entered) else {
-            panic!("it reads the runner's answer")
+            panic!("it reads the runner's response")
         };
         assert_eq!(*response, 8);
         assert!(matches!(
@@ -1122,7 +1122,7 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_led_again_keeps_the_answers_and_the_payloads_it_had() {
+    fn a_batch_led_again_keeps_the_responds_and_the_payloads_it_had() {
         let mut policy = Policy::for_slots(1);
         policy.on_leader_lost = |_| LeaderLost::Retry;
         let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, policy);
@@ -1139,7 +1139,7 @@ mod tests {
         drop(first);
         drop(a);
         tick(&mut scheduler);
-        // The second finds that answer put, and every payload still lent.
+        // The second finds that response put, and every payload still lent.
         let second = lead(&mut b);
         assert_eq!(second.members().count(), 3, "the one that went is aboard");
         let mut put = Vec::new();
@@ -1159,7 +1159,7 @@ mod tests {
     }
 
     /// Callers on a multi-thread runtime pile onto a few keys, and leaders go away mid-flight
-    /// at random: every caller still resolves, every answer is the key's, and the slots all
+    /// at random: every caller still resolves, every response is the key's, and the slots all
     /// come back.
     #[cfg(feature = "tokio")]
     #[test]
@@ -1224,7 +1224,7 @@ mod tests {
                                     }
                                 }
                                 Entered::Done(response) => {
-                                    assert_eq!(*response, key * 10, "the key's answer");
+                                    assert_eq!(*response, key * 10, "the key's response");
                                     followed.fetch_add(1, Ordering::Relaxed);
                                 }
                                 // Every leader of its group went away.
@@ -1262,7 +1262,7 @@ mod tests {
     /// Callers on a multi-thread runtime pile onto more keys than there are slots, some of
     /// them two keys to one slot of the key table, at mixed priorities, entered and
     /// submitted. Leaders go away mid-flight, and callers give up while they wait to lead or
-    /// to be answered, at random. Every caller that stays resolves, every answer read is
+    /// to be answered, at random. Every caller that stays resolves, every response read is
     /// its own key's, the slots all come back, and so does every request index.
     ///
     /// With one slot and three callers there is mostly one waiter at a time, which waits
@@ -1327,7 +1327,7 @@ mod tests {
                     ..Policy::for_slots(slots)
                 },
             );
-            // A runner for what is submitted and leads a group of its own: the key's answer.
+            // A runner for what is submitted and leads a group of its own: the key's response.
             let run = pool.clone();
             let dispatch = move |work: crate::Dispatch| {
                 let pool = run.clone();
@@ -1386,7 +1386,7 @@ mod tests {
                                 Submission::new(Profile::read().with_priority(priority), key)
                                     .with_key(key);
                             if (seed >> 24).is_multiple_of(8) {
-                                // Submitted: a runner answers it, or a leader it rides. Or
+                                // Submitted: a runner responds to it, or a leader it rides. Or
                                 // work that shares nothing, or that batches, whose runner
                                 // finishes whom it was sent with.
                                 let asked = match (seed >> 44) % 3 {
@@ -1426,7 +1426,7 @@ mod tests {
                                 }
                                 match poll_fn(|cx| ticket.poll(cx)).await {
                                     Outcome::Done(response) => {
-                                        assert_eq!(*response, key * 10, "the key's answer");
+                                        assert_eq!(*response, key * 10, "the key's response");
                                     }
                                     Outcome::NoResponse => {}
                                     Outcome::Rejected => panic!("nothing rejects a read"),
@@ -1435,7 +1435,7 @@ mod tests {
                                 if let Some(mut follower) = follower {
                                     match poll_fn(|cx| follower.poll(cx)).await {
                                         Outcome::Done(response) => {
-                                            assert_eq!(*response, key * 10, "the key's answer");
+                                            assert_eq!(*response, key * 10, "the key's response");
                                         }
                                         Outcome::NoResponse => {}
                                         Outcome::Rejected => panic!("nothing rejects a read"),
@@ -1478,7 +1478,7 @@ mod tests {
                                     }
                                 }
                                 Entered::Done(response) => {
-                                    assert_eq!(*response, key * 10, "the key's answer");
+                                    assert_eq!(*response, key * 10, "the key's response");
                                     rode.fetch_add(1, Ordering::Relaxed);
                                 }
                                 // Every leader of its flight went away.
@@ -1615,7 +1615,7 @@ mod tests {
                             }
                             match shared.await {
                                 Ok(response) => {
-                                    assert_eq!(response, key * 10, "another key's answer");
+                                    assert_eq!(response, key * 10, "another key's response");
                                     responded.fetch_add(1, Ordering::Relaxed);
                                 }
                                 Err(Error::Full) => tokio::task::yield_now().await,
@@ -1722,7 +1722,7 @@ mod direct_tests {
     fn responded(enter: &mut Enter<'_, u64, u64>) -> u64 {
         match poll(enter) {
             Poll::Ready(Entered::Done(response)) => *response,
-            _ => panic!("reads its leader's answer"),
+            _ => panic!("reads its leader's response"),
         }
     }
 
@@ -1799,16 +1799,16 @@ mod direct_tests {
         at_rest(&pool);
     }
 
-    /// A batch's members each read an answer of their own, so work that batches and does not
+    /// A batch's members each read a response of their own, so work that batches and does not
     /// ride is no follower of a flight, whatever flies for its key: by the callers' own path
-    /// as by the scheduler's. It once joined the flight there, and read the leader's answer
+    /// as by the scheduler's. It once joined the flight there, and read the leader's response
     /// as its own.
     #[test]
     fn an_entry_that_only_batches_joins_no_flight_for_its_key() {
         let (pool, mut scheduler) = pool(2, Policy::for_slots(2));
         let mut a = pool.enter(read());
         let leader = lead(&mut a);
-        // Other work under the same key: a lookup that batches, with an answer of its own.
+        // Other work under the same key: a lookup that batches, with a response of its own.
         let mut b = pool.enter(Submission::new(Profile::read_batched(), 9).with_key(7));
         assert_eq!(slot(&pool, 7), (true, false, 0), "not on the flight's list");
         // The scheduler's to attach: a group of its own, beside the flight.
@@ -1824,7 +1824,7 @@ mod direct_tests {
         drop((a, b));
         at_rest(&pool);
 
-        // Work that may ride or batch rides, as before: it reads the leader's answer.
+        // Work that may ride or batch rides, as before: it reads the leader's response.
         let either = Profile::new(
             Access::Read,
             Hold::Brief,
@@ -2443,7 +2443,7 @@ mod direct_tests {
         second.finish();
         match submitted.poll(&mut cx) {
             Poll::Ready(Outcome::Done(response)) => assert_eq!(*response, 4),
-            other => panic!("reads the leader's answer: {other:?}"),
+            other => panic!("reads the leader's response: {other:?}"),
         }
         drop(submitted);
         first.finish();
@@ -2476,7 +2476,7 @@ mod direct_tests {
         second.finish();
         match submitted.poll(&mut cx) {
             Poll::Ready(Outcome::Done(response)) => assert_eq!(*response, 6),
-            other => panic!("reads the leader's answer: {other:?}"),
+            other => panic!("reads the leader's response: {other:?}"),
         }
         drop(submitted);
         tick(&mut scheduler);
@@ -2545,7 +2545,7 @@ mod direct_tests {
         let mut cx = Context::from_waker(Waker::noop());
         let done = |outcome: Poll<Outcome<'_, u64, u64>>| match outcome {
             Poll::Ready(Outcome::Done(response)) => *response,
-            other => panic!("reads the leader's answer: {other:?}"),
+            other => panic!("reads the leader's response: {other:?}"),
         };
         for together in [false, true] {
             let mut a = pool.enter(read());
@@ -2682,7 +2682,7 @@ mod direct_tests {
     }
 
     #[test]
-    fn two_keys_in_one_slot_with_one_tag_never_share_an_answer() {
+    fn two_keys_in_one_slot_with_one_tag_never_share_a_response() {
         let (pool, mut scheduler) = pool(2, Policy::for_slots(2));
         // A second key whose hash agrees with the first's in every bit the slot keeps.
         let flights = &pool.shared().flights;

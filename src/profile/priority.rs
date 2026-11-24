@@ -28,7 +28,7 @@ pub enum Priority {
     /// It goes after interactive work until it has waited the policy's
     /// [`starvation_timeout`](crate::Policy::starvation_timeout), and before it from then on.
     Background = 0b001,
-    /// A caller is waiting on the answer. What most work is.
+    /// A caller is waiting on the response. What most work is.
     Interactive = 0b011,
     /// The pool's own housekeeping: health probes, lease renewals, cache coherence.
     ///

@@ -799,7 +799,7 @@ fn acquires_handed_over(
     CALLS
 }
 
-/// A caller enters with a key of its own, leads, answers and finishes: the tick that attaches it
+/// A caller enters with a key of its own, leads, responds and finishes: the tick that attaches it
 /// and grants it the slot, and the tick that retires its group.
 fn enters(
     pool: &Pool<u64, u64>,
@@ -893,7 +893,7 @@ fn measure_callers() -> Vec<Row> {
         .collect()
 }
 
-/// A caller enters, leads, answers and finishes with a driver's clock handed to the pool and
+/// A caller enters, leads, responds and finishes with a driver's clock handed to the pool and
 /// its scheduler asleep: the path that never meets the scheduler, alone on a thread. If
 /// `joined`, a second caller enters for the same key while the first flies, and reads its
 /// answer once the first has finished.
@@ -920,7 +920,7 @@ fn enters_directly(
         leader.finish();
         if let Some(second) = second.as_mut() {
             // Under a scheduler that attaches it, its turn comes with a tick on that thread:
-            // the first caller's answer, or the lead, if the first had finished by then.
+            // the first caller's response, or the lead, if the first had finished by then.
             loop {
                 match second.poll(cx) {
                     Poll::Ready(Entered::Leader(leader)) => {

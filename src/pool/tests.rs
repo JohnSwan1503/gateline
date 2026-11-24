@@ -20,7 +20,7 @@ use std::{
 use super::*;
 use crate::{
     ledger::{
-        Fence,
+        ExclusiveState,
         queued_bit,
     },
     profile::{
@@ -104,7 +104,7 @@ fn solo_requests_each_take_a_slot_and_finish_as_their_runner_completes() {
         assert_eq!(pool.members(departure).count(), 1);
         assert_eq!(pool.members(departure).next(), Some(departure.leader));
         assert_eq!(departure.last, departure.leader, "a trip of one");
-        assert!(!departure.exclusive && !departure.passing);
+        assert!(!departure.exclusive && !departure.bypass);
         assert_eq!(pool.trip(departure.group).progress(), Progress::Underway);
         pool.complete(departure);
     }
@@ -529,7 +529,7 @@ fn an_exclusive_job_fences_drains_and_runs_alone() {
         pass(&mut scheduler, now).is_empty(),
         "waiting for the drain"
     );
-    assert_eq!(pool.ledger().fence(), Fence::Raised);
+    assert_eq!(pool.ledger().exclusive(), ExclusiveState::Draining);
     assert_eq!(exclusive.state(), State::Scheduled);
 
     let fenced_out = pool.submit(Submission::new(Profile::write(), "work"));
@@ -543,9 +543,9 @@ fn an_exclusive_job_fences_drains_and_runs_alone() {
     ));
     let passing = pass(&mut scheduler, now);
     assert_eq!(passing.len(), 1, "brief critical work passes");
-    assert!(passing[0].passing);
+    assert!(passing[0].bypass);
     assert_eq!(passing[0].leader, probe.index());
-    assert_eq!(pool.ledger().passing(), 1);
+    assert_eq!(pool.ledger().bypass(), 1);
 
     pool.complete(&running[0]);
     assert_eq!(pool.ledger().busy(), 0, "drained");
@@ -553,13 +553,13 @@ fn an_exclusive_job_fences_drains_and_runs_alone() {
     assert_eq!(alone.len(), 1, "the exclusive job goes");
     assert!(alone[0].exclusive);
     assert_eq!(alone[0].leader, exclusive.index());
-    assert_eq!(pool.ledger().fence(), Fence::Held);
+    assert_eq!(pool.ledger().exclusive(), ExclusiveState::Held);
     assert_eq!(busy.state(), State::Done);
     assert!(pass(&mut scheduler, now).is_empty(), "still fenced");
 
     pool.complete(&passing[0]);
     pool.complete(&alone[0]);
-    assert_eq!(pool.ledger().fence(), Fence::Open);
+    assert_eq!(pool.ledger().exclusive(), ExclusiveState::Open);
     let after = pass(&mut scheduler, now);
     assert_eq!(after.len(), 1, "the fenced-out one goes at last");
     assert_eq!(after[0].leader, fenced_out.index());
@@ -792,7 +792,7 @@ fn next_is_the_earliest_of_the_hold_expiry_and_the_patience_deadline() {
 fn fence_patience_sends_the_exclusive_job_beside_a_straggler() {
     let (pool, mut scheduler) = pool(2);
     let patience = Duration::from_millis(10);
-    scheduler.policy_mut().fence_patience = patience;
+    scheduler.policy_mut().drain_timeout = patience;
     let now = Instant::now();
     let straggler = pool.submit(Submission::new(Profile::write(), "slow"));
     let running = pass(&mut scheduler, now);
@@ -801,7 +801,7 @@ fn fence_patience_sends_the_exclusive_job_beside_a_straggler() {
     let exclusive = pool.submit(Submission::new(EXCLUSIVE, "migrate"));
     let (passed, departures) = timed(&mut scheduler, now);
     assert!(departures.is_empty(), "waiting for the drain");
-    assert_eq!(pool.ledger().fence(), Fence::Raised);
+    assert_eq!(pool.ledger().exclusive(), ExclusiveState::Draining);
     assert_eq!(passed.next, Some(now + patience), "raised at `now`");
 
     let (passed, departures) = timed(&mut scheduler, now + patience / 2);
@@ -812,14 +812,14 @@ fn fence_patience_sends_the_exclusive_job_beside_a_straggler() {
     assert_eq!(departures.len(), 1, "out of patience: it goes");
     assert!(departures[0].exclusive);
     assert_eq!(departures[0].leader, exclusive.index());
-    assert_eq!(pool.ledger().fence(), Fence::Held);
+    assert_eq!(pool.ledger().exclusive(), ExclusiveState::Held);
     assert_eq!(pool.ledger().busy(), 1, "beside the straggler");
     assert_eq!(passed.next, None);
     assert_eq!(straggler.state(), State::Scheduled);
 
     pool.complete(&running[0]);
     pool.complete(&departures[0]);
-    assert_eq!(pool.ledger().fence(), Fence::Open);
+    assert_eq!(pool.ledger().exclusive(), ExclusiveState::Open);
     pass(&mut scheduler, now + patience);
     assert_eq!(
         (straggler.state(), exclusive.state()),
@@ -995,7 +995,7 @@ fn work_promoted_to_deferred_counts_its_patience_from_the_pass_that_moves_it() {
     ));
     let (passed, departures) = counted_timed(&mut scheduler, now);
     assert!(departures.is_empty());
-    assert_eq!(pool.ledger().fence(), Fence::Raised);
+    assert_eq!(pool.ledger().exclusive(), ExclusiveState::Draining);
     assert_eq!(low.state(), State::Scheduled, "waiting behind the fence");
     assert_eq!(passed.next, None, "nothing timed");
 
@@ -2007,11 +2007,11 @@ fn a_second_complete_is_nothing_and_a_made_up_one_is_wrong_counts_and_nothing_wo
         leader: 1,
         last: 1,
         exclusive: false,
-        passing: true,
+        bypass: true,
     });
     assert_eq!(
         pool.ledger(),
-        Ledger::of(0, u8::MAX, opportunistic, Fence::Open, 2).with_weight(WEIGHT_ALL)
+        Ledger::of(0, u8::MAX, opportunistic, ExclusiveState::Open, 2).with_weight(WEIGHT_ALL)
     );
     assert!(pass(&mut scheduler, now).is_empty());
 }

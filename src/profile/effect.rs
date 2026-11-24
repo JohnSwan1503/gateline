@@ -30,9 +30,9 @@ pub enum Access {
     /// fence: nothing new is admitted but what the policy lets past, the work in flight drains,
     /// the job runs, and the fence comes down. The policy says what may pass, how much of it
     /// may run beside the job, and how long the job waits for the drain; see
-    /// [`Policy::passes_fence`](crate::Policy::passes_fence),
-    /// [`Policy::beside`](crate::Policy::beside) and
-    /// [`Policy::fence_patience`](crate::Policy::fence_patience).
+    /// [`Policy::bypasses_exclusive`](crate::Policy::bypasses_exclusive),
+    /// [`Policy::bypass_slots`](crate::Policy::bypass_slots) and
+    /// [`Policy::drain_timeout`](crate::Policy::drain_timeout).
     Exclusive = 0b111,
 }
 

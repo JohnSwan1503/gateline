@@ -28,7 +28,7 @@ use crate::{
     Policy,
     Submission,
     ledger::{
-        Fence,
+        ExclusiveState,
         Ledger,
     },
     profile::{
@@ -209,20 +209,20 @@ impl Rng {
 fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
     let requests = 64;
     let policy = Policy::for_slots(slots);
-    let beside = policy.beside;
+    let beside = policy.bypass_slots;
     let (pool, scheduler) = Pool::<P, A>::new(slots, requests, policy);
     let occupancy = Arc::new(Occupancy::new(slots, beside));
     let stats = Arc::new(Stats::default());
     let handle = {
         let (runner, occupancy, stats) = (pool.clone(), Arc::clone(&occupancy), Arc::clone(&stats));
         crate::driver::spawn(pool.clone(), scheduler, move |departure| {
-            occupancy.enter(departure.slot, departure.exclusive, departure.passing);
+            occupancy.enter(departure.slot, departure.exclusive, departure.bypass);
             for member in runner.members(&departure) {
                 if let Some(payload) = runner.payload(member) {
                     let _ = runner.respond(member, payload + 1);
                 }
             }
-            occupancy.leave(departure.slot, departure.exclusive, departure.passing);
+            occupancy.leave(departure.slot, departure.exclusive, departure.bypass);
             stats.dispatched.fetch_add(1, SeqCst);
             runner.complete(&departure);
         })
@@ -291,8 +291,8 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
                         // Polled once, then given up whatever it said.
                         match leasing.poll(&mut cx) {
                             Poll::Ready(Ok(lease)) => {
-                                occupancy.enter(lease.slot, lease.exclusive(), lease.passing());
-                                occupancy.leave(lease.slot, lease.exclusive(), lease.passing());
+                                occupancy.enter(lease.slot, lease.exclusive(), lease.bypass());
+                                occupancy.leave(lease.slot, lease.exclusive(), lease.bypass());
                                 drop(lease);
                             }
                             Poll::Ready(Err(_)) => {}
@@ -317,14 +317,14 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
                     if lease.exclusive() {
                         stats.exclusive.fetch_add(1, SeqCst);
                     }
-                    if lease.passing() {
+                    if lease.bypass() {
                         stats.passing.fetch_add(1, SeqCst);
                     }
-                    occupancy.enter(lease.slot, lease.exclusive(), lease.passing());
+                    occupancy.enter(lease.slot, lease.exclusive(), lease.bypass());
                     if rng.next().is_multiple_of(4) {
                         thread::yield_now();
                     }
-                    occupancy.leave(lease.slot, lease.exclusive(), lease.passing());
+                    occupancy.leave(lease.slot, lease.exclusive(), lease.bypass());
                     drop(lease);
                 }
             });
@@ -437,14 +437,14 @@ fn an_exclusive_leasing_dropped_while_draining_lowers_the_fence() {
     let mut job = pool.acquire(exclusive_profile(Priority::Interactive));
     assert!(job.poll(&mut cx()).is_pending());
     assert!(pass(&mut scheduler).is_empty());
-    assert_eq!(pool.ledger().fence(), Fence::Raised);
+    assert_eq!(pool.ledger().exclusive(), ExclusiveState::Draining);
     drop(job);
     drop(held);
     assert!(
         pass(&mut scheduler).is_empty(),
         "granted to nobody: completed by the scheduler"
     );
-    assert_eq!(pool.ledger().fence(), Fence::Open, "lowered");
+    assert_eq!(pool.ledger().exclusive(), ExclusiveState::Open, "lowered");
     pass(&mut scheduler);
     assert_eq!(pool.ledger(), Ledger::new(2));
     let again = fast(&pool, Profile::write());
@@ -465,7 +465,7 @@ fn a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
         pass(&mut scheduler).is_empty(),
         "granted, to a caller that will never poll"
     );
-    assert_eq!(pool.ledger().fence(), Fence::Held);
+    assert_eq!(pool.ledger().exclusive(), ExclusiveState::Held);
     let mut next = pool.acquire(Profile::write());
     assert!(next.poll(&mut cx()).is_pending());
     for _ in 0..3 {
@@ -475,7 +475,7 @@ fn a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
         next.poll(&mut cx()).is_pending(),
         "never granted: the fence is held"
     );
-    assert_eq!(pool.ledger().fence(), Fence::Held);
+    assert_eq!(pool.ledger().exclusive(), ExclusiveState::Held);
     // Compare: a forgotten ticket for a dispatched exclusive job.
     let (pool2, mut scheduler2) = Pool::<P, A>::new(2, 8, Policy::for_slots(2));
     let ticket = pool2.submit(Submission::new(exclusive_profile(Priority::Interactive), 1));
@@ -484,7 +484,11 @@ fn a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
     assert_eq!(departures.len(), 1);
     pool2.complete(&departures[0]);
     pass(&mut scheduler2);
-    assert_eq!(pool2.ledger().fence(), Fence::Open, "the runner lowered it");
+    assert_eq!(
+        pool2.ledger().exclusive(),
+        ExclusiveState::Open,
+        "the runner lowered it"
+    );
     drop(next);
 }
 

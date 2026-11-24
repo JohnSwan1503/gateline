@@ -402,7 +402,7 @@ fn what_passes_a_fence_and_the_job_behind_it_move_no_weight() {
     let _probe = pool.submit(Submission::new(at(Priority::Critical), "probe").weighing(700));
     let passing = pass(&mut scheduler);
     assert_eq!(passing.len(), 1, "the probe passes the fence");
-    assert!(passing[0].passing);
+    assert!(passing[0].bypass);
     assert_eq!(pool.ledger().weight(), 3, "unweighed");
     pool.complete(&passing[0]);
     assert_eq!(pool.ledger().weight(), 3);

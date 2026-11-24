@@ -24,7 +24,7 @@ use crate::{
     Policy,
     Submission,
     ledger::{
-        Fence,
+        ExclusiveState,
         queued_bit,
     },
     profile::{
@@ -348,7 +348,7 @@ fn a_fence_stops_leases_and_waits_for_the_ones_out_to_drain() {
     );
     let mut job = queued(&pool, exclusive);
     assert!(pass(&mut scheduler).is_empty());
-    assert_eq!(pool.ledger().fence(), Fence::Raised);
+    assert_eq!(pool.ledger().exclusive(), ExclusiveState::Draining);
     let [first, second] = held;
     drop(first);
     assert!(pool.bell().is_rung(), "the drain is awaited");
@@ -360,10 +360,14 @@ fn a_fence_stops_leases_and_waits_for_the_ones_out_to_drain() {
     pass(&mut scheduler);
     let lease = granted(&mut job);
     assert!(lease.exclusive());
-    assert_eq!(pool.ledger().fence(), Fence::Held);
+    assert_eq!(pool.ledger().exclusive(), ExclusiveState::Held);
     assert!(fast_or_none(&pool, Profile::write()).is_none(), "fenced");
     drop(lease);
-    assert_eq!(pool.ledger().fence(), Fence::Open, "lowered by the drop");
+    assert_eq!(
+        pool.ledger().exclusive(),
+        ExclusiveState::Open,
+        "lowered by the drop"
+    );
     pass(&mut scheduler);
     let lease = granted(&mut blocked);
     drop((lease, blocked, job));

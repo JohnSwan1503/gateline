@@ -188,7 +188,7 @@ pub use lease::{
     Permit,
 };
 pub use ledger::{
-    Fence,
+    ExclusiveState,
     Ledger,
     Limit,
 };

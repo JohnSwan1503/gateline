@@ -1160,7 +1160,7 @@ fn main() {
         "AtomicLedger::load + admits (turned away)",
         ITERS,
         &threads,
-        || AtomicLedger::new(Ledger::new(8).raised()),
+        || AtomicLedger::new(Ledger::new(8).draining()),
         nothing,
         |pool, _| {
             black_box(pool.load().admits(Priority::Interactive, Limit::slots(8)));

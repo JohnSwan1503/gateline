@@ -52,16 +52,16 @@ pub struct Policy {
     /// admitted while the hold was zero is not held.
     pub batch_hold: Duration,
     /// Slots that work the fence lets past may hold beside an exclusive job.
-    pub beside: u8,
+    pub bypass_slots: u8,
     /// How long an exclusive job waits for the ordinary slots to drain. Once it has waited
     /// this long the scheduler holds the fence and sends it anyway, beside the stragglers,
     /// which is this policy's call to make: the job then runs alongside whatever had not
     /// finished. `Duration::MAX` waits for ever.
-    pub fence_patience: Duration,
+    pub drain_timeout: Duration,
     /// May this profile take a general slot at all? The default keeps open-ended holds out.
     pub may_take: fn(Profile) -> bool,
     /// May this profile go past a raised fence? The default lets brief critical work past.
-    pub passes_fence: fn(Profile) -> bool,
+    pub bypasses_exclusive: fn(Profile) -> bool,
     /// What becomes of a trip of this profile, the leader's, when a caller leading it goes away
     /// mid-flight. The default re-leads reads, and ends anything that changes state, since
     /// running a write again may apply it twice.
@@ -85,10 +85,10 @@ impl Policy {
             patience: Duration::from_millis(100),
             coalesce_window: [Duration::from_millis(1); 4],
             batch_hold: Duration::ZERO,
-            beside: 1,
-            fence_patience: Duration::MAX,
+            bypass_slots: 1,
+            drain_timeout: Duration::MAX,
             may_take: |profile| !matches!(profile.hold(), Hold::OpenEnded),
-            passes_fence: |profile| {
+            bypasses_exclusive: |profile| {
                 matches!(profile.priority(), Priority::Critical)
                     && matches!(profile.hold(), Hold::Brief)
                     && !matches!(profile.access(), Access::Exclusive)
@@ -138,11 +138,11 @@ impl Policy {
         (self.may_take)(profile)
     }
 
-    /// May `profile` go past a raised fence? Calls the [`passes_fence`](Policy::passes_fence)
+    /// May `profile` go past a raised fence? Calls the [`bypasses_exclusive`](Policy::bypasses_exclusive)
     /// field.
     #[inline]
-    pub fn passes_fence(&self, profile: Profile) -> bool {
-        (self.passes_fence)(profile)
+    pub fn bypasses_exclusive(&self, profile: Profile) -> bool {
+        (self.bypasses_exclusive)(profile)
     }
 }
 
@@ -194,9 +194,12 @@ mod tests {
             "open-ended holds stay out of general slots"
         );
         let probe = Profile::read().with_priority(Priority::Critical);
-        assert!(policy.passes_fence(probe), "brief critical work passes");
         assert!(
-            !policy.passes_fence(Profile::read()),
+            policy.bypasses_exclusive(probe),
+            "brief critical work passes"
+        );
+        assert!(
+            !policy.bypasses_exclusive(Profile::read()),
             "interactive does not"
         );
         let migration = Profile::new(
@@ -205,11 +208,14 @@ mod tests {
             Sharing::Unshared,
             Priority::Critical,
         );
-        assert!(!policy.passes_fence(migration), "nor another exclusive job");
+        assert!(
+            !policy.bypasses_exclusive(migration),
+            "nor another exclusive job"
+        );
         assert_eq!(
             policy.coalesce_window(Priority::Background),
             Duration::from_millis(1)
         );
-        assert_eq!(policy.fence_patience, Duration::MAX, "waits for the drain");
+        assert_eq!(policy.drain_timeout, Duration::MAX, "waits for the drain");
     }
 }

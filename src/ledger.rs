@@ -76,7 +76,7 @@
 #![cfg_attr(feature = "internals", doc = "```")]
 #![cfg_attr(not(feature = "internals"), doc = "```ignore")]
 //! use gateline::{
-//!     Fence,
+//!     ExclusiveState,
 //!     Ledger,
 //!     Limit,
 //!     internals::AtomicLedger,
@@ -96,9 +96,9 @@
 //! // An exclusive job raises the fence and waits for the ordinary work to drain.
 //! pool.raise();
 //! assert!(pool.take(Priority::Interactive, 1, all).is_err(), "fenced");
-//! assert!(!pool.release(1).last_out());
+//! assert!(!pool.release(1).drained());
 //! assert!(
-//!     pool.release(1).last_out(),
+//!     pool.release(1).drained(),
 //!     "the drain is over, and the scheduler sends the exclusive job"
 //! );
 //! pool.hold();
@@ -112,7 +112,7 @@
 //! );
 //! pool.release_passing();
 //! pool.lower();
-//! assert_eq!(pool.load().fence(), Fence::Open);
+//! assert_eq!(pool.load().exclusive(), ExclusiveState::Open);
 //!
 //! // Under load, shed the opportunistic work.
 //! pool.raise_floor(Priority::Background);
@@ -135,7 +135,7 @@ mod tests;
 
 use core::fmt;
 
-pub use fence::Fence;
+pub use fence::ExclusiveState;
 
 use crate::{
     line::Line,
@@ -228,7 +228,13 @@ impl Ledger {
 
     /// A pool in exactly this state, with nothing queued and no weight.
     #[cfg(any(test, feature = "internals"))]
-    pub const fn of(busy: u16, passing: u8, floor: Priority, fence: Fence, slots: u16) -> Ledger {
+    pub const fn of(
+        busy: u16,
+        passing: u8,
+        floor: Priority,
+        fence: ExclusiveState,
+        slots: u16,
+    ) -> Ledger {
         Ledger {
             bits: floor_lane(floor) | fence_lane(fence) | busy_lane(busy) | passing_lane(passing),
             slots,
@@ -274,7 +280,7 @@ impl Ledger {
 
     /// One more slot held past the fence.
     #[cfg(any(test, feature = "internals"))]
-    pub const fn passed(self) -> Ledger {
+    pub const fn bypass_taken(self) -> Ledger {
         Ledger {
             bits: self.bits.wrapping_add(passing_lane(1)),
             ..self
@@ -283,7 +289,7 @@ impl Ledger {
 
     /// One passing slot given back.
     #[cfg(any(test, feature = "internals"))]
-    pub const fn passing_released(self) -> Ledger {
+    pub const fn bypass_released(self) -> Ledger {
         Ledger {
             bits: self.bits.wrapping_sub(passing_lane(1)),
             ..self
@@ -310,27 +316,27 @@ impl Ledger {
 
     /// The fence raised, if it was open.
     #[cfg(any(test, feature = "internals"))]
-    pub const fn raised(self) -> Ledger {
+    pub const fn draining(self) -> Ledger {
         Ledger {
-            bits: self.bits | fence_lane(Fence::Raised),
+            bits: self.bits | fence_lane(ExclusiveState::Draining),
             ..self
         }
     }
 
     /// The fence held.
     #[cfg(any(test, feature = "internals"))]
-    pub const fn held(self) -> Ledger {
+    pub const fn exclusive_held(self) -> Ledger {
         Ledger {
-            bits: self.bits | fence_lane(Fence::Held),
+            bits: self.bits | fence_lane(ExclusiveState::Held),
             ..self
         }
     }
 
     /// The fence lowered.
     #[cfg(any(test, feature = "internals"))]
-    pub const fn lowered(self) -> Ledger {
+    pub const fn opened(self) -> Ledger {
         Ledger {
-            bits: self.bits & !fence_lane(Fence::Held),
+            bits: self.bits & !fence_lane(ExclusiveState::Held),
             ..self
         }
     }
@@ -366,7 +372,7 @@ impl Ledger {
 
     /// Slots held by work admitted past a fence.
     #[inline(always)]
-    pub const fn passing(&self) -> u8 {
+    pub const fn bypass(&self) -> u8 {
         (self.bits >> PASSING_SHIFT) as u8
     }
 
@@ -392,20 +398,22 @@ impl Ledger {
     /// Whether an exclusive job has the pool: held if the lane's high bit is set, and raised if
     /// only its low one is.
     #[inline(always)]
-    pub const fn fence(&self) -> Fence {
-        if self.bits & (fence_lane(Fence::Held) & !fence_lane(Fence::Raised)) != 0 {
-            Fence::Held
+    pub const fn exclusive(&self) -> ExclusiveState {
+        if self.bits & (fence_lane(ExclusiveState::Held) & !fence_lane(ExclusiveState::Draining))
+            != 0
+        {
+            ExclusiveState::Held
         } else if self.fenced() {
-            Fence::Raised
+            ExclusiveState::Draining
         } else {
-            Fence::Open
+            ExclusiveState::Open
         }
     }
 
     /// Is an exclusive job waiting or running? One bit of the word.
     #[inline(always)]
     const fn fenced(&self) -> bool {
-        self.bits & fence_lane(Fence::Raised) != 0
+        self.bits & fence_lane(ExclusiveState::Draining) != 0
     }
 
     /// How many slots there are.
@@ -417,7 +425,7 @@ impl Ledger {
     /// counted itself over.
     #[inline(always)]
     pub const fn free(&self) -> u16 {
-        let held = self.busy() as u32 + self.passing() as u32;
+        let held = self.busy() as u32 + self.bypass() as u32;
         if held >= self.slots as u32 {
             0
         } else {
@@ -459,15 +467,15 @@ impl Ledger {
     /// Would a take past the fence stick, with the policy allowing `limit` slots beside the
     /// exclusive job? Fenced, under the limit, and a slot free.
     #[inline(always)]
-    pub(crate) const fn admits_past(&self, limit: u8) -> bool {
-        self.fenced() && self.passing() < limit && self.free() > 0
+    pub(crate) const fn admits_bypass(&self, limit: u8) -> bool {
+        self.fenced() && self.bypass() < limit && self.free() > 0
     }
 
     /// For the word a release returns: was that the last ordinary slot out from under a
     /// fence? The drain is over.
     #[cfg(any(test, feature = "internals"))]
     #[inline(always)]
-    pub const fn last_out(&self) -> bool {
+    pub const fn drained(&self) -> bool {
         self.fenced() && self.busy() == 1
     }
 }
@@ -476,11 +484,11 @@ impl fmt::Debug for Ledger {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Ledger")
             .field("busy", &self.busy())
-            .field("passing", &self.passing())
+            .field("bypass", &self.bypass())
             .field("weight", &self.weight())
             .field("floor", &self.floor())
             .field("queued", &format_args!("{:#06b}", self.queued()))
-            .field("fence", &self.fence())
+            .field("exclusive", &self.exclusive())
             .field("slots", &self.slots)
             .finish()
     }
@@ -517,7 +525,7 @@ const fn queue_lane(queued: u8) -> u64 {
 }
 
 /// The word with only this fence in the fence lane.
-const fn fence_lane(fence: Fence) -> u64 {
+const fn fence_lane(fence: ExclusiveState) -> u64 {
     (fence.discriminant() as u64) << FENCE_SHIFT
 }
 
@@ -529,9 +537,9 @@ const _: () = {
         "the floor fits its bits"
     );
     assert!(floor_lane(Priority::Critical) < queue_lane(1));
-    assert!(queue_lane(QUEUED) < fence_lane(Fence::Raised));
+    assert!(queue_lane(QUEUED) < fence_lane(ExclusiveState::Draining));
     assert!(
-        fence_lane(Fence::Held) < busy_lane(1),
+        fence_lane(ExclusiveState::Held) < busy_lane(1),
         "the counts sit on top"
     );
     assert!(busy_lane(u16::MAX) < passing_lane(1));
@@ -671,17 +679,17 @@ impl AtomicLedger {
         prior
     }
 
-    /// Take a slot past the fence, if the pool admits one; see [`Ledger::admits_past`]. Same
+    /// Take a slot past the fence, if the pool admits one; see [`Ledger::admits_bypass`]. Same
     /// shape as [`take`](AtomicLedger::take), in the passing lane, and with no weight: what
     /// runs beside an exclusive job is counted by the slot.
     #[inline]
     pub fn take_bypass(&self, limit: u8) -> Result<Ledger, Ledger> {
         let seen = self.load();
-        if !seen.admits_past(limit) {
+        if !seen.admits_bypass(limit) {
             return Err(seen);
         }
         let prior = self.pool(self.word.fetch_add(passing_lane(1), Ordering::AcqRel));
-        if prior.admits_past(limit) {
+        if prior.admits_bypass(limit) {
             Ok(prior)
         } else {
             self.word.fetch_sub(passing_lane(1), Ordering::AcqRel);
@@ -694,7 +702,7 @@ impl AtomicLedger {
     #[inline]
     pub fn release_passing(&self) -> Ledger {
         let prior = self.pool(self.word.fetch_sub(passing_lane(1), Ordering::AcqRel));
-        debug_assert!(prior.passing() > 0, "released a passing slot nobody held");
+        debug_assert!(prior.bypass() > 0, "released a passing slot nobody held");
         prior
     }
 }
@@ -758,7 +766,7 @@ impl AtomicLedger {
     pub fn raise(&self) -> Ledger {
         self.pool(
             self.word
-                .fetch_or(fence_lane(Fence::Raised), Ordering::AcqRel),
+                .fetch_or(fence_lane(ExclusiveState::Draining), Ordering::AcqRel),
         )
     }
 
@@ -767,7 +775,7 @@ impl AtomicLedger {
     pub fn hold(&self) -> Ledger {
         self.pool(
             self.word
-                .fetch_or(fence_lane(Fence::Held), Ordering::AcqRel),
+                .fetch_or(fence_lane(ExclusiveState::Held), Ordering::AcqRel),
         )
     }
 
@@ -777,7 +785,7 @@ impl AtomicLedger {
     pub fn lower(&self) -> Ledger {
         self.pool(
             self.word
-                .fetch_and(!fence_lane(Fence::Held), Ordering::AcqRel),
+                .fetch_and(!fence_lane(ExclusiveState::Held), Ordering::AcqRel),
         )
     }
 }

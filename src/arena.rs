@@ -43,7 +43,7 @@ use core::{
     },
 };
 
-use crate::line::CachePadded;
+use crate::cache_padded::CachePadded;
 
 /// `capacity` entries at indices `1..=capacity`, and a bitmap of which are claimed.
 pub struct Slab<T> {

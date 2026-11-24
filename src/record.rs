@@ -36,8 +36,8 @@
 
 use crate::{
     arena::Slab,
+    cache_padded::CachePadded,
     handoff::Handoff,
-    line::CachePadded,
     node::Node,
 };
 

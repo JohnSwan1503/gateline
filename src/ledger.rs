@@ -138,7 +138,7 @@ use core::fmt;
 pub use fence::ExclusiveState;
 
 use crate::{
-    line::CachePadded,
+    cache_padded::CachePadded,
     profile::Priority,
     sync::{
         AtomicU64,

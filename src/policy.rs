@@ -102,16 +102,16 @@ impl Policy {
 
     /// What `urgency` may hold: its slots and its weight mark.
     #[inline]
-    pub const fn limit(&self, urgency: Priority) -> Limit {
+    pub const fn limit(&self, priority: Priority) -> Limit {
         Limit::new(
-            self.slot_limits[urgency.index()],
-            self.weight_limits[urgency.index()],
+            self.slot_limits[priority.index()],
+            self.weight_limits[priority.index()],
         )
     }
 
     /// Every urgency's limit, by [`Priority::index`].
     pub(crate) fn every_limit(&self) -> [Limit; 4] {
-        Priority::ALL.map(|urgency| self.limit(urgency))
+        Priority::ALL.map(|priority| self.limit(priority))
     }
 
     /// May a rider of every urgency join a trip in flight, for some while?
@@ -130,8 +130,8 @@ impl Policy {
 
     /// How long after a trip departs a rider at `urgency` may still join it.
     #[inline]
-    pub const fn coalesce_window(&self, urgency: Priority) -> Duration {
-        self.coalesce_window[urgency.index()]
+    pub const fn coalesce_window(&self, priority: Priority) -> Duration {
+        self.coalesce_window[priority.index()]
     }
 
     /// May `profile` take a general slot at all? Calls the [`accepts`](Policy::accepts)
@@ -171,13 +171,13 @@ mod tests {
         assert_eq!(Policy::for_slots(2).slot_limits, [1, 1, 2, 2]);
         assert_eq!(policy.limit(Priority::BestEffort), Limit::slots(4));
         assert_eq!(policy.limit(Priority::Critical), Limit::slots(8));
-        let marked = Policy {
+        let limited = Policy {
             weight_limits: [10, 20, u32::MAX, u32::MAX],
             ..policy
         };
-        assert_eq!(marked.limit(Priority::Background), Limit::new(6, 20));
+        assert_eq!(limited.limit(Priority::Background), Limit::new(6, 20));
         assert_eq!(
-            marked.every_limit(),
+            limited.every_limit(),
             [
                 Limit::new(4, 10),
                 Limit::new(6, 20),

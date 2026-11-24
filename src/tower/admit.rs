@@ -148,7 +148,7 @@ where
             .into_raw();
         AdmitFuture {
             state: State::Waiting { service, request },
-            hold: AdmitGuard {
+            guard: AdmitGuard {
                 pool,
                 held: Held::Asking(asking),
             },
@@ -180,15 +180,15 @@ impl<Req, Res> AdmitGuard<Req, Res> {
         };
         // SAFETY: `asking` came from an `Acquire` of this pool, in `call` or below, and is
         // put back on here once: `held` was emptied of it above.
-        let mut leasing = unsafe { Acquire::from_raw(&self.pool, asking) };
-        match leasing.poll(cx) {
+        let mut acquire = unsafe { Acquire::from_raw(&self.pool, asking) };
+        match acquire.poll(cx) {
             Poll::Pending => {
-                self.held = Held::Asking(leasing.into_raw());
+                self.held = Held::Asking(acquire.into_raw());
                 Poll::Pending
             }
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Ready(Ok(lease)) => {
-                self.held = Held::Slot(lease.into_raw());
+            Poll::Ready(Ok(permit)) => {
+                self.held = Held::Slot(permit.into_raw());
                 Poll::Ready(Ok(()))
             }
         }
@@ -223,7 +223,7 @@ pin_project! {
     {
         #[pin]
         state: State<S, ServiceRequest>,
-        hold: AdmitGuard<Req, Res>,
+        guard: AdmitGuard<Req, Res>,
     }
 }
 
@@ -259,7 +259,7 @@ where
         loop {
             match this.state.as_mut().project() {
                 StateProj::Waiting { .. } => {
-                    let admitted = ready!(this.hold.poll(cx));
+                    let admitted = ready!(this.guard.poll(cx));
                     let StateOwn::Waiting {
                         mut service,
                         request,
@@ -277,7 +277,7 @@ where
                     let output = ready!(response.poll(cx));
                     // The response's future goes first, and whatever it held, then the slot.
                     this.state.set(State::Done);
-                    this.hold.release();
+                    this.guard.release();
                     return Poll::Ready(output.map_err(Error::Service));
                 }
                 StateProj::Done => panic!("polled after it resolved"),

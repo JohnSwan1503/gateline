@@ -146,15 +146,15 @@ where
         // place, as in `Admit`: this request may be the one that calls it.
         let clone = self.inner.clone();
         let service = mem::replace(&mut self.inner, clone);
-        let mut hold = ShareGuard {
+        let mut guard = ShareGuard {
             pool: self.pool.clone(),
             held: Held::Nothing,
         };
         // Entered here, not at the first poll, so requests wait in the order they were made.
-        hold.enter(asked);
+        guard.enter(asked);
         ShareFuture {
             state: State::Entered { service, request },
-            hold,
+            guard,
             asked,
         }
     }
@@ -207,19 +207,19 @@ impl<Res> ShareGuard<Res> {
         };
         // SAFETY: `entered` came from an `Enter` of this pool, in `enter` or below, and is
         // put back on here once: `held` was emptied of it above.
-        let mut entering = unsafe { Enter::from_raw(&self.pool, entered) };
-        match entering.poll(cx) {
+        let mut enter = unsafe { Enter::from_raw(&self.pool, entered) };
+        match enter.poll(cx) {
             Poll::Pending => {
-                self.held = Held::Entered(entering.into_raw());
+                self.held = Held::Entered(enter.into_raw());
                 Poll::Pending
             }
-            Poll::Ready(Entered::Leader(lead)) => {
-                self.held = Held::Leading(lead.into_raw());
+            Poll::Ready(Entered::Leader(leader)) => {
+                self.held = Held::Leading(leader.into_raw());
                 Poll::Ready(EnteredOwned::Leader)
             }
             // Cloned out of the cell the leader put it in, and the cell left.
-            Poll::Ready(Entered::Done(answer)) => {
-                Poll::Ready(EnteredOwned::Done(Res::clone(&answer)))
+            Poll::Ready(Entered::Done(response)) => {
+                Poll::Ready(EnteredOwned::Done(Res::clone(&response)))
             }
             Poll::Ready(Entered::NoResponse) => Poll::Ready(EnteredOwned::NoResponse),
             Poll::Ready(Entered::Rejected) => Poll::Ready(EnteredOwned::Rejected),
@@ -238,13 +238,13 @@ impl<Res> ShareGuard<Res> {
         };
         // SAFETY: `leading` came from a `Leader` of this pool, in `poll`, and is put back on
         // once.
-        let lead = unsafe { Leader::from_raw(&self.pool, leading) };
+        let leader = unsafe { Leader::from_raw(&self.pool, leading) };
         if let Some(response) = response {
             // Refused only if a leader before this one answered and then went away: what it
             // put is what the others read.
-            let _ = lead.respond(response.clone());
+            let _ = leader.respond(response.clone());
         }
-        lead.finish();
+        leader.finish();
     }
 
     /// Give up whatever is held.
@@ -277,7 +277,7 @@ pin_project! {
     {
         #[pin]
         state: State<S, ServiceRequest>,
-        hold: ShareGuard<S::Response>,
+        guard: ShareGuard<S::Response>,
         // What the request asked, to ask again if whoever led it answers nothing.
         asked: Submission<()>,
     }
@@ -316,7 +316,7 @@ where
         let mut this = self.project();
         loop {
             match this.state.as_mut().project() {
-                StateProj::Entered { .. } => match ready!(this.hold.poll(cx)) {
+                StateProj::Entered { .. } => match ready!(this.guard.poll(cx)) {
                     EnteredOwned::Leader => {
                         let StateOwn::Entered {
                             mut service,
@@ -335,7 +335,7 @@ where
                     // Nothing to read: the leader's service failed it, or the leader went
                     // away and the policy ended its trip. This request asks again, and may
                     // lead: it still has its own service and request.
-                    EnteredOwned::NoResponse => this.hold.enter(*this.asked),
+                    EnteredOwned::NoResponse => this.guard.enter(*this.asked),
                     EnteredOwned::Rejected => {
                         this.state.set(State::Done);
                         return Poll::Ready(Err(Error::Rejected));
@@ -349,7 +349,7 @@ where
                     let output = ready!(response.poll(cx));
                     // The response's future goes first, and whatever it held, then the trip.
                     this.state.set(State::Done);
-                    this.hold.finish(output.as_ref().ok());
+                    this.guard.finish(output.as_ref().ok());
                     return Poll::Ready(output.map_err(Error::Service));
                 }
                 StateProj::Done => panic!("polled after it resolved"),

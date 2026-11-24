@@ -92,7 +92,7 @@ fn solo_requests_each_take_a_slot_and_finish_as_their_runner_completes() {
 
     let departures = pass(&mut scheduler, now);
     assert_eq!(departures.len(), 2, "two slots");
-    assert_eq!(pool.ledger().busy(), 2);
+    assert_eq!(pool.status().busy(), 2);
     assert_eq!(a.state(), State::Scheduled);
     assert_eq!(
         c.state(),
@@ -108,7 +108,7 @@ fn solo_requests_each_take_a_slot_and_finish_as_their_runner_completes() {
         assert_eq!(pool.trip(departure.group).progress(), Progress::Underway);
         pool.complete(departure);
     }
-    assert_eq!(pool.ledger().busy(), 0);
+    assert_eq!(pool.status().busy(), 0);
     assert_eq!(
         (a.state(), b.state()),
         (State::Done, State::Done),
@@ -130,7 +130,7 @@ fn solo_requests_each_take_a_slot_and_finish_as_their_runner_completes() {
         !pool.shared().requests.is_claimed(index),
         "the caller was last to touch it"
     );
-    assert_eq!(pool.ledger(), Ledger::new(2));
+    assert_eq!(pool.status(), PoolStatus::new(2));
 }
 
 #[test]
@@ -339,7 +339,7 @@ fn cancelled_while_waiting_is_refused_and_freed() {
     );
     assert!(pass(&mut scheduler, Instant::now()).is_empty());
     assert!(!pool.shared().requests.is_claimed(index));
-    assert_eq!(pool.ledger().busy(), 0);
+    assert_eq!(pool.status().busy(), 0);
 }
 
 #[test]
@@ -529,7 +529,7 @@ fn an_exclusive_job_fences_drains_and_runs_alone() {
         pass(&mut scheduler, now).is_empty(),
         "waiting for the drain"
     );
-    assert_eq!(pool.ledger().exclusive(), ExclusiveState::Draining);
+    assert_eq!(pool.status().exclusive(), ExclusiveState::Draining);
     assert_eq!(exclusive.state(), State::Scheduled);
 
     let fenced_out = pool.submit(Submission::new(Profile::write(), "work"));
@@ -545,21 +545,21 @@ fn an_exclusive_job_fences_drains_and_runs_alone() {
     assert_eq!(passing.len(), 1, "brief critical work passes");
     assert!(passing[0].bypass);
     assert_eq!(passing[0].leader, probe.index());
-    assert_eq!(pool.ledger().bypass(), 1);
+    assert_eq!(pool.status().bypass(), 1);
 
     pool.complete(&running[0]);
-    assert_eq!(pool.ledger().busy(), 0, "drained");
+    assert_eq!(pool.status().busy(), 0, "drained");
     let alone = pass(&mut scheduler, now);
     assert_eq!(alone.len(), 1, "the exclusive job goes");
     assert!(alone[0].exclusive);
     assert_eq!(alone[0].leader, exclusive.index());
-    assert_eq!(pool.ledger().exclusive(), ExclusiveState::Held);
+    assert_eq!(pool.status().exclusive(), ExclusiveState::Held);
     assert_eq!(busy.state(), State::Done);
     assert!(pass(&mut scheduler, now).is_empty(), "still fenced");
 
     pool.complete(&passing[0]);
     pool.complete(&alone[0]);
-    assert_eq!(pool.ledger().exclusive(), ExclusiveState::Open);
+    assert_eq!(pool.status().exclusive(), ExclusiveState::Open);
     let after = pass(&mut scheduler, now);
     assert_eq!(after.len(), 1, "the fenced-out one goes at last");
     assert_eq!(after[0].leader, fenced_out.index());
@@ -606,7 +606,7 @@ fn a_raised_floor_holds_work_below_it_until_it_is_lowered() {
         pool.raise_floor(Priority::Interactive).floor(),
         Priority::BestEffort
     );
-    assert_eq!(pool.ledger().floor(), Priority::Interactive);
+    assert_eq!(pool.status().floor(), Priority::Interactive);
     let at = |urgency| Submission::new(Profile::write().with_priority(urgency), "work");
     let deferred = pool.submit(at(Priority::Background));
     let prefetch = pool.submit(at(Priority::BestEffort));
@@ -628,13 +628,13 @@ fn a_raised_floor_holds_work_below_it_until_it_is_lowered() {
 
     pool.raise_floor(Priority::Background);
     assert_eq!(
-        pool.ledger().floor(),
+        pool.status().floor(),
         Priority::Interactive,
         "a raise never lowers"
     );
     pool.lower_floor(Priority::Critical);
     assert_eq!(
-        pool.ledger().floor(),
+        pool.status().floor(),
         Priority::Interactive,
         "a lower never raises"
     );
@@ -801,7 +801,7 @@ fn fence_patience_sends_the_exclusive_job_beside_a_straggler() {
     let exclusive = pool.submit(Submission::new(EXCLUSIVE, "migrate"));
     let (passed, departures) = timed(&mut scheduler, now);
     assert!(departures.is_empty(), "waiting for the drain");
-    assert_eq!(pool.ledger().exclusive(), ExclusiveState::Draining);
+    assert_eq!(pool.status().exclusive(), ExclusiveState::Draining);
     assert_eq!(passed.next, Some(now + patience), "raised at `now`");
 
     let (passed, departures) = timed(&mut scheduler, now + patience / 2);
@@ -812,14 +812,14 @@ fn fence_patience_sends_the_exclusive_job_beside_a_straggler() {
     assert_eq!(departures.len(), 1, "out of patience: it goes");
     assert!(departures[0].exclusive);
     assert_eq!(departures[0].leader, exclusive.index());
-    assert_eq!(pool.ledger().exclusive(), ExclusiveState::Held);
-    assert_eq!(pool.ledger().busy(), 1, "beside the straggler");
+    assert_eq!(pool.status().exclusive(), ExclusiveState::Held);
+    assert_eq!(pool.status().busy(), 1, "beside the straggler");
     assert_eq!(passed.next, None);
     assert_eq!(straggler.state(), State::Scheduled);
 
     pool.complete(&running[0]);
     pool.complete(&departures[0]);
-    assert_eq!(pool.ledger().exclusive(), ExclusiveState::Open);
+    assert_eq!(pool.status().exclusive(), ExclusiveState::Open);
     pass(&mut scheduler, now + patience);
     assert_eq!(
         (straggler.state(), exclusive.state()),
@@ -995,7 +995,7 @@ fn work_promoted_to_deferred_counts_its_patience_from_the_pass_that_moves_it() {
     ));
     let (passed, departures) = counted_timed(&mut scheduler, now);
     assert!(departures.is_empty());
-    assert_eq!(pool.ledger().exclusive(), ExclusiveState::Draining);
+    assert_eq!(pool.status().exclusive(), ExclusiveState::Draining);
     assert_eq!(low.state(), State::Scheduled, "waiting behind the fence");
     assert_eq!(passed.next, None, "nothing timed");
 
@@ -1232,7 +1232,7 @@ fn a_pass_ends_under_a_flood_of_requests_submitted_and_dropped() {
         stop.store(true, Ordering::Relaxed);
     });
     while !(pass(&mut scheduler, Instant::now()).is_empty() && scheduler.park()) {}
-    assert_eq!(pool.ledger().busy(), 0);
+    assert_eq!(pool.status().busy(), 0);
     assert!(pool.shared().queue.is_empty());
 }
 
@@ -1268,7 +1268,7 @@ fn a_completion_caught_half_way_holds_up_no_other() {
     pool.complete(&departures[0]);
     assert!(pass(&mut scheduler, now).is_empty());
     assert_eq!(caught.state(), State::Done);
-    assert_eq!(pool.ledger().busy(), 0);
+    assert_eq!(pool.status().busy(), 0);
 }
 
 #[test]
@@ -1992,12 +1992,12 @@ fn a_second_complete_is_nothing_and_a_made_up_one_is_wrong_counts_and_nothing_wo
         let departures = pass(&mut scheduler, now);
         pool.complete(&departures[0]);
         pool.complete(&departures[0]);
-        assert_eq!(pool.ledger(), Ledger::new(2), "one slot back, not two");
+        assert_eq!(pool.status(), PoolStatus::new(2), "one slot back, not two");
         assert!(pass(&mut scheduler, now).is_empty());
         assert_eq!(ticket.state(), State::Done, "finished once");
         // Nor after the trip is retired, while its index names no other.
         pool.complete(&departures[0]);
-        assert_eq!(pool.ledger(), Ledger::new(2));
+        assert_eq!(pool.status(), PoolStatus::new(2));
         assert!(pass(&mut scheduler, now).is_empty());
     }
     let (pool, mut scheduler) = pool(2);
@@ -2010,8 +2010,8 @@ fn a_second_complete_is_nothing_and_a_made_up_one_is_wrong_counts_and_nothing_wo
         bypass: true,
     });
     assert_eq!(
-        pool.ledger(),
-        Ledger::of(0, u8::MAX, opportunistic, ExclusiveState::Open, 2).with_weight(WEIGHT_ALL)
+        pool.status(),
+        PoolStatus::of(0, u8::MAX, opportunistic, ExclusiveState::Open, 2).with_weight(WEIGHT_ALL)
     );
     assert!(pass(&mut scheduler, now).is_empty());
 }
@@ -2046,7 +2046,7 @@ fn a_complete_under_the_runner_finishes_early_and_frees_each_index_once() {
     assert_eq!(pool.payload(first).as_deref(), Some(&1));
     pool.complete(&departures[0]);
     assert!(pass(&mut scheduler, now).is_empty());
-    assert_eq!(pool.ledger().floor(), Priority::BestEffort);
+    assert_eq!(pool.status().floor(), Priority::BestEffort);
     drop(leader);
     assert_eq!(**answer, 9);
     drop(rider);
@@ -3138,7 +3138,7 @@ fn a_scheduler_thread_serves_callers_until_told_to_stop() {
         (4..=20).contains(&departed),
         "{departed} trips for 20 reads on 4 keys"
     );
-    assert_eq!(pool.ledger().busy(), 0);
+    assert_eq!(pool.status().busy(), 0);
 }
 
 /// A pool a driver has handed its clock, whose scheduler sleeps, as a driver's does between
@@ -3166,7 +3166,7 @@ fn a_submission_that_finds_no_room_marks_its_rank_and_rings_nobody() {
 
     let second = pool.submit(Submission::new(Profile::write(), "b"));
     assert!(!scheduler.rung(), "nothing to decide until a slot is back");
-    assert_eq!(pool.ledger().queued(), rank, "its rank is marked");
+    assert_eq!(pool.status().queued(), rank, "its rank is marked");
     assert_eq!(pool.shared().queue.len(), 1, "and it waits in its ring");
 
     pool.complete(&running[0]);
@@ -3174,10 +3174,10 @@ fn a_submission_that_finds_no_room_marks_its_rank_and_rings_nobody() {
     let next = pass(&mut scheduler, now);
     assert_eq!(next.len(), 1, "seated and sent off by the one pass");
     assert_eq!(next[0].leader, second.index());
-    assert_eq!(pool.ledger().queued(), 0, "and nothing waits at its rank");
+    assert_eq!(pool.status().queued(), 0, "and nothing waits at its rank");
     pool.complete(&next[0]);
     pass(&mut scheduler, now);
-    assert_eq!(pool.ledger().busy(), 0);
+    assert_eq!(pool.status().busy(), 0);
 }
 
 /// The slot may be a lease's, whose give-back rings only for what is marked.
@@ -3311,7 +3311,7 @@ fn a_batch_is_finished_by_its_runner_with_no_pass_and_no_ring() {
     assert!(scheduler.park());
     pool.complete(&sent[0]);
     assert!(!scheduler.rung(), "nothing waits for the slot");
-    assert_eq!(pool.ledger().busy(), 0);
+    assert_eq!(pool.status().busy(), 0);
     for ticket in &mut tickets {
         let index = ticket.index();
         assert_eq!(
@@ -3408,7 +3408,7 @@ fn a_ride_that_boards_as_its_runner_ends_the_trip_is_finished_by_the_scheduler()
     );
     assert_eq!(answered(Pin::new(&mut ridden).poll(&mut cx)), Some(7));
     assert!(pass(&mut scheduler, now).is_empty());
-    assert_eq!(pool.ledger().busy(), 0);
+    assert_eq!(pool.status().busy(), 0);
 }
 
 /// A `Dispatch` is plain data, and safe code can hand `complete` one it made up. What a
@@ -3529,7 +3529,7 @@ fn a_mark_with_nothing_waiting_behind_it_is_cleared_by_the_next_pass() {
         .ledger
         .queue(queued_bit(Priority::Interactive));
     assert!(pass(&mut scheduler, Instant::now()).is_empty());
-    assert_eq!(pool.ledger().queued(), 0);
+    assert_eq!(pool.status().queued(), 0);
     assert!(scheduler.park());
 }
 
@@ -3616,7 +3616,7 @@ fn a_request_for_a_batch_that_boards_takes_a_seat_and_rings_nobody() {
         pool.shared().flights.look(9).free(),
         "and the key is nobody's"
     );
-    assert_eq!(pool.ledger().busy(), 0);
+    assert_eq!(pool.status().busy(), 0);
 }
 
 /// With seats to spare the batch leaves when its hold is up, with whoever took one: the

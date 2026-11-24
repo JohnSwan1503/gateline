@@ -159,14 +159,14 @@ fn a_request_takes_a_slot_and_gives_it_back_with_its_response() {
     seen.held.store(true, Ordering::SeqCst);
 
     let mut response = call(&mut service, 4);
-    assert_eq!(pool.ledger().busy(), 1, "asked for as it is called");
+    assert_eq!(pool.status().busy(), 1, "asked for as it is called");
     assert!(response.as_mut().poll(&mut cx()).is_pending());
     assert_eq!(seen.flying.load(Ordering::SeqCst), 1);
 
     seen.held.store(false, Ordering::SeqCst);
     assert_eq!(response.as_mut().poll(&mut cx()), Poll::Ready(Ok(8)));
     assert_eq!(
-        pool.ledger().busy(),
+        pool.status().busy(),
         0,
         "back with the response, before the future drops"
     );
@@ -182,7 +182,7 @@ fn a_service_error_comes_back_as_its_own_and_the_slot_with_it() {
         response.as_mut().poll(&mut cx()),
         Poll::Ready(Err(Error::Service("odd")))
     );
-    assert_eq!(pool.ledger().busy(), 0);
+    assert_eq!(pool.status().busy(), 0);
 }
 
 #[test]
@@ -214,7 +214,7 @@ fn requests_wait_for_a_slot_and_the_service_is_not_called_until_then() {
         "one slot, one at a time"
     );
     pass(&mut scheduler);
-    assert_eq!(pool.ledger().busy(), 0);
+    assert_eq!(pool.status().busy(), 0);
 }
 
 #[test]
@@ -276,7 +276,7 @@ fn a_weight_counts_against_the_mark() {
 
     let mut heavy = call(&mut service, 12);
     assert!(heavy.as_mut().poll(&mut cx()).is_pending());
-    assert_eq!(pool.ledger().weight(), 12);
+    assert_eq!(pool.status().weight(), 12);
     let mut light = call(&mut service, 2);
     assert!(light.as_mut().poll(&mut cx()).is_pending());
     pass(&mut scheduler);
@@ -290,7 +290,7 @@ fn a_weight_counts_against_the_mark() {
     pass(&mut scheduler);
     assert_eq!(light.as_mut().poll(&mut cx()), Poll::Ready(Ok(4)));
     pass(&mut scheduler);
-    assert_eq!(pool.ledger().weight(), 0);
+    assert_eq!(pool.status().weight(), 0);
 }
 
 #[test]
@@ -310,7 +310,7 @@ fn a_response_dropped_while_it_waits_leaves_the_queue() {
     seen.held.store(false, Ordering::SeqCst);
     assert_eq!(holder.as_mut().poll(&mut cx()), Poll::Ready(Ok(4)));
     pass(&mut scheduler);
-    assert_eq!(pool.ledger().busy(), 0, "nobody was granted the slot");
+    assert_eq!(pool.status().busy(), 0, "nobody was granted the slot");
     assert_eq!(
         *seen.called.lock().unwrap(),
         [2],
@@ -352,7 +352,7 @@ fn a_response_dropped_under_way_gives_its_slot_back() {
     );
     drop(granted);
     pass(&mut scheduler);
-    assert_eq!(pool.ledger().busy(), 0);
+    assert_eq!(pool.status().busy(), 0);
 }
 
 #[test]
@@ -362,9 +362,9 @@ fn a_response_never_polled_gives_back_what_it_was_given() {
 
     // The fast path's slot, held by a future nobody polled.
     let unpolled = call(&mut service, 2);
-    assert_eq!(pool.ledger().busy(), 1);
+    assert_eq!(pool.status().busy(), 1);
     drop(unpolled);
-    assert_eq!(pool.ledger().busy(), 0);
+    assert_eq!(pool.status().busy(), 0);
 
     // And a grant that came while nobody polled.
     seen.held.store(true, Ordering::SeqCst);
@@ -375,10 +375,10 @@ fn a_response_never_polled_gives_back_what_it_was_given() {
     seen.held.store(false, Ordering::SeqCst);
     assert_eq!(holder.as_mut().poll(&mut cx()), Poll::Ready(Ok(8)));
     pass(&mut scheduler);
-    assert_eq!(pool.ledger().busy(), 1, "granted to the one that waits");
+    assert_eq!(pool.status().busy(), 1, "granted to the one that waits");
     drop(unpolled);
     pass(&mut scheduler);
-    assert_eq!(pool.ledger().busy(), 0);
+    assert_eq!(pool.status().busy(), 0);
     assert_eq!(*seen.called.lock().unwrap(), [4], "never called for either");
 }
 

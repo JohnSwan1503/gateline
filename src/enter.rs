@@ -679,7 +679,7 @@ mod tests {
         assert_eq!(second.as_mut().poll(&mut cx()), Poll::Ready(Ok(42)));
         assert_eq!(runs.get(), 1, "run by the first, read by the second");
         pass(&mut scheduler);
-        assert_eq!(pool.ledger(), crate::ledger::Ledger::new(1));
+        assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
     }
 
     #[test]
@@ -716,7 +716,7 @@ mod tests {
         // Led again, on the slot the work holds: the second caller runs its own.
         assert_eq!(second.as_mut().poll(&mut cx()), Poll::Ready(Ok(9)));
         pass(&mut scheduler);
-        assert_eq!(pool.ledger(), crate::ledger::Ledger::new(1));
+        assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
     }
 
     #[test]
@@ -743,7 +743,7 @@ mod tests {
         pass(&mut scheduler);
         assert_eq!(second.as_mut().poll(&mut cx()), Poll::Ready(Ok(9)));
         pass(&mut scheduler);
-        assert_eq!(pool.ledger(), crate::ledger::Ledger::new(1));
+        assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
     }
 
     #[test]
@@ -795,7 +795,7 @@ mod tests {
         };
         lead.finish();
         pass(&mut scheduler);
-        assert_eq!(pool.ledger(), crate::ledger::Ledger::new(1));
+        assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
         // And there is room again.
         assert!(!pool.enter(Submission::new(Profile::write(), 4)).is_full());
     }
@@ -828,7 +828,7 @@ mod tests {
         };
         assert_eq!(*answer, 8);
         drop(answer);
-        assert_eq!(pool.ledger().busy(), 0, "the slot is back");
+        assert_eq!(pool.status().busy(), 0, "the slot is back");
     }
 
     #[test]
@@ -845,7 +845,7 @@ mod tests {
         pass(&mut scheduler);
         let second = lead(&mut b);
         assert_eq!(second.slot(), slot, "the trip keeps its slot");
-        assert_eq!(pool.ledger().busy(), 1, "and holds it throughout");
+        assert_eq!(pool.status().busy(), 1, "and holds it throughout");
         assert_eq!(second.payload(), Some(&7));
         assert_eq!(second.respond(9), Ok(()));
         second.finish();
@@ -857,7 +857,7 @@ mod tests {
         drop(answer);
         drop((b, c));
         pass(&mut scheduler);
-        assert_eq!(pool.ledger().busy(), 0);
+        assert_eq!(pool.status().busy(), 0);
     }
 
     #[test]
@@ -876,7 +876,7 @@ mod tests {
         assert_eq!(third.respond(3), Ok(()));
         third.finish();
         pass(&mut scheduler);
-        assert_eq!(pool.ledger().busy(), 0);
+        assert_eq!(pool.status().busy(), 0);
     }
 
     #[test]
@@ -888,7 +888,7 @@ mod tests {
         drop(b);
         drop(lead(&mut a));
         pass(&mut scheduler);
-        assert_eq!(pool.ledger().busy(), 0, "abandoned, and the slot is back");
+        assert_eq!(pool.status().busy(), 0, "abandoned, and the slot is back");
         let mut next = pool.enter(read());
         pass(&mut scheduler);
         lead(&mut next).finish();
@@ -918,7 +918,7 @@ mod tests {
                 _ => panic!("resolved one way or the other"),
             }
             pass(&mut scheduler);
-            assert_eq!(pool.ledger().busy(), 0);
+            assert_eq!(pool.status().busy(), 0);
         }
     }
 
@@ -955,7 +955,7 @@ mod tests {
             assert_eq!(*answer, answered);
         }
         drop((a, b, c));
-        assert_eq!(pool.ledger(), crate::Ledger::new(1));
+        assert_eq!(pool.status(), crate::PoolStatus::new(1));
     }
 
     #[test]
@@ -987,7 +987,7 @@ mod tests {
         second.finish();
         pass(&mut scheduler);
         drop(b);
-        assert_eq!(pool.ledger(), crate::Ledger::new(1));
+        assert_eq!(pool.status(), crate::PoolStatus::new(1));
     }
 
     /// A runner's `complete`, made up for a trip a caller leads: safe code, and a bug. If the
@@ -1053,7 +1053,7 @@ mod tests {
         assert!(!pool.shared().requests.is_claimed(index));
         drop(a);
         assert_eq!(Arc::strong_count(&payload), 1, "each payload dropped once");
-        assert_eq!(pool.ledger(), crate::Ledger::new(2));
+        assert_eq!(pool.status(), crate::PoolStatus::new(2));
     }
 
     #[test]
@@ -1087,7 +1087,7 @@ mod tests {
             Poll::Ready(crate::Outcome::NoResponse)
         ));
         drop(submitted);
-        assert_eq!(pool.ledger(), crate::Ledger::new(1));
+        assert_eq!(pool.status(), crate::PoolStatus::new(1));
     }
 
     #[test]
@@ -1115,7 +1115,7 @@ mod tests {
             Poll::Ready(crate::Outcome::Done(_))
         ));
         drop((answer, submitted, entered));
-        assert_eq!(pool.ledger(), crate::Ledger::new(1));
+        assert_eq!(pool.status(), crate::PoolStatus::new(1));
     }
 
     #[test]
@@ -1152,7 +1152,7 @@ mod tests {
         };
         assert_eq!(*answer, 31);
         drop((answer, b, c));
-        assert_eq!(pool.ledger(), crate::Ledger::new(1));
+        assert_eq!(pool.status(), crate::PoolStatus::new(1));
     }
 
     /// Callers on a multi-thread runtime pile onto a few keys, and leaders go away mid-flight
@@ -1240,12 +1240,12 @@ mod tests {
             }
             // The last completions may still be on their way to the scheduler.
             for _ in 0..200 {
-                if pool.ledger().busy() == 0 {
+                if pool.status().busy() == 0 {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
-            assert_eq!(pool.ledger().busy(), 0, "every slot came back");
+            assert_eq!(pool.status().busy(), 0, "every slot came back");
             assert!(led.load(Ordering::Relaxed) > 0 && lost_leads.load(Ordering::Relaxed) > 0);
             handle.stop();
             handle.join().await.unwrap();
@@ -1492,7 +1492,7 @@ mod tests {
             // the scheduler's until a pass retires the trip: ring for one.
             pool.lower_floor(Priority::BestEffort);
             let at_rest = || {
-                pool.ledger().busy() == 0 && keys.iter().all(|&key| flights.load(key) == (0, 0, 0))
+                pool.status().busy() == 0 && keys.iter().all(|&key| flights.load(key) == (0, 0, 0))
             };
             for _ in 0..200 {
                 if at_rest() {
@@ -1500,7 +1500,7 @@ mod tests {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
-            assert_eq!(pool.ledger().busy(), 0, "every slot came back");
+            assert_eq!(pool.status().busy(), 0, "every slot came back");
             for &key in keys.iter() {
                 assert_eq!(flights.load(key), (0, 0, 0), "key {key} is free");
             }
@@ -1634,12 +1634,12 @@ mod tests {
             assert!(ran < TASKS * ROUNDS, "work was shared: {ran} runs");
             // Everything given back: the slots at once, the table as the scheduler retires.
             for _ in 0..2_000 {
-                if pool.ledger().busy() == 0 {
+                if pool.status().busy() == 0 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            assert_eq!(pool.ledger().busy(), 0, "a slot is still held");
+            assert_eq!(pool.status().busy(), 0, "a slot is still held");
             scheduler.stop();
             scheduler.join().await.unwrap();
         });
@@ -1728,7 +1728,7 @@ mod direct_tests {
 
     /// Nothing in flight, nothing held for the key, and every slot back.
     fn at_rest(pool: &Pool<u64, u64>) {
-        assert_eq!(pool.ledger().busy(), 0, "every slot is back");
+        assert_eq!(pool.status().busy(), 0, "every slot is back");
         assert_eq!(slot(pool, 7), (false, false, 0), "and the key is free");
     }
 
@@ -1743,7 +1743,7 @@ mod direct_tests {
             };
             let mut a = pool.enter(asked);
             let leader = lead(&mut a);
-            assert_eq!(pool.ledger().busy(), 1, "under a slot");
+            assert_eq!(pool.status().busy(), 1, "under a slot");
             assert_eq!(
                 slot(&pool, 7),
                 (keyed, false, 0),
@@ -1767,7 +1767,7 @@ mod direct_tests {
         let leader = lead(&mut a);
         let mut b = pool.enter(read());
         assert!(poll(&mut b).is_pending(), "a rider waits for its leader");
-        assert_eq!(pool.ledger().busy(), 1, "and it took no slot of its own");
+        assert_eq!(pool.status().busy(), 1, "and it took no slot of its own");
         assert_eq!(slot(&pool, 7), (true, true, 0), "on the flight's list");
         assert_eq!(
             leader.members().count(),
@@ -1804,7 +1804,7 @@ mod direct_tests {
         pass(&mut scheduler);
         let batch = lead(&mut b);
         assert_eq!(batch.payload(), Some(&9));
-        assert_eq!(pool.ledger().busy(), 2, "under a slot of its own");
+        assert_eq!(pool.status().busy(), 2, "under a slot of its own");
         assert_eq!(leader.respond(8), Ok(()));
         leader.finish();
         assert_eq!(batch.respond(10), Ok(()));
@@ -1840,11 +1840,11 @@ mod direct_tests {
         // A second key that hashes elsewhere is none of its business.
         let mut other = pool.enter(Submission::new(Profile::read(), 1).keyed(8));
         let beside = lead(&mut other);
-        assert_eq!(pool.ledger().busy(), 2);
+        assert_eq!(pool.status().busy(), 2);
         beside.finish();
         let mut b = pool.enter(read());
         let mut c = pool.enter(read());
-        assert_eq!(pool.ledger().busy(), 1, "three callers, one flight");
+        assert_eq!(pool.status().busy(), 1, "three callers, one flight");
         assert_eq!(leader.respond(3), Ok(()));
         leader.finish();
         for rider in [&mut b, &mut c] {
@@ -1895,11 +1895,11 @@ mod direct_tests {
             (false, false, 1),
             "the scheduler's now, under a hold"
         );
-        assert_eq!(pool.ledger().busy(), 1, "and still on its slot");
+        assert_eq!(pool.status().busy(), 1, "and still on its slot");
         pass(&mut scheduler);
         let second = lead(&mut b);
         assert_eq!(second.slot(), held, "the trip keeps its slot");
-        assert_eq!(pool.ledger().busy(), 1, "and holds it throughout");
+        assert_eq!(pool.status().busy(), 1, "and holds it throughout");
         assert_eq!(second.respond(9), Ok(()));
         second.finish();
         pass(&mut scheduler);
@@ -1923,7 +1923,7 @@ mod direct_tests {
         drop(a);
         // And one that is never polled.
         let b = pool.enter(read());
-        assert_eq!(pool.ledger().busy(), 1, "it left as it entered");
+        assert_eq!(pool.status().busy(), 1, "it left as it entered");
         drop(b);
         at_rest(&pool);
         pass(&mut scheduler);
@@ -1973,7 +1973,7 @@ mod direct_tests {
             first.slot(),
             "a trip of its own, by the moment the flight left"
         );
-        assert_eq!(pool.ledger().busy(), 2);
+        assert_eq!(pool.status().busy(), 2);
         assert_eq!(slot(&pool, 7), (true, false, 1), "beside the flight");
         // A caller that comes now finds the key held, and is seated on the trip.
         let mut c = pool.enter(read());
@@ -2007,7 +2007,7 @@ mod direct_tests {
             poll(&mut a).is_pending(),
             "a batch is the scheduler's to form"
         );
-        assert_eq!(pool.ledger().busy(), 0);
+        assert_eq!(pool.status().busy(), 0);
         pass(&mut scheduler);
         lead(&mut a).finish();
         pass(&mut scheduler);
@@ -2059,7 +2059,7 @@ mod direct_tests {
         first.finish();
         pass(&mut scheduler);
         let second = lead(&mut b);
-        assert_eq!(pool.ledger().busy(), 1);
+        assert_eq!(pool.status().busy(), 1);
         assert_eq!(slot(&pool, 7), (true, true, 0), "no trip, and nothing held");
         // And one that comes once it flies, in its window.
         let mut e = pool.enter(read());
@@ -2201,7 +2201,7 @@ mod direct_tests {
         assert!(!waits_alone(&pool));
         assert_eq!(pool.shared().flights.look(7).waits(), 0, "it has left");
         assert!(!scheduler.rung(), "nothing for the scheduler to do");
-        assert_eq!(pool.ledger().busy(), 1, "the slot never went back");
+        assert_eq!(pool.status().busy(), 1, "the slot never went back");
         let second = lead(&mut b);
         assert_eq!(second.members().count(), 1);
         assert_eq!(second.respond(5), Ok(()));
@@ -2292,7 +2292,7 @@ mod direct_tests {
         first.finish();
         pass(&mut scheduler);
         let second = lead(&mut b);
-        assert_eq!(pool.ledger().busy(), 1);
+        assert_eq!(pool.status().busy(), 1);
         second.finish();
         at_rest(&pool);
     }
@@ -2322,7 +2322,7 @@ mod direct_tests {
         assert!(!waits_alone(&pool), "and its leader is the scheduler's");
         let second = lead(&mut b);
         assert_eq!(
-            pool.ledger().busy(),
+            pool.status().busy(),
             2,
             "on the slot kept for critical work"
         );
@@ -2420,7 +2420,7 @@ mod direct_tests {
         assert!(!waits_alone(&pool));
         let second = lead(&mut b);
         assert_eq!(
-            pool.ledger().busy(),
+            pool.status().busy(),
             2,
             "on the slot kept for critical work"
         );
@@ -2651,7 +2651,7 @@ mod direct_tests {
         let leader = lead(&mut a);
         let mut ticket = pool.submit(read());
         pass(&mut scheduler);
-        assert_eq!(pool.ledger().busy(), 1, "one flight, one slot");
+        assert_eq!(pool.status().busy(), 1, "one flight, one slot");
         assert_eq!(slot(&pool, 7), (true, true, 0), "joined, and nothing held");
         let mut cx = Context::from_waker(Waker::noop());
         assert!(ticket.poll(&mut cx).is_pending());

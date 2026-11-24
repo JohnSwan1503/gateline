@@ -65,7 +65,7 @@
 //! ## The queue lane
 //!
 //! A caller that runs its own work takes its slot here, with no scheduler between: a
-//! [`lease`](AtomicLedger::lease). It must not jump ahead of trips the scheduler is holding for
+//! [`lease`](AtomicPoolStatus::lease). It must not jump ahead of trips the scheduler is holding for
 //! want of a slot, so the scheduler marks each rank it leaves trips waiting at, and a lease is
 //! admitted only if nothing at its urgency or above is marked. The mark is in the word the
 //! lease adds to, so the check and the take are one instruction, and a release that finds a
@@ -77,13 +77,13 @@
 #![cfg_attr(not(feature = "internals"), doc = "```ignore")]
 //! use gateline::{
 //!     ExclusiveState,
-//!     Ledger,
+//!     PoolStatus,
 //!     Limit,
-//!     internals::AtomicLedger,
+//!     internals::AtomicPoolStatus,
 //!     profile::Priority,
 //! };
 //!
-//! let pool = AtomicLedger::new(Ledger::new(4));
+//! let pool = AtomicPoolStatus::new(PoolStatus::new(4));
 //! let all = Limit::slots(4);
 //! let reserve = Limit::slots(2); // the policy's limit for interactive work
 //! assert!(pool.take(Priority::Interactive, 1, reserve).is_ok());
@@ -160,7 +160,7 @@ const WEIGHT_BITS: u32 = u64::BITS - WEIGHT_SHIFT;
 
 /// What a rank may hold of the pool: ordinary slots, and weight in flight. Work at the rank is
 /// admitted while the pool's busy slots are below the one and the weight of the work that holds
-/// them is below the other; see [`Ledger::admits`].
+/// them is below the other; see [`PoolStatus::admits`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Limit {
     slots: u16,
@@ -208,11 +208,11 @@ impl Limit {
 
 /// The pool as it stood at one moment: how many slots are busy and what their work weighs, how
 /// many are taken past a fence, the floor, the fence, and which urgencies the scheduler holds
-/// trips at. [`Pool::ledger`](crate::Pool::ledger) reads one, with one load.
+/// trips at. [`Pool::status`](crate::Pool::status) reads one, with one load.
 ///
 /// Sixteen bytes: the pool word, every lane of it, and the slot count beside it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Ledger {
+pub struct PoolStatus {
     /// Every lane; see the module's table.
     bits: u64,
     /// How many slots there are. Written once.
@@ -220,10 +220,10 @@ pub struct Ledger {
 }
 
 // Constructors
-impl Ledger {
+impl PoolStatus {
     /// An empty, open pool of `slots` slots, admitting every urgency.
-    pub const fn new(slots: u16) -> Ledger {
-        Ledger { bits: 0, slots }
+    pub const fn new(slots: u16) -> PoolStatus {
+        PoolStatus { bits: 0, slots }
     }
 
     /// A pool in exactly this state, with nothing queued and no weight.
@@ -234,8 +234,8 @@ impl Ledger {
         floor: Priority,
         fence: ExclusiveState,
         slots: u16,
-    ) -> Ledger {
-        Ledger {
+    ) -> PoolStatus {
+        PoolStatus {
             bits: floor_lane(floor) | fence_lane(fence) | busy_lane(busy) | passing_lane(passing),
             slots,
         }
@@ -243,8 +243,8 @@ impl Ledger {
 
     /// The same pool with exactly these ranks queued: a mask of [`queued_bit`]s.
     #[cfg(any(test, feature = "internals"))]
-    pub const fn with_queued(self, queued: u8) -> Ledger {
-        Ledger {
+    pub const fn with_queued(self, queued: u8) -> PoolStatus {
+        PoolStatus {
             bits: (self.bits & !queue_lane(QUEUED)) | queue_lane(queued),
             ..self
         }
@@ -253,9 +253,9 @@ impl Ledger {
     /// The same pool with its busy slots' work weighing exactly `weight`, or as much of it as
     /// the lane holds.
     #[cfg(any(test, feature = "internals"))]
-    pub const fn with_weight(self, weight: u32) -> Ledger {
+    pub const fn with_weight(self, weight: u32) -> PoolStatus {
         let lane = !0 << WEIGHT_SHIFT;
-        Ledger {
+        PoolStatus {
             bits: (self.bits & !lane) | (weight as u64) << WEIGHT_SHIFT,
             ..self
         }
@@ -263,16 +263,16 @@ impl Ledger {
 
     /// One more ordinary slot held, by work weighing `weight`.
     #[cfg(any(test, feature = "internals"))]
-    pub const fn taken(self, weight: u16) -> Ledger {
-        Ledger {
+    pub const fn taken(self, weight: u16) -> PoolStatus {
+        PoolStatus {
             bits: self.bits.wrapping_add(ordinary(weight)),
             ..self
         }
     }
 
     /// One ordinary slot given back, and the `weight` of the work that held it.
-    pub(crate) const fn released(self, weight: u16) -> Ledger {
-        Ledger {
+    pub(crate) const fn released(self, weight: u16) -> PoolStatus {
+        PoolStatus {
             bits: self.bits.wrapping_sub(ordinary(weight)),
             ..self
         }
@@ -280,8 +280,8 @@ impl Ledger {
 
     /// One more slot held past the fence.
     #[cfg(any(test, feature = "internals"))]
-    pub const fn bypass_taken(self) -> Ledger {
-        Ledger {
+    pub const fn bypass_taken(self) -> PoolStatus {
+        PoolStatus {
             bits: self.bits.wrapping_add(passing_lane(1)),
             ..self
         }
@@ -289,8 +289,8 @@ impl Ledger {
 
     /// One passing slot given back.
     #[cfg(any(test, feature = "internals"))]
-    pub const fn bypass_released(self) -> Ledger {
-        Ledger {
+    pub const fn bypass_released(self) -> PoolStatus {
+        PoolStatus {
             bits: self.bits.wrapping_sub(passing_lane(1)),
             ..self
         }
@@ -298,8 +298,8 @@ impl Ledger {
 
     /// The floor at least `floor`. Never lowers it.
     #[cfg(any(test, feature = "internals"))]
-    pub const fn floor_raised(self, floor: Priority) -> Ledger {
-        Ledger {
+    pub const fn floor_raised(self, floor: Priority) -> PoolStatus {
+        PoolStatus {
             bits: self.bits | floor_lane(floor),
             ..self
         }
@@ -307,8 +307,8 @@ impl Ledger {
 
     /// The floor at most `floor`. Never raises it.
     #[cfg(any(test, feature = "internals"))]
-    pub const fn floor_lowered(self, floor: Priority) -> Ledger {
-        Ledger {
+    pub const fn floor_lowered(self, floor: Priority) -> PoolStatus {
+        PoolStatus {
             bits: self.bits & (!FLOOR | floor_lane(floor)),
             ..self
         }
@@ -316,8 +316,8 @@ impl Ledger {
 
     /// The fence raised, if it was open.
     #[cfg(any(test, feature = "internals"))]
-    pub const fn draining(self) -> Ledger {
-        Ledger {
+    pub const fn draining(self) -> PoolStatus {
+        PoolStatus {
             bits: self.bits | fence_lane(ExclusiveState::Draining),
             ..self
         }
@@ -325,8 +325,8 @@ impl Ledger {
 
     /// The fence held.
     #[cfg(any(test, feature = "internals"))]
-    pub const fn exclusive_held(self) -> Ledger {
-        Ledger {
+    pub const fn exclusive_held(self) -> PoolStatus {
+        PoolStatus {
             bits: self.bits | fence_lane(ExclusiveState::Held),
             ..self
         }
@@ -334,14 +334,14 @@ impl Ledger {
 
     /// The fence lowered.
     #[cfg(any(test, feature = "internals"))]
-    pub const fn opened(self) -> Ledger {
-        Ledger {
+    pub const fn opened(self) -> PoolStatus {
+        PoolStatus {
             bits: self.bits & !fence_lane(ExclusiveState::Held),
             ..self
         }
     }
 
-    /// The word, as an [`AtomicLedger`] holds it: every lane, and not the slot count.
+    /// The word, as an [`AtomicPoolStatus`] holds it: every lane, and not the slot count.
     #[cfg(any(test, feature = "internals"))]
     #[inline(always)]
     pub const fn to_bits(self) -> u64 {
@@ -363,7 +363,7 @@ pub const fn queued_at_or_above(urgency: Priority) -> u8 {
 }
 
 // Getters
-impl Ledger {
+impl PoolStatus {
     /// Slots held by work admitted the ordinary way.
     #[inline(always)]
     pub const fn busy(&self) -> u16 {
@@ -448,7 +448,7 @@ impl Ledger {
             && self.free() > 0
     }
 
-    /// Would a [`lease`](AtomicLedger::lease) for `urgency` stick? What an ordinary take asks,
+    /// Would a [`lease`](AtomicPoolStatus::lease) for `urgency` stick? What an ordinary take asks,
     /// and nothing queued at `urgency` or above: a lease does not jump trips the scheduler
     /// holds at its rank or a higher one.
     #[inline(always)]
@@ -480,9 +480,9 @@ impl Ledger {
     }
 }
 
-impl fmt::Debug for Ledger {
+impl fmt::Debug for PoolStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Ledger")
+        f.debug_struct("PoolStatus")
             .field("busy", &self.busy())
             .field("bypass", &self.bypass())
             .field("weight", &self.weight())
@@ -566,19 +566,19 @@ const _: () = assert!(
 /// The fence has one actor, the scheduler, and so does the queue lane; the counts and the floor
 /// may be moved from anywhere.
 ///
-/// [`take`]: AtomicLedger::take
-/// [`lease`]: AtomicLedger::lease
-/// [`queue`]: AtomicLedger::queue
-/// [`dequeue`]: AtomicLedger::dequeue
-/// [`take_bypass`]: AtomicLedger::take_bypass
-/// [`release`]: AtomicLedger::release
-/// [`release_passing`]: AtomicLedger::release_passing
-/// [`raise`]: AtomicLedger::raise
-/// [`hold`]: AtomicLedger::hold
-/// [`lower`]: AtomicLedger::lower
-/// [`raise_floor`]: AtomicLedger::raise_floor
-/// [`lower_floor`]: AtomicLedger::lower_floor
-pub struct AtomicLedger {
+/// [`take`]: AtomicPoolStatus::take
+/// [`lease`]: AtomicPoolStatus::lease
+/// [`queue`]: AtomicPoolStatus::queue
+/// [`dequeue`]: AtomicPoolStatus::dequeue
+/// [`take_bypass`]: AtomicPoolStatus::take_bypass
+/// [`release`]: AtomicPoolStatus::release
+/// [`release_passing`]: AtomicPoolStatus::release_passing
+/// [`raise`]: AtomicPoolStatus::raise
+/// [`hold`]: AtomicPoolStatus::hold
+/// [`lower`]: AtomicPoolStatus::lower
+/// [`raise_floor`]: AtomicPoolStatus::raise_floor
+/// [`lower_floor`]: AtomicPoolStatus::lower_floor
+pub struct AtomicPoolStatus {
     /// On a line of its own: every taker and every releaser writes it.
     word: Line<AtomicU64>,
     /// How many slots there are. Never written again, and off the word's line: a taker reads
@@ -587,32 +587,32 @@ pub struct AtomicLedger {
     slots: u16,
 }
 
-impl AtomicLedger {
+impl AtomicPoolStatus {
     #[cfg(not(loom))]
-    pub const fn new(pool: Ledger) -> AtomicLedger {
-        AtomicLedger {
+    pub const fn new(pool: PoolStatus) -> AtomicPoolStatus {
+        AtomicPoolStatus {
             word: Line(AtomicU64::new(pool.bits)),
             slots: pool.slots,
         }
     }
 
     #[cfg(loom)]
-    pub fn new(pool: Ledger) -> AtomicLedger {
-        AtomicLedger {
+    pub fn new(pool: PoolStatus) -> AtomicPoolStatus {
+        AtomicPoolStatus {
             word: Line(AtomicU64::new(pool.bits)),
             slots: pool.slots,
         }
     }
 
     #[inline]
-    pub fn load(&self) -> Ledger {
+    pub fn load(&self) -> PoolStatus {
         self.pool(self.word.load(Ordering::Acquire))
     }
 
     /// The pool a word of this ledger's is.
     #[inline(always)]
-    fn pool(&self, bits: u64) -> Ledger {
-        Ledger {
+    fn pool(&self, bits: u64) -> PoolStatus {
+        PoolStatus {
             bits,
             slots: self.slots,
         }
@@ -620,16 +620,21 @@ impl AtomicLedger {
 }
 
 // Counts
-impl AtomicLedger {
+impl AtomicPoolStatus {
     /// Take an ordinary slot for `urgency`, for work weighing `weight`, if the pool admits one;
-    /// see [`Ledger::admits`].
+    /// see [`PoolStatus::admits`].
     ///
     /// One load to turn away what cannot take, then one `fetch_add` of the slot and the weight
     /// together, and one `fetch_sub` to give them back if the word that came back turned the
     /// taker away after all. `Ok` carries the pool as it was, with the slot not yet counted;
     /// `Err` carries the word that turned the taker away.
     #[inline]
-    pub fn take(&self, urgency: Priority, weight: u16, limit: Limit) -> Result<Ledger, Ledger> {
+    pub fn take(
+        &self,
+        urgency: Priority,
+        weight: u16,
+        limit: Limit,
+    ) -> Result<PoolStatus, PoolStatus> {
         let seen = self.load();
         if !seen.admits(urgency, limit) {
             return Err(seen);
@@ -644,8 +649,8 @@ impl AtomicLedger {
     }
 
     /// Take an ordinary slot for a caller that runs its own work, with no scheduler between:
-    /// as [`take`](AtomicLedger::take), but only if nothing is queued at `urgency` or above;
-    /// see [`Ledger::admits_lease`].
+    /// as [`take`](AtomicPoolStatus::take), but only if nothing is queued at `urgency` or above;
+    /// see [`PoolStatus::admits_lease`].
     ///
     /// No load first: one `fetch_add`, and one `fetch_sub` to undo it if the word that came
     /// back turned the taker away. On a word many threads move, a load costs more than it
@@ -656,7 +661,12 @@ impl AtomicLedger {
     /// `Ok` carries the pool as it was. `Err` carries the word the undo returned: an undo is a
     /// release, and is rung for as one; see [`lease::wanted`](crate::lease).
     #[inline]
-    pub fn lease(&self, urgency: Priority, weight: u16, limit: Limit) -> Result<Ledger, Ledger> {
+    pub fn lease(
+        &self,
+        urgency: Priority,
+        weight: u16,
+        limit: Limit,
+    ) -> Result<PoolStatus, PoolStatus> {
         let prior = self.pool(self.word.fetch_add(ordinary(weight), Ordering::AcqRel));
         if prior.admits_lease(urgency, limit) {
             Ok(prior)
@@ -668,22 +678,22 @@ impl AtomicLedger {
     /// Give an ordinary slot back, and the `weight` its work was taken with. One `fetch_sub`.
     ///
     /// Returns the pool as it was, which says whether the scheduler may be waiting on releases
-    /// at all; see [`Ledger::awaited`].
+    /// at all; see [`PoolStatus::awaited`].
     ///
     /// Giving back a slot nobody holds is a bug, caught in debug builds. Without them it borrows
     /// from the lanes above, which are then wrong too, and goes no further.
     #[inline]
-    pub fn release(&self, weight: u16) -> Ledger {
+    pub fn release(&self, weight: u16) -> PoolStatus {
         let prior = self.pool(self.word.fetch_sub(ordinary(weight), Ordering::AcqRel));
         debug_assert!(prior.busy() > 0, "released a slot nobody held");
         prior
     }
 
-    /// Take a slot past the fence, if the pool admits one; see [`Ledger::admits_bypass`]. Same
-    /// shape as [`take`](AtomicLedger::take), in the passing lane, and with no weight: what
+    /// Take a slot past the fence, if the pool admits one; see [`PoolStatus::admits_bypass`]. Same
+    /// shape as [`take`](AtomicPoolStatus::take), in the passing lane, and with no weight: what
     /// runs beside an exclusive job is counted by the slot.
     #[inline]
-    pub fn take_bypass(&self, limit: u8) -> Result<Ledger, Ledger> {
+    pub fn take_bypass(&self, limit: u8) -> Result<PoolStatus, PoolStatus> {
         let seen = self.load();
         if !seen.admits_bypass(limit) {
             return Err(seen);
@@ -698,9 +708,9 @@ impl AtomicLedger {
     }
 
     /// Give a passing slot back. One `fetch_sub`. Returns the pool as it was. A bug if nobody
-    /// holds one, as with [`release`](AtomicLedger::release).
+    /// holds one, as with [`release`](AtomicPoolStatus::release).
     #[inline]
-    pub fn release_passing(&self) -> Ledger {
+    pub fn release_passing(&self) -> PoolStatus {
         let prior = self.pool(self.word.fetch_sub(passing_lane(1), Ordering::AcqRel));
         debug_assert!(prior.bypass() > 0, "released a passing slot nobody held");
         prior
@@ -708,18 +718,18 @@ impl AtomicLedger {
 }
 
 // Floor
-impl AtomicLedger {
+impl AtomicPoolStatus {
     /// Admit nothing less urgent than `floor` from now on. One `fetch_or`; never lowers.
     /// Returns the pool as it was.
     #[inline]
-    pub fn raise_floor(&self, floor: Priority) -> Ledger {
+    pub fn raise_floor(&self, floor: Priority) -> PoolStatus {
         self.pool(self.word.fetch_or(floor_lane(floor), Ordering::AcqRel))
     }
 
     /// Admit everything at least as urgent as `floor` from now on. One `fetch_and`; never
     /// raises. Returns the pool as it was.
     #[inline]
-    pub fn lower_floor(&self, floor: Priority) -> Ledger {
+    pub fn lower_floor(&self, floor: Priority) -> PoolStatus {
         // AND of two thermometer codes is the lower one; the rest of the word is kept.
         let keep = !FLOOR | floor_lane(floor);
         self.pool(self.word.fetch_and(keep, Ordering::AcqRel))
@@ -727,15 +737,15 @@ impl AtomicLedger {
 }
 
 // Queue
-impl AtomicLedger {
+impl AtomicPoolStatus {
     /// Look at the pool by a move that changes nothing: one `fetch_or` of no bits. Unlike a
-    /// [`load`](AtomicLedger::load) it has a place among the word's moves: every release
+    /// [`load`](AtomicPoolStatus::load) it has a place among the word's moves: every release
     /// before it is in the pool it returns, and whoever releases after it has acquired, with
     /// the word their release moved, whatever the looker wrote before it looked. For a waiter
     /// that writes itself somewhere a release looks only afterwards, and must not sleep
     /// beside a slot that went back in between; see [`lease`](crate::lease).
     #[inline]
-    pub(crate) fn look(&self) -> Ledger {
+    pub(crate) fn look(&self) -> PoolStatus {
         self.pool(self.word.fetch_or(0, Ordering::AcqRel))
     }
 
@@ -743,27 +753,27 @@ impl AtomicLedger {
     /// `fetch_or`. Returns the pool as it was, which counts every release before the mark:
     /// one after it finds the mark, and rings.
     #[inline]
-    pub fn queue(&self, queued: u8) -> Ledger {
+    pub fn queue(&self, queued: u8) -> PoolStatus {
         self.pool(self.word.fetch_or(queue_lane(queued), Ordering::AcqRel))
     }
 
     /// Clear these ranks: the scheduler holds no trips at them any more. One `fetch_and`.
     /// Returns the pool as it was.
     #[inline]
-    pub fn dequeue(&self, queued: u8) -> Ledger {
+    pub fn dequeue(&self, queued: u8) -> PoolStatus {
         self.pool(self.word.fetch_and(!queue_lane(queued), Ordering::AcqRel))
     }
 }
 
 // Fence
-impl AtomicLedger {
+impl AtomicPoolStatus {
     /// Raise the fence: ordinary takes stop and the ordinary count drains. One `fetch_or`.
     ///
     /// Returns the pool as it was. If `prior.busy()` is zero there is nothing to drain and the
     /// raiser may hold at once; otherwise every release from then on rings, and the scheduler
     /// holds once the count is zero.
     #[inline]
-    pub fn raise(&self) -> Ledger {
+    pub fn raise(&self) -> PoolStatus {
         self.pool(
             self.word
                 .fetch_or(fence_lane(ExclusiveState::Draining), Ordering::AcqRel),
@@ -772,7 +782,7 @@ impl AtomicLedger {
 
     /// Hold the fence: the exclusive job runs. One `fetch_or`. Returns the pool as it was.
     #[inline]
-    pub fn hold(&self) -> Ledger {
+    pub fn hold(&self) -> PoolStatus {
         self.pool(
             self.word
                 .fetch_or(fence_lane(ExclusiveState::Held), Ordering::AcqRel),
@@ -782,7 +792,7 @@ impl AtomicLedger {
     /// Lower the fence: the exclusive job is done. One `fetch_and`. Returns the pool as it
     /// was.
     #[inline]
-    pub fn lower(&self) -> Ledger {
+    pub fn lower(&self) -> PoolStatus {
         self.pool(
             self.word
                 .fetch_and(!fence_lane(ExclusiveState::Held), Ordering::AcqRel),
@@ -790,7 +800,7 @@ impl AtomicLedger {
     }
 }
 
-impl fmt::Debug for AtomicLedger {
+impl fmt::Debug for AtomicPoolStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&self.pool(self.word.load(Ordering::Relaxed)), f)
     }
@@ -817,13 +827,13 @@ mod loom_tests {
 
     /// A give-back, as a lease's: the release, then a ring only if the scheduler wants it,
     /// by the limits the terms hold when it looks. `true` if its ring woke the scheduler.
-    fn give_back(ledger: &AtomicLedger, bell: &AtomicBell, terms: &Terms) -> bool {
+    fn give_back(ledger: &AtomicPoolStatus, bell: &AtomicBell, terms: &Terms) -> bool {
         give_back_weighing(ledger, bell, terms, 1)
     }
 
     /// The same, for work that weighed `weight`.
     fn give_back_weighing(
-        ledger: &AtomicLedger,
+        ledger: &AtomicPoolStatus,
         bell: &AtomicBell,
         terms: &Terms,
         weight: u16,
@@ -837,7 +847,7 @@ mod loom_tests {
     /// has room after all (its own add may have hidden a release's room), then park. `true` if
     /// it took the slot, and whether it parked.
     fn scheduler(
-        ledger: &AtomicLedger,
+        ledger: &AtomicPoolStatus,
         bell: &AtomicBell,
         urgency: Priority,
         limit: Limit,
@@ -867,7 +877,7 @@ mod loom_tests {
     #[test]
     fn loom_a_release_the_scheduler_waits_for_is_taken_or_rung() {
         loom::model(|| {
-            let ledger = Arc::new(AtomicLedger::new(Ledger::new(1).taken(1)));
+            let ledger = Arc::new(AtomicPoolStatus::new(PoolStatus::new(1).taken(1)));
             let bell = Arc::new(AtomicBell::new());
             let terms = terms([1; 4]);
             let lessee = {
@@ -890,7 +900,7 @@ mod loom_tests {
     #[test]
     fn loom_a_lessee_racing_the_scheduler_neither_jumps_the_mark_nor_strands_it() {
         loom::model(|| {
-            let ledger = Arc::new(AtomicLedger::new(Ledger::new(1).taken(1)));
+            let ledger = Arc::new(AtomicPoolStatus::new(PoolStatus::new(1).taken(1)));
             let bell = Arc::new(AtomicBell::new());
             let terms = terms([1; 4]);
             let first = {
@@ -927,7 +937,7 @@ mod loom_tests {
     #[test]
     fn loom_the_release_that_lets_the_waiting_rank_through_rings() {
         loom::model(|| {
-            let ledger = Arc::new(AtomicLedger::new(Ledger::new(2).taken(1).taken(1)));
+            let ledger = Arc::new(AtomicPoolStatus::new(PoolStatus::new(2).taken(1).taken(1)));
             let bell = Arc::new(AtomicBell::new());
             let terms = terms([1, 1, 2, 2]);
             let holders: Vec<_> = (0..2)
@@ -955,7 +965,7 @@ mod loom_tests {
     #[test]
     fn loom_the_release_that_brings_the_weight_under_the_mark_rings() {
         loom::model(|| {
-            let ledger = Arc::new(AtomicLedger::new(Ledger::new(4).taken(2).taken(3)));
+            let ledger = Arc::new(AtomicPoolStatus::new(PoolStatus::new(4).taken(2).taken(3)));
             let bell = Arc::new(AtomicBell::new());
             let marked = Limit::new(4, 3);
             let terms = Arc::new(Terms::new([marked; 4], |_| true));
@@ -987,8 +997,11 @@ mod loom_tests {
     #[test]
     fn loom_a_release_after_new_limits_reads_them() {
         loom::model(|| {
-            let ledger = Arc::new(AtomicLedger::new(
-                Ledger::new(3).taken(1).taken(1).with_queued(queued_bit(D)),
+            let ledger = Arc::new(AtomicPoolStatus::new(
+                PoolStatus::new(3)
+                    .taken(1)
+                    .taken(1)
+                    .with_queued(queued_bit(D)),
             ));
             let bell = Arc::new(AtomicBell::new());
             let terms = terms([1, 1, 3, 3]);

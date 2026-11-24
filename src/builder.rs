@@ -76,7 +76,7 @@ use crate::{
 ///     .policy(|policy| policy.bypass_slots = 2)
 ///     .build();
 /// assert_eq!(scheduler.policy().limits, [4, 6, 8, 8]);
-/// assert_eq!(pool.ledger().slots(), 8);
+/// assert_eq!(pool.status().slots(), 8);
 /// ```
 ///
 /// ## Finishing
@@ -370,7 +370,7 @@ mod tests {
         assert_eq!(policy.patience, default.patience);
         assert_eq!(policy.coalesce_window, default.coalesce_window);
         assert_eq!(policy.batch_hold, default.batch_hold);
-        assert_eq!(pool.ledger().slots(), 8);
+        assert_eq!(pool.status().slots(), 8);
         assert_eq!(room(&pool), 256);
         // Never too little to be useful, and never past what an index can name.
         assert_eq!(room(&Pool::<(), ()>::builder(1).build().0), 64);

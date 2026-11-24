@@ -61,7 +61,7 @@
 //!
 //! No slot goes back unseen beside a waiter asleep, and no lock makes it so. The waiter
 //! writes itself in, and then looks at the pool by a move on the ledger that changes nothing
-//! ([`look`](crate::ledger::AtomicLedger::look)), where a load would have no place among the
+//! ([`look`](crate::ledger::AtomicPoolStatus::look)), where a load would have no place among the
 //! ledger's moves. A slot given back before that move is in the word it returns: the waiter
 //! takes itself back out and takes the slot. One given back after it acquires the waiter's
 //! word with the ledger's, and whoever gave it looks at the place again once the slot is
@@ -137,9 +137,9 @@ use crate::{
         Claimed,
     },
     ledger::{
-        AtomicLedger,
-        Ledger,
+        AtomicPoolStatus,
         Limit,
+        PoolStatus,
         queued_bit,
     },
     node::Node,
@@ -760,7 +760,7 @@ fn give_back<P, A>(shared: &Shared<P, A>, slot: u16, weight: u16) {
 /// there is one they can go straight to, and `None`; or to the pool, and `Some` of the pool
 /// as the release found it, for the ring that may be [`owed`].
 #[inline]
-fn hand_back<P, A>(shared: &Shared<P, A>, slot: u16, weight: u16) -> Option<Ledger> {
+fn hand_back<P, A>(shared: &Shared<P, A>, slot: u16, weight: u16) -> Option<PoolStatus> {
     let waiter = shared.alone.waiter();
     if waiter != 0 && hand_on(shared, slot, weight, waiter) {
         return None;
@@ -886,7 +886,7 @@ pub(crate) fn leave_alone<P, A>(
 #[inline]
 fn claim_for(
     alone: &Alone,
-    ledger: &AtomicLedger,
+    ledger: &AtomicPoolStatus,
     terms: &Terms,
     weight: u16,
     waiter: u64,
@@ -925,7 +925,7 @@ pub(crate) enum Wait {
 /// decides everything itself, pass by pass.
 ///
 /// It writes itself in, and then looks at the pool once more, by a move on the ledger
-/// ([`look`](crate::ledger::AtomicLedger::look)) and not a load. A release before that move is
+/// ([`look`](crate::ledger::AtomicPoolStatus::look)) and not a load. A release before that move is
 /// in the word it returns: there is room, the waiter takes itself back out, and takes the
 /// slot as the fast path does. A release after it acquires the waiter's word with the ledger's,
 /// and finds the waiter; see [`owed`]. So no slot goes back unseen beside a waiter asleep.
@@ -990,7 +990,7 @@ pub(crate) enum Settled {
 /// One compare-and-swap and one `fetch_or`, and one compare-and-swap more to take the word
 /// back out if the look says this is not a wait for one after all.
 #[inline]
-fn settle(alone: &Alone, ledger: &AtomicLedger, terms: &Terms, word: u64) -> Settled {
+fn settle(alone: &Alone, ledger: &AtomicPoolStatus, terms: &Terms, word: u64) -> Settled {
     if !alone.publish(word) {
         return Settled::Queue;
     }
@@ -1565,7 +1565,7 @@ pub(crate) fn end_concluded<P, A>(
 /// Does the scheduler want to hear of a slot given back, and the `weight` given back with it?
 /// `prior` is the word the give-back returned, from before it: a release, or the undo of a fast
 /// path's add. Only if the scheduler
-/// may be waiting on it ([`Ledger::awaited`]), and then only if the slot could serve what it
+/// may be waiting on it ([`PoolStatus::awaited`]), and then only if the slot could serve what it
 /// waits for:
 ///
 /// - a raised fence: the scheduler waits on the drain, and on room for work the fence lets past;
@@ -1586,7 +1586,7 @@ pub(crate) fn end_concluded<P, A>(
 /// one whose word came before is seen by the take. One load for each rank that waits, and only
 /// when something is marked or fenced.
 #[inline]
-fn wanted(prior: Ledger, weight: u16, terms: &Terms) -> bool {
+fn wanted(prior: PoolStatus, weight: u16, terms: &Terms) -> bool {
     prior.awaited() && wanted_under(prior, weight, terms)
 }
 
@@ -1600,20 +1600,20 @@ fn wanted(prior: Ledger, weight: u16, terms: &Terms) -> bool {
 /// nobody writes while nobody waits alone. Whoever gives a count back and does not come here,
 /// or does not push after, strands such a waiter beside a free slot.
 #[inline]
-pub(crate) fn owed<P, A>(shared: &Shared<P, A>, prior: Ledger, weight: u16) -> bool {
+pub(crate) fn owed<P, A>(shared: &Shared<P, A>, prior: PoolStatus, weight: u16) -> bool {
     owed_by(&shared.alone, &shared.terms, prior, weight)
 }
 
 /// [`owed`], on the words it reads.
 #[inline]
-fn owed_by(alone: &Alone, terms: &Terms, prior: Ledger, weight: u16) -> bool {
+fn owed_by(alone: &Alone, terms: &Terms, prior: PoolStatus, weight: u16) -> bool {
     wanted(prior, weight, terms) || alone.waiter() != 0
 }
 
 /// [`wanted`], once the word says the scheduler may be waiting: the fence, or a marked rank the
 /// slot and the weight would let through under the limit `terms` holds for it.
 #[inline]
-pub(crate) fn wanted_under(prior: Ledger, weight: u16, terms: &Terms) -> bool {
+pub(crate) fn wanted_under(prior: PoolStatus, weight: u16, terms: &Terms) -> bool {
     if prior.exclusive().is_active() {
         return true;
     }
@@ -1628,7 +1628,7 @@ pub(crate) fn wanted_under(prior: Ledger, weight: u16, terms: &Terms) -> bool {
 pub(crate) struct Door<'a> {
     pub(crate) queue: &'a crate::queue::Queue,
     pub(crate) bell: &'a crate::queue::AtomicBell,
-    pub(crate) ledger: &'a AtomicLedger,
+    pub(crate) ledger: &'a AtomicPoolStatus,
 }
 
 /// Queue `entry` for the scheduler at `urgency`, whose limit is `limit`: `true` if nobody
@@ -1656,7 +1656,7 @@ pub(crate) fn push_quietly(
     urgency: Priority,
     entry: crate::queue::Entry,
     limit: Limit,
-    may: impl FnOnce(Ledger) -> bool,
+    may: impl FnOnce(PoolStatus) -> bool,
     boards: impl FnOnce() -> bool,
 ) -> bool {
     door.queue.push(urgency, entry);
@@ -1674,7 +1674,7 @@ pub(crate) fn push_quietly(
 /// back rings ([`wanted`]). A fence raised meanwhile is in the word too, and is the
 /// scheduler's to decide by.
 #[inline]
-fn waits_marked(ledger: &AtomicLedger, urgency: Priority, limit: Limit) -> bool {
+fn waits_marked(ledger: &AtomicPoolStatus, urgency: Priority, limit: Limit) -> bool {
     let prior = ledger.queue(queued_bit(urgency));
     !prior.exclusive().is_active() && !prior.admits(urgency, limit)
 }
@@ -1686,7 +1686,7 @@ fn waits_marked(ledger: &AtomicLedger, urgency: Priority, limit: Limit) -> bool 
 /// marks after the clearing keeps its mark.
 #[inline]
 pub(crate) fn unmark(
-    ledger: &AtomicLedger,
+    ledger: &AtomicPoolStatus,
     stale: u8,
     mut pushed: impl FnMut(Priority) -> bool,
 ) -> bool {
@@ -2552,7 +2552,7 @@ mod loom_tests {
     /// The words a waiter of one, a give-back and the scheduler move between them, for a pool
     /// of one slot that is held, and one request that wants a lease.
     struct Words {
-        ledger: AtomicLedger,
+        ledger: AtomicPoolStatus,
         alone: Alone,
         bell: crate::queue::AtomicBell,
         terms: Terms,
@@ -2594,7 +2594,7 @@ mod loom_tests {
             lease.reset(true);
             lease.want_slot();
             Arc::new(Words {
-                ledger: AtomicLedger::new(Ledger::new(1).taken(1)),
+                ledger: AtomicPoolStatus::new(PoolStatus::new(1).taken(1)),
                 alone: Alone::new(),
                 bell: crate::queue::AtomicBell::new(),
                 terms: Terms::new([Limit::slots(1); 4], |_| true),

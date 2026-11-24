@@ -65,7 +65,7 @@
 //! ## The queue lane
 //!
 //! A caller that runs its own work takes its slot here, with no scheduler between: a
-//! [`lease`](AtomicPoolStatus::lease). It must not jump ahead of trips the scheduler is holding for
+//! [`take_fast`](AtomicPoolStatus::take_fast). It must not jump ahead of trips the scheduler is holding for
 //! want of a slot, so the scheduler marks each rank it leaves trips waiting at, and a lease is
 //! admitted only if nothing at its urgency or above is marked. The mark is in the word the
 //! lease adds to, so the check and the take are one instruction, and a release that finds a
@@ -94,14 +94,14 @@
 //! );
 //!
 //! // An exclusive job raises the fence and waits for the ordinary work to drain.
-//! pool.raise();
+//! pool.begin_drain();
 //! assert!(pool.take(Priority::Interactive, 1, all).is_err(), "fenced");
 //! assert!(!pool.release(1).drained());
 //! assert!(
 //!     pool.release(1).drained(),
 //!     "the drain is over, and the scheduler sends the exclusive job"
 //! );
-//! pool.hold();
+//! pool.hold_exclusive();
 //! assert!(
 //!     pool.take_bypass(1).is_ok(),
 //!     "brief critical work may run beside it"
@@ -110,8 +110,8 @@
 //!     pool.take_bypass(1).is_err(),
 //!     "but only as much as the policy allows"
 //! );
-//! pool.release_passing();
-//! pool.lower();
+//! pool.release_bypass();
+//! pool.end_exclusive();
 //! assert_eq!(pool.load().exclusive(), ExclusiveState::Open);
 //!
 //! // Under load, shed the opportunistic work.
@@ -151,9 +151,9 @@ const FLOOR: u64 = 0b111;
 /// The queue lane's bits, once shifted down.
 const QUEUED: u8 = 0b1111;
 const QUEUE_SHIFT: u32 = 3;
-const FENCE_SHIFT: u32 = 7;
+const EXCLUSIVE_SHIFT: u32 = 7;
 const BUSY_SHIFT: u32 = 9;
-const PASSING_SHIFT: u32 = 25;
+const BYPASS_SHIFT: u32 = 25;
 const WEIGHT_SHIFT: u32 = 33;
 /// How wide the weight lane is: what is left of the word.
 const WEIGHT_BITS: u32 = u64::BITS - WEIGHT_SHIFT;
@@ -230,13 +230,16 @@ impl PoolStatus {
     #[cfg(any(test, feature = "internals"))]
     pub const fn of(
         busy: u16,
-        passing: u8,
+        bypass: u8,
         floor: Priority,
-        fence: ExclusiveState,
+        exclusive: ExclusiveState,
         slots: u16,
     ) -> PoolStatus {
         PoolStatus {
-            bits: floor_lane(floor) | fence_lane(fence) | busy_lane(busy) | passing_lane(passing),
+            bits: floor_field(floor)
+                | exclusive_field(exclusive)
+                | busy_field(busy)
+                | bypass_field(bypass),
             slots,
         }
     }
@@ -245,7 +248,7 @@ impl PoolStatus {
     #[cfg(any(test, feature = "internals"))]
     pub const fn with_queued(self, queued: u8) -> PoolStatus {
         PoolStatus {
-            bits: (self.bits & !queue_lane(QUEUED)) | queue_lane(queued),
+            bits: (self.bits & !queue_field(QUEUED)) | queue_field(queued),
             ..self
         }
     }
@@ -254,9 +257,9 @@ impl PoolStatus {
     /// the lane holds.
     #[cfg(any(test, feature = "internals"))]
     pub const fn with_weight(self, weight: u32) -> PoolStatus {
-        let lane = !0 << WEIGHT_SHIFT;
+        let field = !0 << WEIGHT_SHIFT;
         PoolStatus {
-            bits: (self.bits & !lane) | (weight as u64) << WEIGHT_SHIFT,
+            bits: (self.bits & !field) | (weight as u64) << WEIGHT_SHIFT,
             ..self
         }
     }
@@ -282,7 +285,7 @@ impl PoolStatus {
     #[cfg(any(test, feature = "internals"))]
     pub const fn bypass_taken(self) -> PoolStatus {
         PoolStatus {
-            bits: self.bits.wrapping_add(passing_lane(1)),
+            bits: self.bits.wrapping_add(bypass_field(1)),
             ..self
         }
     }
@@ -291,7 +294,7 @@ impl PoolStatus {
     #[cfg(any(test, feature = "internals"))]
     pub const fn bypass_released(self) -> PoolStatus {
         PoolStatus {
-            bits: self.bits.wrapping_sub(passing_lane(1)),
+            bits: self.bits.wrapping_sub(bypass_field(1)),
             ..self
         }
     }
@@ -300,7 +303,7 @@ impl PoolStatus {
     #[cfg(any(test, feature = "internals"))]
     pub const fn floor_raised(self, floor: Priority) -> PoolStatus {
         PoolStatus {
-            bits: self.bits | floor_lane(floor),
+            bits: self.bits | floor_field(floor),
             ..self
         }
     }
@@ -309,7 +312,7 @@ impl PoolStatus {
     #[cfg(any(test, feature = "internals"))]
     pub const fn floor_lowered(self, floor: Priority) -> PoolStatus {
         PoolStatus {
-            bits: self.bits & (!FLOOR | floor_lane(floor)),
+            bits: self.bits & (!FLOOR | floor_field(floor)),
             ..self
         }
     }
@@ -318,7 +321,7 @@ impl PoolStatus {
     #[cfg(any(test, feature = "internals"))]
     pub const fn draining(self) -> PoolStatus {
         PoolStatus {
-            bits: self.bits | fence_lane(ExclusiveState::Draining),
+            bits: self.bits | exclusive_field(ExclusiveState::Draining),
             ..self
         }
     }
@@ -327,7 +330,7 @@ impl PoolStatus {
     #[cfg(any(test, feature = "internals"))]
     pub const fn exclusive_held(self) -> PoolStatus {
         PoolStatus {
-            bits: self.bits | fence_lane(ExclusiveState::Held),
+            bits: self.bits | exclusive_field(ExclusiveState::Held),
             ..self
         }
     }
@@ -336,7 +339,7 @@ impl PoolStatus {
     #[cfg(any(test, feature = "internals"))]
     pub const fn opened(self) -> PoolStatus {
         PoolStatus {
-            bits: self.bits & !fence_lane(ExclusiveState::Held),
+            bits: self.bits & !exclusive_field(ExclusiveState::Held),
             ..self
         }
     }
@@ -351,15 +354,15 @@ impl PoolStatus {
 
 /// The queue lane's bit for `urgency`: the scheduler holds trips at this rank.
 #[inline(always)]
-pub const fn queued_bit(urgency: Priority) -> u8 {
-    1 << urgency.index()
+pub const fn queued_bit(priority: Priority) -> u8 {
+    1 << priority.index()
 }
 
 /// The queue lane's bits for `urgency` and every rank above it: the ranks a lease at `urgency`
 /// must not jump.
 #[inline(always)]
-pub const fn queued_at_or_above(urgency: Priority) -> u8 {
-    (QUEUED << urgency.index()) & QUEUED
+pub const fn queued_at_or_above(priority: Priority) -> u8 {
+    (QUEUED << priority.index()) & QUEUED
 }
 
 // Getters
@@ -373,7 +376,7 @@ impl PoolStatus {
     /// Slots held by work admitted past a fence.
     #[inline(always)]
     pub const fn bypass(&self) -> u8 {
-        (self.bits >> PASSING_SHIFT) as u8
+        (self.bits >> BYPASS_SHIFT) as u8
     }
 
     /// The weight in flight: what the work that holds the busy slots weighs, together.
@@ -399,11 +402,12 @@ impl PoolStatus {
     /// only its low one is.
     #[inline(always)]
     pub const fn exclusive(&self) -> ExclusiveState {
-        if self.bits & (fence_lane(ExclusiveState::Held) & !fence_lane(ExclusiveState::Draining))
+        if self.bits
+            & (exclusive_field(ExclusiveState::Held) & !exclusive_field(ExclusiveState::Draining))
             != 0
         {
             ExclusiveState::Held
-        } else if self.fenced() {
+        } else if self.exclusive_active() {
             ExclusiveState::Draining
         } else {
             ExclusiveState::Open
@@ -412,8 +416,8 @@ impl PoolStatus {
 
     /// Is an exclusive job waiting or running? One bit of the word.
     #[inline(always)]
-    const fn fenced(&self) -> bool {
-        self.bits & fence_lane(ExclusiveState::Draining) != 0
+    const fn exclusive_active(&self) -> bool {
+        self.bits & exclusive_field(ExclusiveState::Draining) != 0
     }
 
     /// How many slots there are.
@@ -438,22 +442,22 @@ impl PoolStatus {
     /// slots than the limit's, less weight in flight than its mark, and a slot free. What the
     /// work itself weighs is no part of it.
     #[inline(always)]
-    pub const fn admits(&self, urgency: Priority, limit: Limit) -> bool {
+    pub const fn admits(&self, priority: Priority, limit: Limit) -> bool {
         // Thermometer: at or above the floor means every bit of the floor is set.
-        let below_floor = self.bits & FLOOR & !(urgency.discriminant() as u64) != 0;
-        !self.fenced()
+        let below_floor = self.bits & FLOOR & !(priority.discriminant() as u64) != 0;
+        !self.exclusive_active()
             && !below_floor
             && self.busy() < limit.slots
             && self.weight() < limit.weight
             && self.free() > 0
     }
 
-    /// Would a [`lease`](AtomicPoolStatus::lease) for `urgency` stick? What an ordinary take asks,
+    /// Would a [`take_fast`](AtomicPoolStatus::take_fast) for `urgency` stick? What an ordinary take asks,
     /// and nothing queued at `urgency` or above: a lease does not jump trips the scheduler
     /// holds at its rank or a higher one.
     #[inline(always)]
-    pub(crate) const fn admits_lease(&self, urgency: Priority, limit: Limit) -> bool {
-        self.queued() & queued_at_or_above(urgency) == 0 && self.admits(urgency, limit)
+    pub(crate) const fn admits_fast(&self, priority: Priority, limit: Limit) -> bool {
+        self.queued() & queued_at_or_above(priority) == 0 && self.admits(priority, limit)
     }
 
     /// For the word a release returns: may the scheduler be waiting on releases? Trips queued
@@ -461,14 +465,14 @@ impl PoolStatus {
     /// if so, [`lease::wanted`](crate::lease) says whether this one is worth a ring.
     #[inline(always)]
     pub(crate) const fn awaited(&self) -> bool {
-        self.queued() != 0 || self.fenced()
+        self.queued() != 0 || self.exclusive_active()
     }
 
     /// Would a take past the fence stick, with the policy allowing `limit` slots beside the
     /// exclusive job? Fenced, under the limit, and a slot free.
     #[inline(always)]
     pub(crate) const fn admits_bypass(&self, limit: u8) -> bool {
-        self.fenced() && self.bypass() < limit && self.free() > 0
+        self.exclusive_active() && self.bypass() < limit && self.free() > 0
     }
 
     /// For the word a release returns: was that the last ordinary slot out from under a
@@ -476,7 +480,7 @@ impl PoolStatus {
     #[cfg(any(test, feature = "internals"))]
     #[inline(always)]
     pub const fn drained(&self) -> bool {
-        self.fenced() && self.busy() == 1
+        self.exclusive_active() && self.busy() == 1
     }
 }
 
@@ -495,55 +499,55 @@ impl fmt::Debug for PoolStatus {
 }
 
 /// The word with `n` in the busy lane, to add to or subtract from a packed pool.
-const fn busy_lane(n: u16) -> u64 {
+const fn busy_field(n: u16) -> u64 {
     (n as u64) << BUSY_SHIFT
 }
 
 /// The word with `n` in the passing lane, to add to or subtract from a packed pool.
-const fn passing_lane(n: u8) -> u64 {
-    (n as u64) << PASSING_SHIFT
+const fn bypass_field(n: u8) -> u64 {
+    (n as u64) << BYPASS_SHIFT
 }
 
 /// The word with `weight` in the weight lane, to add to or subtract from a packed pool.
-const fn weight_lane(weight: u16) -> u64 {
+const fn weight_field(weight: u16) -> u64 {
     (weight as u64) << WEIGHT_SHIFT
 }
 
 /// What one ordinary take adds and its release subtracts: a busy slot, and its work's weight.
 const fn ordinary(weight: u16) -> u64 {
-    busy_lane(1) | weight_lane(weight)
+    busy_field(1) | weight_field(weight)
 }
 
 /// The word with only this urgency in the floor lane.
-const fn floor_lane(floor: Priority) -> u64 {
+const fn floor_field(floor: Priority) -> u64 {
     floor.discriminant() as u64
 }
 
 /// The word with only these ranks in the queue lane.
-const fn queue_lane(queued: u8) -> u64 {
+const fn queue_field(queued: u8) -> u64 {
     ((queued & QUEUED) as u64) << QUEUE_SHIFT
 }
 
 /// The word with only this fence in the fence lane.
-const fn fence_lane(fence: ExclusiveState) -> u64 {
-    (fence.discriminant() as u64) << FENCE_SHIFT
+const fn exclusive_field(exclusive: ExclusiveState) -> u64 {
+    (exclusive.discriminant() as u64) << EXCLUSIVE_SHIFT
 }
 
 /// Everything but the counts sits below them, each lane clear of the next, so no carry or borrow
 /// reaches a lane that is not a count, and the weight's runs off the end of the word.
 const _: () = {
     assert!(
-        floor_lane(Priority::Critical) == FLOOR,
+        floor_field(Priority::Critical) == FLOOR,
         "the floor fits its bits"
     );
-    assert!(floor_lane(Priority::Critical) < queue_lane(1));
-    assert!(queue_lane(QUEUED) < fence_lane(ExclusiveState::Draining));
+    assert!(floor_field(Priority::Critical) < queue_field(1));
+    assert!(queue_field(QUEUED) < exclusive_field(ExclusiveState::Draining));
     assert!(
-        fence_lane(ExclusiveState::Held) < busy_lane(1),
+        exclusive_field(ExclusiveState::Held) < busy_field(1),
         "the counts sit on top"
     );
-    assert!(busy_lane(u16::MAX) < passing_lane(1));
-    assert!(passing_lane(u8::MAX) < weight_lane(1));
+    assert!(busy_field(u16::MAX) < bypass_field(1));
+    assert!(bypass_field(u8::MAX) < weight_field(1));
     assert!(queued_at_or_above(Priority::BestEffort) == QUEUED);
     assert!(queued_at_or_above(Priority::Critical) == queued_bit(Priority::Critical));
 };
@@ -559,23 +563,23 @@ const _: () = assert!(
 /// instruction, and every word is a pool. It pads itself: the word has a cache line to itself,
 /// so the callers' takes and releases take no other field's line from whoever reads it next.
 ///
-/// [`take`], [`lease`] and [`take_bypass`] are one `fetch_add`, and one `fetch_sub` if the word that
-/// came back turned the taker away after all. [`release`] and [`release_passing`] are one
-/// `fetch_sub`. [`raise`], [`hold`], [`raise_floor`] and [`queue`] are one `fetch_or`;
-/// [`lower`], [`lower_floor`] and [`dequeue`] one `fetch_and`. Each returns the pool as it was.
+/// [`take`], [`take_fast`] and [`take_bypass`] are one `fetch_add`, and one `fetch_sub` if the word that
+/// came back turned the taker away after all. [`release`] and [`release_bypass`] are one
+/// `fetch_sub`. [`begin_drain`], [`hold_exclusive`], [`raise_floor`] and [`queue`] are one `fetch_or`;
+/// [`end_exclusive`], [`lower_floor`] and [`dequeue`] one `fetch_and`. Each returns the pool as it was.
 /// The fence has one actor, the scheduler, and so does the queue lane; the counts and the floor
 /// may be moved from anywhere.
 ///
 /// [`take`]: AtomicPoolStatus::take
-/// [`lease`]: AtomicPoolStatus::lease
+/// [`take_fast`]: AtomicPoolStatus::take_fast
 /// [`queue`]: AtomicPoolStatus::queue
 /// [`dequeue`]: AtomicPoolStatus::dequeue
 /// [`take_bypass`]: AtomicPoolStatus::take_bypass
 /// [`release`]: AtomicPoolStatus::release
-/// [`release_passing`]: AtomicPoolStatus::release_passing
-/// [`raise`]: AtomicPoolStatus::raise
-/// [`hold`]: AtomicPoolStatus::hold
-/// [`lower`]: AtomicPoolStatus::lower
+/// [`release_bypass`]: AtomicPoolStatus::release_bypass
+/// [`begin_drain`]: AtomicPoolStatus::begin_drain
+/// [`hold_exclusive`]: AtomicPoolStatus::hold_exclusive
+/// [`end_exclusive`]: AtomicPoolStatus::end_exclusive
 /// [`raise_floor`]: AtomicPoolStatus::raise_floor
 /// [`lower_floor`]: AtomicPoolStatus::lower_floor
 pub struct AtomicPoolStatus {
@@ -631,16 +635,16 @@ impl AtomicPoolStatus {
     #[inline]
     pub fn take(
         &self,
-        urgency: Priority,
+        priority: Priority,
         weight: u16,
         limit: Limit,
     ) -> Result<PoolStatus, PoolStatus> {
         let seen = self.load();
-        if !seen.admits(urgency, limit) {
+        if !seen.admits(priority, limit) {
             return Err(seen);
         }
         let prior = self.pool(self.word.fetch_add(ordinary(weight), Ordering::AcqRel));
-        if prior.admits(urgency, limit) {
+        if prior.admits(priority, limit) {
             Ok(prior)
         } else {
             self.word.fetch_sub(ordinary(weight), Ordering::AcqRel);
@@ -650,7 +654,7 @@ impl AtomicPoolStatus {
 
     /// Take an ordinary slot for a caller that runs its own work, with no scheduler between:
     /// as [`take`](AtomicPoolStatus::take), but only if nothing is queued at `urgency` or above;
-    /// see [`PoolStatus::admits_lease`].
+    /// see [`PoolStatus::admits_fast`].
     ///
     /// No load first: one `fetch_add`, and one `fetch_sub` to undo it if the word that came
     /// back turned the taker away. On a word many threads move, a load costs more than it
@@ -661,14 +665,14 @@ impl AtomicPoolStatus {
     /// `Ok` carries the pool as it was. `Err` carries the word the undo returned: an undo is a
     /// release, and is rung for as one; see [`lease::wanted`](crate::lease).
     #[inline]
-    pub fn lease(
+    pub fn take_fast(
         &self,
-        urgency: Priority,
+        priority: Priority,
         weight: u16,
         limit: Limit,
     ) -> Result<PoolStatus, PoolStatus> {
         let prior = self.pool(self.word.fetch_add(ordinary(weight), Ordering::AcqRel));
-        if prior.admits_lease(urgency, limit) {
+        if prior.admits_fast(priority, limit) {
             Ok(prior)
         } else {
             Err(self.pool(self.word.fetch_sub(ordinary(weight), Ordering::AcqRel)))
@@ -698,11 +702,11 @@ impl AtomicPoolStatus {
         if !seen.admits_bypass(limit) {
             return Err(seen);
         }
-        let prior = self.pool(self.word.fetch_add(passing_lane(1), Ordering::AcqRel));
+        let prior = self.pool(self.word.fetch_add(bypass_field(1), Ordering::AcqRel));
         if prior.admits_bypass(limit) {
             Ok(prior)
         } else {
-            self.word.fetch_sub(passing_lane(1), Ordering::AcqRel);
+            self.word.fetch_sub(bypass_field(1), Ordering::AcqRel);
             Err(prior)
         }
     }
@@ -710,8 +714,8 @@ impl AtomicPoolStatus {
     /// Give a passing slot back. One `fetch_sub`. Returns the pool as it was. A bug if nobody
     /// holds one, as with [`release`](AtomicPoolStatus::release).
     #[inline]
-    pub fn release_passing(&self) -> PoolStatus {
-        let prior = self.pool(self.word.fetch_sub(passing_lane(1), Ordering::AcqRel));
+    pub fn release_bypass(&self) -> PoolStatus {
+        let prior = self.pool(self.word.fetch_sub(bypass_field(1), Ordering::AcqRel));
         debug_assert!(prior.bypass() > 0, "released a passing slot nobody held");
         prior
     }
@@ -723,7 +727,7 @@ impl AtomicPoolStatus {
     /// Returns the pool as it was.
     #[inline]
     pub fn raise_floor(&self, floor: Priority) -> PoolStatus {
-        self.pool(self.word.fetch_or(floor_lane(floor), Ordering::AcqRel))
+        self.pool(self.word.fetch_or(floor_field(floor), Ordering::AcqRel))
     }
 
     /// Admit everything at least as urgent as `floor` from now on. One `fetch_and`; never
@@ -731,7 +735,7 @@ impl AtomicPoolStatus {
     #[inline]
     pub fn lower_floor(&self, floor: Priority) -> PoolStatus {
         // AND of two thermometer codes is the lower one; the rest of the word is kept.
-        let keep = !FLOOR | floor_lane(floor);
+        let keep = !FLOOR | floor_field(floor);
         self.pool(self.word.fetch_and(keep, Ordering::AcqRel))
     }
 }
@@ -754,14 +758,14 @@ impl AtomicPoolStatus {
     /// one after it finds the mark, and rings.
     #[inline]
     pub fn queue(&self, queued: u8) -> PoolStatus {
-        self.pool(self.word.fetch_or(queue_lane(queued), Ordering::AcqRel))
+        self.pool(self.word.fetch_or(queue_field(queued), Ordering::AcqRel))
     }
 
     /// Clear these ranks: the scheduler holds no trips at them any more. One `fetch_and`.
     /// Returns the pool as it was.
     #[inline]
     pub fn dequeue(&self, queued: u8) -> PoolStatus {
-        self.pool(self.word.fetch_and(!queue_lane(queued), Ordering::AcqRel))
+        self.pool(self.word.fetch_and(!queue_field(queued), Ordering::AcqRel))
     }
 }
 
@@ -773,29 +777,29 @@ impl AtomicPoolStatus {
     /// raiser may hold at once; otherwise every release from then on rings, and the scheduler
     /// holds once the count is zero.
     #[inline]
-    pub fn raise(&self) -> PoolStatus {
+    pub fn begin_drain(&self) -> PoolStatus {
         self.pool(
             self.word
-                .fetch_or(fence_lane(ExclusiveState::Draining), Ordering::AcqRel),
+                .fetch_or(exclusive_field(ExclusiveState::Draining), Ordering::AcqRel),
         )
     }
 
     /// Hold the fence: the exclusive job runs. One `fetch_or`. Returns the pool as it was.
     #[inline]
-    pub fn hold(&self) -> PoolStatus {
+    pub fn hold_exclusive(&self) -> PoolStatus {
         self.pool(
             self.word
-                .fetch_or(fence_lane(ExclusiveState::Held), Ordering::AcqRel),
+                .fetch_or(exclusive_field(ExclusiveState::Held), Ordering::AcqRel),
         )
     }
 
     /// Lower the fence: the exclusive job is done. One `fetch_and`. Returns the pool as it
     /// was.
     #[inline]
-    pub fn lower(&self) -> PoolStatus {
+    pub fn end_exclusive(&self) -> PoolStatus {
         self.pool(
             self.word
-                .fetch_and(!fence_lane(ExclusiveState::Held), Ordering::AcqRel),
+                .fetch_and(!exclusive_field(ExclusiveState::Held), Ordering::AcqRel),
         )
     }
 }
@@ -823,23 +827,27 @@ mod loom_tests {
     };
 
     const I: Priority = Priority::Interactive;
-    const D: Priority = Priority::Background;
+    const B: Priority = Priority::Background;
 
     /// A give-back, as a lease's: the release, then a ring only if the scheduler wants it,
     /// by the limits the terms hold when it looks. `true` if its ring woke the scheduler.
-    fn give_back(ledger: &AtomicPoolStatus, bell: &AtomicParkState, terms: &Terms) -> bool {
-        give_back_weighing(ledger, bell, terms, 1)
+    fn give_back(
+        status: &AtomicPoolStatus,
+        park_state: &AtomicParkState,
+        published: &Terms,
+    ) -> bool {
+        give_back_weighing(status, park_state, published, 1)
     }
 
     /// The same, for work that weighed `weight`.
     fn give_back_weighing(
-        ledger: &AtomicPoolStatus,
-        bell: &AtomicParkState,
-        terms: &Terms,
+        status: &AtomicPoolStatus,
+        park_state: &AtomicParkState,
+        published: &Terms,
         weight: u16,
     ) -> bool {
-        let prior = ledger.release(weight);
-        prior.awaited() && wanted_under(prior, weight, terms) && bell.notify()
+        let prior = status.release(weight);
+        prior.awaited() && wanted_under(prior, weight, published) && park_state.notify()
     }
 
     /// The scheduler, one pass at `urgency` under `limit`: look, try to take a slot, and if it
@@ -847,23 +855,23 @@ mod loom_tests {
     /// has room after all (its own add may have hidden a release's room), then park. `true` if
     /// it took the slot, and whether it parked.
     fn scheduler(
-        ledger: &AtomicPoolStatus,
-        bell: &AtomicParkState,
-        urgency: Priority,
+        status: &AtomicPoolStatus,
+        park_state: &AtomicParkState,
+        priority: Priority,
         limit: Limit,
     ) -> (bool, bool) {
-        bell.begin_tick();
-        if ledger.take(urgency, 1, limit).is_ok() {
+        park_state.begin_tick();
+        if status.take(priority, 1, limit).is_ok() {
             return (true, false);
         }
-        ledger.queue(queued_bit(urgency));
-        if ledger.take(urgency, 1, limit).is_ok() {
+        status.queue(queued_bit(priority));
+        if status.take(priority, 1, limit).is_ok() {
             return (true, false);
         }
-        if ledger.load().admits(urgency, limit) {
-            bell.notify();
+        if status.load().admits(priority, limit) {
+            park_state.notify();
         }
-        (false, bell.park())
+        (false, park_state.park())
     }
 
     fn terms(limits: [u16; 4]) -> Arc<Terms> {
@@ -877,15 +885,18 @@ mod loom_tests {
     #[test]
     fn loom_a_release_the_scheduler_waits_for_is_taken_or_rung() {
         loom::model(|| {
-            let ledger = Arc::new(AtomicPoolStatus::new(PoolStatus::new(1).taken(1)));
-            let bell = Arc::new(AtomicParkState::new());
-            let terms = terms([1; 4]);
+            let status = Arc::new(AtomicPoolStatus::new(PoolStatus::new(1).taken(1)));
+            let park_state = Arc::new(AtomicParkState::new());
+            let published = terms([1; 4]);
             let lessee = {
-                let (ledger, bell, terms) =
-                    (Arc::clone(&ledger), Arc::clone(&bell), Arc::clone(&terms));
-                thread::spawn(move || give_back(&ledger, &bell, &terms))
+                let (status, park_state, published) = (
+                    Arc::clone(&status),
+                    Arc::clone(&park_state),
+                    Arc::clone(&published),
+                );
+                thread::spawn(move || give_back(&status, &park_state, &published))
             };
-            let (took, parked) = scheduler(&ledger, &bell, I, Limit::slots(1));
+            let (took, parked) = scheduler(&status, &park_state, I, Limit::slots(1));
             let woke = lessee.join().unwrap();
             assert!(
                 took || !parked || woke,
@@ -900,28 +911,36 @@ mod loom_tests {
     #[test]
     fn loom_a_lessee_racing_the_scheduler_neither_jumps_the_mark_nor_strands_it() {
         loom::model(|| {
-            let ledger = Arc::new(AtomicPoolStatus::new(PoolStatus::new(1).taken(1)));
-            let bell = Arc::new(AtomicParkState::new());
-            let terms = terms([1; 4]);
+            let status = Arc::new(AtomicPoolStatus::new(PoolStatus::new(1).taken(1)));
+            let park_state = Arc::new(AtomicParkState::new());
+            let published = terms([1; 4]);
             let first = {
-                let (ledger, bell, terms) =
-                    (Arc::clone(&ledger), Arc::clone(&bell), Arc::clone(&terms));
-                thread::spawn(move || give_back(&ledger, &bell, &terms))
+                let (status, park_state, published) = (
+                    Arc::clone(&status),
+                    Arc::clone(&park_state),
+                    Arc::clone(&published),
+                );
+                thread::spawn(move || give_back(&status, &park_state, &published))
             };
             let second = {
-                let (ledger, bell, terms) =
-                    (Arc::clone(&ledger), Arc::clone(&bell), Arc::clone(&terms));
-                thread::spawn(move || match ledger.lease(I, 1, Limit::slots(1)) {
+                let (status, park_state, published) = (
+                    Arc::clone(&status),
+                    Arc::clone(&park_state),
+                    Arc::clone(&published),
+                );
+                thread::spawn(move || match status.take_fast(I, 1, Limit::slots(1)) {
                     Ok(prior) => {
                         assert_eq!(prior.queued(), 0, "a lease never jumps the mark");
-                        give_back(&ledger, &bell, &terms)
+                        give_back(&status, &park_state, &published)
                     }
                     Err(undone) => {
-                        undone.awaited() && wanted_under(undone, 1, &terms) && bell.notify()
+                        undone.awaited()
+                            && wanted_under(undone, 1, &published)
+                            && park_state.notify()
                     }
                 })
             };
-            let (took, parked) = scheduler(&ledger, &bell, I, Limit::slots(1));
+            let (took, parked) = scheduler(&status, &park_state, I, Limit::slots(1));
             let woke = first.join().unwrap() | second.join().unwrap();
             assert!(
                 took || !parked || woke,
@@ -937,17 +956,20 @@ mod loom_tests {
     #[test]
     fn loom_the_release_that_lets_the_waiting_rank_through_rings() {
         loom::model(|| {
-            let ledger = Arc::new(AtomicPoolStatus::new(PoolStatus::new(2).taken(1).taken(1)));
-            let bell = Arc::new(AtomicParkState::new());
-            let terms = terms([1, 1, 2, 2]);
+            let status = Arc::new(AtomicPoolStatus::new(PoolStatus::new(2).taken(1).taken(1)));
+            let park_state = Arc::new(AtomicParkState::new());
+            let published = terms([1, 1, 2, 2]);
             let holders: Vec<_> = (0..2)
                 .map(|_| {
-                    let (ledger, bell, terms) =
-                        (Arc::clone(&ledger), Arc::clone(&bell), Arc::clone(&terms));
-                    thread::spawn(move || give_back(&ledger, &bell, &terms))
+                    let (status, park_state, published) = (
+                        Arc::clone(&status),
+                        Arc::clone(&park_state),
+                        Arc::clone(&published),
+                    );
+                    thread::spawn(move || give_back(&status, &park_state, &published))
                 })
                 .collect();
-            let (took, parked) = scheduler(&ledger, &bell, D, Limit::slots(1));
+            let (took, parked) = scheduler(&status, &park_state, B, Limit::slots(1));
             let woke = holders
                 .into_iter()
                 .fold(false, |woke, holder| holder.join().unwrap() | woke);
@@ -965,19 +987,24 @@ mod loom_tests {
     #[test]
     fn loom_the_release_that_brings_the_weight_under_the_mark_rings() {
         loom::model(|| {
-            let ledger = Arc::new(AtomicPoolStatus::new(PoolStatus::new(4).taken(2).taken(3)));
-            let bell = Arc::new(AtomicParkState::new());
-            let marked = Limit::new(4, 3);
-            let terms = Arc::new(Terms::new([marked; 4], |_| true));
+            let status = Arc::new(AtomicPoolStatus::new(PoolStatus::new(4).taken(2).taken(3)));
+            let park_state = Arc::new(AtomicParkState::new());
+            let limit = Limit::new(4, 3);
+            let published = Arc::new(Terms::new([limit; 4], |_| true));
             let holders: Vec<_> = [2, 3]
                 .into_iter()
                 .map(|weight| {
-                    let (ledger, bell, terms) =
-                        (Arc::clone(&ledger), Arc::clone(&bell), Arc::clone(&terms));
-                    thread::spawn(move || give_back_weighing(&ledger, &bell, &terms, weight))
+                    let (status, park_state, published) = (
+                        Arc::clone(&status),
+                        Arc::clone(&park_state),
+                        Arc::clone(&published),
+                    );
+                    thread::spawn(move || {
+                        give_back_weighing(&status, &park_state, &published, weight)
+                    })
                 })
                 .collect();
-            let (took, parked) = scheduler(&ledger, &bell, D, marked);
+            let (took, parked) = scheduler(&status, &park_state, B, limit);
             let woke = holders
                 .into_iter()
                 .fold(false, |woke, holder| holder.join().unwrap() | woke);
@@ -997,27 +1024,30 @@ mod loom_tests {
     #[test]
     fn loom_a_release_after_new_limits_reads_them() {
         loom::model(|| {
-            let ledger = Arc::new(AtomicPoolStatus::new(
+            let status = Arc::new(AtomicPoolStatus::new(
                 PoolStatus::new(3)
                     .taken(1)
                     .taken(1)
-                    .with_queued(queued_bit(D)),
+                    .with_queued(queued_bit(B)),
             ));
-            let bell = Arc::new(AtomicParkState::new());
-            let terms = terms([1, 1, 3, 3]);
+            let park_state = Arc::new(AtomicParkState::new());
+            let published = terms([1, 1, 3, 3]);
             let holder = {
-                let (ledger, bell, terms) =
-                    (Arc::clone(&ledger), Arc::clone(&bell), Arc::clone(&terms));
-                thread::spawn(move || give_back(&ledger, &bell, &terms))
+                let (status, park_state, published) = (
+                    Arc::clone(&status),
+                    Arc::clone(&park_state),
+                    Arc::clone(&published),
+                );
+                thread::spawn(move || give_back(&status, &park_state, &published))
             };
-            bell.begin_tick();
-            terms.publish([1, 2, 3, 3].map(Limit::slots), |_| true);
-            ledger.queue(queued_bit(D));
-            let took = ledger.take(D, 1, Limit::slots(2)).is_ok();
-            if !took && ledger.load().admits(D, Limit::slots(2)) {
-                bell.notify();
+            park_state.begin_tick();
+            published.publish([1, 2, 3, 3].map(Limit::slots), |_| true);
+            status.queue(queued_bit(B));
+            let took = status.take(B, 1, Limit::slots(2)).is_ok();
+            if !took && status.load().admits(B, Limit::slots(2)) {
+                park_state.notify();
             }
-            let parked = !took && bell.park();
+            let parked = !took && park_state.park();
             let woke = holder.join().unwrap();
             assert!(
                 took || !parked || woke,

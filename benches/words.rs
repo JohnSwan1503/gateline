@@ -1149,7 +1149,7 @@ fn main() {
         nothing,
         |pool, _| {
             if pool
-                .lease(Priority::Interactive, 7, Limit::new(u16::MAX, 1 << 20))
+                .take_fast(Priority::Interactive, 7, Limit::new(u16::MAX, 1 << 20))
                 .is_ok()
             {
                 black_box(pool.release(7));

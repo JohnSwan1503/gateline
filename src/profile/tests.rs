@@ -9,20 +9,20 @@ use super::*;
 const CONSISTENT: usize = 26;
 
 fn triples() -> impl Iterator<Item = (Access, Hold, Sharing)> {
-    Access::ALL.into_iter().flat_map(|effect| {
+    Access::ALL.into_iter().flat_map(|access| {
         Hold::ALL.into_iter().flat_map(move |hold| {
             Sharing::ALL
                 .into_iter()
-                .map(move |sharing| (effect, hold, sharing))
+                .map(move |sharing| (access, hold, sharing))
         })
     })
 }
 
 fn profiles() -> impl Iterator<Item = Profile> {
-    triples().flat_map(|(effect, hold, sharing)| {
+    triples().flat_map(|(access, hold, sharing)| {
         Priority::ALL
             .into_iter()
-            .filter_map(move |urgency| Profile::try_new(effect, hold, sharing, urgency))
+            .filter_map(move |priority| Profile::try_new(access, hold, sharing, priority))
     })
 }
 
@@ -149,12 +149,12 @@ fn sharing_is_a_two_bit_set() {
 
 #[test]
 fn consistency_is_one_mask() {
-    for (effect, hold, sharing) in triples() {
-        let by_sharing = effect.allows().and(hold.allows()).covers(sharing);
-        let by_mask = sharing.discriminant() & (effect.discriminant() | hold.discriminant()) == 0;
-        assert_eq!(by_sharing, by_mask, "{effect:?} {hold:?} {sharing:?}");
+    for (access, hold, sharing) in triples() {
+        let by_sharing = access.allows().and(hold.allows()).covers(sharing);
+        let by_mask = sharing.discriminant() & (access.discriminant() | hold.discriminant()) == 0;
+        assert_eq!(by_sharing, by_mask, "{access:?} {hold:?} {sharing:?}");
         assert_eq!(
-            Profile::try_new(effect, hold, sharing, Priority::Background).is_some(),
+            Profile::try_new(access, hold, sharing, Priority::Background).is_some(),
             by_mask
         );
     }
@@ -163,9 +163,9 @@ fn consistency_is_one_mask() {
 #[test]
 fn only_exclusive_and_pinned_work_share_nothing() {
     let mut built = 0;
-    for (effect, hold, sharing) in triples() {
-        let profile = Profile::try_new(effect, hold, sharing, Priority::Interactive);
-        if effect == Access::Exclusive && sharing != Sharing::Unshared {
+    for (access, hold, sharing) in triples() {
+        let profile = Profile::try_new(access, hold, sharing, Priority::Interactive);
+        if access == Access::Exclusive && sharing != Sharing::Unshared {
             assert!(profile.is_none(), "exclusive work shares nothing");
         }
         if hold == Hold::Pinned && sharing != Sharing::Unshared {
@@ -177,7 +177,7 @@ fn only_exclusive_and_pinned_work_share_nothing() {
         if sharing == Sharing::Unshared {
             assert!(profile.is_some(), "singular work needs nothing");
         }
-        if effect != Access::Exclusive && matches!(hold, Hold::Brief | Hold::OpenEnded) {
+        if access != Access::Exclusive && matches!(hold, Hold::Brief | Hold::OpenEnded) {
             assert!(
                 profile.is_some(),
                 "short of exclusive, brief work shares freely"
@@ -210,7 +210,7 @@ fn only_exclusive_and_pinned_work_share_nothing() {
 
 #[test]
 fn the_ready_made_profiles_are_what_they_say() {
-    let made = |effect, sharing| Profile::new(effect, Hold::Brief, sharing, Priority::Interactive);
+    let made = |access, sharing| Profile::new(access, Hold::Brief, sharing, Priority::Interactive);
     assert_eq!(Profile::read(), made(Access::Read, Sharing::Coalesce));
     assert_eq!(Profile::read_batched(), made(Access::Read, Sharing::Batch));
     assert_eq!(Profile::write(), made(Access::Write, Sharing::Unshared));
@@ -222,10 +222,10 @@ fn the_ready_made_profiles_are_what_they_say() {
 
 #[test]
 fn new_panics_exactly_where_try_new_is_none() {
-    for (effect, hold, sharing) in triples() {
-        let strict = Profile::try_new(effect, hold, sharing, Priority::Critical);
-        let loud = catch_unwind(|| Profile::new(effect, hold, sharing, Priority::Critical)).ok();
-        assert_eq!(strict, loud, "{effect:?} {hold:?} {sharing:?}");
+    for (access, hold, sharing) in triples() {
+        let strict = Profile::try_new(access, hold, sharing, Priority::Critical);
+        let loud = catch_unwind(|| Profile::new(access, hold, sharing, Priority::Critical)).ok();
+        assert_eq!(strict, loud, "{access:?} {hold:?} {sharing:?}");
     }
 }
 
@@ -244,11 +244,11 @@ fn bits_round_trip_every_profile() {
 #[test]
 fn from_bits_rejects_junk() {
     let word = |bytes: [u8; 4]| u32::from_ne_bytes(bytes);
-    for effect in [0b001, 0b010, 0b011, 0b101, 0b110, 0b1000] {
+    for access in [0b001, 0b010, 0b011, 0b101, 0b110, 0b1000] {
         assert_eq!(
-            Profile::from_bits(word([effect, 0, 0, 0])),
+            Profile::from_bits(word([access, 0, 0, 0])),
             None,
-            "effect {effect:#05b} names no variant"
+            "effect {access:#05b} names no variant"
         );
     }
     for hold in [0b001, 0b011, 0b101, 0b110, 0b1000] {
@@ -323,10 +323,10 @@ fn from_bits_rejects_junk() {
 fn every_word_a_promotion_can_reach_is_a_profile() {
     for profile in profiles() {
         let bits = profile.to_bits();
-        for urgency in Priority::ALL {
+        for priority in Priority::ALL {
             assert_eq!(
-                Profile::from_bits(bits | priority_bits(urgency)),
-                Some(profile.promoted(urgency))
+                Profile::from_bits(bits | priority_bits(priority)),
+                Some(profile.promoted(priority))
             );
         }
     }

@@ -140,8 +140,8 @@ impl<Req, Res> JobMember<'_, Req, Res> {
     }
 
     /// The answer for this request. One a request: `Err` hands a second one back.
-    pub fn respond(&self, answer: Res) -> Result<(), Res> {
-        self.pool.respond(self.index, answer)
+    pub fn respond(&self, response: Res) -> Result<(), Res> {
+        self.pool.respond(self.index, response)
     }
 }
 
@@ -212,10 +212,10 @@ mod tests {
         drop(job);
         assert_eq!(pool.status().busy(), 0, "the slot is back");
         tick(&mut scheduler);
-        let Poll::Ready(Outcome::Done(answer)) = ticket.poll(&mut cx()) else {
+        let Poll::Ready(Outcome::Done(response)) = ticket.poll(&mut cx()) else {
             panic!("answered")
         };
-        assert_eq!(*answer, 5);
+        assert_eq!(*response, 5);
     }
 
     #[test]
@@ -252,7 +252,7 @@ mod tests {
         let outcomes: Vec<_> = tickets
             .iter_mut()
             .map(|ticket| match ticket.poll(&mut cx()) {
-                Poll::Ready(Outcome::Done(answer)) => Some(*answer),
+                Poll::Ready(Outcome::Done(response)) => Some(*response),
                 Poll::Ready(Outcome::NoResponse) => None,
                 other => panic!("finished: {other:?}"),
             })
@@ -286,7 +286,7 @@ mod tests {
         tick(&mut scheduler);
         assert!(matches!(
             next.poll(&mut cx()),
-            Poll::Ready(Outcome::Done(answer)) if *answer == 1
+            Poll::Ready(Outcome::Done(response)) if *response == 1
         ));
     }
 }

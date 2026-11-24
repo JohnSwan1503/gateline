@@ -78,16 +78,16 @@ impl Profile {
     /// `None` if `sharing` asks for more than `effect` and `hold` grant.
     #[inline(always)]
     pub const fn try_new(
-        effect: Access,
+        access: Access,
         hold: Hold,
         sharing: Sharing,
-        urgency: Priority,
+        priority: Priority,
     ) -> Option<Profile> {
         let profile = Profile {
-            access: effect,
+            access,
             hold,
             sharing,
-            priority: urgency,
+            priority,
         };
         if profile.allows().covers(profile.sharing) {
             Some(profile)
@@ -142,8 +142,8 @@ impl Profile {
     /// };
     /// ```
     #[inline]
-    pub const fn new(effect: Access, hold: Hold, sharing: Sharing, urgency: Priority) -> Profile {
-        let Some(profile) = Profile::try_new(effect, hold, sharing, urgency) else {
+    pub const fn new(access: Access, hold: Hold, sharing: Sharing, priority: Priority) -> Profile {
+        let Some(profile) = Profile::try_new(access, hold, sharing, priority) else {
             panic!("inconsistent profile: sharing needs more than effect and hold grant")
         };
         profile
@@ -198,18 +198,15 @@ impl Profile {
 
     /// The same work at `urgency`, higher or lower.
     #[inline]
-    pub const fn with_priority(self, urgency: Priority) -> Profile {
-        Profile {
-            priority: urgency,
-            ..self
-        }
+    pub const fn with_priority(self, priority: Priority) -> Profile {
+        Profile { priority, ..self }
     }
 
     /// Raise urgency to `urgency` if that is higher. Never lowers it.
     #[inline]
-    pub const fn promoted(self, urgency: Priority) -> Profile {
-        if urgency.discriminant() > self.priority.discriminant() {
-            self.with_priority(urgency)
+    pub const fn promoted(self, priority: Priority) -> Profile {
+        if priority.discriminant() > self.priority.discriminant() {
+            self.with_priority(priority)
         } else {
             self
         }
@@ -217,9 +214,9 @@ impl Profile {
 
     /// The same work, giving up these ways of sharing. Needing less never fails.
     #[inline]
-    pub const fn narrowed(self, grant: Sharing) -> Profile {
+    pub const fn narrowed(self, sharing: Sharing) -> Profile {
         Profile {
-            sharing: self.sharing.without(grant),
+            sharing: self.sharing.without(sharing),
             ..self
         }
     }
@@ -247,13 +244,13 @@ impl Profile {
     /// `None` unless every byte names a variant and nothing the sharing needs is withheld.
     #[inline(always)]
     pub const fn from_bits(bits: u32) -> Option<Profile> {
-        let [effect, hold, sharing, urgency] = bits.to_ne_bytes();
-        if let (Some(effect), Some(hold), Some(sharing), Some(urgency)) = (
-            Access::try_from_discriminant(effect),
+        let [access, hold, sharing, priority] = bits.to_ne_bytes();
+        if let (Some(access), Some(hold), Some(sharing), Some(priority)) = (
+            Access::try_from_discriminant(access),
             Hold::try_from_discriminant(hold),
             Sharing::try_from_discriminant(sharing),
-            Priority::try_from_discriminant(urgency),
-        ) && let Some(profile) = Profile::try_new(effect, hold, sharing, urgency)
+            Priority::try_from_discriminant(priority),
+        ) && let Some(profile) = Profile::try_new(access, hold, sharing, priority)
         {
             Some(profile)
         } else {
@@ -309,6 +306,6 @@ impl Profile {
 }
 
 /// The word with only the urgency byte set, to OR into a packed profile.
-pub(crate) const fn priority_bits(urgency: Priority) -> u32 {
-    u32::from_ne_bytes([0, 0, 0, urgency.discriminant()])
+pub(crate) const fn priority_bits(priority: Priority) -> u32 {
+    u32::from_ne_bytes([0, 0, 0, priority.discriminant()])
 }

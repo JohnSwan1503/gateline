@@ -1633,7 +1633,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         let riders = shared.flights.end(key);
         shared.slots.release(dispatch.slot);
         if dispatch.bypass {
-            shared.ledger.release_passing();
+            shared.ledger.release_bypass();
         } else {
             shared.ledger.release(weight);
         }
@@ -1896,7 +1896,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                     }
                     self.exclusive = Some((trip, now.get()));
                     fenced = true;
-                    self.shared.ledger.raise();
+                    self.shared.ledger.begin_drain();
                     departed += self.drive_exclusive(now, dispatch, &mut next);
                     continue;
                 }
@@ -2079,7 +2079,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             return 0;
         }
         // Drained, out of patience, or held already and short of a slot index last time.
-        self.shared.ledger.hold();
+        self.shared.ledger.hold_exclusive();
         match self.send(trip, now, true, false) {
             Some((work, runs)) => {
                 debug_assert!(runs != Runs::Flight, "no flight is exclusive");
@@ -2189,7 +2189,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                 None => {
                     // No slot index after all: give the count back and wait.
                     if passing {
-                        self.shared.ledger.release_passing();
+                        self.shared.ledger.release_bypass();
                     } else {
                         self.shared.ledger.release(weight);
                     }

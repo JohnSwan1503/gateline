@@ -732,7 +732,7 @@ pub(crate) fn take<Req, Res>(
     }
     let urgency = profile.priority();
     let limit = shared.terms.limit(urgency);
-    if let Err(undone) = shared.ledger.lease(urgency, weight, limit) {
+    if let Err(undone) = shared.ledger.take_fast(urgency, weight, limit) {
         return Err(owed(shared, undone, weight));
     }
     match shared.slots.claim_home() {
@@ -1086,7 +1086,7 @@ fn depart_by<Req, Res>(
     if runner {
         let urgency = profile.priority();
         let limit = shared.terms.limit(urgency);
-        if !shared.ledger.load().admits_lease(urgency, limit) {
+        if !shared.ledger.load().admits_fast(urgency, limit) {
             return Err(false);
         }
     }
@@ -1545,7 +1545,7 @@ pub(crate) fn end_concluded<Req, Res>(
     let prior = if dispatch.bypass {
         // Admitted past a raised fence, which the scheduler waits behind.
         shared.slots.release(dispatch.slot);
-        shared.ledger.release_passing();
+        shared.ledger.release_bypass();
         shared.ring_as(ringer);
         None
     } else {
@@ -2638,7 +2638,7 @@ mod loom_tests {
         /// the place for a waiter of one, or a push, which rings.
         fn lease(&self) -> Leased {
             let limit = self.terms.limit(I);
-            let Err(undone) = self.ledger.lease(I, 1, limit) else {
+            let Err(undone) = self.ledger.take_fast(I, 1, limit) else {
                 return Leased::Took;
             };
             if owed_by(&self.alone, &self.terms, undone, 1) || self.ledger.load().awaited() {
@@ -2648,7 +2648,7 @@ mod loom_tests {
             }
             match settle(&self.alone, &self.ledger, &self.terms, WAITER) {
                 Settled::Alone => Leased::Alone,
-                Settled::Room if self.ledger.lease(I, 1, limit).is_ok() => Leased::Took,
+                Settled::Room if self.ledger.take_fast(I, 1, limit).is_ok() => Leased::Took,
                 Settled::Room | Settled::Queue => Leased::Queued {
                     woke: self.bell.notify(),
                 },
@@ -2972,7 +2972,7 @@ mod loom_tests {
             let turned_away = {
                 let words = Arc::clone(&words);
                 thread::spawn(move || {
-                    let Err(undone) = words.ledger.lease(I, 1, words.terms.limit(I)) else {
+                    let Err(undone) = words.ledger.take_fast(I, 1, words.terms.limit(I)) else {
                         return true;
                     };
                     // `Full`: no push, so the ring the undo owes is rung here.

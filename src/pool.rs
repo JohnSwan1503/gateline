@@ -1258,9 +1258,9 @@ fn conclude<Req, Res>(shared: &Shared<Req, Res>, dispatch: &Dispatch, side: u32,
     }
     shared.slots.release(dispatch.slot);
     if dispatch.exclusive {
-        shared.ledger.lower();
+        shared.ledger.end_exclusive();
     } else if dispatch.bypass {
-        shared.ledger.release_passing();
+        shared.ledger.release_bypass();
     } else {
         shared.ledger.release(prior.weight());
     }
@@ -1357,10 +1357,10 @@ fn finish_sent<Req, Res>(
     shared.retire(u32::from(dispatch.group) | DONE);
     shared.slots.release(dispatch.slot);
     let owed = if dispatch.exclusive {
-        shared.ledger.lower();
+        shared.ledger.end_exclusive();
         true
     } else if dispatch.bypass {
-        shared.ledger.release_passing();
+        shared.ledger.release_bypass();
         true
     } else {
         lease::owed(shared, shared.ledger.release(weight), weight)

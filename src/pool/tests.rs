@@ -24,7 +24,7 @@ use crate::{
         queued_bit,
     },
     profile::{
-        Effect,
+        Access,
         Hold,
         Priority,
         Profile,
@@ -75,7 +75,7 @@ fn readers(pool: &Pool<P, A>, index: u16) -> Readers {
 }
 
 const EXCLUSIVE: Profile = Profile::new(
-    Effect::Exclusive,
+    Access::Exclusive,
     Hold::Brief,
     Sharing::Unshared,
     Priority::Interactive,
@@ -1267,7 +1267,7 @@ fn a_completion_caught_half_way_holds_up_no_other() {
 fn open_ended_holds_are_refused_by_the_default_policy() {
     let (pool, mut scheduler) = pool(2);
     let feed = Profile::new(
-        Effect::ReadOnly,
+        Access::Read,
         Hold::OpenEnded,
         Sharing::Coalesce,
         Priority::Interactive,
@@ -1505,7 +1505,7 @@ fn a_refusal_wakes_too() {
     let waker = std::task::Waker::from(Arc::clone(&counter));
     let mut cx = Context::from_waker(&waker);
     let feed = Profile::new(
-        Effect::ReadOnly,
+        Access::Read,
         Hold::OpenEnded,
         Sharing::Unshared,
         Priority::Interactive,
@@ -2835,7 +2835,7 @@ fn a_ride_of_a_refused_ticket_is_refused() {
     let (pool, mut scheduler) = pool(1);
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let feed = Profile::new(
-        Effect::ReadOnly,
+        Access::Read,
         Hold::OpenEnded,
         Sharing::Unshared,
         Priority::Interactive,
@@ -3284,7 +3284,7 @@ fn a_batch_is_finished_by_its_runner_with_no_pass_and_no_ring() {
     let now = Instant::now();
     let mut cx = Context::from_waker(Waker::noop());
     let batched = Profile::new(
-        Effect::ReadOnly,
+        Access::Read,
         Hold::Brief,
         Sharing::Batch,
         Priority::Interactive,
@@ -3470,7 +3470,7 @@ fn a_submission_the_scheduler_has_something_to_decide_for_rings() {
     let one = || Policy::for_slots(1);
     let write = Profile::write();
     let batch = Profile::new(
-        Effect::ReadOnly,
+        Access::Read,
         Hold::Brief,
         Sharing::Batch,
         Priority::Interactive,

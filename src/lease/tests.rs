@@ -341,7 +341,7 @@ fn a_fence_stops_leases_and_waits_for_the_ones_out_to_drain() {
     let (pool, mut scheduler) = pool(2);
     let held = [(); 2].map(|()| fast(&pool, Profile::write()));
     let exclusive = Profile::new(
-        Effect::Exclusive,
+        Access::Exclusive,
         Hold::Brief,
         Sharing::Unshared,
         Priority::Interactive,
@@ -465,7 +465,7 @@ fn a_refused_lease_resolves_to_none() {
     drop(held);
     // An open-ended hold is kept out by the default policy, here and at the scheduler.
     let feed = Profile::new(
-        Effect::ReadOnly,
+        Access::Read,
         Hold::OpenEnded,
         Sharing::Unshared,
         Priority::Interactive,

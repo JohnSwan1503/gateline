@@ -119,7 +119,7 @@ use gateline::{
     Turn,
     driver,
     profile::{
-        Effect,
+        Access,
         Hold,
         Priority,
         Profile,
@@ -1213,7 +1213,7 @@ fn dispatch_pairs(tasks: u64, slots: u16, combining: bool) -> Round {
 /// What a batched read asks for: read-only and brief, batched with whatever shares its key,
 /// and waited on.
 const BATCHED: Profile = Profile::new(
-    Effect::ReadOnly,
+    Access::Read,
     Hold::Brief,
     Sharing::Batch,
     Priority::Interactive,

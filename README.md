@@ -173,7 +173,7 @@ and what it may share with:
 ```rust
 use gateline::{
     Submission,
-    profile::{Effect, Hold, Profile, Sharing, Priority},
+    profile::{Access, Hold, Profile, Sharing, Priority},
 };
 
 // Four ready-made profiles.
@@ -185,7 +185,7 @@ let batched = Profile::write_batched(); // a write that may share a trip with ot
 // Or all four, checked as it is built. In a `const`, a profile whose sharing asks for more
 // than its effect and hold allow does not compile.
 const REPORT: Profile = Profile::new(
-    Effect::ReadOnly,
+    Access::Read,
     Hold::Long,
     Sharing::Coalesce,
     Priority::Background,
@@ -198,7 +198,7 @@ let submission = Submission::new(batched, "row")
     .carrying_at_most(64); // that weighs at most sixty-four
 
 assert_eq!(read.priority(), write.priority());
-assert_eq!(lookups.effect(), read.effect());
+assert_eq!(lookups.access(), read.access());
 assert_eq!(REPORT.priority(), Priority::Background);
 assert_eq!(submission.weight, 3);
 

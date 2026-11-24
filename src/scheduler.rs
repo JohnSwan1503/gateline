@@ -121,7 +121,7 @@ use crate::{
         sent_with,
     },
     profile::{
-        Effect,
+        Access,
         Priority,
         Sharing,
     },
@@ -1149,7 +1149,7 @@ impl<P, A> Scheduler<P, A> {
         let profile = word.profile();
         if word.history().cancelled()
             || profile.priority() != urgency
-            || matches!(profile.effect(), Effect::Exclusive)
+            || matches!(profile.access(), Access::Exclusive)
             || !self.policy.may_take(profile)
             || !node.lease().sole()
             || self.moved_up(entry.index, urgency)
@@ -1376,7 +1376,7 @@ impl<P, A> Scheduler<P, A> {
             urgency: profile.priority(),
             since: timed.then(|| now.nanos(&self.shared)),
             departed: None,
-            exclusive: matches!(profile.effect(), Effect::Exclusive),
+            exclusive: matches!(profile.access(), Access::Exclusive),
             leased,
             sent: None,
             flight: false,
@@ -1404,7 +1404,7 @@ impl<P, A> Scheduler<P, A> {
         self.shared.clock.get().is_some()
             && profile.sharing() == Sharing::Coalesce
             && profile.priority() >= Priority::Interactive
-            && !matches!(profile.effect(), Effect::Exclusive)
+            && !matches!(profile.access(), Access::Exclusive)
             && self.policy.rides_in_flight()
     }
 

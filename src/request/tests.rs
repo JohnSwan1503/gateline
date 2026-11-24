@@ -9,7 +9,7 @@ use super::*;
 use crate::{
     node::Node,
     profile::{
-        Effect,
+        Access,
         Hold,
         Priority,
         Sharing,
@@ -25,14 +25,14 @@ const SEATS: [(Role, u16); 4] = [
 ];
 
 const COMMIT: Profile = Profile::new(
-    Effect::Write,
+    Access::Write,
     Hold::Brief,
     Sharing::Any,
     Priority::BestEffort,
 );
 
 fn profiles() -> impl Iterator<Item = Profile> {
-    Effect::ALL.into_iter().flat_map(|effect| {
+    Access::ALL.into_iter().flat_map(|effect| {
         Hold::ALL.into_iter().flat_map(move |hold| {
             Sharing::ALL.into_iter().flat_map(move |sharing| {
                 Priority::ALL

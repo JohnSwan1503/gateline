@@ -626,7 +626,7 @@ mod tests {
         Submission,
         policy::Lost,
         profile::{
-            Effect,
+            Access,
             Hold,
             Priority,
             Profile,
@@ -725,7 +725,7 @@ mod tests {
         // A write that vouches it may be shared: by default one that is lost is not led
         // again, since it may have applied.
         let write = Profile::new(
-            Effect::Write,
+            Access::Write,
             Hold::Brief,
             Sharing::Coalesce,
             Priority::Interactive,
@@ -1385,7 +1385,7 @@ mod tests {
                                     },
                                     _ => Submission {
                                         profile: Profile::new(
-                                            crate::profile::Effect::ReadOnly,
+                                            crate::profile::Access::Read,
                                             crate::profile::Hold::Brief,
                                             crate::profile::Sharing::Batch,
                                             urgency,
@@ -1673,7 +1673,7 @@ mod direct_tests {
         Scheduler,
         Submission,
         profile::{
-            Effect,
+            Access,
             Hold,
             Priority,
             Profile,
@@ -1815,7 +1815,7 @@ mod direct_tests {
 
         // Work that may ride or batch rides, as before: it reads the leader's answer.
         let either = Profile::new(
-            Effect::ReadOnly,
+            Access::Read,
             Hold::Brief,
             Sharing::Any,
             Priority::Interactive,

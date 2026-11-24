@@ -141,7 +141,7 @@ use crate::{
     node::Submission,
     policy::Policy,
     profile::{
-        Effect,
+        Access,
         Priority,
         Profile,
         Sharing,
@@ -366,7 +366,7 @@ impl<P, A> Shared<P, A> {
         let profile = asked.profile;
         self.terms.holds()
             && asked.weight_max == u16::MAX
-            && !matches!(profile.effect(), Effect::Exclusive)
+            && !matches!(profile.access(), Access::Exclusive)
             && self.clock.get().is_some()
             && self.terms.may_take(profile)
             && self
@@ -396,7 +396,7 @@ impl<P, A> Shared<P, A> {
     fn waits_unseen(&self, seen: Ledger, profile: Profile, key: u64) -> bool {
         let shares = key != 0 && profile.sharing() != Sharing::Unshared;
         profile.priority() >= Priority::Interactive
-            && !matches!(profile.effect(), Effect::Exclusive)
+            && !matches!(profile.access(), Access::Exclusive)
             && !(shares && (profile.sharing() != Sharing::Batch || self.terms.holds()))
             && seen.fence() == Fence::Open
             && self.clock.get().is_some()

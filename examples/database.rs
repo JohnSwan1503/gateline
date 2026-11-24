@@ -31,7 +31,7 @@ use gateline::{
     Pool,
     Submission,
     profile::{
-        Effect,
+        Access,
         Hold,
         Priority,
         Profile,
@@ -41,7 +41,7 @@ use gateline::{
 
 /// A schema change: it needs the pool to itself, and takes a while.
 const MIGRATION: Profile = Profile::new(
-    Effect::Exclusive,
+    Access::Exclusive,
     Hold::Long,
     Sharing::Unshared,
     Priority::Interactive,
@@ -49,7 +49,7 @@ const MIGRATION: Profile = Profile::new(
 
 /// A subscription: it ends only when the client goes away.
 const LISTEN: Profile = Profile::new(
-    Effect::ReadOnly,
+    Access::Read,
     Hold::OpenEnded,
     Sharing::Unshared,
     Priority::Interactive,

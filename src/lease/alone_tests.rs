@@ -353,7 +353,7 @@ fn a_waiter_the_slot_would_not_let_through_is_not_handed_it() {
 #[test]
 fn only_work_the_scheduler_would_simply_hold_waits_alone() {
     let exclusive = Profile::new(
-        Effect::Exclusive,
+        Access::Exclusive,
         Hold::Long,
         Sharing::Unshared,
         Priority::Interactive,

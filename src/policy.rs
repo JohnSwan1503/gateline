@@ -6,7 +6,7 @@ use core::time::Duration;
 use crate::{
     ledger::Limit,
     profile::{
-        Effect,
+        Access,
         Hold,
         Priority,
         Profile,
@@ -91,10 +91,10 @@ impl Policy {
             passes_fence: |profile| {
                 matches!(profile.priority(), Priority::Critical)
                     && matches!(profile.hold(), Hold::Brief)
-                    && !matches!(profile.effect(), Effect::Exclusive)
+                    && !matches!(profile.access(), Access::Exclusive)
             },
-            on_lost: |profile| match profile.effect() {
-                Effect::ReadOnly => Lost::Relead,
+            on_lost: |profile| match profile.access() {
+                Access::Read => Lost::Relead,
                 _ => Lost::Unanswered,
             },
         }
@@ -184,7 +184,7 @@ mod tests {
         );
         assert!(policy.may_take(Profile::read()));
         let feed = Profile::new(
-            Effect::ReadOnly,
+            Access::Read,
             Hold::OpenEnded,
             Sharing::Coalesce,
             Priority::Interactive,
@@ -200,7 +200,7 @@ mod tests {
             "interactive does not"
         );
         let migration = Profile::new(
-            Effect::Exclusive,
+            Access::Exclusive,
             Hold::Brief,
             Sharing::Unshared,
             Priority::Critical,

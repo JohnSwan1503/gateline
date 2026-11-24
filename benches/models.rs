@@ -110,13 +110,13 @@ use std::{
 
 use gateline::{
     Dispatch,
+    Entered,
     Error,
     Outcome,
     Policy,
     Pool,
     Scheduler,
     Submission,
-    Turn,
     driver,
     profile::{
         Access,
@@ -1078,13 +1078,13 @@ fn enter_with(tasks: u64, slots: u16, combining: bool, keyed: bool) -> Round {
                         let asked = Submission::new(Profile::read(), key);
                         let asked = if keyed { asked.keyed(key) } else { asked };
                         match pool.enter(asked).await {
-                            Turn::Lead(lead) => {
+                            Entered::Leader(lead) => {
                                 yield_now().await;
                                 let _ = lead.respond(key);
                                 lead.finish();
                                 break;
                             }
-                            Turn::Full => yield_now().await,
+                            Entered::Full => yield_now().await,
                             _ => panic!("a key of its own: it leads"),
                         }
                     }
@@ -1136,18 +1136,18 @@ fn enter_sharing(tasks: u64, slots: u16, combining: bool, per: u64) -> Round {
                             .enter(Submission::new(Profile::read(), key).keyed(key))
                             .await
                         {
-                            Turn::Lead(lead) => {
+                            Entered::Leader(lead) => {
                                 led += 1;
                                 yield_now().await;
                                 let _ = lead.respond(key);
                                 lead.finish();
                                 break;
                             }
-                            Turn::Done(answer) => {
+                            Entered::Done(answer) => {
                                 assert_eq!(*answer, key);
                                 break;
                             }
-                            Turn::Full => yield_now().await,
+                            Entered::Full => yield_now().await,
                             other => panic!("led or answered: {other:?}"),
                         }
                     }

@@ -77,7 +77,7 @@ fn main() {
 
 Each is one call and one await. The call takes the place in line, and the await says what
 came of it: a slot or an answer, or that the pool turned the work away, or had no room for it
-to wait. `Pool::enter` is `share` with the turns taken by hand: it returns a `Turn`, to lead
+to wait. `Pool::enter` is `share` with the turns taken by hand: it returns an `Entered`, to lead
 the work or to read the leader's answer where it was put, uncopied.
 
 All of them wait in one order. A lease takes its turn by urgency with everything submitted and

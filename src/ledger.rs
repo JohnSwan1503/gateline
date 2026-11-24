@@ -146,7 +146,7 @@ use crate::{
     },
 };
 
-/// The floor's bits: an [`Priority`] discriminant, at the bottom of the word.
+/// The floor's bits: a [`Priority`] discriminant, at the bottom of the word.
 const FLOOR: u64 = 0b111;
 /// The queue lane's bits, once shifted down.
 const QUEUED: u8 = 0b1111;

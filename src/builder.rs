@@ -124,7 +124,7 @@ impl<P, A> Builder<P, A> {
     /// How many requests the pool has room for at once, counting those that hold a slot and
     /// those that wait for one. Past it, a caller is told the pool is full at once rather
     /// than queued: [`Outcome::Full`](crate::Outcome::Full),
-    /// [`Turn::Full`](crate::Turn::Full) or
+    /// [`Entered::Full`](crate::Entered::Full) or
     /// [`Error::Full`](crate::Error::Full), by which way it came. This is what
     /// bounds the queue.
     ///

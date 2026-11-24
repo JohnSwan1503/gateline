@@ -174,10 +174,10 @@ mod waker;
 
 pub use builder::Builder;
 pub use enter::{
-    Entering,
-    Lead,
+    Enter,
+    Entered,
+    Leader,
     Member,
-    Turn,
 };
 pub use job::{
     Job,

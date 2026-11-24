@@ -9,8 +9,8 @@ use std::{
 use super::*;
 use crate::{
     enter::{
-        Entering,
-        Turn,
+        Enter,
+        Entered,
     },
     lease::Permit,
     ledger::{
@@ -424,9 +424,9 @@ fn what_passes_a_fence_and_the_job_behind_it_move_no_weight() {
 #[test]
 fn work_a_caller_leads_is_weighed_as_it_is_for_a_runner() {
     let (pool, mut scheduler) = marked([10; 4]);
-    fn poll<'a>(entering: &mut Entering<'a, P, A>) -> Option<crate::enter::Lead<'a, P, A>> {
+    fn poll<'a>(entering: &mut Enter<'a, P, A>) -> Option<crate::enter::Leader<'a, P, A>> {
         match entering.poll(&mut cx()) {
-            Poll::Ready(Turn::Lead(lead)) => Some(lead),
+            Poll::Ready(Entered::Leader(lead)) => Some(lead),
             _ => None,
         }
     }

@@ -2,7 +2,7 @@
 
 A study of where a request's time goes, made on 2026-11-11 against commit `1967e3d`, on the
 8-core aarch64 Linux machine the top-level README's figures come from. What it measured with
-is in this tree: the rows of `benches/models.rs` and `benches/words.rs`, the counters behind
+is in this tree: the rows of `benches/models.rs` and `benches/primitives.rs`, the counters behind
 `--cfg probe`, and the scripts beside this file. What it found worth having is in the
 commits after `1967e3d`. This file is the findings, and the list of what is left to harden.
 
@@ -56,7 +56,7 @@ column, which moves more than that by itself.
 The cells with sixteen tasks repeat within 1 to 2% between runs. The cells with one and two
 tasks move 5 to 10%, the bare loop as much as any (258 to 303 ns with one task, over the
 seven runs of both builds), so a difference there counts only if a one-worker row or a
-single-thread row in `words` shows it too.
+single-thread row in `primitives` shows it too.
 
 ## What was merged
 
@@ -450,7 +450,7 @@ The counting build, for `enter, pairs` with four slots for sixteen: 0.44 passes 
 wakes of the driver's task an operation, where the stack has neither. They are the leaders
 that found no room: each is still seated, granted and retired by the scheduler.
 
-What it costs alone on a thread, `words`, seven alternating runs, ns:
+What it costs alone on a thread, `primitives`, seven alternating runs, ns:
 
 | | before | now |
 |---|---:|---:|
@@ -595,7 +595,7 @@ outside the runs' spread with one task, nor in the rows for leases.
 What it costs is a look at the ledger for every pass, for the marks, and a word stored when
 the pool fills or empties. `enter` with four slots for sixteen tasks, which passes for
 every leader that waits, reads 394 (389 to 399) to 404 (401 to 415), 2.5%. Alone on a
-thread, `words`, seven alternating runs: an entry led
+thread, `primitives`, seven alternating runs: an entry led
 and finished by its caller's own passes reads 86.1 to 89.2 ns, a lease handed over by a
 pass 84.4 to 86.6, and a submission 50.0 to 50.6, which is what these rows move with a
 build's layout, though every row that passes inline moved the same way. From callers'
@@ -648,7 +648,7 @@ the most:
 
 With a batch forming while its trip waits for a slot, the pool is ahead of the hand-built
 batcher with sixteen tasks, under either driver, where it trailed it. From callers'
-threads to a scheduler thread, `words`: one caller 364 to 296 ns, woken callers 428 to
+threads to a scheduler thread, `primitives`: one caller 364 to 296 ns, woken callers 428 to
 366, four callers 169 to 153.
 
 It costs one cell a fifth, and three orderings of the runner's steps in three sittings
@@ -659,7 +659,7 @@ with its steps in the same order, has the same passes and wakes an operation, ab
 more rings that find a pass under way, and a third more processor time in workers that
 search and steal. Waking the members after the ring, so that the pass
 gives the slot away first, read 626; ringing whatever the slot is wanted for read 626 too.
-Alone on a thread, `words`, what passes inline reads 1 to 4.6 ns more: a submission 50.4
+Alone on a thread, `primitives`, what passes inline reads 1 to 4.6 ns more: a submission 50.4
 to 52.6, a ride of a request in flight 21.8 to 25.2, of a waiting request 72.3 to 76.9;
 an entry 89.4 to 90.4.
 
@@ -831,23 +831,23 @@ The rules the study went by:
 - Compare against a copy of the commit you started from, in alternating runs, and give the
   spread between runs with the median.
 - Read a difference under about 15% on a `models` row as code layout until a single-thread
-  row in `words` shows it too. The semaphore row has none of this crate's code in it and
+  row in `primitives` shows it too. The semaphore row has none of this crate's code in it and
   has moved 4 to 17% between two builds.
 - A number is not explained until a measurement explains it. Add rows that do the same work
   on both sides, and break a difference down by switching parts off.
 - The scheduler's hot path is sensitive to inlining: a second call site for `attach`,
-  `attach_follower`, `resolve_target` or `lease::take` shows up in `words`.
+  `attach_follower`, `resolve_target` or `lease::take` shows up in `primitives`.
 - Keep `-C target-feature=+lse`, and run nothing else heavy meanwhile, loom least of all.
 
 The scripts:
 
 ```sh
 mkdir /tmp/base && git archive 1967e3d | tar -x -C /tmp/base
-cp benches/models.rs benches/words.rs /tmp/base/benches/   # the same rows on both sides
+cp benches/models.rs benches/primitives.rs /tmp/base/benches/   # the same rows on both sides
 
 # Trees run alternately: medians, least and most, and the last tree's over the first's.
 benches/study/ab.py --runs 7 base=/tmp/base new=.
-benches/study/ab.py --runs 5 --bench words base=/tmp/base new=.
+benches/study/ab.py --runs 5 --bench primitives base=/tmp/base new=.
 WORKERS=1 benches/study/ab.py --runs 3 base=/tmp/base new=. -- "=lease" "=enter"
 
 # One tree built several ways, to switch a part off behind a cfg for the length of a measurement.

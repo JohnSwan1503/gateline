@@ -1,5 +1,5 @@
 //! Microbenchmarks for the words. No harness and no dependencies:
-//! `cargo bench --bench words --features internals`. Words after `--` pick rows: only those
+//! `cargo bench --bench primitives --features internals`. Words after `--` pick rows: only those
 //! whose name contains one of them are run, so `-- ride` runs the ride rows alone.
 //!
 //! Each row is one operation on one shared word, hammered by N threads at once, so the

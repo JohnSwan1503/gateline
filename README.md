@@ -484,7 +484,7 @@ in it, read 185 ns at sixteen tasks and, as the same row later in the same runs,
 `benches/study/` has where the time goes, cell by cell, and the scripts that compare two
 trees.
 
-The parts, on their own (`cargo bench --bench words --features internals`):
+The parts, on their own (`cargo bench --bench primitives --features internals`):
 
 | | ns |
 |---|---:|

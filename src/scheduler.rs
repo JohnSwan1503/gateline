@@ -163,7 +163,7 @@ pub struct Dispatch {
     pub last: u16,
     /// The exclusive job. It holds the fence until completed.
     pub exclusive: bool,
-    /// Admitted past a raised fence, in a passing slot.
+    /// Admitted past a raised fence, in a bypass slot.
     pub bypass: bool,
 }
 
@@ -2173,7 +2173,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     }
 
     /// Try to send `group`, waiting at `priority`: take an ordinary slot, with the weight the
-    /// group has gathered, or a passing one past a raised fence if the policy lets the leader's
+    /// group has gathered, or a bypass one past a raised fence if the policy lets the leader's
     /// profile past, then a slot index.
     fn attempt(
         &mut self,

@@ -116,7 +116,7 @@ impl Occupancy {
             let now = self.bypass.fetch_add(1, SeqCst) + 1;
             assert!(
                 now <= self.bypass_slots,
-                "{now} passing holders, beside {}",
+                "{now} bypass holders, beside {}",
                 self.bypass_slots
             );
         } else {

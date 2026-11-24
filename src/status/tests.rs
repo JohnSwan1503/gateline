@@ -337,12 +337,12 @@ fn take_is_turned_away_at_the_load_or_undone_after_the_add() {
     assert_eq!(rejected.busy(), 2, "turned away at the load");
     assert_eq!(pool.load().busy(), 2, "nothing added");
 
-    // A rival lands between a taker's load and its add: the add comes back over the limit
+    // A rival lands between a consumer's load and its add: the add comes back over the limit
     // and is undone.
     let pool = AtomicPoolStatus::new(PoolStatus::new(8));
     pool.take(I, 1, Limit::slots(2)).unwrap();
     let seen = pool.load();
-    assert!(seen.admits(I, Limit::slots(2)), "what the taker saw");
+    assert!(seen.admits(I, Limit::slots(2)), "what the consumer saw");
     pool.take(I, 1, Limit::slots(2)).unwrap();
     let prior = pool.pool(pool.word.fetch_add(busy_field(1), Ordering::AcqRel));
     assert!(
@@ -734,9 +734,9 @@ fn work_is_admitted_while_the_weight_in_flight_is_below_its_mark() {
     assert_eq!(atomic.end_exclusive().weight(), 0);
 }
 
-/// Takers of unequal weight race for a pool whose mark only some of them fit under at once.
+/// Consumers of unequal weight race for a pool whose mark only some of them fit under at once.
 /// A take that stuck saw the weight below the mark, so it never passes the mark by a whole
-/// taker's weight; and every weight taken is given back.
+/// consumer's weight; and every weight taken is given back.
 #[test]
 fn concurrent_weighted_takes_stay_within_a_group_of_the_mark() {
     const WEIGHT_LIMIT: u32 = 12;

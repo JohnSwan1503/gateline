@@ -245,9 +245,9 @@ fn measure<S: Sync>(
     rows
 }
 
-/// One taker pops while `count` putters put, each at places of its own, one for every value,
-/// since a place is the putter's again only once the taker has popped what lay there. The
-/// span is the taker's, as [`measure_ring`]'s is the consumer's.
+/// One consumer pops while `count` pushers put, each at places of its own, one for every value,
+/// since a place is the pusher's again only once the consumer has popped what lay there. The
+/// span is the consumer's, as [`measure_ring`]'s is the consumer's.
 fn measure_stack(threads: &[usize]) -> Vec<Row> {
     const NAME: &str = "Stack::push + pop (N pushers, 1 consumer)";
     let mut rows = Vec::new();

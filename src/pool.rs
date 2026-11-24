@@ -249,7 +249,7 @@ impl<Req, Res> Shared<Req, Res> {
         self.epoch.checked_add(Duration::from_nanos(nanos))
     }
 
-    /// Put `entry` on the pile of what has ended, for the scheduler to retire: a group's index,
+    /// Put `entry` on the stack of what has ended, for the scheduler to retire: a group's index,
     /// or with [`DIRECT`] its leader's, and the marks that say whose word it is.
     ///
     /// A [`Stack`] wants a place for each entry that nobody else puts at while the entry lies
@@ -265,8 +265,8 @@ impl<Req, Res> Shared<Req, Res> {
     /// own entry for that group.
     ///
     /// Inlined where it is called: left to the compiler, an entry that leads at once and ends
-    /// read 86.3 ns against 84.7 before there was a pile, and 84.9 with this, in builds with
-    /// functions and blocks aligned. It puts nothing on the pile, and ends beside a call that
+    /// read 86.3 ns against 84.7 before there was a stack, and 84.9 with this, in builds with
+    /// functions and blocks aligned. It puts nothing on the stack, and ends beside a call that
     /// does.
     #[inline(always)]
     pub(crate) fn retire(&self, entry: u32) {
@@ -300,7 +300,7 @@ impl<Req, Res> Shared<Req, Res> {
     /// the index.
     ///
     /// With room for its priority the scheduler has a dispatch to make, and is rung for it:
-    /// one load says so, of the line a taker moves. With no room, a pass could only attach
+    /// one load says so, of the line a consumer moves. With no room, a pass could only attach
     /// the request in a group and leave the group waiting, if it is work the scheduler simply
     /// holds until a slot comes ([`waits_unseen`](Shared::waits_unseen)). Then the request
     /// marks its rank in the pool status, as the scheduler marks the rank of a group it leaves
@@ -1220,7 +1220,7 @@ pub(crate) fn leader_lost<Req, Res>(shared: &Shared<Req, Res>, group: u16, notif
 
 /// A runner, or a lease's caller, or the scheduler for a lease whose caller gave up, is done
 /// with a group: close it, record it over, give the slot back, put it where the scheduler
-/// finds it to retire, ring. The slot's index goes back before its count, so a taker the
+/// finds it to retire, ring. The slot's index goes back before its count, so a consumer the
 /// count admits finds an index, as a lease taken without the scheduler counts on. An ordinary
 /// slot goes back with the weight it was taken with, the group's, which the word its finish
 /// returns still holds: nothing adds weight to a group once it has departed.

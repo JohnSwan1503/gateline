@@ -750,7 +750,7 @@ pub(crate) fn take<Req, Res>(
 /// Give back a slot the fast path took, and the `weight` it took it with. If a lease waits
 /// alone for exactly that, the slot goes straight on to it, count and all: two loads, one
 /// compare-and-swap, one swap and a wake; see [`hand_on`]. Otherwise the index goes back,
-/// then the count, so a taker the count admits finds an index: one `fetch_and` and one
+/// then the count, so a consumer the count admits finds an index: one `fetch_and` and one
 /// `fetch_sub`, with a load of the waiter's place before the two and another after, and a
 /// ring only if one is owed; see [`owed`].
 #[inline]
@@ -784,7 +784,7 @@ fn hand_back<Req, Res>(shared: &Shared<Req, Res>, slot: u16, weight: u16) -> Opt
 /// groups of its own, and which goes first is its to say. The slot goes on with the weight it
 /// was taken with, so only to work that weighs the same. The pool is read once, with a load:
 /// if the answer is yes then, the handover is a release and a take at that instant, which no
-/// taker in between can tell from the two, since the count never moved. And the waiter it is
+/// consumer in between can tell from the two, since the count never moved. And the waiter it is
 /// for was waiting at that instant: the word carries its request's generation, so the
 /// compare-and-swap takes the waiter that was read before the look, and not one that came
 /// after it for the same index.
@@ -1606,7 +1606,7 @@ pub(crate) fn end_concluded<Req, Res>(
 /// interactive lease given back beside deferred work that waits at its share, say. The scheduler
 /// marks a rank before it leaves a group waiting at it, then looks once more, so a give-back that
 /// finds no mark landed before that second look, which sees the slot. A give-back may also count
-/// another taker's add that is about to be undone, a lessee's or the scheduler's own, and find
+/// another consumer's add that is about to be undone, a lessee's or the scheduler's own, and find
 /// no room where the undo leaves some: whoever undoes acts on that as a releaser would, a lessee
 /// by this same test, and the scheduler by looking at the pool status once more before it sleeps.
 ///
@@ -1681,7 +1681,7 @@ pub(crate) struct Inbox<'a> {
 ///
 /// A request looks at the pool status only if the scheduler sleeps, by `bell`. Awake, it is
 /// rung for nothing but a note to pass once more, which costs no wake; and the look would
-/// be one more visit to the line every taker moves, for every request that finds room.
+/// be one more visit to the line every consumer moves, for every request that finds room.
 /// Nothing rests on what the bell said: a scheduler that wakes the next instant is the
 /// one the marks are for.
 #[inline]

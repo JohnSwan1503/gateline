@@ -26,7 +26,7 @@ pub enum HandoffState {
     Filling = 1,
     /// Something in it, waiting to be taken.
     Full = 2,
-    /// The taker is reading.
+    /// The consumer is reading.
     Busy = 3,
     /// Something in it, lent out to be read where it lies: it is never taken now, only
     /// dropped, by whoever clears the cell once nobody can be reading.
@@ -131,7 +131,7 @@ impl<T> Handoff<T> {
     ///
     /// Nobody but a giver moves a cell out of `Empty`, so with one giver a load that reads
     /// `Empty` stays true until the giver's own store of `Full`, and the value is written with
-    /// nobody else at it: a taker part way through its take has not yet stored `Empty`, and one
+    /// nobody else at it: a consumer part way through its take has not yet stored `Empty`, and one
     /// that has stored it is done with the cell, which the load acquires.
     ///
     /// ## Safety
@@ -207,7 +207,7 @@ impl<T> Handoff<T> {
     /// take that came first leaves nothing to lend.
     ///
     /// Unlike [`peek`](Handoff::peek) this asks nothing of who else may take: the state turns
-    /// a taker away. It suits a cell some other party could take from at any time, as any
+    /// a consumer away. It suits a cell some other party could take from at any time, as any
     /// holder of a pool can from a payload cell.
     ///
     /// ## Safety
@@ -404,10 +404,10 @@ mod loom_tests {
 
     use super::*;
 
-    /// The one giver puts with a load while a taker takes the value before it: the giver
-    /// writes only once the taker is done with the cell, or hands its value back.
+    /// The one giver puts with a load while a consumer takes the value before it: the giver
+    /// writes only once the consumer is done with the cell, or hands its value back.
     #[test]
-    fn loom_the_one_giver_never_writes_under_a_taker() {
+    fn loom_the_one_giver_never_writes_under_a_consumer() {
         loom::model(|| {
             let cell = Arc::new(Handoff::new());
             cell.put(1u8).unwrap();
@@ -428,7 +428,7 @@ mod loom_tests {
 
     /// A leader lends a value while someone takes it by index: one of them has it and the
     /// other finds nothing. Never a reference to a value that was taken, which the cell's
-    /// access checks would catch as a read under the taker's write.
+    /// access checks would catch as a read under the consumer's write.
     #[test]
     fn loom_a_take_and_a_lend_never_both_have_the_value() {
         loom::model(|| {

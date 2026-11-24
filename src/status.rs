@@ -39,11 +39,11 @@
 //!
 //! The field holds 31 bits. No mark is above [`Limit::WEIGHT_MAX`], half of that, so the weight
 //! admitted never reaches the top of the field, whatever the policy asks, and the rest is room
-//! for takers between their add and their undo. The passing field holds eight, which is why the
+//! for consumers between their add and their undo. The passing field holds eight, which is why the
 //! policy's room beside an exclusive job is a `u8`.
 //!
 //! Taking a slot is optimistic: one `fetch_add`, and if the word it returns did not admit
-//! the taker after all, one `fetch_sub` to put it back. Two instructions at worst and no
+//! the consumer after all, one `fetch_sub` to put it back. Two instructions at worst and no
 //! loop. The count may read one over the limit for the moment in between, which only ever
 //! turns a rival away early. The counts go both ways, so unlike the request and group words
 //! nothing bounds a compare-and-swap loop here; nothing needs one.
@@ -553,7 +553,7 @@ const _: () = {
 };
 
 /// The weight admitted stays in its field: admitted below a mark, so never past the highest mark
-/// and one group's weight, with as much again to spare for takers between an add and its undo.
+/// and one group's weight, with as much again to spare for consumers between an add and its undo.
 const _: () = assert!(
     (Limit::WEIGHT_MAX as u64 + u16::MAX as u64) < (1 << WEIGHT_BITS),
     "a full pool's weight fits the field"
@@ -564,7 +564,7 @@ const _: () = assert!(
 /// so the callers' takes and releases take no other field's line from whoever reads it next.
 ///
 /// [`take`], [`take_fast`] and [`take_bypass`] are one `fetch_add`, and one `fetch_sub` if the word that
-/// came back turned the taker away after all. [`release`] and [`release_bypass`] are one
+/// came back turned the consumer away after all. [`release`] and [`release_bypass`] are one
 /// `fetch_sub`. [`begin_drain`], [`hold_exclusive`], [`raise_floor`] and [`queue`] are one `fetch_or`;
 /// [`end_exclusive`], [`lower_floor`] and [`dequeue`] one `fetch_and`. Each returns the pool as it was.
 /// The fence has one actor, the scheduler, and so does the queue field; the counts and the floor
@@ -583,9 +583,9 @@ const _: () = assert!(
 /// [`raise_floor`]: AtomicPoolStatus::raise_floor
 /// [`lower_floor`]: AtomicPoolStatus::lower_floor
 pub struct AtomicPoolStatus {
-    /// On a line of its own: every taker and every releaser writes it.
+    /// On a line of its own: every consumer and every releaser writes it.
     word: CachePadded<AtomicU64>,
-    /// How many slots there are. Never written again, and off the word's line: a taker reads
+    /// How many slots there are. Never written again, and off the word's line: a consumer reads
     /// it after its add, by when the word's line may be another thread's again, and a read of
     /// that line would wait for it.
     slots: u16,
@@ -630,8 +630,8 @@ impl AtomicPoolStatus {
     ///
     /// One load to turn away what cannot take, then one `fetch_add` of the slot and the weight
     /// together, and one `fetch_sub` to give them back if the word that came back turned the
-    /// taker away after all. `Ok` carries the pool as it was, with the slot not yet counted;
-    /// `Err` carries the word that turned the taker away.
+    /// consumer away after all. `Ok` carries the pool as it was, with the slot not yet counted;
+    /// `Err` carries the word that turned the consumer away.
     #[inline]
     pub fn take(
         &self,
@@ -657,10 +657,10 @@ impl AtomicPoolStatus {
     /// see [`PoolStatus::admits_fast`].
     ///
     /// No load first: one `fetch_add`, and one `fetch_sub` to undo it if the word that came
-    /// back turned the taker away. On a word many threads move, a load costs more than it
+    /// back turned the consumer away. On a word many threads move, a load costs more than it
     /// saves: it pulls the line in only for the add to take it away again, while an add alone
     /// may be done where the line lives. The price is an add and an undo where a load would
-    /// have turned the taker away, which is the contended case, where the taker queues anyway.
+    /// have turned the consumer away, which is the contended case, where the consumer queues anyway.
     ///
     /// `Ok` carries the pool as it was. `Err` carries the word the undo returned: an undo is a
     /// release, and is rung for as one; see [`acquire::wanted`](crate::acquire).

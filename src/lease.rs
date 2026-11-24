@@ -1848,7 +1848,7 @@ impl<P, A> Drop for Permit<'_, P, A> {
 
 impl<P, A> fmt::Debug for Permit<'_, P, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Lease")
+        f.debug_struct("Permit")
             .field("slot", &self.slot)
             .field("queued", &self.granted.is_some())
             .finish()
@@ -2122,7 +2122,7 @@ impl<P, A> Drop for Acquire<'_, P, A> {
 
 impl<P, A> fmt::Debug for Acquire<'_, P, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Leasing")
+        f.debug_struct("Acquire")
             .field("ready", &self.ready)
             .field("index", &self.index)
             .field("full", &self.full)

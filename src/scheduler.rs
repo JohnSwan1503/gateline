@@ -94,6 +94,7 @@ use crate::{
         CLOSED,
         FlightView,
     },
+    group::Group,
     lease::{
         self,
         Settled,
@@ -135,7 +136,6 @@ use crate::{
         Role,
         State,
     },
-    trip::Group,
 };
 
 /// How many times a pass looks for a slot for a lease that is all that waits, before it seats

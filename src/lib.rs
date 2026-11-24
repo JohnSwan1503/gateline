@@ -148,6 +148,7 @@ mod cache_padded;
 pub mod driver;
 mod enter;
 mod flights;
+mod group;
 mod handoff;
 mod job;
 mod lease;
@@ -168,7 +169,6 @@ mod slab;
 mod sync;
 #[cfg(feature = "tower")]
 pub mod tower;
-mod trip;
 mod waker;
 
 pub use builder::Builder;
@@ -223,6 +223,7 @@ struct Readme;
 #[doc(hidden)]
 pub mod internals {
     pub use crate::{
+        group::*,
         handoff::*,
         ledger::*,
         node::*,
@@ -231,7 +232,6 @@ pub mod internals {
         readers::*,
         request::*,
         slab::*,
-        trip::*,
         waker::*,
     };
 }

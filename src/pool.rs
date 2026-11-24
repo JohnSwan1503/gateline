@@ -127,6 +127,10 @@ use crate::{
     cache_padded::CachePadded,
     enter::Enter,
     flights::Flights,
+    group::{
+        AtomicGroup,
+        Group,
+    },
     lease::{
         self,
         Acquire,
@@ -158,10 +162,6 @@ use crate::{
         Scheduler,
     },
     slab::Slab,
-    trip::{
-        AtomicGroup,
-        Group,
-    },
 };
 
 /// What every party holds a reference to.

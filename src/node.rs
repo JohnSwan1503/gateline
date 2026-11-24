@@ -388,7 +388,7 @@ impl Node {
     #[inline]
     pub fn state(&self) -> State {
         let finished = self.readers.load().finished;
-        match (self.word.load().role().on_trip(), finished) {
+        match (self.word.load().role().in_group(), finished) {
             (false, false) => State::Queued,
             (true, false) => State::Scheduled,
             (false, true) => State::Rejected,
@@ -407,7 +407,7 @@ impl Node {
     #[inline]
     pub(crate) fn seat_and_state(&self) -> (Request, State) {
         let word = self.word.load();
-        let state = match (word.role().on_trip(), self.readers.load().finished) {
+        let state = match (word.role().in_group(), self.readers.load().finished) {
             (false, false) => State::Queued,
             (true, false) => State::Scheduled,
             (false, true) => State::Rejected,

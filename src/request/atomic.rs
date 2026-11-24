@@ -15,9 +15,9 @@ use crate::{
         History,
         Request,
         Role,
-        history_lane,
-        profile_lane,
-        seat_lane,
+        attachment_field,
+        history_field,
+        profile_field,
     },
 };
 
@@ -25,17 +25,17 @@ use crate::{
 /// every word ever stored is a valid request.
 ///
 /// The profile lane only rises in urgency: [`promote`] is one `fetch_or`. The history lane only
-/// records: [`cancel`] is one `fetch_or`. The seat is written once, by [`seat`], which is one
+/// records: [`cancel`] is one `fetch_or`. The seat is written once, by [`attach`], which is one
 /// compare-and-swap against the word the scheduler decided from, and cleared at most once,
-/// by [`unseat`], which is one `fetch_and`. All of these commute or fail cleanly, and because
+/// by [`detach`], which is one `fetch_and`. All of these commute or fail cleanly, and because
 /// every lane moves a bounded number of times a loop over the word retries a bounded number
 /// of times. Finishing is not a move of this word: it is one `fetch_or` on the
 /// [reader word](crate::readers::AtomicReaders).
 ///
 /// [`promote`]: AtomicRequest::promote
 /// [`cancel`]: AtomicRequest::cancel
-/// [`seat`]: AtomicRequest::seat
-/// [`unseat`]: AtomicRequest::unseat
+/// [`attach`]: AtomicRequest::attach
+/// [`detach`]: AtomicRequest::detach
 pub struct AtomicRequest(AtomicU64);
 
 impl AtomicRequest {
@@ -61,10 +61,10 @@ impl AtomicRequest {
     /// Raise urgency to at least `urgency`. One `fetch_or`; never lowers. Returns the request
     /// as it was.
     #[inline]
-    pub fn promote(&self, urgency: Priority) -> Request {
+    pub fn promote(&self, priority: Priority) -> Request {
         Self::decode(
             self.0
-                .fetch_or(profile_lane(priority_bits(urgency)), Ordering::AcqRel),
+                .fetch_or(profile_field(priority_bits(priority)), Ordering::AcqRel),
         )
     }
 }
@@ -79,7 +79,7 @@ impl AtomicRequest {
     pub fn cancel(&self) -> Request {
         Self::decode(
             self.0
-                .fetch_or(history_lane(History::Cancelled), Ordering::AcqRel),
+                .fetch_or(history_field(History::Cancelled), Ordering::AcqRel),
         )
     }
 }
@@ -97,8 +97,8 @@ impl AtomicRequest {
     ///
     /// Panics unless `waiting` is waiting and `role` is on a trip; see [`Request::seated`].
     #[inline]
-    pub fn seat(&self, waiting: Request, role: Role, trip: u16) -> Result<Request, Request> {
-        self.compare_exchange(waiting, waiting.seated(role, trip))
+    pub fn attach(&self, waiting: Request, role: Role, group: u16) -> Result<Request, Request> {
+        self.compare_exchange(waiting, waiting.attached(role, group))
     }
 
     /// Take the request off its trip. One `fetch_and` that clears the role and the trip
@@ -108,8 +108,8 @@ impl AtomicRequest {
     /// nowhere again, and the finish that follows reads as a refusal rather than as done.
     /// Nothing else moves the seat lane, so this commutes with every other operation.
     #[inline]
-    pub fn unseat(&self) -> Request {
-        Self::decode(self.0.fetch_and(!seat_lane(), Ordering::AcqRel))
+    pub fn detach(&self) -> Request {
+        Self::decode(self.0.fetch_and(!attachment_field(), Ordering::AcqRel))
     }
 }
 

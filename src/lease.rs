@@ -839,7 +839,7 @@ fn hand_flight<Req, Res>(shared: &Shared<Req, Res>, leader: u16, slot: u16) -> b
     let mut word = node.word().load();
     // A caller that gave up cancelled first, and the grant finds that it went.
     while !word.history().cancelled() {
-        match node.word().seat(word, Role::Leader, 0) {
+        match node.word().attach(word, Role::Leader, 0) {
             Ok(_) => break,
             Err(now) => word = now,
         }
@@ -1094,7 +1094,7 @@ fn depart_by<Req, Res>(
     let slot = take(shared, profile, weight)?;
     let node = shared.requests.get(index);
     node.word()
-        .reset(Request::new(profile).seated(Role::Leader, 0));
+        .reset(Request::new(profile).attached(Role::Leader, 0));
     node.lease().reset_direct(slot, index, runner);
     Ok(slot)
 }
@@ -1230,7 +1230,7 @@ fn fly_by<Req, Res>(
         // Seated, and linked to whoever joined last, before the swap that publishes both.
         if !seated {
             node.word()
-                .reset(Request::new(profile).seated(Role::Follower, 0));
+                .reset(Request::new(profile).attached(Role::Follower, 0));
             seated = true;
         }
         node.set_next(seen.top());
@@ -1267,7 +1267,7 @@ fn lead<Req, Res>(
     match take(shared, profile, weight) {
         Ok(slot) => {
             node.word()
-                .reset(Request::new(profile).seated(Role::Leader, 0));
+                .reset(Request::new(profile).attached(Role::Leader, 0));
             claimed.stamp(stamp(shared.nanos(clock())));
             node.lease().reset_flight(slot, index);
             Ok(())
@@ -1334,7 +1334,7 @@ fn rest_or_land<Req, Res>(
         Wait::Took(slot) => {
             // Nobody ever saw the request wait: it leaves now, as one that found room.
             node.word()
-                .reset(Request::new(profile).seated(Role::Leader, 0));
+                .reset(Request::new(profile).attached(Role::Leader, 0));
             shared.flights.depart(key, stamp(shared.nanos(clock())));
             node.lease().reset_flight(slot, index);
             Ok(())
@@ -1384,7 +1384,7 @@ pub(crate) fn send_on<Req, Res>(shared: &Shared<Req, Res>, top: u16) {
 fn send_one_on<Req, Res>(shared: &Shared<Req, Res>, rider: u16) {
     let node = shared.requests.get(rider);
     node.set_next(0);
-    let urgency = node.word().unseat().profile().priority();
+    let urgency = node.word().detach().profile().priority();
     shared.push(rider, urgency);
 }
 

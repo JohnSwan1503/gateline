@@ -5,7 +5,7 @@ use crate::lane::{
 
 /// How a request sits on its trip. The bits nest: a member is a rider with an answer of its
 /// own, and a leader is a member who took the slot, so like [`Priority`](crate::profile::Priority) this is a thermometer
-/// code, and [`Role::on_trip`], [`Role::own_answer`] and [`Role::leads`] are each one bit.
+/// code, and [`Role::in_group`], [`Role::own_response`] and [`Role::leads`] are each one bit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Role {
@@ -29,12 +29,12 @@ thermometer!(Role);
 
 impl Role {
     #[inline(always)]
-    pub const fn on_trip(self) -> bool {
+    pub const fn in_group(self) -> bool {
         self.discriminant() & 0b001 != 0
     }
 
     #[inline(always)]
-    pub const fn own_answer(self) -> bool {
+    pub const fn own_response(self) -> bool {
         self.discriminant() & 0b010 != 0
     }
 

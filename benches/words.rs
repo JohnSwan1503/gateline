@@ -1074,8 +1074,8 @@ fn main() {
         nothing,
         |request, _| loop {
             let seen = request.load();
-            let next = if !seen.role().on_trip() {
-                seen.seated(Role::Follower, 1)
+            let next = if !seen.role().in_group() {
+                seen.attached(Role::Follower, 1)
             } else {
                 Request::new(seen.profile())
             };

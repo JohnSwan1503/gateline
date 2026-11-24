@@ -948,7 +948,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                 }
                 return;
             }
-            node.word().unseat();
+            node.word().detach();
             node.set_next(0);
         }
         shared.flights.unhold(key);
@@ -1233,7 +1233,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             // A promotion of a request already on a trip: the trip moves up. One the
             // scheduler joined to a flight is on no trip, and moves the flight up, if it
             // still waits.
-            State::Scheduled => match word.trip() {
+            State::Scheduled => match word.group() {
                 0 if word.role() == Role::Follower => {
                     self.raise_aboard(index, word.profile().priority(), now);
                 }
@@ -1567,7 +1567,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                 }
                 Err(moved) => {
                     // On no list, and waiting again.
-                    node.word().unseat();
+                    node.word().detach();
                     node.set_next(0);
                     if !moved.flies() {
                         // The flight ended first.
@@ -1702,7 +1702,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                 // runner finished it this instant. The scheduler is the one actor on tickets,
                 // so nothing else can. One `fetch_and` takes the seat back, and the next
                 // kind, or a new trip, takes the request.
-                node.word().unseat();
+                node.word().detach();
                 continue;
             }
             let standing = self.trips[trip as usize].as_mut().expect("checked above");
@@ -1754,7 +1754,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         if state == State::Queued {
             return false;
         }
-        if state == State::Scheduled && seat.trip() == 0 && seat.role() == Role::Follower {
+        if state == State::Scheduled && seat.group() == 0 && seat.role() == Role::Follower {
             // What it rides is aboard a flight, and has yet to be told whose cell it reads.
             self.ride_beside(index, word, target, now);
             return true;
@@ -1762,11 +1762,11 @@ impl<Req, Res> Scheduler<Req, Res> {
         let cancelled = word.history().cancelled();
         // A request with an answer of its own is on a trip: seated or done, never refused.
         let refused =
-            !cancelled && (!self.policy.accepts(word.profile()) || !seat.role().own_answer());
+            !cancelled && (!self.policy.accepts(word.profile()) || !seat.role().own_response());
         self.refused[usize::from(index)] = refused;
         // A waiting ride's word is the scheduler's to seat, so the seat fails for a cancel
         // only, which marks nothing.
-        if cancelled || refused || !seat_word(shared, index, word, Role::Follower, seat.trip()) {
+        if cancelled || refused || !seat_word(shared, index, word, Role::Follower, seat.group()) {
             refuse(shared, index);
         } else if state == State::Done {
             finish(shared, index);
@@ -1775,7 +1775,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             // comes to ride it: this does. If its end came first, its answer is in its cell
             // already, put before the completion that ended it, and the ride reads it as the
             // ride of a finished request does.
-            let trip = match seat.trip() {
+            let trip = match seat.group() {
                 0 => {
                     let owner = shared.requests.get(index).leader();
                     match self.adopt_ridden(owner) {
@@ -2284,7 +2284,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         );
         self.shared.trips.get(trip).finish();
         each_member(&self.shared, gone.leader, gone.last, |member| {
-            self.shared.requests.get(member).word().unseat();
+            self.shared.requests.get(member).word().detach();
             refuse(&self.shared, member);
         });
         if gone.key != 0 && self.open.remove(gone.key, trip) {
@@ -2358,10 +2358,10 @@ fn seat_word<Req, Res>(
 ) -> bool {
     let node = shared.requests.get(index);
     loop {
-        if word.role().on_trip() || word.history().cancelled() {
+        if word.role().in_group() || word.history().cancelled() {
             return false;
         }
-        match node.word().seat(word, role, trip) {
+        match node.word().attach(word, role, trip) {
             Ok(_) => return true,
             Err(now) => word = now,
         }
@@ -2408,7 +2408,7 @@ fn resolve_target<Req, Res>(
     // Only the scheduler moves a request's claim, or a claimer once it is released, which
     // the ride's claim keeps it from: so this is what `target` reads, for as long as this runs.
     let leader = node.leader();
-    if seat.role().own_answer()
+    if seat.role().own_response()
         || leader == 0
         || state == State::Queued
         || (refused && state == State::Rejected)
@@ -2515,7 +2515,7 @@ fn each_member<Req, Res>(
 /// loop is needed to make sure.
 fn refuse<Req, Res>(shared: &Shared<Req, Res>, index: u16) {
     debug_assert!(
-        !shared.requests.get(index).word().load().role().on_trip(),
+        !shared.requests.get(index).word().load().role().in_group(),
         "a refusal is a finish with no seat"
     );
     finish(shared, index);

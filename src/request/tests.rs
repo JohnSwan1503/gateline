@@ -17,7 +17,7 @@ use crate::{
     },
 };
 
-const SEATS: [(Role, u16); 4] = [
+const ATTACHMENTS: [(Role, u16); 4] = [
     (Role::None, 0),
     (Role::Follower, 1),
     (Role::Member, 0xBEEF),
@@ -32,12 +32,12 @@ const COMMIT: Profile = Profile::new(
 );
 
 fn profiles() -> impl Iterator<Item = Profile> {
-    Access::ALL.into_iter().flat_map(|effect| {
+    Access::ALL.into_iter().flat_map(|access| {
         Hold::ALL.into_iter().flat_map(move |hold| {
             Sharing::ALL.into_iter().flat_map(move |sharing| {
                 Priority::ALL
                     .into_iter()
-                    .filter_map(move |urgency| Profile::try_new(effect, hold, sharing, urgency))
+                    .filter_map(move |priority| Profile::try_new(access, hold, sharing, priority))
             })
         })
     })
@@ -46,9 +46,9 @@ fn profiles() -> impl Iterator<Item = Profile> {
 fn requests() -> impl Iterator<Item = Request> {
     profiles().flat_map(|profile| {
         History::ALL.into_iter().flat_map(move |history| {
-            SEATS
+            ATTACHMENTS
                 .into_iter()
-                .filter_map(move |(role, trip)| Request::try_new(profile, history, role, trip))
+                .filter_map(move |(role, group)| Request::try_new(profile, history, role, group))
         })
     })
 }
@@ -79,10 +79,10 @@ fn role_is_a_thermometer_code() {
     for junk in [0b010, 0b100, 0b101, 0b110, 0b1000] {
         assert_eq!(Role::try_from_discriminant(junk), None, "{junk:#05b}");
     }
-    assert!(!Role::None.on_trip() && !Role::None.own_answer() && !Role::None.leads());
-    assert!(Role::Follower.on_trip() && !Role::Follower.own_answer() && !Role::Follower.leads());
-    assert!(Role::Member.on_trip() && Role::Member.own_answer() && !Role::Member.leads());
-    assert!(Role::Leader.on_trip() && Role::Leader.own_answer() && Role::Leader.leads());
+    assert!(!Role::None.in_group() && !Role::None.own_response() && !Role::None.leads());
+    assert!(Role::Follower.in_group() && !Role::Follower.own_response() && !Role::Follower.leads());
+    assert!(Role::Member.in_group() && Role::Member.own_response() && !Role::Member.leads());
+    assert!(Role::Leader.in_group() && Role::Leader.own_response() && Role::Leader.leads());
 }
 
 #[test]
@@ -119,63 +119,66 @@ fn history_only_accumulates() {
 
 #[test]
 fn state_is_read_off_the_role_and_the_reader_word() {
-    let [waiting, seated, refused, done, turned_away] = [(); 5].map(|()| Node::new());
-    for node in [&seated, &done, &turned_away] {
+    let [queued, scheduled, rejected, done, detached] = [(); 5].map(|()| Node::new());
+    for node in [&scheduled, &done, &detached] {
         let seen = node.word().load();
-        assert_eq!(node.word().seat(seen, Role::Follower, 3), Ok(seen));
+        assert_eq!(node.word().attach(seen, Role::Follower, 3), Ok(seen));
     }
-    turned_away.word().unseat();
-    for node in [&refused, &done, &turned_away] {
+    detached.word().detach();
+    for node in [&rejected, &done, &detached] {
         node.readers().finish();
     }
-    assert_eq!(waiting.state(), State::Queued);
-    assert_eq!(seated.state(), State::Scheduled);
-    assert_eq!(refused.state(), State::Rejected);
+    assert_eq!(queued.state(), State::Queued);
+    assert_eq!(scheduled.state(), State::Scheduled);
+    assert_eq!(rejected.state(), State::Rejected);
     assert_eq!(done.state(), State::Done);
     assert_eq!(
-        turned_away.state(),
+        detached.state(),
         State::Rejected,
         "a seat taken back before the finish comes off as a refusal"
     );
-    for node in [&waiting, &seated, &refused, &done] {
+    for node in [&queued, &scheduled, &rejected, &done] {
         let state = node.state();
         node.word().cancel();
         assert!(node.word().load().history().cancelled());
         assert_eq!(node.state(), state, "cancellation is not a state");
     }
-    let seated = Request::new(COMMIT).seated(Role::Member, 9);
-    assert_eq!(seated.role(), Role::Member);
-    assert_eq!(seated.trip(), 9);
-    assert_eq!(seated.profile(), COMMIT);
+    let attached = Request::new(COMMIT).attached(Role::Member, 9);
+    assert_eq!(attached.role(), Role::Member);
+    assert_eq!(attached.group(), 9);
+    assert_eq!(attached.profile(), COMMIT);
 }
 
 #[test]
 fn unseating_puts_a_seated_request_back_in_the_queue() {
-    let seated = Request::new(COMMIT).seated(Role::Member, 9);
-    let back = seated.unseated();
-    assert_eq!((back.role(), back.trip()), (Role::None, 0));
+    let attached = Request::new(COMMIT).attached(Role::Member, 9);
+    let back = attached.detached();
+    assert_eq!((back.role(), back.group()), (Role::None, 0));
     assert_eq!(back.profile(), COMMIT);
     assert_eq!(
-        seated.cancelled().unseated().history(),
+        attached.cancelled().detached().history(),
         History::Cancelled,
         "the history stays"
     );
-    assert_eq!(Request::new(COMMIT).unseated(), Request::new(COMMIT));
+    assert_eq!(Request::new(COMMIT).detached(), Request::new(COMMIT));
 }
 
 #[test]
 fn seating_is_off_the_queue_only() {
     let waiting = Request::new(COMMIT);
     assert!(
-        catch_unwind(|| waiting.seated(Role::None, 0)).is_err(),
+        catch_unwind(|| waiting.attached(Role::None, 0)).is_err(),
         "no role"
     );
     assert!(
-        catch_unwind(|| waiting.seated(Role::Follower, 1).seated(Role::Leader, 2)).is_err(),
+        catch_unwind(|| waiting
+            .attached(Role::Follower, 1)
+            .attached(Role::Leader, 2))
+        .is_err(),
         "already seated"
     );
     assert!(
-        catch_unwind(|| waiting.cancelled().seated(Role::Follower, 1)).is_ok(),
+        catch_unwind(|| waiting.cancelled().attached(Role::Follower, 1)).is_ok(),
         "cancelled but waiting: the scheduler's call"
     );
 }
@@ -197,21 +200,24 @@ fn bits_round_trip_every_request() {
 #[test]
 fn lanes_sit_where_the_docs_say() {
     let waiting = Request::new(COMMIT);
-    assert_eq!(waiting.to_bits(), profile_lane(COMMIT.to_bits()));
+    assert_eq!(waiting.to_bits(), profile_field(COMMIT.to_bits()));
     assert_eq!(
         waiting.cancelled().to_bits(),
-        waiting.to_bits() | history_lane(History::Cancelled)
+        waiting.to_bits() | history_field(History::Cancelled)
     );
     assert_eq!(
         waiting.promoted(Priority::Critical).to_bits(),
-        waiting.to_bits() | profile_lane(priority_bits(Priority::Critical))
+        waiting.to_bits() | profile_field(priority_bits(Priority::Critical))
     );
-    let seated = waiting.seated(Role::Leader, 0x1234);
-    let [_, _, _, _, history, role, t0, t1] = seated.to_bits().to_ne_bytes();
+    let attached = waiting.attached(Role::Leader, 0x1234);
+    let [_, _, _, _, history, role, t0, t1] = attached.to_bits().to_ne_bytes();
     assert_eq!(history, History::Empty.discriminant());
     assert_eq!(role, Role::Leader.discriminant());
     assert_eq!(u16::from_ne_bytes([t0, t1]), 0x1234);
-    assert_eq!(seated.unseated().to_bits(), seated.to_bits() & !seat_lane());
+    assert_eq!(
+        attached.detached().to_bits(),
+        attached.to_bits() & !attachment_field()
+    );
 }
 
 #[test]
@@ -245,12 +251,12 @@ fn from_bits_rejects_junk() {
 
 #[test]
 fn profile_lane_moves_without_touching_the_seat() {
-    let request = AtomicRequest::new(Request::new(COMMIT).seated(Role::Member, 42));
+    let request = AtomicRequest::new(Request::new(COMMIT).attached(Role::Member, 42));
     assert_eq!(request.promote(Priority::Interactive).profile(), COMMIT);
     let now = request.load();
     assert_eq!(now.profile(), COMMIT.promoted(Priority::Interactive));
     assert_eq!(now.role(), Role::Member);
-    assert_eq!(now.trip(), 42);
+    assert_eq!(now.group(), 42);
 }
 
 #[test]
@@ -258,13 +264,13 @@ fn only_one_seat_wins() {
     let request = Arc::new(AtomicRequest::new(Request::new(COMMIT)));
     let waiting = request.load();
     let winners: Vec<u16> = (1..=8u16)
-        .map(|trip| {
+        .map(|group| {
             let request = Arc::clone(&request);
             thread::spawn(move || {
                 request
-                    .seat(waiting, Role::Follower, trip)
+                    .attach(waiting, Role::Follower, group)
                     .ok()
-                    .map(|_| trip)
+                    .map(|_| group)
             })
         })
         .collect::<Vec<_>>()
@@ -272,7 +278,7 @@ fn only_one_seat_wins() {
         .filter_map(|thread| thread.join().unwrap())
         .collect();
     assert_eq!(winners.len(), 1, "exactly one swap lands");
-    assert_eq!(request.load().trip(), winners[0]);
+    assert_eq!(request.load().group(), winners[0]);
     assert_eq!(request.load().role(), Role::Follower);
 }
 
@@ -282,7 +288,7 @@ fn a_cancel_fails_the_seat_decided_before_it() {
     let seen = request.load();
     assert_eq!(request.cancel(), seen, "cancelled in the queue");
     let now = request
-        .seat(seen, Role::Follower, 1)
+        .attach(seen, Role::Follower, 1)
         .expect_err("the word moved");
     assert!(now.history().cancelled());
     assert_eq!(
@@ -294,9 +300,9 @@ fn a_cancel_fails_the_seat_decided_before_it() {
 
 #[test]
 fn unseat_clears_the_seat_in_one_move_and_leaves_a_valid_word() {
-    let request = AtomicRequest::new(Request::new(COMMIT).seated(Role::Follower, 7));
-    let prior = request.unseat();
-    assert_eq!(prior, Request::new(COMMIT).seated(Role::Follower, 7));
+    let request = AtomicRequest::new(Request::new(COMMIT).attached(Role::Follower, 7));
+    let prior = request.detach();
+    assert_eq!(prior, Request::new(COMMIT).attached(Role::Follower, 7));
     assert_eq!(
         request.load(),
         Request::new(COMMIT),
@@ -304,9 +310,9 @@ fn unseat_clears_the_seat_in_one_move_and_leaves_a_valid_word() {
     );
     assert!(Request::from_bits(request.load().to_bits()).is_some());
 
-    let cancelled = AtomicRequest::new(Request::new(COMMIT).seated(Role::Leader, 3));
+    let cancelled = AtomicRequest::new(Request::new(COMMIT).attached(Role::Leader, 3));
     cancelled.cancel();
-    let prior = cancelled.unseat();
+    let prior = cancelled.detach();
     assert_eq!(prior.role(), Role::Leader);
     assert_eq!(cancelled.load().role(), Role::None);
     assert_eq!(
@@ -316,7 +322,7 @@ fn unseat_clears_the_seat_in_one_move_and_leaves_a_valid_word() {
     );
     assert!(Request::from_bits(cancelled.load().to_bits()).is_some());
     assert_eq!(
-        cancelled.unseat(),
+        cancelled.detach(),
         cancelled.load(),
         "unseating twice is once"
     );
@@ -344,7 +350,7 @@ fn monotone_lanes_bound_the_retries() {
         let mut failures = 0;
         let mut seen = request.load();
         loop {
-            match request.compare_exchange(seen, seen.seated(Role::Follower, 1)) {
+            match request.compare_exchange(seen, seen.attached(Role::Follower, 1)) {
                 Ok(_) => break,
                 Err(now) => {
                     failures += 1;
@@ -368,7 +374,7 @@ fn monotone_lanes_bound_the_retries() {
 
 #[test]
 fn a_reset_starts_the_word_over_whatever_it_held() {
-    let request = AtomicRequest::new(Request::new(COMMIT).seated(Role::Leader, 3));
+    let request = AtomicRequest::new(Request::new(COMMIT).attached(Role::Leader, 3));
     request.promote(Priority::Critical);
     request.cancel();
     request.reset(Request::new(Profile::read()));

@@ -12,26 +12,26 @@ use crate::{
 
 /// A bounded queue of `u32`s, each a request's [`Entry`](crate::queue::Entry) or a group's
 /// index, with any number of producers and one consumer. A push is one `fetch_add` for a
-/// ticket and two stores; a pop, through the one [`Head`], is two loads and two stores with
+/// position and two stores; a pop, through the one [`Head`], is two loads and two stores with
 /// nobody to race.
 ///
-/// Each slot carries a sequence number. A producer with ticket `t` owns slot `t mod capacity`
+/// Each slot carries a sequence number. A producer with position `t` owns slot `t mod capacity`
 /// once its sequence reads `t`, writes the value, and publishes by storing `t + 1`. The head
 /// at `h` takes the slot once its sequence reads `h + 1`, and frees it for the next lap by
-/// storing `h + capacity`. Tickets are handed out in order and published in whatever order
+/// storing `h + capacity`. Positions are handed out in order and published in whatever order
 /// producers finish, so the head may find its slot not yet published while later ones are;
 /// it reports nothing ready and the scheduler comes back.
 ///
 /// A producer whose slot still holds an older lap has found the ring full. It cannot give its
-/// ticket back, so it waits for the one consumer, and the ring counts the stall. Size rings so
+/// position back, so it waits for the one consumer, and the ring counts the stall. Size rings so
 /// that never happens; see the module docs.
 ///
-/// Consecutive tickets land on neighbouring slots on purpose. Spreading them across cache
+/// Consecutive positions land on neighbouring slots on purpose. Spreading them across cache
 /// lines was measured and lost: an uncontended push tripled, and the contended rows did not
-/// move, because what they contend on is the ticket counter and the line the consumer is
+/// move, because what they contend on is the position counter and the line the consumer is
 /// reading, not each other's slots.
 pub struct Ring {
-    /// The next ticket. Producers' side.
+    /// The next position. Producers' side.
     tail: CachePadded<AtomicUsize>,
     /// The next slot to pop. Written by the head only.
     head: CachePadded<AtomicUsize>,
@@ -128,7 +128,7 @@ impl Ring {
 /// A producer caught between its `fetch_add` and its stores, for tests.
 #[cfg(test)]
 impl Ring {
-    /// Take a ticket and publish nothing.
+    /// Claim a position and publish nothing.
     pub(crate) fn claim_position(&self) -> usize {
         self.tail.0.fetch_add(1, Ordering::Relaxed)
     }
@@ -157,7 +157,7 @@ impl Head {
     }
 
     /// Take the value at the front, if it is published. `None` means empty, or that the
-    /// producer holding the front ticket has not published yet; either way, come back.
+    /// producer holding the front position has not published yet; either way, come back.
     #[inline]
     pub fn pop(&mut self) -> Option<u32> {
         let ring = &*self.ring;

@@ -21,7 +21,7 @@ use crate::{
 };
 
 /// A pool of `slots` slots driven by a thread. Its runner responds to each member with twice its
-/// payload and completes the group the moment it departs.
+/// payload and completes the group the moment it starts.
 fn serve(slots: u16) -> (Pool<u64, u64>, Handle) {
     let (pool, scheduler) = Pool::new(slots, 64, Policy::for_slots(slots));
     let runner = pool.clone();
@@ -68,7 +68,7 @@ fn wait_until_parked(pool: &Pool<u64, u64>) {
 #[test]
 fn a_driver_serves_callers_until_stopped() {
     let (pool, handle) = serve(2);
-    // Identical reads ride one another and share one response, so a read's payload is its key.
+    // Identical reads coalesce and share one response, so a read's payload is its key.
     let mut tickets: Vec<Ticket<'_, u64, u64>> = (0..20u64)
         .map(|i| pool.submit(Submission::new(Profile::read(), i % 4).with_key(i % 4)))
         .collect();
@@ -88,7 +88,7 @@ fn callers_on_many_threads_share_one_driver() {
             let pool = &pool;
             scope.spawn(move || {
                 for i in 0..if cfg!(miri) { 6u64 } else { 50 } {
-                    // Identical reads ride one another, so a read's payload is its key.
+                    // Identical reads coalesce, so a read's payload is its key.
                     let (payload, submission) = if i % 2 == 0 {
                         (
                             i % 4,
@@ -137,9 +137,9 @@ fn an_idle_driver_parks_and_a_stop_wakes_it() {
     );
 }
 
-/// Of `requests` requests in a closed loop, how many had to wake the driver. Only a ring that
-/// finds it parked wakes it, and that ring stamps `notified_at` first, so a request across which
-/// the stamp moved had one.
+/// Of `requests` requests in a closed loop, how many had to wake the driver. Only a notification
+/// that finds it parked wakes it, and that notification stamps `notified_at` first, so a request
+/// across which the stamp moved had one.
 fn woken_across(pool: &Pool<u64, u64>, handle: &Handle, requests: u64) -> u64 {
     let stamp = || handle.control.notified_at.load(Ordering::Relaxed);
     let (mut woken, mut last) = (0, stamp());
@@ -161,8 +161,9 @@ fn a_closed_loop_keeps_the_driver_awake_and_a_ceiling_of_zero_parks_it() {
     // Under Miri the loops run for what they touch and count nothing: its clock moves with
     // the code it runs, so how long a spin lasts there says nothing about a processor.
     let (many, few) = if cfg!(miri) { (30, 10) } else { (1000, 200) };
-    // Spinning, it rings nobody: a caller straight back finds the bell quiet, not parked, and
-    // wakes nothing. A loaded machine may preempt the caller past the spin now and then.
+    // Spinning, it is woken by nobody: a caller straight back finds the park state idle, not
+    // parked, and wakes nothing. A loaded machine may preempt the caller past the spin now and
+    // then.
     let woken = woken_across(&pool, &handle, many);
     assert!(
         woken < many / 2 || cfg!(miri),
@@ -180,7 +181,7 @@ fn a_closed_loop_keeps_the_driver_awake_and_a_ceiling_of_zero_parks_it() {
 }
 
 #[test]
-fn the_spin_grows_to_catch_a_ring_that_came_soon_and_halves_after_a_lull() {
+fn the_spin_grows_to_catch_a_notification_that_came_soon_and_halves_after_a_lull() {
     let ceiling = Spin::CEILING;
     let mut spin = Spin { budget: ceiling };
     spin.woke(ceiling, ceiling * 4);
@@ -197,7 +198,7 @@ fn the_spin_grows_to_catch_a_ring_that_came_soon_and_halves_after_a_lull() {
     assert_eq!(
         spin.budget,
         Duration::from_micros(20),
-        "a ring 10 us after it parked: spin twice that next time"
+        "a notification 10 us after it parked: spin twice that next time"
     );
     spin.woke(ceiling, Duration::from_nanos(100));
     assert_eq!(spin.budget, Spin::FLOOR, "never under the floor");
@@ -237,7 +238,7 @@ fn a_driver_told_not_to_spin_parks_at_once() {
     handle.join().unwrap();
 }
 
-/// A spin can be long: up to a second, with the ceiling raised, after a ring that came long
+/// A spin can be long: up to a second, with the ceiling raised, after a notification that came long
 /// after the tick before it. A stop ends it at once, not when it runs out.
 #[test]
 fn a_stop_ends_a_long_spin_at_once() {
@@ -246,7 +247,8 @@ fn a_stop_ends_a_long_spin_at_once() {
     // Its first spin, of the default length, runs out.
     wait_until_parked(&pool);
     thread::sleep(Duration::from_millis(300));
-    // A ring 300 ms after it went idle, within the ceiling: its next spin goes to twice that.
+    // A notification 300 ms after it went idle, within the ceiling: its next spin goes to twice
+    // that.
     let mut ticket = pool.submit(Submission::new(Profile::write(), 1));
     assert_eq!(response(settled(&mut ticket)), 2);
     drop(ticket);

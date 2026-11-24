@@ -1,13 +1,13 @@
-//! What callers have submitted and the scheduler has not yet seen: an [`Entry`] per request,
-//! its index and generation, by priority, in the order they came. One bounded [`Ring`] per priority,
+//! What callers have submitted and the scheduler has not yet seen: an [`Entry`] per request, its
+//! index and generation, by priority, in the order they came. One bounded [`Ring`] per priority,
 //! with any number of producers and exactly one consumer, the scheduler.
 //!
 //! ## Why one consumer
 //!
-//! Admission is cheap next to a round group, so one scheduler thread per pool has orders of
+//! Admission is cheap next to a call, so one scheduler thread per pool has orders of
 //! magnitude of headroom, and a single consumer is what makes the rings wait-free on the
 //! producers' side and contention-free on the scheduler's. A push is one `fetch_add` for a
-//! ticket and two stores. A pop is two loads and two stores with nobody to race. The pop
+//! position and two stores. A pop is two loads and two stores with nobody to race. The pop
 //! handle, [`Consumer`], takes `&mut self`, so the rule is the borrow checker's, not a
 //! comment's.
 //!
@@ -30,7 +30,7 @@
 //! ## What has ended
 //!
 //! A group that is over goes back to the scheduler too, to be retired, and not through a
-//! ring: a producer the system takes off its processor between its ticket and its stores
+//! ring: a producer the system takes off its processor between its position and its stores
 //! holds a ring's front, and everything pushed behind it, and what waits behind a group that
 //! is over is every request finished since, each keeping its place in the table. Those go on
 //! a [`Stack`], which a thread joins by one compare-and-swap and the scheduler takes whole by
@@ -39,9 +39,9 @@
 //!
 //! ## Waking the scheduler
 //!
-//! [`AtomicParkState`]: parked, set by the scheduler before it sleeps; rung, set by a producer
-//! after it pushes. The producer whose ring finds it parked and not yet rung wakes the
-//! scheduler, and a scheduler whose park finds it rung since its last look does not sleep. One
+//! [`AtomicParkState`]: parked, set by the scheduler before it sleeps; notified, set by a producer
+//! after it pushes. The producer whose notification finds it parked and not yet notified wakes the
+//! scheduler, and a scheduler whose park finds it notified since its last look does not sleep. One
 //! wake per idle period, no lost wakeups, no lock.
 #![cfg_attr(feature = "internals", doc = "```")]
 #![cfg_attr(not(feature = "internals"), doc = "```ignore")]
@@ -58,7 +58,7 @@
 //! let park_state = AtomicParkState::new();
 //! let entry = |index| Entry { index, generation: 1 };
 //!
-//! // Callers push their requests' entries and ring the bell.
+//! // Callers push their requests' entries and notify the scheduler.
 //! queue.push(Priority::Background, entry(7));
 //! queue.push(Priority::Interactive, entry(9));
 //! queue.push(Priority::Background, entry(8));
@@ -75,7 +75,7 @@
 //! assert_eq!(consumer.pop(), None);
 //! assert!(
 //!     park_state.park(),
-//!     "nothing rang since it looked: sleep until a producer does"
+//!     "nothing notified it since it looked: sleep until a producer does"
 //! );
 //! ```
 
@@ -103,9 +103,9 @@ pub use stack::{
 use crate::profile::Priority;
 
 /// What a ring carries for a request: its index, and its
-/// [generation](crate::node::Node::generation), which says which claim of the index it is. Four bytes,
-/// the index in the low half, so a ring slot holds one as a `u32` and costs what it did when
-/// it held an index alone.
+/// [generation](crate::node::Node::generation), which says which claim of the index it is. Four
+/// bytes, the index in the low half, so a ring slot holds one as a `u32` and costs what it did
+/// when it held an index alone.
 ///
 /// The generation is how the scheduler tells an entry that outlived its request, its index since
 /// freed and claimed again, from one of the request that holds the index now. Every claim
@@ -134,7 +134,7 @@ impl Entry {
     }
 }
 
-/// The halves do not overlap, and an entry round-groups at both ends.
+/// The halves do not overlap, and an entry comes back from its bits unchanged at both ends.
 const _: () = {
     let low = Entry::from_bits(
         Entry {
@@ -220,7 +220,7 @@ impl Consumer {
     }
 
     /// The front of the ring for `priority`, if one is published. For sweeping a lower ring,
-    /// or honouring starvation timeout.
+    /// or honouring the starvation timeout.
     #[inline]
     pub fn pop_from(&mut self, priority: Priority) -> Option<Entry> {
         self.heads[priority.index()].pop().map(Entry::from_bits)

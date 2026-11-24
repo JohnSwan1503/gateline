@@ -175,7 +175,7 @@ impl<T> Slab<T> {
         }
         let (first_word, first_bit) = self.locate(near.clamp(1, self.capacity()));
         let low = (1u64 << first_bit) - 1;
-        // One tick per word, then back to the first for the bits before `near`.
+        // One pass per word, then back to the first for the bits before `near`.
         for step in 0..=words {
             // Past the end at most once, so a subtraction wraps it rather than a division.
             let word = match first_word + step {

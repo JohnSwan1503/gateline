@@ -70,7 +70,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_line_is_one_cache_line() {
+    fn a_cache_padded_value_is_one_cache_line() {
         assert_eq!(size_of::<CachePadded<u8>>(), CachePadded::<u8>::SIZE);
         assert_eq!(size_of::<CachePadded<u64>>(), CachePadded::<u64>::SIZE);
         assert_eq!(align_of::<CachePadded<u8>>(), CachePadded::<u8>::SIZE);

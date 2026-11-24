@@ -1,5 +1,5 @@
-//! Counters for the cost study, compiled in only under `--cfg gateline_probe`: what the scheduler and
-//! the drivers did, per thread, so counting moves no shared line. Not an API.
+//! Counters for the cost study, compiled in only under `--cfg gateline_probe`: what the scheduler
+//! and the drivers did, per thread, so counting moves no shared line. Not an API.
 
 use std::{
     cell::Cell,
@@ -20,7 +20,7 @@ use std::{
 pub enum Event {
     /// A `Scheduler::tick`.
     Tick,
-    /// A tick that retired, admitted and sent nothing.
+    /// A tick that retired, attached and sent nothing.
     TickIdle,
     /// A tick made by the driver's own task or thread.
     TickDriver,
@@ -30,7 +30,7 @@ pub enum Event {
     Attached,
     Dispatched,
     Notify,
-    /// A ring that found the bell parked.
+    /// A notification that found the scheduler parked.
     NotifyParked,
     /// A wake of the driver's task.
     DriverWake,
@@ -44,12 +44,12 @@ pub enum Event {
     WakeGrant,
     AcquireFast,
     AcquireQueued,
-    /// A caller found the scheduler's seat taken, and woke the task instead.
+    /// A caller found the scheduler's lock taken, and woke the task instead.
     CombineBusy,
     /// A request decided on its caller's own thread, with no tick.
     Direct,
-    /// A dispatch its caller formed, given a group by the scheduler: for an explicit ride of
-    /// it, or as a flight lost with somebody aboard.
+    /// A dispatch its caller formed, given a group by the scheduler: for an explicit follower of
+    /// it, or as a flight lost after somebody joined.
     Adopted,
     /// A request that joined its key's flight on its caller's own thread, with no tick.
     Joined,

@@ -42,8 +42,8 @@ bitfield!(HandoffState {
 });
 
 impl HandoffState {
-    /// The hand in the low three bits of `bits`. Every value reads as one, so this cannot
-    /// fail, and a cell's state, only ever stored from a hand, decodes with no check.
+    /// The state in the low three bits of `bits`. Every value reads as one, so this cannot
+    /// fail, and a cell's state, only ever stored from one, decodes with no check.
     #[inline(always)]
     pub const fn from_bits(bits: u8) -> HandoffState {
         match bits & 0b111 {
@@ -56,14 +56,14 @@ impl HandoffState {
     }
 }
 
-/// Every hand is its own three bits.
+/// Every state is its own three bits.
 const _: () = {
     let mut i = 0;
     while i < HandoffState::ALL.len() {
         let state = HandoffState::ALL[i];
         assert!(
             HandoffState::from_bits(state.discriminant()).discriminant() == state.discriminant(),
-            "a hand decodes to itself"
+            "a state decodes to itself"
         );
         i += 1;
     }
@@ -206,8 +206,8 @@ impl<T> Handoff<T> {
     /// finds the value still, and [`clear`](Handoff::clear) drops it. One compare-and-swap. A
     /// take that came first leaves nothing to lend.
     ///
-    /// Unlike [`peek`](Handoff::peek) this asks nothing of who else may take: the state turns
-    /// a consumer away. It suits a cell some other party could take from at any time, as any
+    /// Unlike [`peek`](Handoff::peek) this asks nothing of who else may take: the state rejects
+    /// a consumer. It suits a cell some other party could take from at any time, as any
     /// holder of a pool can from a payload cell.
     ///
     /// ## Safety
@@ -453,7 +453,7 @@ mod loom_tests {
         });
     }
 
-    /// Two threads that share a lead lend the same value at once: each reads it, in place.
+    /// Two threads that share a `Leader` lend the same value at once: each reads it, in place.
     #[test]
     fn loom_two_lends_both_read_the_value() {
         loom::model(|| {

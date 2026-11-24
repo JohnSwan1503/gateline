@@ -80,8 +80,8 @@
 //! ```
 
 pub mod park;
-pub mod pile;
 pub mod ring;
+pub mod stack;
 
 #[cfg(all(test, not(loom)))]
 mod tests;
@@ -91,13 +91,13 @@ use std::sync::Arc;
 pub use park::AtomicParkState;
 #[cfg(any(test, feature = "internals"))]
 pub use park::ParkState;
-pub use pile::{
-    Stack,
-    StackConsumer,
-};
 pub use ring::{
     Head,
     Ring,
+};
+pub use stack::{
+    Stack,
+    StackConsumer,
 };
 
 use crate::profile::Priority;

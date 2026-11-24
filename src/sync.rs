@@ -8,7 +8,7 @@
 //!
 //! One instruction is not the one shipped: the read of the top that a put on the pile begins
 //! with is a load, and under loom a `fetch_or` of no bits, since loom cannot follow a load
-//! ahead of a compare-and-swap. Any value serves a put there, as `queue::pile` says.
+//! ahead of a compare-and-swap. Any value serves a put there, as `queue::stack` says.
 //!
 //! Check with:
 //!

@@ -123,7 +123,7 @@ fn scenario<A: MakeAns>() {
         let mut rider = pool.submit(Submission::new(Profile::read(), Pay::new(&c, 4)).keyed(7));
         let cancelled = pool.submit(Submission::new(Profile::write(), Pay::new(&c, 5)));
         let forgotten = pool.submit(Submission::new(Profile::write(), Pay::new(&c, 6)));
-        let mut explicit = pool.ride(&a);
+        let mut explicit = pool.follow(&a);
         drop(cancelled);
         let (b_index, forgotten_index) = (b.index(), forgotten.index());
         let mut ran = 0;

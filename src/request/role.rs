@@ -12,7 +12,7 @@ pub enum Role {
     /// Not on a trip: waiting, or refused.
     None = 0b000,
     /// Shares the trip and its answer.
-    Rider = 0b001,
+    Follower = 0b001,
     /// Shares the trip, gets its own answer.
     Member = 0b011,
     /// Took the slot, runs the trip, finishes everyone on it.
@@ -21,7 +21,7 @@ pub enum Role {
 
 lane!(Role {
     None,
-    Rider,
+    Follower,
     Member,
     Leader
 });

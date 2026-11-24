@@ -101,7 +101,7 @@
 //! ```
 //!
 //! - A request may join a trip that has left, for as long after as the policy's
-//!   [`ride_window`](crate::Policy::ride_window) says, a millisecond by default. Its response
+//!   [`coalesce_window`](crate::Policy::coalesce_window) says, a millisecond by default. Its response
 //!   may be that much older than its asking.
 //! - If the leader's call fails, the error is the leader's alone. The rest ask again, and one
 //!   of them leads.

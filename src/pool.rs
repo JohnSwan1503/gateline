@@ -633,7 +633,7 @@ impl<P, A> Pool<P, A> {
             direct: OnceLock::new(),
             clock: OnceLock::new(),
         });
-        shared.terms.publish_rides(policy.ride_windows());
+        shared.terms.publish_rides(policy.coalesce_windows());
         shared
             .terms
             .publish_holds(policy.batch_hold != Duration::ZERO);
@@ -657,7 +657,7 @@ impl<P, A> Pool<P, A> {
     /// Under a driver, the first caller for a key takes its slot itself, as a
     /// [lease](Pool::acquire) does, and leads at once, with no pass and no wake. A caller
     /// that comes for the key while that work flies, within the policy's
-    /// [ride window](Policy::ride_window), joins it there, and the leader answers and wakes
+    /// [ride window](Policy::coalesce_window), joins it there, and the leader answers and wakes
     /// it as it finishes, again with no pass; so such a leader finds itself alone among its
     /// [`members`](crate::Lead::members). With no room, a leader waits for its slot as any
     /// request does, and whoever comes for its key meanwhile joins it. Work that batches
@@ -1049,7 +1049,7 @@ impl<P, A> Pool<P, A> {
     ///
     /// Panics if `of` came from another pool, or if the answer it reads has 2^30 readers
     /// already.
-    pub fn ride(&self, of: &Ticket<'_, P, A>) -> Ticket<'_, P, A> {
+    pub fn follow(&self, of: &Ticket<'_, P, A>) -> Ticket<'_, P, A> {
         let shared = &self.shared;
         assert!(
             Arc::ptr_eq(shared, &of.pool.shared),

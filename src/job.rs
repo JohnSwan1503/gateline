@@ -134,7 +134,7 @@ impl<P, A> JobMember<'_, P, A> {
     }
 
     /// What the request asked for, taken out to work on: `None` the second time, and for a
-    /// [ride](Pool::ride), which carries nothing.
+    /// [ride](Pool::follow), which carries nothing.
     pub fn payload(&self) -> Option<P> {
         self.pool.payload(self.index)
     }

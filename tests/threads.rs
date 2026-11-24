@@ -152,7 +152,7 @@ fn threaded_rides_of_requests_being_promoted_are_never_refused() {
                 });
                 let rider = batch.spawn(move || {
                     let ride = |target| {
-                        let ride = pool.ride(target);
+                        let ride = pool.follow(target);
                         ride.promote(Priority::Critical);
                         ride
                     };

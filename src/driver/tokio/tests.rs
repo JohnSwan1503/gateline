@@ -561,7 +561,7 @@ fn a_ride_of_a_submission_its_caller_dispatched_reads_its_answer() {
         // Ridden while it flies.
         let ticket = pool.submit(Submission::new(Profile::write(), 5));
         assert_eq!(pool.ledger().busy(), 1, "departed as it was submitted");
-        let ride = pool.ride(&ticket);
+        let ride = pool.follow(&ticket);
         tokio::task::yield_now().await;
         let departure = flown.lock().unwrap().pop_front().expect("dispatched");
         let _ = runner.respond(departure.leader, 50);
@@ -574,7 +574,7 @@ fn a_ride_of_a_submission_its_caller_dispatched_reads_its_answer() {
         let _ = runner.respond(departure.leader, 60);
         runner.complete(&departure);
         assert_eq!(pool.ledger().busy(), 0, "ended alone");
-        let ride = pool.ride(&ticket);
+        let ride = pool.follow(&ticket);
         assert_eq!(answer(ride.await), 60);
         assert_eq!(answer(ticket.await), 60);
         handle.stop();
@@ -814,7 +814,7 @@ fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
         for seated_first in [false, true] {
             let ticket = pool.submit(Submission::new(Profile::write(), 3));
             pass().await;
-            let ride = pool.ride(&ticket);
+            let ride = pool.follow(&ticket);
             if seated_first {
                 pass().await;
             }
@@ -828,7 +828,7 @@ fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
         // Ridden, and the ride dropped while it flies.
         let ticket = pool.submit(Submission::new(Profile::write(), 4));
         pass().await;
-        let ride = pool.ride(&ticket);
+        let ride = pool.follow(&ticket);
         pass().await;
         drop(ride);
         pass().await;
@@ -838,11 +838,11 @@ fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
         // A ride of a ride, the first made before the departure ends and the second after.
         let ticket = pool.submit(Submission::new(Profile::write(), 5));
         pass().await;
-        let ride = pool.ride(&ticket);
+        let ride = pool.follow(&ticket);
         pass().await;
         perform(10);
         pass().await;
-        let again = pool.ride(&ride);
+        let again = pool.follow(&ride);
         read.push(format!("a ride's ride: {:?}", again.await));
         read.push(format!("the ride: {:?}", ride.await));
         read.push(format!("the ticket: {:?}", ticket.await));
@@ -922,7 +922,7 @@ fn callers_that_dispatch_ride_promote_and_drop_at_once() {
                             match (i + task) % 6 {
                                 0 => assert_eq!(answer(ticket.await), 2 * payload),
                                 1 => {
-                                    let ride = pool.ride(&ticket);
+                                    let ride = pool.follow(&ticket);
                                     // A ride of index zero is one the pool had no room for.
                                     if ride.index() != 0 {
                                         assert_eq!(answer(ride.await), 2 * payload);
@@ -930,7 +930,7 @@ fn callers_that_dispatch_ride_promote_and_drop_at_once() {
                                     assert_eq!(answer(ticket.await), 2 * payload);
                                 }
                                 2 => {
-                                    let ride = pool.ride(&ticket);
+                                    let ride = pool.follow(&ticket);
                                     drop(ticket);
                                     let _ = ride.await;
                                 }
@@ -940,7 +940,7 @@ fn callers_that_dispatch_ride_promote_and_drop_at_once() {
                                 }
                                 4 => drop(ticket),
                                 _ => {
-                                    let ride = pool.ride(&ticket);
+                                    let ride = pool.follow(&ticket);
                                     assert_eq!(answer(ticket.await), 2 * payload);
                                     drop(ride);
                                 }

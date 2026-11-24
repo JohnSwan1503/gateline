@@ -40,7 +40,7 @@ type Pooled = Pool<(), u32>;
 /// it runs.
 fn policy(slots: u16) -> Policy {
     Policy {
-        ride_window: [Duration::from_secs(3_600); 4],
+        coalesce_window: [Duration::from_secs(3_600); 4],
         ..Policy::for_slots(slots)
     }
 }

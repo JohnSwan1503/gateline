@@ -19,7 +19,7 @@ use crate::{
 
 const SEATS: [(Role, u16); 4] = [
     (Role::None, 0),
-    (Role::Rider, 1),
+    (Role::Follower, 1),
     (Role::Member, 0xBEEF),
     (Role::Leader, u16::MAX),
 ];
@@ -80,7 +80,7 @@ fn role_is_a_thermometer_code() {
         assert_eq!(Role::try_from_discriminant(junk), None, "{junk:#05b}");
     }
     assert!(!Role::None.on_trip() && !Role::None.own_answer() && !Role::None.leads());
-    assert!(Role::Rider.on_trip() && !Role::Rider.own_answer() && !Role::Rider.leads());
+    assert!(Role::Follower.on_trip() && !Role::Follower.own_answer() && !Role::Follower.leads());
     assert!(Role::Member.on_trip() && Role::Member.own_answer() && !Role::Member.leads());
     assert!(Role::Leader.on_trip() && Role::Leader.own_answer() && Role::Leader.leads());
 }
@@ -122,7 +122,7 @@ fn state_is_read_off_the_role_and_the_reader_word() {
     let [waiting, seated, refused, done, turned_away] = [(); 5].map(|()| Node::new());
     for node in [&seated, &done, &turned_away] {
         let seen = node.word().load();
-        assert_eq!(node.word().seat(seen, Role::Rider, 3), Ok(seen));
+        assert_eq!(node.word().seat(seen, Role::Follower, 3), Ok(seen));
     }
     turned_away.word().unseat();
     for node in [&refused, &done, &turned_away] {
@@ -171,11 +171,11 @@ fn seating_is_off_the_queue_only() {
         "no role"
     );
     assert!(
-        catch_unwind(|| waiting.seated(Role::Rider, 1).seated(Role::Leader, 2)).is_err(),
+        catch_unwind(|| waiting.seated(Role::Follower, 1).seated(Role::Leader, 2)).is_err(),
         "already seated"
     );
     assert!(
-        catch_unwind(|| waiting.cancelled().seated(Role::Rider, 1)).is_ok(),
+        catch_unwind(|| waiting.cancelled().seated(Role::Follower, 1)).is_ok(),
         "cancelled but waiting: the scheduler's call"
     );
 }
@@ -260,7 +260,12 @@ fn only_one_seat_wins() {
     let winners: Vec<u16> = (1..=8u16)
         .map(|trip| {
             let request = Arc::clone(&request);
-            thread::spawn(move || request.seat(waiting, Role::Rider, trip).ok().map(|_| trip))
+            thread::spawn(move || {
+                request
+                    .seat(waiting, Role::Follower, trip)
+                    .ok()
+                    .map(|_| trip)
+            })
         })
         .collect::<Vec<_>>()
         .into_iter()
@@ -268,7 +273,7 @@ fn only_one_seat_wins() {
         .collect();
     assert_eq!(winners.len(), 1, "exactly one swap lands");
     assert_eq!(request.load().trip(), winners[0]);
-    assert_eq!(request.load().role(), Role::Rider);
+    assert_eq!(request.load().role(), Role::Follower);
 }
 
 #[test]
@@ -277,7 +282,7 @@ fn a_cancel_fails_the_seat_decided_before_it() {
     let seen = request.load();
     assert_eq!(request.cancel(), seen, "cancelled in the queue");
     let now = request
-        .seat(seen, Role::Rider, 1)
+        .seat(seen, Role::Follower, 1)
         .expect_err("the word moved");
     assert!(now.history().cancelled());
     assert_eq!(
@@ -289,9 +294,9 @@ fn a_cancel_fails_the_seat_decided_before_it() {
 
 #[test]
 fn unseat_clears_the_seat_in_one_move_and_leaves_a_valid_word() {
-    let request = AtomicRequest::new(Request::new(COMMIT).seated(Role::Rider, 7));
+    let request = AtomicRequest::new(Request::new(COMMIT).seated(Role::Follower, 7));
     let prior = request.unseat();
-    assert_eq!(prior, Request::new(COMMIT).seated(Role::Rider, 7));
+    assert_eq!(prior, Request::new(COMMIT).seated(Role::Follower, 7));
     assert_eq!(
         request.load(),
         Request::new(COMMIT),
@@ -339,7 +344,7 @@ fn monotone_lanes_bound_the_retries() {
         let mut failures = 0;
         let mut seen = request.load();
         loop {
-            match request.compare_exchange(seen, seen.seated(Role::Rider, 1)) {
+            match request.compare_exchange(seen, seen.seated(Role::Follower, 1)) {
                 Ok(_) => break,
                 Err(now) => {
                     failures += 1;
@@ -355,7 +360,7 @@ fn monotone_lanes_bound_the_retries() {
             "one retry per move the word had left, at most"
         );
         let end = request.load();
-        assert_eq!(end.role(), Role::Rider);
+        assert_eq!(end.role(), Role::Follower);
         assert_eq!(end.profile(), COMMIT.promoted(Priority::Critical));
         assert!(end.history().cancelled());
     }

@@ -170,8 +170,8 @@ impl<P, A> Builder<P, A> {
     /// the work began. By default a millisecond.
     ///
     /// The policy keeps one window for each urgency, and this sets all four.
-    pub fn ride_window(mut self, window: Duration) -> Builder<P, A> {
-        self.policy.ride_window = [window; 4];
+    pub fn coalesce_window(mut self, window: Duration) -> Builder<P, A> {
+        self.policy.coalesce_window = [window; 4];
         self
     }
 
@@ -368,7 +368,7 @@ mod tests {
         assert_eq!(policy.limits, default.limits);
         assert_eq!(policy.weights, default.weights);
         assert_eq!(policy.patience, default.patience);
-        assert_eq!(policy.ride_window, default.ride_window);
+        assert_eq!(policy.coalesce_window, default.coalesce_window);
         assert_eq!(policy.batch_hold, default.batch_hold);
         assert_eq!(pool.ledger().slots(), 8);
         assert_eq!(room(&pool), 256);
@@ -399,7 +399,7 @@ mod tests {
             .limit(Priority::Interactive, 6)
             .weight_limit(Priority::BestEffort, 10)
             .patience(Duration::from_millis(7))
-            .ride_window(Duration::from_millis(3))
+            .coalesce_window(Duration::from_millis(3))
             .batch_hold(Duration::from_millis(5))
             .policy(|policy| {
                 policy.beside = 2;
@@ -410,7 +410,7 @@ mod tests {
         assert_eq!(policy.limits, [4, 2, 6, 8]);
         assert_eq!(policy.weights, [10, u32::MAX, u32::MAX, u32::MAX]);
         assert_eq!(policy.patience, Duration::from_millis(7));
-        assert_eq!(policy.ride_window, [Duration::from_millis(3); 4]);
+        assert_eq!(policy.coalesce_window, [Duration::from_millis(3); 4]);
         assert_eq!(policy.batch_hold, Duration::from_millis(5));
         assert_eq!(policy.beside, 2);
         assert_eq!((policy.on_lost)(Profile::read()), Lost::Unanswered);

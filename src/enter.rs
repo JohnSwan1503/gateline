@@ -262,7 +262,7 @@ impl<'l, P, A> Member<'l, P, A> {
 
     /// What the member asked for, lent: it stays in its cell, so a trip led again still has
     /// it, and the reference lasts as long as the lead is borrowed. `None` if the cell is
-    /// empty: a ride taken with [`Pool::ride`], which carries nothing, or a payload someone
+    /// empty: a ride taken with [`Pool::follow`], which carries nothing, or a payload someone
     /// took by index with [`Pool::payload`] before it was lent. One compare-and-swap.
     ///
     /// The leader's thread reads what the member's put, and a lead shared between threads lends
@@ -309,7 +309,7 @@ impl<P, A> Pool<P, A> {
     /// key, by [`Submission::keyed`] or [`keyed_by`](Submission::keyed_by). The caller takes
     /// its place in line here, not when the future is first polled.
     ///
-    /// - A caller that asks up to the policy's [`ride_window`](crate::Policy::ride_window)
+    /// - A caller that asks up to the policy's [`coalesce_window`](crate::Policy::coalesce_window)
     ///   after the work began is still handed its answer, which may then be that much older
     ///   than the question. A caller that asks later runs the work again.
     /// - If the caller running the work goes away before it is done, its future dropped or
@@ -357,7 +357,7 @@ impl<P, A> Pool<P, A> {
     ///
     /// let (pool, scheduler) = Pool::<(), String>::builder(4)
     ///     // A caller may be handed the answer of work that began up to a second before.
-    ///     .ride_window(std::time::Duration::from_secs(1))
+    ///     .coalesce_window(std::time::Duration::from_secs(1))
     ///     .spawn();
     /// let fetches = &AtomicUsize::new(0);
     /// let page = |url: &'static str| {
@@ -1405,7 +1405,7 @@ mod tests {
                                 let mut ride = match (seed >> 28) % 4 {
                                     // A ride of index zero is one the pool had no room for.
                                     0 | 1 => {
-                                        Some(pool.ride(&ticket)).filter(|ride| ride.index() != 0)
+                                        Some(pool.follow(&ticket)).filter(|ride| ride.index() != 0)
                                     }
                                     _ => None,
                                 };
@@ -1581,7 +1581,7 @@ mod tests {
         runtime.block_on(async {
             let (pool, scheduler) = Pool::<(), u64>::builder(3)
                 .room_for(256)
-                .ride_window(Duration::from_secs(1))
+                .coalesce_window(Duration::from_secs(1))
                 .spawn_tokio();
             let (ran, answered) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
             let tasks: Vec<_> = (0..TASKS)
@@ -2015,7 +2015,7 @@ mod direct_tests {
         // A policy that lets nobody ride a trip in flight: identical requests share only if
         // the scheduler seats them together.
         let mut policy = Policy::for_slots(2);
-        policy.ride_window = [Duration::ZERO; 4];
+        policy.coalesce_window = [Duration::ZERO; 4];
         let (pool, mut scheduler) = self::pool(2, policy);
         let mut a = pool.enter(read());
         let mut b = pool.enter(read());
@@ -2540,8 +2540,8 @@ mod direct_tests {
                 pass(&mut scheduler);
                 assert_eq!(slot(&pool, 7), (true, true, 0), "joined, by the scheduler");
             }
-            let mut ride = pool.ride(&submitted);
-            let mut ride_of_ride = pool.ride(&ride);
+            let mut ride = pool.follow(&submitted);
+            let mut ride_of_ride = pool.follow(&ride);
             pass(&mut scheduler);
             assert!(submitted.poll(&mut cx).is_pending());
             assert!(ride.poll(&mut cx).is_pending());

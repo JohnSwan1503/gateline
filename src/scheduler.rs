@@ -20,7 +20,7 @@
 //! trip. Otherwise it leads a new trip, which waits for a slot in the order it came, by
 //! urgency. A promotion is a request pushed again into a
 //! higher ring: when it comes round, its trip moves up. An explicit ride, from
-//! [`Pool::ride`](crate::pool::Pool::ride), names the request it rides instead of a key. It is
+//! [`Pool::follow`](crate::pool::Pool::follow), names the request it rides instead of a key. It is
 //! followed to the cell that request reads, and seated on the trip of the request whose cell
 //! that is, or finished at once if that request already was; see `resolve_target`. A ride is decided
 //! after what it rides: if that still waits when the ride comes round, it is seated first;
@@ -439,7 +439,7 @@ impl<P, A> Scheduler<P, A> {
             published: (
                 policy.every_limit(),
                 policy.may_take,
-                policy.ride_windows(),
+                policy.coalesce_windows(),
                 policy.batch_hold != Duration::ZERO,
             ),
             boarding: Vec::with_capacity(requests),
@@ -591,7 +591,7 @@ impl<P, A> Scheduler<P, A> {
     /// reads the new limits, and one whose word came before is in the word this pass takes by.
     fn publish_terms(&mut self) {
         let (limits, may_take) = (self.policy.every_limit(), self.policy.may_take);
-        let windows = self.policy.ride_windows();
+        let windows = self.policy.coalesce_windows();
         let holds = self.policy.batch_hold != Duration::ZERO;
         if limits != self.published.0
             || !core::ptr::fn_addr_eq(may_take, self.published.1)
@@ -924,7 +924,7 @@ impl<P, A> Scheduler<P, A> {
         let key = shared.requests.get(leader).key();
         let seen = shared.flights.hold(key);
         if seen.flies() && seen.leader() == leader && listed(shared, seen.top(), target) {
-            if !seat_word(shared, index, word, Role::Rider, 0) {
+            if !seat_word(shared, index, word, Role::Follower, 0) {
                 // Cancelled at this instant.
                 shared.flights.unhold(key);
                 refuse(shared, index);
@@ -1225,7 +1225,7 @@ impl<P, A> Scheduler<P, A> {
             // scheduler joined to a flight is on no trip, and moves the flight up, if it
             // still waits.
             State::Scheduled => match word.trip() {
-                0 if word.role() == Role::Rider => {
+                0 if word.role() == Role::Follower => {
                     self.raise_aboard(index, word.profile().priority(), now);
                 }
                 trip => self.raise(trip, word.profile().priority(), now),
@@ -1405,7 +1405,7 @@ impl<P, A> Scheduler<P, A> {
             && profile.sharing() == Sharing::Coalesce
             && profile.priority() >= Priority::Interactive
             && !matches!(profile.access(), Access::Exclusive)
-            && self.policy.rides_in_flight()
+            && self.policy.coalesces_in_flight()
     }
 
     /// Seat the request at `index`, which leads the flight in its key's slot and found no
@@ -1536,12 +1536,12 @@ impl<P, A> Scheduler<P, A> {
                     }
                     continue;
                 }
-                let window = nanos(self.policy.ride_window(profile.priority()));
+                let window = nanos(self.policy.coalesce_window(profile.priority()));
                 if now.nanos(shared).saturating_sub(left) > window {
                     return false;
                 }
             }
-            if !seat_word(shared, index, word, Role::Rider, 0) {
+            if !seat_word(shared, index, word, Role::Follower, 0) {
                 refuse(shared, index);
                 return true;
             }
@@ -1659,7 +1659,8 @@ impl<P, A> Scheduler<P, A> {
             }
             if let Some(at) = departed
                 && (kind != Sharing::Coalesce
-                    || now.get().duration_since(at) > self.policy.ride_window(profile.priority()))
+                    || now.get().duration_since(at)
+                        > self.policy.coalesce_window(profile.priority()))
             {
                 continue;
             }
@@ -1671,7 +1672,7 @@ impl<P, A> Scheduler<P, A> {
                 continue;
             }
             let role = if kind == Sharing::Coalesce {
-                Role::Rider
+                Role::Follower
             } else {
                 Role::Member
             };
@@ -1696,7 +1697,7 @@ impl<P, A> Scheduler<P, A> {
                 continue;
             }
             let standing = self.trips[trip as usize].as_mut().expect("checked above");
-            if role == Role::Rider {
+            if role == Role::Follower {
                 // One more reader of the leader's cell, and whose it is. The leader is not
                 // finished while its trip stands, so it cannot be released under this add.
                 // SAFETY: for this index's one claim through its leader, which it has not had:
@@ -1744,7 +1745,7 @@ impl<P, A> Scheduler<P, A> {
         if state == State::Queued {
             return false;
         }
-        if state == State::Scheduled && seat.trip() == 0 && seat.role() == Role::Rider {
+        if state == State::Scheduled && seat.trip() == 0 && seat.role() == Role::Follower {
             // What it rides is aboard a flight, and has yet to be told whose cell it reads.
             self.ride_beside(index, word, target, now);
             return true;
@@ -1756,7 +1757,7 @@ impl<P, A> Scheduler<P, A> {
         self.refused[usize::from(index)] = refused;
         // A waiting ride's word is the scheduler's to seat, so the seat fails for a cancel
         // only, which marks nothing.
-        if cancelled || refused || !seat_word(shared, index, word, Role::Rider, seat.trip()) {
+        if cancelled || refused || !seat_word(shared, index, word, Role::Follower, seat.trip()) {
             refuse(shared, index);
         } else if state == State::Done {
             finish(shared, index);

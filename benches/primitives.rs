@@ -361,7 +361,7 @@ fn measure_ring(threads: &[usize]) -> Vec<Row> {
     rows
 }
 
-/// `count` callers each submit a solo write, wait for it to finish, and drop the ticket,
+/// `count` callers each submit an unshared write, wait for it to finish, and drop the ticket,
 /// against one scheduler thread whose runner completes every group the moment it departs. So
 /// a row is end-to-end requests per second through one scheduler, as callers see it.
 ///

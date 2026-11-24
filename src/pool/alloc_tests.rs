@@ -101,11 +101,11 @@ unsafe impl GlobalAlloc for Counting {
 type Req = &'static str;
 type Res = u32;
 
-/// One solo write, start to finish, on this thread: submit; a pass, which departs it and
+/// One unshared write, start to finish, on this thread: submit; a pass, which departs it and
 /// whose dispatch is the runner, completing it on the spot; a pass, which finishes it; and
 /// the drop of the ticket, which frees the index.
 fn unshared(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Instant) {
-    let ticket = pool.submit(Submission::new(Profile::write(), "solo"));
+    let ticket = pool.submit(Submission::new(Profile::write(), "unshared"));
     scheduler.tick(now, &mut |dispatch| pool.complete(&dispatch));
     scheduler.tick(now, &mut |_| unreachable!("nothing else waits"));
     assert_eq!(ticket.state(), State::Done);
@@ -132,7 +132,7 @@ fn coalesce(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Ins
 /// runner's. The caller allocates nothing to submit, poll or drop, and nothing is allocated per
 /// pass. Change these on purpose or not at all.
 #[test]
-fn a_warm_pool_allocates_nothing_per_solo_request_or_per_group_of_three() {
+fn a_warm_pool_allocates_nothing_per_unshared_request_or_per_group_of_three() {
     let (pool, mut scheduler) = Pool::<Req, Res>::new(4, 64, Policy::for_slots(4));
     let now = Instant::now();
     // Warm, so that what is counted is the steady state.
@@ -149,7 +149,7 @@ fn a_warm_pool_allocates_nothing_per_solo_request_or_per_group_of_three() {
     assert_eq!(
         tally().since(before),
         Tally::ZERO,
-        "nothing per solo request"
+        "nothing per unshared request"
     );
 
     const GROUPS: usize = 8;

@@ -1,7 +1,7 @@
 //! Keyed work the callers run; see [`Pool::enter`](crate::Pool::enter).
 //!
 //! The first caller to enter for a key leads its trip: the scheduler grants it the departure,
-//! slot and all, as it grants a [`Lease`](crate::Lease), and its [`Entering`] resolves to a
+//! slot and all, as it grants a [`Permit`](crate::Permit), and its [`Entering`] resolves to a
 //! [`Lead`]. It runs the work for everyone aboard, with their payloads lent to it where they
 //! lie, puts their answers, and finishes. The rest resolve to their answers, read in place.
 //! There is no runner and no dispatch closure, and the work never leaves the caller's task.
@@ -113,7 +113,7 @@ impl<P, A: fmt::Debug> fmt::Debug for Turn<'_, P, A> {
 /// Dropping it without finishing, as a cancelled or panicking leader does, loses the trip: the
 /// scheduler leads it again or ends it, by the policy's [`on_lost`](crate::Policy::on_lost).
 /// Forgetting it keeps the slot for ever, and its members waiting, as forgetting a
-/// [`Lease`](crate::Lease) keeps its slot.
+/// [`Permit`](crate::Permit) keeps its slot.
 #[must_use = "dropping a lead without `finish` loses the trip"]
 pub struct Lead<'a, P, A> {
     pool: &'a Pool<P, A>,
@@ -176,14 +176,14 @@ impl<P, A> Lead<'_, P, A> {
             end_direct(shared, &self.departure, false, false, Ringer::RunsOn);
             return;
         }
-        // Out of the request first, as a lease is; see `Lease`'s drop.
+        // Out of the request first, as a lease is; see `Permit`'s drop.
         leave(shared, self.departure.leader);
         complete(shared, &self.departure, Ringer::RunsOn);
     }
 }
 
 /// A [`Lead`] with its borrow of the pool taken off, as a
-/// [`RawLease`](crate::lease::RawLease) is a lease's: the trip stays led until the lead is put
+/// [`RawPermit`](crate::lease::RawPermit) is a lease's: the trip stays led until the lead is put
 /// back together, by [`Lead::from_raw`], and finished or dropped.
 #[cfg(feature = "tower")]
 pub(crate) struct RawLead {
@@ -546,7 +546,7 @@ impl<'a, P, A> Entering<'a, P, A> {
 }
 
 /// An [`Entering`] with its borrow of the pool taken off, as a
-/// [`RawLease`](crate::lease::RawLease) is a lease's. `None` inside if it had resolved.
+/// [`RawPermit`](crate::lease::RawPermit) is a lease's. `None` inside if it had resolved.
 #[cfg(feature = "tower")]
 pub(crate) struct RawEntering(Option<crate::pool::RawTicket>);
 
@@ -761,7 +761,7 @@ mod tests {
 
         // Opportunistic work does not wait for a busy pool.
         let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
-        let Poll::Ready(Ok(held)) = pool.lease(Profile::write()).poll(&mut cx()) else {
+        let Poll::Ready(Ok(held)) = pool.acquire(Profile::write()).poll(&mut cx()) else {
             panic!("the pool is empty")
         };
         let prefetch = Profile::read().with_priority(Priority::BestEffort);
@@ -1017,7 +1017,7 @@ mod tests {
         // A slot held and never given back, for the made-up complete to give back, so that the
         // counts come out even and only the completion itself is wrong.
         let Poll::Ready(Ok(lease)) = pool
-            .lease(Profile::write())
+            .acquire(Profile::write())
             .poll(&mut Context::from_waker(Waker::noop()))
         else {
             panic!("a second slot")

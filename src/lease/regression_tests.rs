@@ -274,7 +274,7 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
                         continue;
                     }
                     let mut leasing = loop {
-                        let leasing = pool.lease(profile);
+                        let leasing = pool.acquire(profile);
                         if !leasing.is_full() {
                             break leasing;
                         }
@@ -418,8 +418,8 @@ fn cx() -> Context<'static> {
     Context::from_waker(Waker::noop())
 }
 
-fn fast<'a>(pool: &'a Pool<P, A>, profile: Profile) -> Lease<'a, P, A> {
-    let mut leasing = pool.lease(profile);
+fn fast<'a>(pool: &'a Pool<P, A>, profile: Profile) -> Permit<'a, P, A> {
+    let mut leasing = pool.acquire(profile);
     assert_eq!(leasing.index(), 0, "the fast path took it");
     match leasing.poll(&mut cx()) {
         Poll::Ready(Ok(lease)) => lease,
@@ -434,7 +434,7 @@ fn fast<'a>(pool: &'a Pool<P, A>, profile: Profile) -> Lease<'a, P, A> {
 fn an_exclusive_leasing_dropped_while_draining_lowers_the_fence() {
     let (pool, mut scheduler) = Pool::<P, A>::new(2, 8, Policy::for_slots(2));
     let held = fast(&pool, Profile::write());
-    let mut job = pool.lease(exclusive_profile(Priority::Interactive));
+    let mut job = pool.acquire(exclusive_profile(Priority::Interactive));
     assert!(job.poll(&mut cx()).is_pending());
     assert!(pass(&mut scheduler).is_empty());
     assert_eq!(pool.ledger().fence(), Fence::Raised);
@@ -458,7 +458,7 @@ fn an_exclusive_leasing_dropped_while_draining_lowers_the_fence() {
 #[test]
 fn a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
     let (pool, mut scheduler) = Pool::<P, A>::new(2, 8, Policy::for_slots(2));
-    let mut job = pool.lease(exclusive_profile(Priority::Interactive));
+    let mut job = pool.acquire(exclusive_profile(Priority::Interactive));
     assert!(job.poll(&mut cx()).is_pending());
     core::mem::forget(job);
     assert!(
@@ -466,7 +466,7 @@ fn a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
         "granted, to a caller that will never poll"
     );
     assert_eq!(pool.ledger().fence(), Fence::Held);
-    let mut next = pool.lease(Profile::write());
+    let mut next = pool.acquire(Profile::write());
     assert!(next.poll(&mut cx()).is_pending());
     for _ in 0..3 {
         pass(&mut scheduler);
@@ -508,7 +508,7 @@ fn the_onset_window_lets_fast_leases_pass_a_pushed_request() {
         crate::ledger::queued_bit(Priority::Interactive)
     );
     assert!(
-        pool.lease(Profile::write()).index() != 0,
+        pool.acquire(Profile::write()).index() != 0,
         "from now on, no passing"
     );
     drop(barging);
@@ -578,7 +578,7 @@ fn stress_leaves_no_index_claimed_but_by_a_late_complete() {
                     Priority::Critical,
                 ][caller % 3];
                 for i in 0..if cfg!(miri) { 20 } else { 2_000 } {
-                    let mut leasing = pool.lease(Profile::write().with_priority(urgency));
+                    let mut leasing = pool.acquire(Profile::write().with_priority(urgency));
                     let lease = loop {
                         if let Poll::Ready(lease) = leasing.poll(&mut cx) {
                             break lease.expect("nothing here is refused");
@@ -650,7 +650,7 @@ fn driver_stop_strands_a_caller_completed_trip() {
                     let waker = Waker::from(Arc::new(Unpark(thread::current())));
                     let mut cx = Context::from_waker(&waker);
                     for _ in 0..20 {
-                        let mut leasing = pool.lease(Profile::write());
+                        let mut leasing = pool.acquire(Profile::write());
                         let lease = loop {
                             if let Poll::Ready(lease) = leasing.poll(&mut cx) {
                                 break lease.unwrap();
@@ -754,7 +754,7 @@ fn cost_while_a_lower_rank_waits(waiting: bool, n: u32) -> (Duration, usize, u32
         };
         let held: Vec<_> = (0..6).map(|_| fast(&pool, Profile::write())).collect();
         let deferred = waiting.then(|| {
-            let mut leasing = pool.lease(Profile::write().with_priority(Priority::Background));
+            let mut leasing = pool.acquire(Profile::write().with_priority(Priority::Background));
             assert!(leasing.poll(&mut cx()).is_pending());
             let deadline = Instant::now() + Duration::from_secs(5);
             while pool.ledger().queued() == 0 {

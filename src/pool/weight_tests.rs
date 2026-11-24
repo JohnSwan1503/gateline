@@ -12,7 +12,7 @@ use crate::{
         Entering,
         Turn,
     },
-    lease::Lease,
+    lease::Permit,
     ledger::{
         Limit,
         queued_bit,
@@ -62,8 +62,8 @@ fn at(urgency: Priority) -> Profile {
 }
 
 /// A lease the fast path took at once.
-fn fast(pool: &Pool<P, A>, profile: Profile, weight: u16) -> Lease<'_, P, A> {
-    match pool.lease_weighing(profile, weight).poll(&mut cx()) {
+fn fast(pool: &Pool<P, A>, profile: Profile, weight: u16) -> Permit<'_, P, A> {
+    match pool.acquire_weighted(profile, weight).poll(&mut cx()) {
         Poll::Ready(Ok(lease)) => {
             assert!(!lease.queued(), "the fast path took it");
             lease
@@ -73,14 +73,14 @@ fn fast(pool: &Pool<P, A>, profile: Profile, weight: u16) -> Lease<'_, P, A> {
 }
 
 /// A lease request the fast path turned to the scheduler.
-fn queued(pool: &Pool<P, A>, profile: Profile, weight: u16) -> Leasing<'_, P, A> {
-    let mut leasing = pool.lease_weighing(profile, weight);
+fn queued(pool: &Pool<P, A>, profile: Profile, weight: u16) -> Acquire<'_, P, A> {
+    let mut leasing = pool.acquire_weighted(profile, weight);
     assert_ne!(leasing.index(), 0, "sent to the scheduler");
     assert!(leasing.poll(&mut cx()).is_pending(), "waiting for a grant");
     leasing
 }
 
-fn granted<'a>(leasing: &mut Leasing<'a, P, A>) -> Lease<'a, P, A> {
+fn granted<'a>(leasing: &mut Acquire<'a, P, A>) -> Permit<'a, P, A> {
     match leasing.poll(&mut cx()) {
         Poll::Ready(Ok(lease)) => lease,
         other => panic!("{other:?}"),

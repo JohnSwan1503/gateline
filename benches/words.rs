@@ -763,7 +763,7 @@ fn leases_with_room(
     cx: &mut Context<'_>,
 ) -> usize {
     for _ in 0..CALLS {
-        let Poll::Ready(Ok(lease)) = pool.lease(Profile::write()).poll(cx) else {
+        let Poll::Ready(Ok(lease)) = pool.acquire(Profile::write()).poll(cx) else {
             panic!("room")
         };
         drop(black_box(lease));
@@ -780,11 +780,11 @@ fn leases_handed_over(
     scheduler: &mut Scheduler<u64, u64>,
     cx: &mut Context<'_>,
 ) -> usize {
-    let Poll::Ready(Ok(mut held)) = pool.lease(Profile::write()).poll(cx) else {
+    let Poll::Ready(Ok(mut held)) = pool.acquire(Profile::write()).poll(cx) else {
         panic!("the one slot, free")
     };
     for _ in 0..CALLS {
-        let mut next = pool.lease(Profile::write());
+        let mut next = pool.acquire(Profile::write());
         assert!(next.poll(cx).is_pending());
         pass(scheduler);
         drop(held);

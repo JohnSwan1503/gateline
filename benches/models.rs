@@ -4,7 +4,7 @@
 //!
 //! The pool's three ways in, each under both tokio drivers:
 //!
-//! - `lease`: `Pool::lease`; the caller runs under the slot.
+//! - `lease`: `Pool::acquire`; the caller runs under the slot.
 //! - `enter`: `Pool::enter` with a key of the caller's own, so every caller leads.
 //! - `dispatch`: `Pool::submit`, and a runner task the dispatch closure spawns per departure.
 //!
@@ -1045,7 +1045,7 @@ fn lease(tasks: u64, slots: u16, combining: bool) -> Round {
             async move {
                 for _ in 0..ops() {
                     let lease = loop {
-                        match pool.lease(Profile::write()).await {
+                        match pool.acquire(Profile::write()).await {
                             Ok(lease) => break lease,
                             Err(Error::Full) => yield_now().await,
                             Err(Error::Refused) => panic!("not refused"),

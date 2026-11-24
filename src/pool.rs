@@ -129,7 +129,7 @@ use crate::{
     flights::Flights,
     lease::{
         self,
-        Leasing,
+        Acquire,
         Terms,
     },
     ledger::{
@@ -430,7 +430,7 @@ pub struct Pool<P = (), A = ()> {
 }
 
 /// Why the pool gave a caller nothing: what a lease resolves to in place of a slot
-/// ([`Pool::lease`]), and shared work in place of its answer ([`Pool::share`]).
+/// ([`Pool::acquire`]), and shared work in place of its answer ([`Pool::share`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     /// No slot was free, and the pool had no room for another request to wait for one: the
@@ -655,7 +655,7 @@ impl<P, A> Pool<P, A> {
     /// submitted, in which case an entered member resolves to its answer like any other.
     ///
     /// Under a driver, the first caller for a key takes its slot itself, as a
-    /// [lease](Pool::lease) does, and leads at once, with no pass and no wake. A caller
+    /// [lease](Pool::acquire) does, and leads at once, with no pass and no wake. A caller
     /// that comes for the key while that work flies, within the policy's
     /// [ride window](Policy::ride_window), joins it there, and the leader answers and wakes
     /// it as it finishes, again with no pass; so such a leader finds itself alone among its
@@ -805,7 +805,7 @@ impl<P, A> Pool<P, A> {
     ///
     /// Under a driver whose dispatch a caller may call, the tokio driver's `spawn_combining`,
     /// a submission that shares nothing departs here and now if there is room and nothing
-    /// waits at its urgency or above: the caller takes the slot, as a [lease](Pool::lease)
+    /// waits at its urgency or above: the caller takes the slot, as a [lease](Pool::acquire)
     /// does, and calls the dispatch itself, with no push, no pass and no wake, whoever else
     /// is calling it. Its [`Departure`] names no trip, and its runner's
     /// [`complete`](Pool::complete) gives the slot back and finishes the request there and
@@ -867,17 +867,17 @@ impl<P, A> Pool<P, A> {
     }
 
     /// A slot to run work under in the caller itself, with no runner between. Await what
-    /// this returns for the [`Lease`](crate::Lease), or for why there is none: a
+    /// this returns for the [`Permit`](crate::Permit), or for why there is none: a
     /// [`Error`](crate::Error). The request takes its place in line here, not when
     /// it is first polled, so callers are served in the order they asked.
     ///
     /// If the ledger admits `profile`'s urgency under the policy's limit, and the scheduler
     /// holds no trip waiting at that urgency or above, the slot is taken here and then: one
     /// `fetch_add` and one `fetch_or`, with no request index, no queue and no wake, and the
-    /// [`Leasing`] is ready at once. Otherwise the request goes to the scheduler, at its
+    /// [`Acquire`] is ready at once. Otherwise the request goes to the scheduler, at its
     /// urgency, like any other, and its departure is granted to this caller rather than handed
     /// to the dispatch closure. If that route needs a request index and there is none, the
-    /// [`Leasing`] holds nothing, and says [`Error::Full`](crate::Error::Full) the
+    /// [`Acquire`] holds nothing, and says [`Error::Full`](crate::Error::Full) the
     /// first time it is polled.
     ///
     /// One request that waits is not the scheduler's to seat. Under a driver whose scheduler
@@ -926,13 +926,13 @@ impl<P, A> Pool<P, A> {
     /// let mut cx = Context::from_waker(Waker::noop());
     ///
     /// // Room: the slot is taken at once, and the caller works under it.
-    /// let Poll::Ready(Ok(lease)) = pool.lease(Profile::write()).poll(&mut cx) else {
+    /// let Poll::Ready(Ok(lease)) = pool.acquire(Profile::write()).poll(&mut cx) else {
     ///     panic!("taken at once")
     /// };
     /// assert_eq!(lease.slot(), 1);
     ///
     /// // No room: the next lease waits for the scheduler, in urgency order with the rest.
-    /// let mut next = pool.lease(Profile::write());
+    /// let mut next = pool.acquire(Profile::write());
     /// assert!(next.poll(&mut cx).is_pending());
     /// scheduler.tick(Instant::now(), &mut |_| {
     ///     unreachable!("leases are not dispatched")
@@ -946,11 +946,11 @@ impl<P, A> Pool<P, A> {
     /// };
     /// assert_eq!(lease.slot(), 1);
     /// ```
-    pub fn lease(&self, profile: Profile) -> Leasing<'_, P, A> {
-        self.lease_weighing(profile, 1)
+    pub fn acquire(&self, profile: Profile) -> Acquire<'_, P, A> {
+        self.acquire_weighted(profile, 1)
     }
 
-    /// [`lease`](Pool::lease), for work that weighs `weight` rather than one: what it adds to
+    /// [`lease`](Pool::acquire), for work that weighs `weight` rather than one: what it adds to
     /// the weight in flight while the lease is held, which the policy's weight marks are read
     /// against. One `fetch_add` still: the slot and the weight are taken together, and given
     /// back together.
@@ -976,26 +976,26 @@ impl<P, A> Pool<P, A> {
     /// let (pool, _scheduler) = Pool::<(), ()>::new(4, 8, policy);
     /// let mut cx = Context::from_waker(Waker::noop());
     ///
-    /// let Poll::Ready(Ok(heavy)) = pool.lease_weighing(Profile::write(), 12).poll(&mut cx) else {
+    /// let Poll::Ready(Ok(heavy)) = pool.acquire_weighted(Profile::write(), 12).poll(&mut cx) else {
     ///     panic!("nothing was in flight")
     /// };
     /// assert_eq!(pool.ledger().weight(), 12);
     ///
     /// // Three slots are free, but the weight in flight is over the mark: the next one waits.
-    /// let mut next = pool.lease(Profile::write());
+    /// let mut next = pool.acquire(Profile::write());
     /// assert!(next.poll(&mut cx).is_pending());
     /// drop(next);
     ///
     /// drop(heavy);
     /// assert_eq!(pool.ledger().weight(), 0);
-    /// assert!(pool.lease(Profile::write()).poll(&mut cx).is_ready());
+    /// assert!(pool.acquire(Profile::write()).poll(&mut cx).is_ready());
     /// ```
-    pub fn lease_weighing(&self, profile: Profile, weight: u16) -> Leasing<'_, P, A> {
+    pub fn acquire_weighted(&self, profile: Profile, weight: u16) -> Acquire<'_, P, A> {
         let shared = &*self.shared;
         let owed = match lease::take(shared, profile, weight) {
             Ok(slot) => {
                 probe!(LeaseFast);
-                return Leasing::ready(self, slot, weight);
+                return Acquire::ready(self, slot, weight);
             }
             Err(owed) => owed,
         };
@@ -1006,7 +1006,7 @@ impl<P, A> Pool<P, A> {
             if owed {
                 shared.ring_as(Ringer::RunsOn);
             }
-            return Leasing::full(self);
+            return Acquire::full(self);
         };
         let node = shared.requests.get(index);
         node.reset_as(&Submission::new(profile, ()).weighing(weight), 0, true);
@@ -1022,11 +1022,11 @@ impl<P, A> Pool<P, A> {
                 // Nobody ever saw the request: finished, then out, which frees the index.
                 node.readers().finish();
                 leave(shared, index);
-                return Leasing::ready(self, slot, weight);
+                return Acquire::ready(self, slot, weight);
             }
             lease::Wait::Queue => shared.push(index, profile.priority()),
         }
-        Leasing::queued(self, index)
+        Acquire::queued(self, index)
     }
 
     /// Another ticket for the answer `of` will get: a rider of it, with no payload and no
@@ -1374,7 +1374,7 @@ fn finish_sent<P, A>(
 
 /// A [`Ticket`] with its borrow of the pool taken off: what it holds, as plain data, for a
 /// holder that owns its pool handle and so cannot also borrow it; see
-/// [`RawLease`](crate::lease::RawLease). The request stays claimed until the ticket is put
+/// [`RawPermit`](crate::lease::RawPermit). The request stays claimed until the ticket is put
 /// back together, by [`Ticket::from_raw`], and dropped.
 #[cfg(feature = "tower")]
 pub(crate) struct RawTicket {

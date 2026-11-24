@@ -153,9 +153,9 @@ async fn assert_drained<A>(pool: &Pool<(), A>) {
     for _ in 0..2_000 {
         let ledger = pool.ledger();
         if (ledger.busy(), ledger.weight()) == (0, 0) {
-            let held: Vec<_> = (0..SLOTS).map(|_| pool.lease(Profile::write())).collect();
+            let held: Vec<_> = (0..SLOTS).map(|_| pool.acquire(Profile::write())).collect();
             let mut asked: Vec<_> = (0..REQUESTS)
-                .map(|_| pool.lease(Profile::write()))
+                .map(|_| pool.acquire(Profile::write()))
                 .collect();
             // A lease the pool had no room for says so the first time it is polled.
             let cx = &mut Context::from_waker(Waker::noop());

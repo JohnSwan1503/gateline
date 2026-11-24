@@ -20,7 +20,7 @@
 //! - [`Pool::submit`] hands the pool a payload and returns a [`Ticket`]. The scheduler forms
 //!   trips and hands each to a dispatch closure, whose runner performs it and answers, through
 //!   a [`Job`]. For work that workers or connections perform.
-//! - [`Pool::lease`] takes a slot for the caller to work under, as a semaphore permit is held,
+//! - [`Pool::acquire`] takes a slot for the caller to work under, as a semaphore permit is held,
 //!   but in urgency order with everything else, and behind a fence. With room and nothing
 //!   waiting it is two atomic instructions and never reaches the scheduler.
 //! - [`Pool::enter`] is keyed work the callers run themselves: the first caller for a key leads
@@ -184,8 +184,8 @@ pub use job::{
     JobMember,
 };
 pub use lease::{
-    Lease,
-    Leasing,
+    Acquire,
+    Permit,
 };
 pub use ledger::{
     Fence,

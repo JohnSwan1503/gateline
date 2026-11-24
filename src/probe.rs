@@ -18,7 +18,7 @@ use std::{
 #[repr(usize)]
 #[allow(missing_docs)]
 pub enum Event {
-    /// A `Scheduler::pass`.
+    /// A `Scheduler::tick`.
     Pass,
     /// A pass that retired, admitted and sent nothing.
     PassIdle,

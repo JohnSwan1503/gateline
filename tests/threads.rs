@@ -45,7 +45,7 @@ fn serve(
 ) {
     while !stop.load(Ordering::Acquire) {
         let mut deps = Vec::new();
-        scheduler.pass(Instant::now(), &mut |d| deps.push(d));
+        scheduler.tick(Instant::now(), &mut |d| deps.push(d));
         for d in deps {
             for m in pool.members(&d) {
                 if let Some(p) = pool.payload(m)

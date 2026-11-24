@@ -1,18 +1,18 @@
 //! Drivers: the loop around the scheduler, for whichever runtime hosts it.
 //!
 //! The core is sans-io. It never sleeps, never spawns, and never reads a clock it was not
-//! handed. [`Scheduler::pass`] does one round of work by the clock it is given, read only if
+//! handed. [`Scheduler::tick`] does one round of work by the clock it is given, read only if
 //! the pass has something timed to decide, and says when it next has something timed to do;
 //! [`Scheduler::park`] says whether the thread may sleep; [`Pool::on_ring`] is how a producer
-//! wakes it. A driver is the thin loop around those three: it decides when to call `pass` and
-//! how to wait, and nothing else. Both drivers hand `pass` the function `Instant::now`, so an
+//! wakes it. A driver is the thin loop around those three: it decides when to call `tick` and
+//! how to wait, and nothing else. Both drivers hand `tick` the function `Instant::now`, so an
 //! idle pass, or one that admits and sends unkeyed, untimed work, reads no clock.
 //!
 //! This module is the `std::thread` driver: it spins on the bell, then yields, then parks; see
 //! [`spawn`]. The `tokio` module is the task one, behind the `tokio` feature: it never spins,
 //! and yields to the runtime by its cooperative budget.
 //!
-//! The dispatch closure runs on the scheduler thread, inside `pass`. It must be cheap: hand
+//! The dispatch closure runs on the scheduler thread, inside `tick`. It must be cheap: hand
 //! the departure to a runner (a channel send, a task spawn) and return. A trip performed
 //! there would stall every other caller's admission. The runner performs it, answers its
 //! members, and calls [`Pool::complete`].
@@ -139,7 +139,7 @@ fn serve<P, A>(
 ) {
     let mut spin = Spin::new();
     loop {
-        let passed = scheduler.pass(Instant::now, &mut dispatch);
+        let passed = scheduler.tick(Instant::now, &mut dispatch);
         if control.stop.load(Ordering::Acquire) && passed.departed == 0 {
             return;
         }

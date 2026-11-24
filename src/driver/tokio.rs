@@ -13,7 +13,7 @@
 //! budget, and so does each trip it sends, so a task that keeps finding work, as under a
 //! flood from other threads, yields to the runtime after its budget as tokio's own resources
 //! do, and a current-thread runtime's other tasks still run. A pass is bounded too; see
-//! [`Scheduler::pass`].
+//! [`Scheduler::tick`].
 //!
 //! ## Combining
 //!
@@ -276,7 +276,7 @@ where
     };
     for _ in 0..COMBINE {
         probe!(PassCaller);
-        if scheduler.pass(Instant::now, dispatch).next.is_some() {
+        if scheduler.tick(Instant::now, dispatch).next.is_some() {
             break;
         }
         if scheduler.park() {
@@ -332,7 +332,7 @@ impl<P, A, D: FnMut(Departure)> Seat<P, A> for Own<P, A, D> {
 
 impl<P, A, D: FnMut(Departure)> Seat<P, A> for Shared<P, A, D> {
     /// A pass that panicked under the lock left the scheduler half way through one, which no
-    /// later pass repairs; see [`Scheduler::pass`]. So the poison is passed on, and ends the
+    /// later pass repairs; see [`Scheduler::tick`]. So the poison is passed on, and ends the
     /// task.
     #[inline]
     fn with<R>(
@@ -364,7 +364,7 @@ async fn serve<P, A>(mut seat: impl Seat<P, A>, wake: Arc<Wake>, timer: Option<S
     loop {
         let (passed, rung) = seat.with(|scheduler, dispatch| {
             probe!(PassDriver);
-            let passed = scheduler.pass(Instant::now, dispatch);
+            let passed = scheduler.tick(Instant::now, dispatch);
             (passed, scheduler.rung())
         });
         if wake.stop.load(Ordering::Acquire) && passed.departed == 0 {

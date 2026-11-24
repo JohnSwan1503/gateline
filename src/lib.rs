@@ -105,7 +105,7 @@
 //!   setting as given.
 //! - [`driver`] runs the scheduler: on a thread, or, with the `tokio` feature, on a task. The
 //!   core itself never sleeps, spawns or reads a clock it was not handed; see
-//!   [`Scheduler::pass`].
+//!   [`Scheduler::tick`].
 //! - [`profile`] is the vocabulary work is described in, and [`Policy`] the knobs the scheduler
 //!   decides by: slots and weight by urgency, patience, the ride window, the batch hold, the
 //!   fence.

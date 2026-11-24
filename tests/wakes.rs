@@ -184,7 +184,7 @@ fn spinning_scheduler_parking_callers_lose_no_wake() {
         let (pool, tally, stop) = (&pool, &tally, &stop);
         scope.spawn(move || {
             while !stop.load(Ordering::Acquire) {
-                scheduler.pass(Instant::now, &mut |departure| run(pool, &departure));
+                scheduler.tick(Instant::now, &mut |departure| run(pool, &departure));
             }
         });
         let callers: Vec<_> = (0..8u64)
@@ -385,7 +385,7 @@ fn cross_claim_race_check() {
         let (pool, stop) = (&pool, &stop);
         scope.spawn(move || {
             while !stop.load(Ordering::Acquire) {
-                scheduler.pass(Instant::now, &mut |departure| run(pool, &departure));
+                scheduler.tick(Instant::now, &mut |departure| run(pool, &departure));
                 thread::yield_now();
             }
         });
@@ -444,8 +444,8 @@ fn promote_after_a_finish_is_a_no_op() {
         Profile::write().with_urgency(Urgency::Deferred),
         1,
     ));
-    scheduler.pass(now, &mut |departure| run(&pool, &departure));
-    scheduler.pass(now, &mut |departure| run(&pool, &departure));
+    scheduler.tick(now, &mut |departure| run(&pool, &departure));
+    scheduler.tick(now, &mut |departure| run(&pool, &departure));
     assert!(matches!(
         ticket.poll(&mut Context::from_waker(Waker::noop())),
         Poll::Ready(Outcome::Done(_))

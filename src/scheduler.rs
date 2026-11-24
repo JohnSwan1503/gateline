@@ -179,12 +179,12 @@ pub struct Passed {
 }
 
 /// Where a pass gets the time. The core reads no clock of its own: a driver hands one to
-/// [`Scheduler::pass`]. An [`Instant`] is a clock stopped there. A function, such as
+/// [`Scheduler::tick`]. An [`Instant`] is a clock stopped there. A function, such as
 /// `Instant::now`, is read at most once a pass, and only if the pass has something timed to
 /// decide: a ride window, a batch hold, deferred work's patience, or the fence's. Unkeyed,
 /// undeferred, unheld work, and an idle pass, read nothing.
 ///
-/// Those two are the only clocks: the trait is sealed, so it names what `pass` accepts and
+/// Those two are the only clocks: the trait is sealed, so it names what `tick` accepts and
 /// adds nothing anyone implements.
 pub trait Clock: sealed::Sealed {
     /// The time, for the pass that asks.
@@ -349,7 +349,7 @@ type Published = (
     bool,
 );
 
-/// Owned by the one scheduler thread. Drive it with [`Scheduler::pass`], and between passes
+/// Owned by the one scheduler thread. Drive it with [`Scheduler::tick`], and between passes
 /// [`Scheduler::park`] says whether it may sleep. [`driver`](crate::driver) has that loop
 /// ready made, for a thread and for a tokio task.
 pub struct Scheduler<P, A> {
@@ -483,7 +483,7 @@ impl<P, A> Scheduler<P, A> {
     /// panics, the pass unwinds part-way through, and what it had begun stays half done: a
     /// trip taken from its queue and not put back, say. No later pass repairs that.
     /// `Instant::now` does not panic.
-    pub fn pass(&mut self, mut clock: impl Clock, dispatch: &mut dyn FnMut(Departure)) -> Passed {
+    pub fn tick(&mut self, mut clock: impl Clock, dispatch: &mut dyn FnMut(Departure)) -> Passed {
         let mut now = Now::new(&mut clock);
         probe!(Pass);
         #[cfg(probe)]

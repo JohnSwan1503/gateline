@@ -2774,7 +2774,7 @@ mod loom_tests {
             let scheduler = {
                 let words = Arc::clone(&words);
                 thread::spawn(move || {
-                    // A pass, in the order `Scheduler::pass` has: the rings, then the marks.
+                    // A pass, in the order `Scheduler::tick` has: the rings, then the marks.
                     words.bell.looking();
                     let popped = consumer.pop_from(I).is_some();
                     let mut queued = words.ledger.load().queued();
@@ -2843,7 +2843,7 @@ mod loom_tests {
             let scheduler = {
                 let (words, flights) = (Arc::clone(&words), Arc::clone(&flights));
                 thread::spawn(move || {
-                    // A pass, in the order `Scheduler::pass` has.
+                    // A pass, in the order `Scheduler::tick` has.
                     words.bell.looking();
                     flights.unboard(7);
                     let popped = consumer.pop_from(I).is_some();

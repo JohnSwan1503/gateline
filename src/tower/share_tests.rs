@@ -50,7 +50,7 @@ fn pool(slots: u16, requests: u16) -> (Pooled, Scheduler<(), u32>) {
 }
 
 fn pass(scheduler: &mut Scheduler<(), u32>) {
-    scheduler.pass(Instant::now(), &mut |_| {
+    scheduler.tick(Instant::now(), &mut |_| {
         unreachable!("a layer enters: nothing is dispatched")
     });
 }

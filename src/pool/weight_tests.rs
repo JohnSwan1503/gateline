@@ -45,7 +45,7 @@ fn marked(weights: [u32; 4]) -> (Pool<P, A>, Scheduler<P, A>) {
 /// A pass by a clock that stands still: a rider is in its window however long the test took.
 fn pass(scheduler: &mut Scheduler<P, A>) -> Vec<Departure> {
     let mut departures = Vec::new();
-    scheduler.pass(still(), &mut |departure| departures.push(departure));
+    scheduler.tick(still(), &mut |departure| departures.push(departure));
     departures
 }
 

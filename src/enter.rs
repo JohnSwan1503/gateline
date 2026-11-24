@@ -635,7 +635,7 @@ mod tests {
     };
 
     fn pass(scheduler: &mut Scheduler<u64, u64>) {
-        scheduler.pass(Instant::now, &mut |_| {
+        scheduler.tick(Instant::now, &mut |_| {
             unreachable!("callers run their own work")
         });
     }
@@ -1005,7 +1005,7 @@ mod tests {
         let read = || Submission::new(Profile::read(), Arc::clone(&payload)).keyed(7);
         let mut a = pool.enter(read());
         let b = pool.enter(read());
-        scheduler.pass(Instant::now, &mut |_| unreachable!());
+        scheduler.tick(Instant::now, &mut |_| unreachable!());
         let Poll::Ready(Turn::Lead(leader)) = a.poll(&mut Context::from_waker(Waker::noop()))
         else {
             panic!("leads")
@@ -1038,7 +1038,7 @@ mod tests {
             exclusive: false,
             passing: false,
         });
-        scheduler.pass(Instant::now, &mut |_| unreachable!());
+        scheduler.tick(Instant::now, &mut |_| unreachable!());
         assert!(
             pool.shared().requests.is_claimed(rider.index()),
             "the member is not finished under its leader"
@@ -1049,7 +1049,7 @@ mod tests {
         assert_eq!(leader.answer(8), Ok(()));
         let index = rider.index();
         leader.finish();
-        scheduler.pass(Instant::now, &mut |_| unreachable!());
+        scheduler.tick(Instant::now, &mut |_| unreachable!());
         assert!(!pool.shared().requests.is_claimed(index));
         drop(a);
         assert_eq!(Arc::strong_count(&payload), 1, "each payload dropped once");
@@ -1097,7 +1097,7 @@ mod tests {
         let mut submitted = pool.submit(read());
         let mut entered = pool.enter(read());
         let mut departures = Vec::new();
-        scheduler.pass(Instant::now, &mut |departure| departures.push(departure));
+        scheduler.tick(Instant::now, &mut |departure| departures.push(departure));
         assert_eq!(departures.len(), 1, "led by a submission: a runner's");
         assert!(poll(&mut entered).is_pending(), "aboard, and not leading");
         let members: Vec<u16> = pool.members(&departures[0]).collect();
@@ -1693,7 +1693,7 @@ mod direct_tests {
     }
 
     fn pass_at(scheduler: &mut Scheduler<u64, u64>, now: Instant) {
-        scheduler.pass(now, &mut |_| unreachable!("callers run their own work"));
+        scheduler.tick(now, &mut |_| unreachable!("callers run their own work"));
     }
 
     fn poll<'a>(entering: &mut Entering<'a, u64, u64>) -> Poll<Turn<'a, u64, u64>> {
@@ -2087,7 +2087,7 @@ mod direct_tests {
         let mut a = pool.enter(Submission::new(Profile::read(), 1).keyed(1));
         let first = lead(&mut a);
         let mut b = pool.enter(read());
-        scheduler.pass(moved_since_grant, &mut |_| unreachable!());
+        scheduler.tick(moved_since_grant, &mut |_| unreachable!());
         // However long it waits, whoever comes joins it.
         GRANTED_LATER.store(5_000_000, Ordering::Relaxed);
         let mut c = pool.enter(read());
@@ -2097,7 +2097,7 @@ mod direct_tests {
             "a flight that waits is joined"
         );
         first.finish();
-        scheduler.pass(moved_since_grant, &mut |_| unreachable!());
+        scheduler.tick(moved_since_grant, &mut |_| unreachable!());
         let second = lead(&mut b);
         // Half a millisecond after it left: in the window.
         GRANTED_LATER.store(5_500_000, Ordering::Relaxed);
@@ -2111,7 +2111,7 @@ mod direct_tests {
             assert_eq!(answered(rider), 4);
         }
         assert!(poll(&mut e).is_pending(), "not on the flight's list");
-        scheduler.pass(moved_since_grant, &mut |_| unreachable!());
+        scheduler.tick(moved_since_grant, &mut |_| unreachable!());
         let third = lead(&mut e);
         third.finish();
         drop((c, d));
@@ -2135,13 +2135,13 @@ mod direct_tests {
         let first = lead(&mut a);
         let mut ahead = pool.enter(Submission::new(Profile::read(), 2).keyed(2));
         let mut b = pool.enter(read());
-        scheduler.pass(moved_since_pass, &mut |_| unreachable!());
+        scheduler.tick(moved_since_pass, &mut |_| unreachable!());
         first.finish();
-        scheduler.pass(moved_since_pass, &mut |_| unreachable!());
+        scheduler.tick(moved_since_pass, &mut |_| unreachable!());
         let second = lead(&mut ahead);
         PASSED_LATER.store(5_000_000, Ordering::Relaxed);
         second.finish();
-        scheduler.pass(moved_since_pass, &mut |_| unreachable!());
+        scheduler.tick(moved_since_pass, &mut |_| unreachable!());
         let third = lead(&mut b);
         // Half a millisecond after that pass: in the window.
         PASSED_LATER.store(5_500_000, Ordering::Relaxed);
@@ -2154,11 +2154,11 @@ mod direct_tests {
         third.finish();
         assert_eq!(answered(&mut c), 4);
         assert!(poll(&mut d).is_pending(), "not on the flight's list");
-        scheduler.pass(moved_since_pass, &mut |_| unreachable!());
+        scheduler.tick(moved_since_pass, &mut |_| unreachable!());
         let fourth = lead(&mut d);
         fourth.finish();
         drop(c);
-        scheduler.pass(moved_since_pass, &mut |_| unreachable!());
+        scheduler.tick(moved_since_pass, &mut |_| unreachable!());
         at_rest(&pool);
     }
 

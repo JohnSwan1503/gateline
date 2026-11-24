@@ -54,7 +54,7 @@ fn at(urgency: Urgency) -> Profile {
 /// overdue when a test says so, not when the machine was slow.
 fn pass(scheduler: &mut Scheduler<P, A>) -> Vec<Departure> {
     let mut departures = Vec::new();
-    scheduler.pass(still(), &mut |departure| departures.push(departure));
+    scheduler.tick(still(), &mut |departure| departures.push(departure));
     departures
 }
 
@@ -265,7 +265,7 @@ fn an_overdue_deferred_trip_holds_back_interactive_leases_too() {
     drop(fast(&pool, Profile::write()));
     // Once the deferred trip has waited past the policy's patience, it goes first.
     let later = still() + scheduler.policy().patience * 2;
-    scheduler.pass(later, &mut |_| unreachable!());
+    scheduler.tick(later, &mut |_| unreachable!());
     assert_eq!(
         pool.ledger().queued(),
         queued_bit(INTERACTIVE) | queued_bit(Urgency::Deferred),
@@ -279,7 +279,7 @@ fn an_overdue_deferred_trip_holds_back_interactive_leases_too() {
     );
     let [first, ..] = held;
     drop(first);
-    scheduler.pass(later, &mut |_| unreachable!());
+    scheduler.tick(later, &mut |_| unreachable!());
     let lease = granted(&mut deferred);
     drop((lease, deferred, interactive));
 }
@@ -745,7 +745,7 @@ fn an_overdue_deferred_trip_holds_back_interactive_leases_only_when_next_in_line
     let mut deferred = queued(&pool, at(Urgency::Deferred));
     pass(&mut scheduler);
     let later = still() + scheduler.policy().patience * 2;
-    scheduler.pass(later, &mut |_| unreachable!());
+    scheduler.tick(later, &mut |_| unreachable!());
     assert_eq!(
         pool.ledger().queued(),
         queued_bit(Urgency::Deferred),
@@ -758,7 +758,7 @@ fn an_overdue_deferred_trip_holds_back_interactive_leases_only_when_next_in_line
         "six busy: still nothing deferred work could take"
     );
     // Six busy: the next slot back lets it through, so interactive leases now wait behind it.
-    scheduler.pass(later, &mut |_| unreachable!());
+    scheduler.tick(later, &mut |_| unreachable!());
     assert_eq!(
         pool.ledger().queued(),
         queued_bit(Urgency::Deferred) | queued_bit(INTERACTIVE)
@@ -769,7 +769,7 @@ fn an_overdue_deferred_trip_holds_back_interactive_leases_only_when_next_in_line
         pool.bell().is_rung(),
         "five busy: room for the deferred trip"
     );
-    scheduler.pass(later, &mut |_| unreachable!());
+    scheduler.tick(later, &mut |_| unreachable!());
     let first = granted(&mut deferred);
     let second = granted(&mut interactive);
     assert_eq!(pool.ledger().queued(), 0, "nothing waits");

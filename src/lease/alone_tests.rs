@@ -52,7 +52,7 @@ fn pool_of(slots: u16, requests: u16) -> (Pool<P, A>, Scheduler<P, A>) {
 /// A pass, and the park a driver follows it with. If the pass rang for itself, the park
 /// fails and the scheduler stays awake, as a driver's would, to pass again.
 fn pass(scheduler: &mut Scheduler<P, A>) {
-    scheduler.pass(Instant::now(), &mut |departure| {
+    scheduler.tick(Instant::now(), &mut |departure| {
         panic!("{departure:?}: leases are not dispatched")
     });
     scheduler.park();

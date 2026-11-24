@@ -3606,7 +3606,7 @@ fn a_batch_with_one_seat_left_does_not_board() {
     let _first = pool.submit(pair());
     assert!(tick(&mut scheduler, now).is_empty(), "held back to grow");
     assert!(scheduler.park());
-    assert!(!pool.shared().flights.look(9).boards());
+    assert!(!pool.shared().flights.look(9).batch_open());
     let _second = pool.submit(pair());
     assert!(scheduler.rung());
     assert_eq!(tick(&mut scheduler, now).len(), 1, "full, and sent off");
@@ -3623,7 +3623,7 @@ fn a_request_for_a_batch_that_boards_takes_a_seat_and_rings_nobody() {
     assert!(scheduler.rung(), "the first of a batch is seated at once");
     assert!(tick(&mut scheduler, now).is_empty(), "held back to grow");
     assert!(scheduler.park());
-    assert!(pool.shared().flights.look(9).boards());
+    assert!(pool.shared().flights.look(9).batch_open());
 
     let second = pool.submit(row());
     assert!(!scheduler.rung(), "a seat, and nothing to ring for");
@@ -3635,7 +3635,7 @@ fn a_request_for_a_batch_that_boards_takes_a_seat_and_rings_nobody() {
     assert_eq!(dispatches.len(), 1);
     let aboard: Vec<u16> = pool.members(&dispatches[0]).collect();
     assert_eq!(aboard, [first.index(), second.index(), third.index()]);
-    assert!(!pool.shared().flights.look(9).boards(), "it has left");
+    assert!(!pool.shared().flights.look(9).batch_open(), "it has left");
     for member in aboard {
         assert!(pool.respond(member, 1).is_ok());
     }
@@ -3727,7 +3727,7 @@ fn a_batch_capped_by_weight_boards_through_the_scheduler() {
     let _first = pool.submit(row().with_max_batch_weight(2));
     assert!(tick(&mut scheduler, Instant::now()).is_empty(), "held");
     assert!(scheduler.park());
-    assert!(!pool.shared().flights.look(9).boards());
+    assert!(!pool.shared().flights.look(9).batch_open());
     let _second = pool.submit(row());
     assert!(scheduler.rung());
     let dispatches = tick(&mut scheduler, Instant::now());

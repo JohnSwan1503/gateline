@@ -52,7 +52,7 @@ fn at(urgency: Priority) -> Profile {
 
 /// A pass, collecting what it dispatches. By a clock that stands still: deferred work is
 /// overdue when a test says so, not when the machine was slow.
-fn pass(scheduler: &mut Scheduler<P, A>) -> Vec<Departure> {
+fn pass(scheduler: &mut Scheduler<P, A>) -> Vec<Dispatch> {
     let mut departures = Vec::new();
     scheduler.tick(still(), &mut |departure| departures.push(departure));
     departures

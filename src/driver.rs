@@ -46,7 +46,7 @@ use std::{
 use crate::{
     pool::Pool,
     scheduler::{
-        Departure,
+        Dispatch,
         Scheduler,
     },
 };
@@ -92,7 +92,7 @@ impl Control {
 pub fn spawn<P, A>(
     pool: Pool<P, A>,
     scheduler: Scheduler<P, A>,
-    dispatch: impl FnMut(Departure) + Send + 'static,
+    dispatch: impl FnMut(Dispatch) + Send + 'static,
 ) -> Handle
 where
     P: Send + 'static,
@@ -135,7 +135,7 @@ where
 fn serve<P, A>(
     mut scheduler: Scheduler<P, A>,
     control: &Control,
-    mut dispatch: impl FnMut(Departure),
+    mut dispatch: impl FnMut(Dispatch),
 ) {
     let mut spin = Spin::new();
     loop {

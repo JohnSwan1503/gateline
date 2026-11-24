@@ -257,7 +257,7 @@ fn a_task_that_ends_leaves_nothing_that_keeps_the_pool() {
             block_on(async {
                 let (pool, scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
                 let held = Arc::clone(&kept);
-                let dispatch = move |_: Departure| {
+                let dispatch = move |_: Dispatch| {
                     let _ = &held;
                 };
                 let handle = if combining {
@@ -886,7 +886,7 @@ fn callers_that_dispatch_ride_promote_and_drop_at_once() {
         runtime.block_on(async move {
             let (pool, scheduler) = Pool::<u64, u64>::new(4, 64, Policy::for_slots(4));
             let runner = pool.clone();
-            let perform = |pool: &Pool<u64, u64>, departure: &Departure| {
+            let perform = |pool: &Pool<u64, u64>, departure: &Dispatch| {
                 for member in pool.members(departure) {
                     if let Some(payload) = pool.payload(member) {
                         let _ = pool.respond(member, payload * 2);

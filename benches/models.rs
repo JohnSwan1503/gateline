@@ -109,7 +109,7 @@ use std::{
 };
 
 use gateline::{
-    Departure,
+    Dispatch,
     Error,
     Outcome,
     Policy,
@@ -477,7 +477,7 @@ fn drive<P: Send + 'static, A: Send + 'static>(
     combining: bool,
     pool: Pool<P, A>,
     scheduler: Scheduler<P, A>,
-    dispatch: impl Fn(Departure) + Send + Sync + 'static,
+    dispatch: impl Fn(Dispatch) + Send + Sync + 'static,
 ) -> driver::tokio::Handle {
     if combining {
         driver::tokio::spawn_combining(pool, scheduler, dispatch)
@@ -956,7 +956,7 @@ fn dispatch_with(tasks: u64, slots: u16, combining: bool, runner: Runner) -> Rou
     runtime().block_on(async {
         let (pool, scheduler) = Pool::<u64, u64>::new(slots, 256, Policy::for_slots(slots));
         let run = pool.clone();
-        let perform = |pool: &Pool<u64, u64>, departure: &Departure| {
+        let perform = |pool: &Pool<u64, u64>, departure: &Dispatch| {
             for member in pool.members(departure) {
                 if let Some(payload) = pool.payload(member) {
                     let _ = pool.respond(member, payload);
@@ -964,10 +964,10 @@ fn dispatch_with(tasks: u64, slots: u16, combining: bool, runner: Runner) -> Rou
             }
             pool.complete(departure);
         };
-        let mut kept: Vec<mpsc::UnboundedSender<Departure>> = Vec::new();
+        let mut kept: Vec<mpsc::UnboundedSender<Dispatch>> = Vec::new();
         if let Runner::Kept = runner {
             for _ in 0..usize::from(slots).min(workers()) {
-                let (send, mut departures) = mpsc::unbounded_channel::<Departure>();
+                let (send, mut departures) = mpsc::unbounded_channel::<Dispatch>();
                 let pool = pool.clone();
                 tokio::spawn(async move {
                     while let Some(departure) = departures.recv().await {

@@ -408,7 +408,7 @@ fn stress_many_seeds() {
     }
 }
 
-fn pass(scheduler: &mut Scheduler<P, A>) -> Vec<Departure> {
+fn pass(scheduler: &mut Scheduler<P, A>) -> Vec<Dispatch> {
     let mut departures = Vec::new();
     scheduler.tick(Instant::now(), &mut |departure| departures.push(departure));
     departures

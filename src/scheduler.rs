@@ -27,7 +27,7 @@
 //! see `seat`.
 //!
 //! Sending a trip means taking a slot from the ledger, which is optimistic and never loops,
-//! then claiming a slot index, departing the trip, and handing a [`Departure`] to the runner:
+//! then claiming a slot index, departing the trip, and handing a [`Dispatch`] to the runner:
 //! the dispatch closure, or, for a request whose caller runs it, that caller, through its lease
 //! word (see [`lease`](crate::lease)). A trip that cannot take a slot marks its rank queued in
 //! the ledger before it is left waiting, so a lease taken without the scheduler does not pass
@@ -147,11 +147,11 @@ const LOOKS: usize = 4;
 /// [`Pool::complete`](crate::pool::Pool::complete) with it. A handful of numbers, so it is
 /// `Copy` and handing one over allocates nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Departure {
+pub struct Dispatch {
     /// The trip's index: what [`Pool::complete`](crate::pool::Pool::complete) retires. Zero
     /// for a submission its own caller dispatched, which has no trip unless something comes to
     /// ride it; `complete` ends that one by its leader.
-    pub trip: u16,
+    pub group: u16,
     /// The slot it holds, `1..=slots`: which connection or worker, say, performs it. Nothing
     /// else holds the slot until the trip is completed.
     pub slot: u16,
@@ -289,7 +289,7 @@ struct Standing {
     leased: bool,
     /// The departure as it was sent, for a trip that is re-led or ended after its leader went
     /// away.
-    sent: Option<Departure>,
+    sent: Option<Dispatch>,
     /// The trip is only its leader's place in the queue: the request leads the flight in its
     /// key's [slot](crate::flights), where whoever shares it gathers, and waits here for a
     /// slot of the pool. Nothing joins the trip, it names no key, and as it departs the slot
@@ -320,7 +320,7 @@ enum Runs {
 /// What came of trying to send a trip.
 enum Attempt {
     /// It departed: hand it over, to whoever runs it.
-    Sent(Departure, Runs),
+    Sent(Dispatch, Runs),
     /// It cannot take a slot now, and waits.
     Blocked,
     /// Opportunistic work with no room: turn it away.
@@ -483,7 +483,7 @@ impl<P, A> Scheduler<P, A> {
     /// panics, the pass unwinds part-way through, and what it had begun stays half done: a
     /// trip taken from its queue and not put back, say. No later pass repairs that.
     /// `Instant::now` does not panic.
-    pub fn tick(&mut self, mut clock: impl Clock, dispatch: &mut dyn FnMut(Departure)) -> Passed {
+    pub fn tick(&mut self, mut clock: impl Clock, dispatch: &mut dyn FnMut(Dispatch)) -> Passed {
         let mut now = Now::new(&mut clock);
         probe!(Pass);
         #[cfg(probe)]
@@ -721,8 +721,8 @@ impl<P, A> Scheduler<P, A> {
         shared.trips.get(trip).depart(slot);
         shared.heads[usize::from(trip)]
             .store(u64::from(leader), core::sync::atomic::Ordering::Relaxed);
-        let departure = Departure {
-            trip,
+        let departure = Dispatch {
+            group: trip,
             slot,
             leader,
             last: leader,
@@ -817,8 +817,8 @@ impl<P, A> Scheduler<P, A> {
             departed: Some(shared.at(left).unwrap_or(shared.epoch)),
             exclusive: false,
             leased: true,
-            sent: Some(Departure {
-                trip,
+            sent: Some(Dispatch {
+                group: trip,
                 slot,
                 leader,
                 last: leader,
@@ -1600,9 +1600,9 @@ impl<P, A> Scheduler<P, A> {
     /// is ended here, its slot given back, and whoever joined reads unanswered, as the
     /// members of a trip whose leader went before its grant do.
     #[inline(never)]
-    fn hand_flight(&mut self, departure: Departure, now: &mut Now<'_>) {
+    fn hand_flight(&mut self, departure: Dispatch, now: &mut Now<'_>) {
         probe!(Departed);
-        let (leader, trip) = (departure.leader, departure.trip);
+        let (leader, trip) = (departure.leader, departure.group);
         self.trips[usize::from(trip)] = None;
         self.leading[usize::from(leader)] = 0;
         let shared = &self.shared;
@@ -1829,7 +1829,7 @@ impl<P, A> Scheduler<P, A> {
     fn depart(
         &mut self,
         now: &mut Now<'_>,
-        dispatch: &mut dyn FnMut(Departure),
+        dispatch: &mut dyn FnMut(Dispatch),
     ) -> (usize, Option<Instant>) {
         // A rank a submission marked for itself, having found no room
         // (`Shared::waits_quietly`), is this scheduler's to clear from here, as one it
@@ -2044,7 +2044,7 @@ impl<P, A> Scheduler<P, A> {
     fn drive_exclusive(
         &mut self,
         now: &mut Now<'_>,
-        dispatch: &mut dyn FnMut(Departure),
+        dispatch: &mut dyn FnMut(Dispatch),
         next: &mut Option<Instant>,
     ) -> usize {
         let Some((trip, raised)) = self.exclusive else {
@@ -2210,7 +2210,7 @@ impl<P, A> Scheduler<P, A> {
         now: &mut Now<'_>,
         exclusive: bool,
         passing: bool,
-    ) -> Option<(Departure, Runs)> {
+    ) -> Option<(Dispatch, Runs)> {
         // When it went is read only for the ride window, which only a request joining by key
         // asks after: an unkeyed trip stamps the pool's epoch rather than read the clock. Read
         // before anything moves, so the trip word and the standing never disagree on whether
@@ -2249,8 +2249,8 @@ impl<P, A> Scheduler<P, A> {
         );
         self.shared.trips.get(trip).depart(slot);
         standing.departed = Some(departed);
-        let departure = Departure {
-            trip,
+        let departure = Dispatch {
+            group: trip,
             slot,
             leader: standing.leader,
             last: standing.last,
@@ -2291,9 +2291,9 @@ impl<P, A> Scheduler<P, A> {
 /// as a runner with nothing to do: the slot goes straight back.
 fn hand_over<P, A>(
     shared: &Shared<P, A>,
-    departure: Departure,
+    departure: Dispatch,
     leased: bool,
-    dispatch: &mut dyn FnMut(Departure),
+    dispatch: &mut dyn FnMut(Dispatch),
 ) {
     probe!(Departed);
     if !leased {

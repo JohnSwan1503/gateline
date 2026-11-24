@@ -11,7 +11,7 @@ use crate::{
     pool::Pool,
     profile::Priority,
     scheduler::{
-        Departure,
+        Dispatch,
         Scheduler,
     },
 };
@@ -218,7 +218,7 @@ where
     /// The pool, with its scheduler running on a thread of its own, for work that is
     /// [submitted](Pool::submit).
     ///
-    /// `dispatch` is called on that thread with each [`Departure`]: one piece of work, or one
+    /// `dispatch` is called on that thread with each [`Dispatch`]: one piece of work, or one
     /// batch, that now holds a slot. It is handed the pool as well, so it need own nothing.
     /// It must not do the work itself, which would hold up everyone else's turn: it passes
     /// the departure to whatever does, a channel or a thread pool, and returns. That runner
@@ -226,7 +226,7 @@ where
     /// aboard asked for and takes its answer, and gives the slot back as it is dropped.
     pub fn spawn_with(
         self,
-        mut dispatch: impl FnMut(&Pool<P, A>, Departure) + Send + 'static,
+        mut dispatch: impl FnMut(&Pool<P, A>, Dispatch) + Send + 'static,
     ) -> (Pool<P, A>, driver::Handle) {
         let (pool, scheduler) = self.build();
         let handed = pool.clone();
@@ -298,7 +298,7 @@ where
     #[cfg(feature = "tokio")]
     pub fn spawn_tokio_with(
         self,
-        mut dispatch: impl FnMut(&Pool<P, A>, Departure) + Send + 'static,
+        mut dispatch: impl FnMut(&Pool<P, A>, Dispatch) + Send + 'static,
     ) -> (Pool<P, A>, driver::tokio::Handle) {
         let (pool, scheduler) = self.build();
         let handed = pool.clone();
@@ -312,7 +312,7 @@ where
 /// What a pool with no runner does with submitted work: ends it at once, with no answer, so
 /// its caller reads [`Outcome::NoResponse`](crate::Outcome::NoResponse) and its slot goes
 /// back.
-fn answer_nothing<P, A>(pool: &Pool<P, A>, departure: Departure) {
+fn answer_nothing<P, A>(pool: &Pool<P, A>, departure: Dispatch) {
     pool.complete(&departure);
 }
 

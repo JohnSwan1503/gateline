@@ -80,7 +80,7 @@ use crate::{
         Ringer,
     },
     scheduler::{
-        Departure,
+        Dispatch,
         Scheduler,
     },
     waker::SharedWaker,
@@ -139,7 +139,7 @@ pub struct Handle {
 pub fn spawn<P, A>(
     pool: Pool<P, A>,
     scheduler: Scheduler<P, A>,
-    dispatch: impl FnMut(Departure) + Send + 'static,
+    dispatch: impl FnMut(Dispatch) + Send + 'static,
 ) -> Handle
 where
     P: Send + 'static,
@@ -164,7 +164,7 @@ where
 /// several of them at once: a caller whose submission leaves nothing to decide calls it with
 /// no pass and no lock, while others do the same and while a pass calls it too. That is why
 /// it is `Fn` and `Sync`, where [`spawn`] takes any `FnMut`: what it keeps between calls it
-/// keeps as anything shared between threads is kept. A [`Departure`] handed over by its own
+/// keeps as anything shared between threads is kept. A [`Dispatch`] handed over by its own
 /// caller names no trip. If the closure needs the runtime, to spawn a runner say, every
 /// thread that submits must be inside it; and whatever it does, a caller waits for. If it
 /// panics on a caller's thread, the panic unwinds through that caller's [`Pool::submit`] and
@@ -192,7 +192,7 @@ where
 pub fn spawn_combining<P, A>(
     pool: Pool<P, A>,
     scheduler: Scheduler<P, A>,
-    dispatch: impl Fn(Departure) + Send + Sync + 'static,
+    dispatch: impl Fn(Dispatch) + Send + Sync + 'static,
 ) -> Handle
 where
     P: Send + 'static,
@@ -260,7 +260,7 @@ const COMBINE: usize = 4;
 /// Once the task has ended there is no scheduler to pass with, and nobody to wake.
 fn combine<P, A, D>(seat: &Mutex<Option<Own<P, A, D>>>, waker: &SharedWaker)
 where
-    D: FnMut(Departure),
+    D: FnMut(Dispatch),
 {
     let Ok(mut held) = seat.try_lock() else {
         probe!(CombineBusy);
@@ -316,28 +316,28 @@ impl<P, A, D> Drop for Shared<P, A, D> {
 trait Seat<P, A> {
     fn with<R>(
         &mut self,
-        turn: impl FnOnce(&mut Scheduler<P, A>, &mut dyn FnMut(Departure)) -> R,
+        turn: impl FnOnce(&mut Scheduler<P, A>, &mut dyn FnMut(Dispatch)) -> R,
     ) -> R;
 }
 
-impl<P, A, D: FnMut(Departure)> Seat<P, A> for Own<P, A, D> {
+impl<P, A, D: FnMut(Dispatch)> Seat<P, A> for Own<P, A, D> {
     #[inline]
     fn with<R>(
         &mut self,
-        turn: impl FnOnce(&mut Scheduler<P, A>, &mut dyn FnMut(Departure)) -> R,
+        turn: impl FnOnce(&mut Scheduler<P, A>, &mut dyn FnMut(Dispatch)) -> R,
     ) -> R {
         turn(&mut self.scheduler, &mut self.dispatch)
     }
 }
 
-impl<P, A, D: FnMut(Departure)> Seat<P, A> for Shared<P, A, D> {
+impl<P, A, D: FnMut(Dispatch)> Seat<P, A> for Shared<P, A, D> {
     /// A pass that panicked under the lock left the scheduler half way through one, which no
     /// later pass repairs; see [`Scheduler::tick`]. So the poison is passed on, and ends the
     /// task.
     #[inline]
     fn with<R>(
         &mut self,
-        turn: impl FnOnce(&mut Scheduler<P, A>, &mut dyn FnMut(Departure)) -> R,
+        turn: impl FnOnce(&mut Scheduler<P, A>, &mut dyn FnMut(Dispatch)) -> R,
     ) -> R {
         let mut held = self.0.lock().expect("a pass panicked on another thread");
         let Own {

@@ -207,7 +207,7 @@ pub use pool::{
 pub use request::State;
 pub use scheduler::{
     Clock,
-    Departure,
+    Dispatch,
     Passed,
     Scheduler,
 };

@@ -6,7 +6,7 @@
 //! wait-free. A request that finds no room while the scheduler sleeps rings nobody: it marks
 //! its rank, and whoever gives back a slot that rank may take rings for it; see `submit`. The
 //! scheduler thread forms trips and takes slots, and hands each trip to a runner
-//! as a [`Departure`]. Under a driver that lets a caller call its dispatch, a submission that
+//! as a [`Dispatch`]. Under a driver that lets a caller call its dispatch, a submission that
 //! shares nothing and finds room, with nothing waiting at its urgency or above, skips the push
 //! and the pass: its caller takes the slot and hands the departure over itself; see `submit`.
 //! The runner walks its [`members`], takes each one's [`payload`], performs the
@@ -155,7 +155,7 @@ use crate::{
     record::Records,
     request::State,
     scheduler::{
-        Departure,
+        Dispatch,
         Scheduler,
     },
     trip::{
@@ -205,7 +205,7 @@ pub struct Shared<P, A> {
     wake: OnceLock<Box<dyn Fn(Ringer) + Send + Sync>>,
     /// A driver's dispatch, for a thread that submits to call itself; see
     /// [`Pool::on_direct`].
-    direct: OnceLock<Box<dyn Fn(Departure) + Send + Sync>>,
+    direct: OnceLock<Box<dyn Fn(Dispatch) + Send + Sync>>,
     /// The clock the driver passes by, once it has handed it over; see [`Pool::hand_clock`].
     pub(crate) clock: OnceLock<fn() -> Instant>,
 }
@@ -776,7 +776,7 @@ impl<P, A> Pool<P, A> {
     /// whatever other threads are doing the same. Set once, by a driver whose dispatch may
     /// run on callers' threads. Without it every submission goes through the scheduler.
     #[cfg(feature = "tokio")]
-    pub(crate) fn on_direct(&self, dispatch: impl Fn(Departure) + Send + Sync + 'static) {
+    pub(crate) fn on_direct(&self, dispatch: impl Fn(Dispatch) + Send + Sync + 'static) {
         let _ = self.shared.direct.set(Box::new(dispatch));
     }
 
@@ -807,7 +807,7 @@ impl<P, A> Pool<P, A> {
     /// a submission that shares nothing departs here and now if there is room and nothing
     /// waits at its urgency or above: the caller takes the slot, as a [lease](Pool::acquire)
     /// does, and calls the dispatch itself, with no push, no pass and no wake, whoever else
-    /// is calling it. Its [`Departure`] names no trip, and its runner's
+    /// is calling it. Its [`Dispatch`] names no trip, and its runner's
     /// [`complete`](Pool::complete) gives the slot back and finishes the request there and
     /// then.
     ///
@@ -840,8 +840,8 @@ impl<P, A> Pool<P, A> {
         {
             match lease::depart_direct(shared, index, profile, submission.weight, true) {
                 Ok(slot) => {
-                    dispatch(Departure {
-                        trip: 0,
+                    dispatch(Dispatch {
+                        group: 0,
                         slot,
                         leader: index,
                         last: index,
@@ -1098,8 +1098,8 @@ impl<P, A> Pool<P, A> {
     /// Walk it before [`complete`](Pool::complete), as a runner does. Until then no member is
     /// finished, so none is released and every link holds; after it, the members may be
     /// finished and their indices claimed again. A rider that joins in flight is linked after
-    /// [`Departure::last`], where the walk stops.
-    pub fn members(&self, departure: &Departure) -> impl Iterator<Item = u16> + use<'_, P, A> {
+    /// [`Dispatch::last`], where the walk stops.
+    pub fn members(&self, departure: &Dispatch) -> impl Iterator<Item = u16> + use<'_, P, A> {
         let (requests, last) = (&self.shared.requests, departure.last);
         iter::successors(Some(departure.leader), move |&member| {
             (member != last).then(|| requests.get(member).next())
@@ -1144,7 +1144,7 @@ impl<P, A> Pool<P, A> {
     ///
     /// Panics if `departure` names a trip or slot index past the pool's, a slot of zero, or no
     /// trip and a leader that is no request of the pool's; a slot after the ledger has moved.
-    pub fn complete(&self, departure: &Departure) {
+    pub fn complete(&self, departure: &Dispatch) {
         conclude(&self.shared, departure, 0, Ringer::Waits);
     }
 
@@ -1219,7 +1219,7 @@ pub(crate) fn lost<P, A>(shared: &Shared<P, A>, trip: u16, ringer: Ringer) {
 /// count admits finds an index, as a lease taken without the scheduler counts on. An ordinary
 /// slot goes back with the weight it was taken with, the trip's, which the word its finish
 /// returns still holds: nothing adds weight to a trip once it has departed.
-pub(crate) fn complete<P, A>(shared: &Shared<P, A>, departure: &Departure, ringer: Ringer) {
+pub(crate) fn complete<P, A>(shared: &Shared<P, A>, departure: &Dispatch, ringer: Ringer) {
     conclude(shared, departure, LED, ringer);
 }
 
@@ -1229,13 +1229,13 @@ pub(crate) fn complete<P, A>(shared: &Shared<P, A>, departure: &Departure, ringe
 /// A runner finishes the members it was sent with itself, and wakes them, if nobody can
 /// still board the trip by its key: [`finish_sent`]. Then the scheduler has only the trip to
 /// retire, whenever it next passes, and is rung only for what cannot wait for that.
-fn conclude<P, A>(shared: &Shared<P, A>, departure: &Departure, side: u32, ringer: Ringer) {
-    if departure.trip == 0 {
+fn conclude<P, A>(shared: &Shared<P, A>, departure: &Dispatch, side: u32, ringer: Ringer) {
+    if departure.group == 0 {
         // A departure its caller formed, with no trip: its lease word says who ends it.
         lease::end_direct(shared, departure, side != LED, false, ringer);
         return;
     }
-    let trip = shared.trips.get(departure.trip);
+    let trip = shared.trips.get(departure.group);
     trip.close();
     let (prior, late) = trip.end();
     if side != LED && prior.progress().over() {
@@ -1248,7 +1248,7 @@ fn conclude<P, A>(shared: &Shared<P, A>, departure: &Departure, side: u32, ringe
     if side != LED && prior.progress().departed() {
         // Read after the moves above found the trip departed, so it is this trip's.
         let sent =
-            shared.heads[usize::from(departure.trip)].load(core::sync::atomic::Ordering::Relaxed);
+            shared.heads[usize::from(departure.group)].load(core::sync::atomic::Ordering::Relaxed);
         if sent & RUNS != 0 {
             finish_sent(shared, departure, sent, prior.weight(), late, ringer);
             return;
@@ -1262,7 +1262,7 @@ fn conclude<P, A>(shared: &Shared<P, A>, departure: &Departure, side: u32, ringe
     } else {
         shared.ledger.release(prior.weight());
     }
-    shared.retire(u32::from(departure.trip) | side);
+    shared.retire(u32::from(departure.group) | side);
     shared.ring_as(ringer);
 }
 
@@ -1305,7 +1305,7 @@ const WAKES: usize = 16;
 /// the scheduler finds it to retire; give the slot back; wake the members; and ring only if
 /// the scheduler has something to do now.
 ///
-/// The members are the pool's own record of the departure, not the caller's: a `Departure`
+/// The members are the pool's own record of the departure, not the caller's: a `Dispatch`
 /// is plain data that safe code can write. They are finished before the trip is put, so the
 /// scheduler never retires a trip a member still sits on. The slot goes back after the put,
 /// which is what bounds the trips that stand with their members gone ([`trips_for`]). And
@@ -1324,7 +1324,7 @@ const WAKES: usize = 16;
 #[inline]
 fn finish_sent<P, A>(
     shared: &Shared<P, A>,
-    departure: &Departure,
+    departure: &Dispatch,
     sent: u64,
     weight: u16,
     late: bool,
@@ -1352,7 +1352,7 @@ fn finish_sent<P, A>(
         }
         member = next;
     }
-    shared.retire(u32::from(departure.trip) | DONE);
+    shared.retire(u32::from(departure.group) | DONE);
     shared.slots.release(departure.slot);
     let owed = if departure.exclusive {
         shared.ledger.lower();

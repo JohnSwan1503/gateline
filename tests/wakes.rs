@@ -33,7 +33,7 @@ use std::{
 };
 
 use gateline::{
-    Departure,
+    Dispatch,
     Outcome,
     Policy,
     Pool,
@@ -46,7 +46,7 @@ use gateline::{
 };
 
 /// Answer every member with its payload plus one, then complete.
-fn run(pool: &Pool<u64, u64>, departure: &Departure) {
+fn run(pool: &Pool<u64, u64>, departure: &Dispatch) {
     for member in pool.members(departure) {
         if let Some(payload) = pool.payload(member) {
             let _ = pool.respond(member, payload.wrapping_add(1));

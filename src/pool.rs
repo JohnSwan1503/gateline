@@ -216,8 +216,8 @@ pub struct Shared<Req, Res> {
 pub(crate) struct Asked {
     profile: Profile,
     key: u64,
-    batch_max: u16,
-    weight_max: u16,
+    max_batch_size: u16,
+    max_batch_weight: u16,
 }
 
 /// What the thread that rings does next, for a driver that would have it do the scheduler's
@@ -289,7 +289,7 @@ impl<Req, Res> Shared<Req, Res> {
     pub(crate) fn push(&self, index: u16, urgency: Priority) {
         let entry = Entry {
             index,
-            generation: self.requests.get(index).serial(),
+            generation: self.requests.get(index).generation(),
         };
         self.queue.push(urgency, entry);
         self.ring();
@@ -331,7 +331,7 @@ impl<Req, Res> Shared<Req, Res> {
         }
         let entry = Entry {
             index,
-            generation: self.requests.get(index).serial(),
+            generation: self.requests.get(index).generation(),
         };
         let limit = self.terms.limit(urgency);
         let quiet = lease::push_quietly(
@@ -365,14 +365,15 @@ impl<Req, Res> Shared<Req, Res> {
     fn boards(&self, asked: &Asked) -> bool {
         let profile = asked.profile;
         self.terms.holds()
-            && asked.weight_max == u16::MAX
+            && asked.max_batch_weight == u16::MAX
             && !matches!(profile.access(), Access::Exclusive)
             && self.clock.get().is_some()
             && self.terms.may_take(profile)
-            && self
-                .flights
-                .join_batch(asked.key, profile.priority().index() as u8, asked.batch_max)
-                == crate::flights::BatchJoin::Joined
+            && self.flights.join_batch(
+                asked.key,
+                profile.priority().index() as u8,
+                asked.max_batch_size,
+            ) == crate::flights::BatchJoin::Joined
     }
 
     /// May a submission of `profile` and `key` that found no room, in the pool `seen`, wait
@@ -860,8 +861,8 @@ impl<Req, Res> Pool<Req, Res> {
             &Asked {
                 profile,
                 key: submission.key,
-                batch_max: submission.max_batch_size,
-                weight_max: submission.max_batch_weight,
+                max_batch_size: submission.max_batch_size,
+                max_batch_weight: submission.max_batch_weight,
             },
             owed,
         );
@@ -1012,7 +1013,7 @@ impl<Req, Res> Pool<Req, Res> {
         };
         let node = shared.requests.get(index);
         node.reset_as(&Submission::new(profile, ()).with_weight(weight), 0, true);
-        node.lease().want_slot();
+        node.grant().want_slot();
         debug_assert!(
             !shared.requests.record(index).response.is_full()
                 && !shared.requests.record(index).payload.is_full(),

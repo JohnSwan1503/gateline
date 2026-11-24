@@ -462,11 +462,11 @@ impl<'a, Req, Res> Enter<'a, Req, Res> {
         let node = pool.shared().requests.get(index);
         // A grant that is there already needs no waker: a caller that led at once, or one
         // granted before its first poll.
-        let mut granted = node.lease().granted(index);
+        let mut granted = node.grant().granted(index);
         if granted.is_none() {
             // SAFETY: the one poller of this index: this future, by `&mut self`.
             unsafe { node.register(cx.waker()) };
-            granted = node.lease().granted(index);
+            granted = node.grant().granted(index);
         }
         if let Some(dispatch) = granted {
             // The lead holds the request's claim from here.
@@ -534,10 +534,10 @@ impl<'a, Req, Res> Enter<'a, Req, Res> {
         mem::forget(ticket);
         let shared = pool.shared();
         let node = shared.requests.get(index);
-        if node.lease().is_direct() {
+        if node.grant().is_direct() {
             // It led from the moment it entered, and never ran: lost, as a lead dropped is.
             node.word().cancel();
-            if let Some(dispatch) = node.lease().granted(index) {
+            if let Some(dispatch) = node.grant().granted(index) {
                 end_direct(shared, &dispatch, false, true, Ringer::RunsOn);
             }
             return;

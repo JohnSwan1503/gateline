@@ -808,10 +808,10 @@ fn hand_on<Req, Res>(shared: &Shared<Req, Res>, slot: u16, weight: u16, waiter: 
 #[inline]
 pub(crate) fn hand_slot<Req, Res>(shared: &Shared<Req, Res>, index: u16, slot: u16) -> bool {
     let node = shared.requests.get(index);
-    if node.lease().flies() {
+    if node.grant().flies() {
         return hand_flight(shared, index, slot);
     }
-    if node.lease().hand(slot) {
+    if node.grant().hand(slot) {
         probe!(WakeGrant);
         node.wake();
         true
@@ -849,7 +849,7 @@ fn hand_flight<Req, Res>(shared: &Shared<Req, Res>, leader: u16, slot: u16) -> b
         .get()
         .expect("nobody waits alone with no driver");
     shared.flights.start(key, stamp(shared.nanos(clock())));
-    if node.lease().grant_flight(slot, leader, false) {
+    if node.grant().grant_flight(slot, leader, false) {
         probe!(WakeGrant);
         node.wake();
         return true;
@@ -964,7 +964,12 @@ fn write_in<Req, Res>(
     {
         return Wait::Queue;
     }
-    let word = Alone::word(index, urgency, weight, shared.requests.get(index).serial());
+    let word = Alone::word(
+        index,
+        urgency,
+        weight,
+        shared.requests.get(index).generation(),
+    );
     match settle(&shared.alone, &shared.ledger, &shared.terms, word) {
         Settled::Alone => Wait::Alone,
         // Taken back out, so the request is this caller's alone again, to free or to push.
@@ -1095,7 +1100,7 @@ fn depart_by<Req, Res>(
     let node = shared.requests.get(index);
     node.word()
         .reset(Request::new(profile).attached(Role::Leader, 0));
-    node.lease().reset_direct(slot, index, runner);
+    node.grant().reset_direct(slot, index, runner);
     Ok(slot)
 }
 
@@ -1269,7 +1274,7 @@ fn lead<Req, Res>(
             node.word()
                 .reset(Request::new(profile).attached(Role::Leader, 0));
             claimed.stamp(stamp(shared.nanos(clock())));
-            node.lease().reset_flight(slot, index);
+            node.grant().reset_flight(slot, index);
             Ok(())
         }
         Err(owes) => wait_or_land(shared, index, profile, key, weight, owes, clock),
@@ -1302,7 +1307,7 @@ fn wait_or_land<Req, Res>(
         return Err(());
     }
     shared.flights.wait(key, profile.priority().index() as u8);
-    shared.requests.get(index).lease().wait_flight();
+    shared.requests.get(index).grant().wait_flight();
     rest_or_land(shared, index, profile, key, weight, owes, clock)
 }
 
@@ -1336,7 +1341,7 @@ fn rest_or_land<Req, Res>(
             node.word()
                 .reset(Request::new(profile).attached(Role::Leader, 0));
             shared.flights.start(key, stamp(shared.nanos(clock())));
-            node.lease().reset_flight(slot, index);
+            node.grant().reset_flight(slot, index);
             Ok(())
         }
         Wait::Queue => Err(()),
@@ -1489,7 +1494,7 @@ pub(crate) fn end_direct<Req, Res>(
     ringer: Ringer,
 ) {
     let node = shared.requests.get(dispatch.leader);
-    if let Some(ended) = node.lease().conclude(runner) {
+    if let Some(ended) = node.grant().conclude(runner) {
         end_concluded(shared, dispatch, runner, lost, ringer, ended);
     }
 }
@@ -1711,9 +1716,9 @@ pub(crate) fn unmark(
 /// lost again, or left `GONE` first and the grant's swap finds it: the trip is some one
 /// caller's to lead, or nobody's, and never two's.
 pub(crate) fn offer(node: &Node, dispatch: &Dispatch) -> bool {
-    node.lease().leased()
+    node.grant().leased()
         && !node.word().load().history().cancelled()
-        && node.lease().grant(dispatch)
+        && node.grant().grant(dispatch)
 }
 
 /// The caller of the leased request at `index` gives it up before taking a grant: cancel it, so
@@ -1722,11 +1727,11 @@ pub(crate) fn offer(node: &Node, dispatch: &Dispatch) -> bool {
 /// will run that trip, so it is the caller's to complete, or to report lost.
 pub(crate) fn give_up<Req, Res>(shared: &Shared<Req, Res>, index: u16) -> Option<Dispatch> {
     let node = shared.requests.get(index);
-    if node.lease().flies() && withdraw(shared, index) {
+    if node.grant().flies() && withdraw(shared, index) {
         return None;
     }
     node.word().cancel();
-    let granted = node.lease().leave(index);
+    let granted = node.grant().leave(index);
     if let Some(dispatch) = granted
         && dispatch.group == 0
     {
@@ -1734,7 +1739,7 @@ pub(crate) fn give_up<Req, Res>(shared: &Shared<Req, Res>, index: u16) -> Option
         // word took the grant, so the flight is this caller's to end, and lost: the grant
         // goes back in the word, over, for a scheduler that takes the flight on to read its
         // slot from, and the end leaves the request as a lead's does.
-        node.lease().restore_ended(&dispatch);
+        node.grant().restore_ended(&dispatch);
         let ended = Concluded {
             adopted: false,
             flight: true,
@@ -1762,7 +1767,7 @@ fn withdraw<Req, Res>(shared: &Shared<Req, Res>, index: u16) -> bool {
     let urgency = node.word().load().profile().priority();
     if !shared
         .alone
-        .claim(Alone::word(index, urgency, weight, node.serial()))
+        .claim(Alone::word(index, urgency, weight, node.generation()))
     {
         return false;
     }
@@ -2037,7 +2042,7 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
         let node = shared.requests.get(index);
         // SAFETY: the one poller of this index: the `Acquire` that claimed it, by `&mut self`.
         unsafe { node.register(cx.waker()) };
-        match node.lease().taken(index) {
+        match node.grant().taken(index) {
             Some(Granted::Trip(dispatch)) => {
                 self.index = 0;
                 return Poll::Ready(Ok(Permit::granted(shared, dispatch)));
@@ -2110,7 +2115,7 @@ impl<Req, Res> Drop for Acquire<'_, Req, Res> {
         let urgency = node.word().load().profile().priority();
         if shared
             .alone
-            .claim(Alone::word(index, urgency, weight, node.serial()))
+            .claim(Alone::word(index, urgency, weight, node.generation()))
         {
             // Nobody ever saw it: finished, then out, which frees the index.
             node.readers().finish();
@@ -2118,7 +2123,7 @@ impl<Req, Res> Drop for Acquire<'_, Req, Res> {
             return;
         }
         node.word().cancel();
-        match node.lease().leave_as(index) {
+        match node.grant().leave_as(index) {
             Some(Granted::Trip(dispatch)) => {
                 leave(shared, index);
                 complete(shared, &dispatch, Ringer::RunsOn);
@@ -2458,7 +2463,7 @@ mod loom_tests {
                 let members = Arc::clone(&members);
                 thread::spawn(move || {
                     members[0].word().cancel();
-                    members[0].lease().leave(5)
+                    members[0].grant().leave(5)
                 })
             };
             let took = offered(&members);
@@ -2476,7 +2481,7 @@ mod loom_tests {
                 (took, Some(_)) => panic!("a grant found by a member offered nothing: {took:?}"),
             };
             assert_eq!(leads, Some(1), "the member that stayed leads");
-            assert_eq!(members[1].lease().granted(5), Some(dispatch()));
+            assert_eq!(members[1].grant().granted(5), Some(dispatch()));
             assert!(
                 !offer(&members[0], &dispatch()),
                 "and the one that went is never offered it again"
@@ -2501,7 +2506,7 @@ mod loom_tests {
                 let node = Arc::clone(&node);
                 thread::spawn(move || {
                     node.word().cancel();
-                    node.lease().leave(5).is_some()
+                    node.grant().leave(5).is_some()
                 })
             };
             let took = offer(&node, &dispatch());

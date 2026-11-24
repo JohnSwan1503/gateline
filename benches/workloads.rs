@@ -1121,7 +1121,7 @@ fn enter_herd(tasks: u64, slots: u16, combining: bool) -> Round {
 }
 
 /// `Pool::enter` with `per` tasks for each key. A caller whose key is not in flight leads, as
-/// in `enter`; one whose key is in flight is seated on that trip, and reads its leader's
+/// in `enter`; one whose key is in flight is attached to that trip, and reads its leader's
 /// answer.
 fn enter_sharing(tasks: u64, slots: u16, combining: bool, per: u64) -> Round {
     runtime().block_on(async {

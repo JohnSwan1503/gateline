@@ -591,7 +591,7 @@ fn submits<'p>(
     tickets.clear();
 }
 
-/// Sixty-four rides of one request while it is in flight: each is seated on its trip, and
+/// Sixty-four rides of one request while it is in flight: each is attached to its trip, and
 /// they are finished together.
 fn follows_in_flight<'p>(
     pool: &'p Pool<(), ()>,
@@ -799,7 +799,7 @@ fn acquires_handed_over(
     CALLS
 }
 
-/// A caller enters with a key of its own, leads, answers and finishes: the pass that seats it
+/// A caller enters with a key of its own, leads, answers and finishes: the pass that attaches it
 /// and grants it the slot, and the pass that retires its trip.
 fn enters(
     pool: &Pool<u64, u64>,
@@ -907,7 +907,7 @@ fn enters_directly(
         let asked = Submission::new(Profile::read(), 7);
         let asked = if keyed { asked.with_key(7) } else { asked };
         let mut enter = pool.enter(asked);
-        // At once, unless its key is with the scheduler, whose thread then seats it.
+        // At once, unless its key is with the scheduler, whose thread then attaches it.
         let leader = loop {
             match enter.poll(cx) {
                 Poll::Ready(Entered::Leader(leader)) => break leader,
@@ -919,7 +919,7 @@ fn enters_directly(
         let _ = leader.respond(7);
         leader.finish();
         if let Some(second) = second.as_mut() {
-            // Under a scheduler that seats it, its turn comes with a pass on that thread:
+            // Under a scheduler that attaches it, its turn comes with a pass on that thread:
             // the first caller's answer, or the lead, if the first had finished by then.
             loop {
                 match second.poll(cx) {

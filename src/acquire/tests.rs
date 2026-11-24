@@ -432,7 +432,7 @@ fn a_leasing_dropped_while_still_waiting_is_refused_and_freed() {
     drop(acquire);
     assert!(
         tick(&mut scheduler).is_empty(),
-        "cancelled: refused, not seated"
+        "cancelled: refused, not attached"
     );
     assert!(!pool.shared().requests.is_claimed(index));
     assert_eq!(pool.status().queued(), 0, "nothing waits");

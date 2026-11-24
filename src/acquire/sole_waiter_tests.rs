@@ -288,7 +288,7 @@ fn a_waiter_of_another_weight_is_handed_the_slot_by_the_pass_the_give_back_bring
     assert!(pool.park_state().is_notified(), "so the scheduler is told");
     tick(&mut scheduler);
     assert_eq!(sole_waiter(&pool), 0);
-    assert_eq!(scheduler.waiting(), 0, "never seated");
+    assert_eq!(scheduler.waiting(), 0, "never attached");
     let Poll::Ready(Ok(permit)) = heavy.poll(&mut cx()) else {
         panic!("handed the slot")
     };
@@ -604,7 +604,7 @@ fn a_lead_that_finishes_hands_its_slot_to_a_lease_that_waits_alone() {
     assert!(scheduler.try_park());
 }
 
-/// A lease the scheduler pops with nothing else waiting is not seated. With a slot free it
+/// A lease the scheduler pops with nothing else waiting is not attached. With a slot free it
 /// is handed that slot, with no trip: nothing to retire, and its give-back needs no pass.
 #[test]
 fn a_lease_that_is_all_that_waits_is_handed_a_slot_with_no_trip() {
@@ -616,7 +616,7 @@ fn a_lease_that_is_all_that_waits_is_handed_a_slot_with_no_trip() {
     assert_eq!(pool.shared().queue.len(), 1);
     drop(held);
     tick(&mut scheduler);
-    assert_eq!(scheduler.waiting(), 0, "never seated");
+    assert_eq!(scheduler.waiting(), 0, "never attached");
     assert_eq!(pool.status().queued(), 0, "nothing marked");
     assert_eq!(pool.status().busy(), 1, "the slot is taken for it");
     let Poll::Ready(Ok(permit)) = acquire.poll(&mut cx()) else {
@@ -648,7 +648,7 @@ fn a_lease_that_is_all_that_waits_and_has_no_slot_is_left_in_the_place_for_one()
         acquire.index(),
         "left there by the scheduler"
     );
-    assert_eq!(scheduler.waiting(), 0, "never seated");
+    assert_eq!(scheduler.waiting(), 0, "never attached");
     assert_eq!(pool.status().queued(), 0, "nothing marked");
     drop(held);
     assert!(!pool.park_state().is_notified(), "handed on, with no pass");
@@ -673,7 +673,7 @@ fn a_lease_that_is_all_that_waits_and_has_no_slot_is_left_in_the_place_for_one()
 }
 
 /// A lease pushed behind one that waits alone is not all that waits, and the scheduler does
-/// not hand it a slot past the waiter: both are seated, the waiter in front.
+/// not hand it a slot past the waiter: both are attached, the waiter in front.
 #[test]
 fn a_lease_pushed_behind_a_waiter_alone_does_not_pass_it() {
     let (pool, mut scheduler) = pool(1);
@@ -691,7 +691,7 @@ fn a_lease_pushed_behind_a_waiter_alone_does_not_pass_it() {
     let Poll::Ready(Ok(permit)) = heavy.poll(&mut cx()) else {
         panic!("granted")
     };
-    assert!(permit.queued(), "seated, one of two");
+    assert!(permit.queued(), "attached, one of two");
     drop(permit);
     tick(&mut scheduler);
     let Poll::Ready(Ok(permit)) = light.poll(&mut cx()) else {
@@ -704,9 +704,9 @@ fn a_lease_pushed_behind_a_waiter_alone_does_not_pass_it() {
 }
 
 /// What a slot given back would not serve is the scheduler's to wait out, as it always was:
-/// a lease under a raised floor is seated, and goes when the floor comes down.
+/// a lease under a raised floor is attached, and goes when the floor comes down.
 #[test]
-fn a_lease_that_is_all_that_waits_under_a_raised_floor_is_seated() {
+fn a_lease_that_is_all_that_waits_under_a_raised_floor_is_attached() {
     let (pool, mut scheduler) = pool(2);
     let held = fast(&pool, Profile::write());
     pool.raise_floor(Priority::Critical);
@@ -724,7 +724,7 @@ fn a_lease_that_is_all_that_waits_under_a_raised_floor_is_seated() {
     assert_eq!(
         scheduler.waiting(),
         1,
-        "seated: the floor is the scheduler's to wait out"
+        "attached: the floor is the scheduler's to wait out"
     );
     assert!(acquire.poll(&mut cx()).is_pending());
     pool.lower_floor(Priority::BestEffort);
@@ -732,7 +732,7 @@ fn a_lease_that_is_all_that_waits_under_a_raised_floor_is_seated() {
     let Poll::Ready(Ok(permit)) = acquire.poll(&mut cx()) else {
         panic!("the floor is down")
     };
-    assert!(permit.queued(), "a trip, as it was seated");
+    assert!(permit.queued(), "a trip, as it was attached");
     drop(permit);
     tick(&mut scheduler);
     assert_eq!(pool.status(), crate::status::PoolStatus::new(2));
@@ -740,7 +740,7 @@ fn a_lease_that_is_all_that_waits_under_a_raised_floor_is_seated() {
 }
 
 /// A pool with one waiter at a time comes to rest on slots handed from hand to hand, whatever
-/// went before. Two wait at once and the scheduler seats both, on trips; when one is left,
+/// went before. Two wait at once and the scheduler attaches both, on trips; when one is left,
 /// it is granted its trip; and the next lease the scheduler has to itself gets a slot with
 /// no trip, after which nothing rings.
 #[test]
@@ -750,7 +750,7 @@ fn one_waiter_at_a_time_comes_to_rest_on_slots_handed_on() {
     let mut first = waiting(&pool, Profile::write());
     let mut second = waiting(&pool, Profile::write());
     tick(&mut scheduler);
-    assert_eq!(scheduler.waiting(), 2, "two at once: seated");
+    assert_eq!(scheduler.waiting(), 2, "two at once: attached");
     drop(held);
     tick(&mut scheduler);
     let Poll::Ready(Ok(permit)) = first.poll(&mut cx()) else {
@@ -872,7 +872,7 @@ fn what_was_pushed_before_a_lease_came_stays_ahead_of_it() {
 }
 
 /// A waiter is taken by the scheduler ahead of what a pass pops, whatever its rank: the pass
-/// that a critical request's push brings seats the waiter too, and the critical one goes
+/// that a critical request's push brings attaches the waiter too, and the critical one goes
 /// first, as it would have from the rings.
 #[test]
 fn a_waiter_adopted_beside_more_urgent_work_waits_its_turn_by_urgency() {
@@ -1111,10 +1111,10 @@ fn two_callers_and_one_slot_wait_alone_and_give_up_beside_a_thread_that_spins() 
 
 /// A flight is moved up, for a more urgent request the scheduler joined to it, before its
 /// leader has come to rest where it waits alone, so the pass that moved it up found nobody
-/// there to seat. The leader finds its word moved up once it is there, and rings; and the
-/// pass that brings seats it on a trip at that urgency.
+/// there to attach. The leader finds its word moved up once it is there, and rings; and the
+/// pass that brings attaches it to a trip at that urgency.
 #[test]
-fn a_leader_that_comes_to_rest_under_a_flight_moved_up_rings_to_be_seated() {
+fn a_leader_that_comes_to_rest_under_a_flight_moved_up_rings_to_be_attached() {
     let (pool, mut scheduler) = pool(1);
     let shared = pool.shared();
     let held = fast(&pool, Profile::write());
@@ -1147,7 +1147,7 @@ fn a_leader_that_comes_to_rest_under_a_flight_moved_up_rings_to_be_seated() {
     assert_eq!(
         sole_waiter(&pool),
         0,
-        "seated, at the urgency its word says"
+        "attached, at the urgency its word says"
     );
     assert_eq!(pool.status().queued(), queued_bit(Priority::Critical));
 

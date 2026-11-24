@@ -3,7 +3,7 @@
 /// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum State {
-    /// In the queue. The scheduler may seat it or refuse it.
+    /// In the queue. The scheduler may attach it or refuse it.
     Queued,
     /// On a trip, which has not been retired: waiting for a slot, or running.
     Scheduled,

@@ -65,7 +65,7 @@
 //! let mut a = pool.submit(Submission::new(Profile::read(), "row 7").with_key(7));
 //! let mut b = pool.submit(Submission::new(Profile::read(), "row 7").with_key(7));
 //!
-//! // The scheduler's pass seats both on one trip and sends it.
+//! // The scheduler's pass attaches both to one trip and sends it.
 //! let mut dispatches = Vec::new();
 //! scheduler.tick(Instant::now(), &mut |dispatch| dispatches.push(dispatch));
 //! assert_eq!(dispatches.len(), 1);
@@ -300,17 +300,17 @@ impl<Req, Res> Shared<Req, Res> {
     /// the index.
     ///
     /// With room for its urgency the scheduler has a departure to make, and is rung for it:
-    /// one load says so, of the line a taker moves. With no room, a pass could only seat
+    /// one load says so, of the line a taker moves. With no room, a pass could only attach
     /// the request on a trip and leave the trip waiting, if it is work the scheduler simply
     /// holds until a slot comes ([`waits_unseen`](Shared::waits_unseen)). Then the request
     /// marks its rank in the ledger, as the scheduler marks the rank of a trip it leaves
     /// waiting, and does not ring ([`acquire::push_quietly`]): whoever gives back a slot that
     /// lets the rank through rings, as for any marked rank, and the pass that brings pops
-    /// the request, seats it and sends it off, all in one.
+    /// the request, attaches it and sends it off, all in one.
     ///
     /// And a request that batches, while the policy holds batches back to grow, has
     /// nothing to ring for if a batch boards for its key with a seat to spare
-    /// ([`joined_open_batch`](Shared::joined_open_batch)): the pass that sends the batch off seats it first.
+    /// ([`joined_open_batch`](Shared::joined_open_batch)): the pass that sends the batch off attaches it first.
     #[inline]
     pub(crate) fn push_submitted(&self, index: u16, asked: &RequestMeta, owed: bool) {
         let (profile, key) = (asked.profile, asked.key);
@@ -352,10 +352,10 @@ impl<Req, Res> Shared<Req, Res> {
     }
 
     /// Does the request `asked` describes, pushed a moment ago, have a seat in a batch that
-    /// boards for its key, with more seats left? Then the scheduler would only seat it on
+    /// boards for its key, with more seats left? Then the scheduler would only attach it on
     /// that batch, which it holds back to grow, and nobody need ring.
     ///
-    /// Only work the scheduler would simply seat: work the policy takes, that is not
+    /// Only work the scheduler would simply attach: work the policy takes, that is not
     /// exclusive, and that caps the batch's weight no further than the batch is capped,
     /// which the word does not say. The word says the rest
     /// ([`Flights::join_batch`](crate::flights::Flights::join_batch)). And only under a
@@ -382,14 +382,14 @@ impl<Req, Res> Shared<Req, Res> {
     /// Only work the scheduler would do nothing for but hold it until a slot comes, so that
     /// a pass now and a pass then decide the same: interactive or critical, since deferred
     /// work is timed and opportunistic work with no room is turned away; not exclusive,
-    /// which raises the fence as it is seated; work the policy takes, since a refusal is
+    /// which raises the fence as it is attached; work the policy takes, since a refusal is
     /// owed at once; nothing that rides, which may join a trip in flight and be answered
     /// by it; and nothing that batches while the policy holds batches to grow, since the
-    /// hold counts from the pass that seats the first of them. Only under a driver: a
+    /// hold counts from the pass that attaches the first of them. Only under a driver: a
     /// scheduler passed by hand hears of everything. And only with no fence, which the
     /// scheduler decides what passes.
     ///
-    /// The order the scheduler seats in is the order of the rings, as before. And nothing
+    /// The order the scheduler attaches in is the order of the rings, as before. And nothing
     /// passes the request meanwhile that would not have: a lease finds the rank marked, and
     /// goes to the scheduler behind it.
     #[cold]
@@ -649,7 +649,7 @@ impl<Req, Res> Pool<Req, Res> {
     /// Submit work the callers run themselves, with no runner between. Await what this
     /// returns for the caller's [`Entered`](crate::Entered); if the pool has no room for another
     /// request in flight that is [`Entered::Full`](crate::Entered::Full), the first time it is
-    /// polled, and the payload is dropped here. The request is seated
+    /// polled, and the payload is dropped here. The request is attached
     /// as any other is, by its key: the first caller for a key leads the trip, and its
     /// [`Enter`] resolves to an [`Entered::Leader`](crate::Entered::Leader), holding the slot. It runs
     /// the work for everyone aboard, puts their answers, and finishes. The rest resolve to
@@ -802,9 +802,9 @@ impl<Req, Res> Pool<Req, Res> {
     /// fence up; anything else rings, and so does any request when the scheduler's last pass
     /// left room.
     ///
-    /// And while the scheduler holds a batch back to grow, a request it would only seat on
+    /// And while the scheduler holds a batch back to grow, a request it would only attach on
     /// that batch takes a seat in the batch's key's word, by one compare-and-swap, and rings
-    /// nobody: the pass that sends the batch off, when its hold is up, seats it first. The
+    /// nobody: the pass that sends the batch off, when its hold is up, attaches it first. The
     /// last seat rings, since a full batch goes at once. That is a batch whose weight is not
     /// capped, under a driver, for work the policy takes and that is not exclusive.
     ///
@@ -885,7 +885,7 @@ impl<Req, Res> Pool<Req, Res> {
     /// [`Acquire`] holds nothing, and says [`Error::Full`](crate::Error::Full) the
     /// first time it is polled.
     ///
-    /// One request that waits is not the scheduler's to seat. Under a driver whose scheduler
+    /// One request that waits is not the scheduler's to attach. Under a driver whose scheduler
     /// sleeps with nothing to order, interactive or critical work that finds no room waits
     /// in a place of its own, and whoever next gives a slot back hands it that slot, count
     /// and all, if the scheduler would have: no pass, and no wake but the caller's. A second
@@ -1037,7 +1037,7 @@ impl<Req, Res> Pool<Req, Res> {
     /// Another ticket for the answer `of` will get: a rider of it, with no payload and no
     /// weight of its own. One arena claim, one reader added, a few stores, one push, one ring.
     ///
-    /// The ride carries `of`'s profile, so it queues at `of`'s urgency. The scheduler seats it
+    /// The ride carries `of`'s profile, so it queues at `of`'s urgency. The scheduler attaches it
     /// on `of`'s trip if that still stands, to be finished with it, and finishes it at once if
     /// `of` already is; either way it resolves to the answer `of` reads, or unanswered if the
     /// runner gave none. A ride of a rider, or of another ride, reads the answer that one
@@ -1045,7 +1045,7 @@ impl<Req, Res> Pool<Req, Res> {
     ///
     /// It is refused if `of` is, or if the policy will not take it, and for nothing else. A
     /// ride the scheduler comes to before `of`, because it was promoted past it, say, has `of`
-    /// seated first.
+    /// attached first.
     ///
     /// If the pool has no room for another request in flight, or had none for `of`, which
     /// then has no answer to come, the ride resolves to [`Outcome::Full`].
@@ -1069,7 +1069,7 @@ impl<Req, Res> Pool<Req, Res> {
         let word = of_node.word().load();
         // `of` holds a claim on the cell it reads until `of` is released, so that cell cannot be
         // released under this add. But the scheduler moves an explicit ride's claim when it
-        // decides it: as it seats it, before the seat, which this load acquires, or as it
+        // decides it: as it attaches it, before the seat, which this load acquires, or as it
         // refuses it, which leaves it off a trip for good. So a leader is read only of an `of` on a
         // trip, and an `of` off one is the target itself, which the scheduler follows when it
         // seats the ride. A keyed `of` gets its claim and its leader just after its seat, and
@@ -1128,7 +1128,7 @@ impl<Req, Res> Pool<Req, Res> {
     /// them, puts the trip where the scheduler retires it, and gives the slot back: one
     /// close, one end, one finish and one wake a member, one put, one release. It rings only
     /// if the scheduler has something to do now: a trip waiting that the slot lets through,
-    /// as for a lease given back, or a ride seated on the trip after it left, which the
+    /// as for a lease given back, or a ride attached to the trip after it left, which the
     /// scheduler finishes. Otherwise the trip waits for whatever pass comes next. A trip
     /// still open to riders as it left, which may take one by its key at any moment, is the
     /// scheduler's to finish, on the pass this rings for, and so is every trip of a pool
@@ -1301,7 +1301,7 @@ pub(crate) const fn sent_with(leader: u16, last: u16, runs: bool) -> u64 {
 /// requests. Of the trips the scheduler has yet to retire, those that held a slot when it
 /// last took what had ended are no more than slots, since a runner gives the slot back only
 /// once it has put its trip where the next take finds it. Any other departed since, in the
-/// pass that took, once that pass had seated all it seats: so nothing seated since leads
+/// pass that took, once that pass had attached all it attaches: so nothing attached since leads
 /// from an index such a trip's members freed, and those trips and the ones that stand each
 /// have a leader of their own. A trip for every request, then, and one more for every slot.
 /// A pool so large that trip indices would run out keeps one for each request, and its
@@ -1331,7 +1331,7 @@ const WAKES: usize = 16;
 /// nothing.
 ///
 /// The ring is owed for what a lease given back owes it for ([`acquire::owed`]): a rank marked
-/// that the slot lets through, the fence, a lease that waits alone. And for a rider seated
+/// that the slot lets through, the fence, a lease that waits alone. And for a rider attached
 /// after the trip left, which only the scheduler finishes: `late`, read in the word this
 /// trip's end returned. Otherwise the trip waits where it lies for the next pass, whatever
 /// brings it, and until then holds its index and its key, and nothing else.
@@ -1484,7 +1484,7 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
 
     /// Where the request is in its life. Two loads. Done and refused are final: the scheduler
     /// sets them in the one move that finishes the request, so a caller that reads either may
-    /// act on it at once. Waiting and seated may be a moment old. A request the pool had no
+    /// act on it at once. Waiting and attached may be a moment old. A request the pool had no
     /// room for reads refused: it was turned away before any trip.
     pub fn state(&self) -> State {
         if self.index == 0 {
@@ -1726,7 +1726,7 @@ impl<Req, Res: Eq> Eq for Response<'_, Req, Res> {}
 /// place, by reference, and whoever is last out releases it, waker and all. The wake holds the
 /// waker slot while the waker's `wake_by_ref` runs; see `UniqueWaker`.
 ///
-/// By the scheduler, of every request it seats; and by whoever ends a direct departure nobody
+/// By the scheduler, of every request it attaches; and by whoever ends a direct departure nobody
 /// joined, of its one request. One finisher a request either way.
 pub(crate) fn finish<Req, Res>(shared: &Shared<Req, Res>, index: u16) {
     let node = shared.requests.get(index);

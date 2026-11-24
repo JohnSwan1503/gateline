@@ -13,7 +13,7 @@
 //! when the rider joined; the cell lives while any reader count holds it, whatever the order
 //! of finishing, so the plain order asks nothing special of the common solo trip.
 //!
-//! Admitting a request means seating it on a trip, but for a lease that is all that waits,
+//! Admitting a request means attaching it to a trip, but for a lease that is all that waits,
 //! which gets a slot with no trip or waits where a give-back finds it; see `settle_sole`. If
 //! a request's key names an open trip that admits its kind, it joins, riding if the work is
 //! identical or batching if it is merely to the same group, and is a rider or member of that
@@ -21,9 +21,9 @@
 //! urgency. A promotion is a request pushed again into a
 //! higher ring: when it comes round, its trip moves up. An explicit ride, from
 //! [`Pool::follow`](crate::pool::Pool::follow), names the request it rides instead of a key. It is
-//! followed to the cell that request reads, and seated on the trip of the request whose cell
+//! followed to the cell that request reads, and attached to the trip of the request whose cell
 //! that is, or finished at once if that request already was; see `resolve_target`. A ride is decided
-//! after what it rides: if that still waits when the ride comes round, it is seated first;
+//! after what it rides: if that still waits when the ride comes round, it is attached first;
 //! see `attach`.
 //!
 //! Sending a trip means taking a slot from the ledger, which is optimistic and never loops,
@@ -38,7 +38,7 @@
 //! the drain runs out, beside whatever is still busy; brief critical work may pass the fence
 //! meanwhile. A batch with room is held back for the policy's hold to let it grow, and the
 //! queue behind it is not. Opportunistic work that finds no room is turned away rather than queued:
-//! its trip is abandoned and every request on it is unseated and refused, so each reads as
+//! its trip is abandoned and every request on it is detached and refused, so each reads as
 //! refused, never as done.
 //!
 //! A caller under a driver may form a departure of its own, with no trip. Work that shares
@@ -68,7 +68,7 @@
 //!
 //! Time is the pass's to read, not the caller's: a pass reads its [`Clock`] at most once, and
 //! only for a decision that needs it. Deferred work's patience and a batch's hold count from
-//! the pass that seats the trip's leader, which stamps the trip only if one of them will be
+//! the pass that attaches the trip's leader, which stamps the trip only if one of them will be
 //! asked of it: a deferred trip, or a batch while the policy holds batches. A trip that becomes
 //! deferred by a promotion is stamped by the pass that moves it, unless it was already. So
 //! unkeyed, undeferred, unheld work costs no clock read anywhere, and a pass that has only such
@@ -138,7 +138,7 @@ use crate::{
     },
 };
 
-/// How many times a pass looks for a slot for a lease that is all that waits, before it seats
+/// How many times a pass looks for a slot for a lease that is all that waits, before it attaches
 /// the lease as it would any other; see `settle_sole`.
 const LOOKS: usize = 4;
 
@@ -277,10 +277,10 @@ struct GroupInfo {
     /// The latest to join, whose node the next to join is linked from.
     last: u16,
     priority: Priority,
-    /// When the pass that seated the leader read its clock, in nanoseconds since the pool
+    /// When the pass that attached the leader read its clock, in nanoseconds since the pool
     /// began, for a trip that something counts time from: deferred work, whose patience runs
     /// from here, and a batch while the policy holds batches, whose hold does. A trip that
-    /// becomes deferred later is stamped then. `None` for any other trip, which is seated with
+    /// becomes deferred later is stamped then. `None` for any other trip, which is attached with
     /// no clock read and is never asked.
     since: Option<u64>,
     started_at: Option<Instant>,
@@ -377,7 +377,7 @@ pub struct Scheduler<Req, Res> {
     /// By request index: was the explicit ride there refused for anything but a cancel? A ride
     /// of one that was is refused too; see `resolve_target`. Written as `attach_follower` decides each ride.
     rejected: Vec<bool>,
-    /// Rides put off while what they ride is seated first, the last put off the first seated;
+    /// Rides put off while what they ride is attached first, the last put off the first attached;
     /// see `attach`. Empty between seats, with room for every request from the start.
     first: Vec<u16>,
     /// By urgency: the most a pass takes from that ring, its capacity. See `attach_queued`.
@@ -405,7 +405,7 @@ pub struct Scheduler<Req, Res> {
     leading: Vec<u16>,
     /// By request index: the leader of the flight the scheduler joined that request to; see
     /// `follow_flight`. Read only for a promotion of such a request, which only a request the
-    /// scheduler seated can have.
+    /// scheduler attached can have.
     following: Vec<u16>,
 }
 
@@ -705,7 +705,7 @@ impl<Req, Res> Scheduler<Req, Res> {
 
     /// Give the direct departure the request at `leader` leads a trip of the scheduler's own,
     /// as it stands, departed on its slot with its leader aboard, so that an explicit ride of
-    /// it has a trip to be seated on, and so that it is retired as any trip is. Returns the
+    /// it has a trip to be attached to, and so that it is retired as any trip is. Returns the
     /// trip.
     ///
     /// For work that shares nothing, whose lease word the scheduler has just marked adopted:
@@ -766,10 +766,10 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// a hold on the key in the scheduler's name, taken before the slot was freed: so no
     /// flight for the key has begun since, the moment this one left is still in the slot,
     /// and the trip is named for the key under that hold, as any trip the scheduler leads
-    /// for a key is. Each request on the list is seated on the trip as a rider, as the
-    /// scheduler seats any rider: one more reader of the leader's cell, whose answer it
+    /// for a key is. Each request on the list is attached to the trip as a rider, as the
+    /// scheduler attaches any rider: one more reader of the leader's cell, whose answer it
     /// reads, and a link from the member before. One whose key is not the leader's, two
-    /// keys with one tag, is sent back to be seated afresh.
+    /// keys with one tag, is sent back to be attached afresh.
     #[cold]
     #[inline(never)]
     fn adopt_lost(&mut self, leader: u16) -> u16 {
@@ -856,7 +856,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// The word is what every party goes by. A leader that has yet to come for its place in
     /// the queue is given a trip at the urgency its word says ([`lead_flight`]). A leader
     /// that waits alone, where whoever gives a slot back hands it that slot, is taken from
-    /// there by the pass that moved it up and seated at that urgency (`settle_sole`), or
+    /// there by the pass that moved it up and attached at that urgency (`settle_sole`), or
     /// finds its word moved up as it comes to rest there, and rings. And a caller no more
     /// urgent than the flight now waits at joins it by the word, with no pass.
     ///
@@ -955,7 +955,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         shared.push(index, word.profile().priority());
     }
 
-    /// For a ride of the request at `owner`, which is seated on no trip: the trip of the
+    /// For a ride of the request at `owner`, which is attached to no trip: the trip of the
     /// direct departure it leads, adopted here if it still flies, or `None` if its end came
     /// first. Work that shares nothing, so its lease word arbitrates; a ticket holds the
     /// request, so the index is still its own.
@@ -1009,7 +1009,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         true
     }
 
-    /// Requests callers have pushed: seat each on a trip, or act on its promotion, the most
+    /// Requests callers have pushed: attach each to a trip, or act on its promotion, the most
     /// urgent ring first. Each ring gives a pass at most its share, its capacity: as many as
     /// it can hold, so whatever it held when the pass began, stale entries included, is swept
     /// every pass, whatever the rings above it hold. That is what the rings' sizing asks (see
@@ -1020,7 +1020,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// sure there is one: their producers ring after this pass looked, and so does this.
     fn attach_queued(&mut self, now: &mut Now<'_>) {
         let mut left = self.shares;
-        // An entry popped to see whether a lease was all there was to seat, which waits its
+        // An entry popped to see whether a lease was all there was to attach, which waits its
         // turn behind that lease.
         let mut behind = None;
         // Whether the lease that waits alone has been looked for: once a pass, when the rings
@@ -1045,7 +1045,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                 && self.settle_sole(priority, entry, &mut left, &mut behind)
             {
                 // It has its slot, or waits alone where this pass would only find it again;
-                // and there was nothing else to seat. What is pushed from here rings.
+                // and there was nothing else to attach. What is pushed from here rings.
                 break;
             }
             self.attach_entry(priority, entry, now);
@@ -1063,14 +1063,14 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
-    /// The lease at `index` waited alone, and has just been seated at `urgency`: its trip
+    /// The lease at `index` waited alone, and has just been attached at `urgency`: its trip
     /// goes to the front of that rank. A waiter writes itself in only while the scheduler
     /// sleeps with nothing rung, no rank marked and no fence up (see
     /// [`acquire`](crate::acquire)), so nothing the rings have held since, and nothing left
     /// waiting at any rank, came before it: whatever stands in its rank's queue was pushed
     /// as it came or after, or is a batch held back to grow, which anything may pass. And
-    /// every pass takes the waiter, so nothing is seated in a pass before the one that
-    /// seats it.
+    /// every pass takes the waiter, so nothing is attached in a pass before the one that
+    /// attaches it.
     fn put_first(&mut self, priority: Priority, index: u16) {
         let queue = &mut self.waiting[priority.index()];
         if let Some(&group) = queue.back()
@@ -1093,7 +1093,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// Is the request `entry` names, popped or adopted at `urgency`, a lease or the leader of
     /// a flight that would be the only thing waiting, and one the scheduler would simply
     /// hold until a slot came:
-    /// interactive or critical, under a driver? Then it is not seated out of hand; see
+    /// interactive or critical, under a driver? Then it is not attached out of hand; see
     /// `settle_sole`. One load says no for anything that is not a lease, which is nearly
     /// everything a pass pops. The entry may be stale, and the rest is asked of the request
     /// itself there.
@@ -1105,7 +1105,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             && self.shared.clock.get().is_some()
     }
 
-    /// A lease that is the only thing waiting is not seated: it leads no trip anybody joins,
+    /// A lease that is the only thing waiting is not attached: it leads no trip anybody joins,
     /// and with nothing to order it against, a trip would only be something to retire. It is
     /// handed a slot now, bare, if the pool admits it, as the fast path would have taken one;
     /// and if there is none, it is left in the place for a waiter of one
@@ -1114,8 +1114,8 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// its slot back, or on, without the scheduler. So a pool with one waiter at a time
     /// comes to rest there whatever went before, and the scheduler sleeps.
     ///
-    /// Only if nothing else is to be seated in this pass: one more entry is popped to see,
-    /// and waits in `behind` while the lease is seated first, in the order they came; and
+    /// Only if nothing else is to be attached in this pass: one more entry is popped to see,
+    /// and waits in `behind` while the lease is attached first, in the order they came; and
     /// nobody may be waiting alone, who came before a lease that was pushed.
     ///
     /// `true` if the lease has its slot or waits alone. `false` if it is the scheduler's to
@@ -1128,9 +1128,9 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// left there.
     ///
     /// A slot may go back while this looks, and be gone again by the next look: whoever gave
-    /// it back takes it again, since nothing is marked as waiting. A lease seated for that
+    /// it back takes it again, since nothing is marked as waiting. A lease attached for that
     /// would wait on a trip with its rank marked, and the lease that came next would find
-    /// the mark and be seated behind it. With two tasks for one slot that is every handover
+    /// the mark and be attached behind it. With two tasks for one slot that is every handover
     /// through the scheduler for as long as they both keep asking, and it was seen: three
     /// times in 1,340 runs of two tasks on two processors, each from one such look. So it
     /// judges by the word that refused its take, not by a later one, and when a slot goes
@@ -1257,17 +1257,17 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// entry is still to come: the ride was promoted past it into a higher ring, or it was
     /// promoted itself, so the entry in its first ring is left to the ring above, and that
     /// promotion's push has not landed. Then the ride is put off, in `first`, and what it
-    /// rides is seated now, as its entry would have seated it; and if that is a ride of
+    /// rides is attached now, as its entry would have attached it; and if that is a ride of
     /// something that waits too, it is put off in turn, and so on down. Each ride put off is
-    /// seated on the way back up, the deepest first. So every ride finds what it rides seated
+    /// attached on the way back up, the deepest first. So every ride finds what it rides attached
     /// or finished, as it does when the rings hand them over in the order they were taken, and
     /// none is refused for coming round early. The entries left behind find their requests
-    /// seated or finished, and do what entries of such requests do: move a trip up, or
+    /// attached or finished, and do what entries of such requests do: move a trip up, or
     /// nothing.
     ///
     /// Down and back in this one loop, so a chain costs no stack however long it is, and a
     /// caller can make one as long as the arena. Each request on it is held by the claim of
-    /// the ride above it, so none is released meanwhile, and only the scheduler seats or
+    /// the ride above it, so none is released meanwhile, and only the scheduler attaches or
     /// refuses, so each still waits when its turn comes. How many are put off is counted
     /// here, so a request that puts nothing off, as nearly all do, looks at nothing more.
     fn attach(&mut self, mut index: u16, mut word: Request, now: &mut Now<'_>) {
@@ -1493,7 +1493,7 @@ impl<Req, Res> Scheduler<Req, Res> {
 
     /// The request at `index` led the flight in its key's slot and is refused before any
     /// trip: the flight is over before it left. Its list is closed, and whoever had joined
-    /// is sent back to be seated afresh, as if it had found no flight, the first to have
+    /// is sent back to be attached afresh, as if it had found no flight, the first to have
     /// joined first.
     #[cold]
     #[inline(never)]
@@ -1502,9 +1502,9 @@ impl<Req, Res> Scheduler<Req, Res> {
         acquire::send_on(&self.shared, self.shared.flights.end(key));
     }
 
-    /// The request at `index`, which the scheduler is seating under the hold whose word is
+    /// The request at `index`, which the scheduler is attaching under the hold whose word is
     /// `seen`, finds a flight in its key's slot. If the flight is one it may ride, it is
-    /// joined to it as its own caller would have joined it: seated as a rider of no trip,
+    /// joined to it as its own caller would have joined it: attached as a rider of no trip,
     /// linked, and swapped onto the flight's list, to be answered and woken by whoever ends
     /// the flight. `true` if the request is decided, joined or refused. `false` if the
     /// flight is not its to ride, or ended first, and the request leads a trip instead.
@@ -1691,7 +1691,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             }
             // One load turns away what the trip would turn away anyway, a kind it is not open
             // to, no room left or too much weight, so only a runner closing it this instant
-            // costs a seat and an unseat.
+            // costs a seat and a detach.
             let seen = self.shared.groups.get(group).load();
             if !(seen.admits(kind, cap) && seen.fits_weight(weight, most)) {
                 continue;
@@ -1752,17 +1752,17 @@ impl<Req, Res> Scheduler<Req, Res> {
 
     /// Seat an explicit ride of `target`, whose cell it already reads. First the ride is
     /// followed to the cell `target` reads, if that is another's; see `resolve_target`. Then it goes by
-    /// the request whose cell it reads now. If that request is seated, its trip stands: the
+    /// the request whose cell it reads now. If that request is attached, its trip stands: the
     /// ride joins it as a rider, with no ticket on the trip word, no weight and no window, to
     /// be finished with it, and moves it up to its own urgency if that is higher, as a rider
-    /// by key does. If it is done, its answer is in the cell already: the ride is seated on
+    /// by key does. If it is done, its answer is in the cell already: the ride is attached to
     /// the trip it took, long since retired, and finished at once, so it reads done. If it
     /// was refused, it has no answer to read, and the ride is refused, as it is for a cancel
     /// and by the policy. A refusal for anything but a cancel is marked in `refused`, for a
     /// ride of this one: one plain store per ride, and no atomic.
     ///
     /// And if `target` still waits, nothing is decided and nothing moves: `false`, for `attach`
-    /// to seat `target` first and come back. `true` once the ride is decided.
+    /// to attach `target` first and come back. `true` once the ride is decided.
     fn attach_follower(
         &mut self,
         index: u16,
@@ -1785,11 +1785,11 @@ impl<Req, Res> Scheduler<Req, Res> {
             return true;
         }
         let cancelled = word.history().cancelled();
-        // A request with an answer of its own is on a trip: seated or done, never refused.
+        // A request with an answer of its own is on a trip: attached or done, never refused.
         let rejected = !cancelled
             && (!self.policy.accepts(word.profile()) || !target_word.role().own_response());
         self.rejected[usize::from(index)] = rejected;
-        // A waiting ride's word is the scheduler's to seat, so the seat fails for a cancel
+        // A waiting ride's word is the scheduler's to attach, so the seat fails for a cancel
         // only, which marks nothing.
         if cancelled
             || rejected
@@ -1799,7 +1799,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         } else if state == State::Done {
             finish(shared, index);
         } else {
-            // Seated on trip zero is a direct departure, which has no trip until something
+            // Attached to trip zero is a direct departure, which has no trip until something
             // comes to ride it: this does. If its end came first, its answer is in its cell
             // already, put before the completion that ended it, and the ride reads it as the
             // ride of a finished request does.
@@ -1819,7 +1819,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             let shared = &self.shared;
             let info = self.groups[group as usize]
                 .as_mut()
-                .expect("a seated request's trip stands");
+                .expect("an attached request's trip stands");
             // The first to board late says so in the trip's word, and reads there whether
             // the runner has ended the trip; whoever boards after it joins a list the
             // runner rings for already.
@@ -2008,7 +2008,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     }
 
     /// `trip` is a batch left held back to grow: say so in its key's word, with the seats
-    /// it has left, so that a request that would only be seated on it takes a seat there
+    /// it has left, so that a request that would only be attached to it takes a seat there
     /// and rings nobody (`Shared::joined_open_batch`). The last seat rings, and the pass it brings
     /// finds the batch full; the hold's end brings a pass of its own.
     ///
@@ -2040,7 +2040,7 @@ impl<Req, Res> Scheduler<Req, Res> {
 
     /// Take back every word that says a batch boards, at the start of a pass, before the
     /// rings are looked at and before any trip is retired: whoever took a seat is in a ring
-    /// by now, and is seated by this pass; whoever comes from here rings, until the pass
+    /// by now, and is attached by this pass; whoever comes from here rings, until the pass
     /// says again which batches board.
     fn close_batches(&mut self) {
         for key in self.open_batches.drain(..) {
@@ -2050,7 +2050,7 @@ impl<Req, Res> Scheduler<Req, Res> {
 
     /// When the hold on `trip` is up, if it is a batch still held back to grow: one with room,
     /// for another member under its cap and for more weight under its weight cap, stamped as it
-    /// was seated, whose hold has not run out. A batch seated while the policy held none was
+    /// was attached, whose hold has not run out. A batch attached while the policy held none was
     /// not stamped, and is not held.
     fn lingers_until(
         &self,
@@ -2226,7 +2226,7 @@ impl<Req, Res> Scheduler<Req, Res> {
 
     /// When the deferred trip at the front of its queue began to count its patience, in
     /// nanoseconds since the pool began, dropping stale entries ahead of it. Every deferred trip
-    /// is stamped, as it is seated or as it becomes deferred, so `None` is an empty queue.
+    /// is stamped, as it is attached or as it becomes deferred, so `None` is an empty queue.
     fn oldest_background(&mut self) -> Option<u64> {
         let priority = Priority::Background;
         let queue = priority.index();
@@ -2360,7 +2360,7 @@ fn nanos(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// The seated request at `node` sits on `trip` from here, in the role it has: for a request
+/// The attached request at `node` sits on `trip` from here, in the role it has: for a request
 /// whose departure the scheduler gives a trip, or takes one from. A promotion or a cancel
 /// may move the word meanwhile, each once. Returns its profile as the swap found it.
 fn reattach(node: &crate::node::Node, group: u16) -> crate::profile::Profile {
@@ -2399,7 +2399,7 @@ fn attach_word<Req, Res>(
 /// `index`, an explicit ride the scheduler has come to, reads `target`'s cell. If `target` has
 /// no answer of its own, a rider or a request off a trip, and reads another's cell, move the
 /// ride's claim there: one add, one store, one leave, and no loop. Returns the word and state
-/// of the request whose cell the ride reads now. Done before the ride is seated or finished,
+/// of the request whose cell the ride reads now. Done before the ride is attached or finished,
 /// so a caller that reads the ride on a trip, or finished, reads the new leader.
 ///
 /// A `target` that still waits is not followed, and nothing moves: its word and state come
@@ -2407,7 +2407,7 @@ fn attach_word<Req, Res>(
 /// `attach`.
 ///
 /// So one step is enough: a target is decided before any ride of it is followed past it. A
-/// target seated as a rider was followed in turn, or joined by key, so its leader owns its
+/// target attached as a rider was followed in turn, or joined by key, so its leader owns its
 /// answer and reads its own cell; a target refused was followed before it was. A ride of a
 /// ride is one link from a cell however it was taken. `release` walks any chain in a loop.
 ///
@@ -2417,7 +2417,7 @@ fn attach_word<Req, Res>(
 /// read refused, so the mark is that claim's. A mark left by an index's claim before is read
 /// only of a keyed rider its trip turned away, whose leader was turned away with it, so
 /// following it reads refused all the same. A target refused for a cancel only, dropped
-/// before it was popped, is followed, as it would have been seated.
+/// before it was popped, is followed, as it would have been attached.
 ///
 /// The add comes first: the ride holds a claim on `target`, so `target` is not released and
 /// holds its claim on the leader, so the leader is not released under the add, finished or
@@ -2533,7 +2533,7 @@ fn each_member<Req, Res>(
 }
 
 /// Turn a request away before any trip: a finish with no seat, which reads refused. The
-/// scheduler is the one party that seats or refuses, so nothing can seat it meanwhile, and no
+/// scheduler is the one party that attaches or refuses, so nothing can attach it meanwhile, and no
 /// loop is needed to make sure.
 fn reject<Req, Res>(shared: &Shared<Req, Res>, index: u16) {
     debug_assert!(

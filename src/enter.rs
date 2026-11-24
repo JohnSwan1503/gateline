@@ -18,7 +18,7 @@
 //! has no flight; see `acquire::dispatch_direct`.
 //!
 //! Whoever joins a flight reads its leader's answer and is no [`Member`] of the lead: the
-//! leader is handed nobody's payload but its own. The scheduler seats a request on a trip
+//! leader is handed nobody's payload but its own. The scheduler attaches a request to a trip
 //! of its own, with its members for the leader to walk, when the request must be decided
 //! there: work that batches, work that caps what it shares a trip with, a pool with no
 //! driver, a policy with a ride window of zero.
@@ -1811,7 +1811,7 @@ mod direct_tests {
         // Other work under the same key: a lookup that batches, with an answer of its own.
         let mut b = pool.enter(Submission::new(Profile::read_batched(), 9).with_key(7));
         assert_eq!(slot(&pool, 7), (true, false, 0), "not on the flight's list");
-        // The scheduler's to seat: a trip of its own, beside the flight.
+        // The scheduler's to attach: a trip of its own, beside the flight.
         tick(&mut scheduler);
         let batch = lead(&mut b);
         assert_eq!(batch.payload(), Some(&9));
@@ -1986,7 +1986,7 @@ mod direct_tests {
         );
         assert_eq!(pool.status().busy(), 2);
         assert_eq!(slot(&pool, 7), (true, false, 1), "beside the flight");
-        // A caller that comes now finds the key held, and is seated on the trip.
+        // A caller that comes now finds the key held, and is attached to the trip.
         let mut c = pool.enter(read());
         tick_at(&mut scheduler, moved());
         assert!(poll(&mut c).is_pending());
@@ -2024,7 +2024,7 @@ mod direct_tests {
         tick(&mut scheduler);
         at_rest(&pool);
         // A policy that lets nobody ride a trip in flight: identical requests share only if
-        // the scheduler seats them together.
+        // the scheduler attaches them together.
         let mut policy = Policy::for_slots(2);
         policy.coalesce_window = [Duration::ZERO; 4];
         let (pool, mut scheduler) = self::pool(2, policy);
@@ -2033,7 +2033,7 @@ mod direct_tests {
         assert!(poll(&mut a).is_pending());
         tick(&mut scheduler);
         let leader = lead(&mut a);
-        assert_eq!(leader.members().count(), 2, "seated together, as ever");
+        assert_eq!(leader.members().count(), 2, "attached together, as ever");
         leader.finish();
         tick(&mut scheduler);
         assert!(matches!(poll(&mut b), Poll::Ready(Entered::NoResponse)));
@@ -2114,7 +2114,7 @@ mod direct_tests {
         // Half a millisecond after it left: in the window.
         GRANTED_LATER.store(5_500_000, Ordering::Relaxed);
         let mut d = pool.enter(read());
-        // Two milliseconds after: too late, and the scheduler's to seat.
+        // Two milliseconds after: too late, and the scheduler's to attach.
         GRANTED_LATER.store(7_000_000, Ordering::Relaxed);
         let mut e = pool.enter(read());
         assert_eq!(second.respond(4), Ok(()));
@@ -2223,7 +2223,7 @@ mod direct_tests {
     }
 
     #[test]
-    fn a_leader_that_waits_alone_and_gives_up_sends_whoever_joined_to_be_seated() {
+    fn a_leader_that_waits_alone_and_gives_up_sends_whoever_joined_to_be_attached() {
         let (pool, mut scheduler) = asleep(1);
         let mut a = pool.enter(Submission::new(Profile::read(), 1).with_key(1));
         let first = lead(&mut a);
@@ -2234,7 +2234,7 @@ mod direct_tests {
         assert!(!has_sole_waiter(&pool), "taken back out");
         assert!(
             scheduler.notified(),
-            "whoever joined is the scheduler's to seat"
+            "whoever joined is the scheduler's to attach"
         );
         // It leads the key's next flight, and waits for the slot in its turn.
         tick(&mut scheduler);
@@ -2283,7 +2283,7 @@ mod direct_tests {
         let (pool, mut scheduler) = pool(1, Policy::for_slots(1));
         let mut a = pool.enter(Submission::new(Profile::read(), 1).with_key(1));
         let first = lead(&mut a);
-        // The scheduler is awake, so the leader is pushed: and the pass that pops it seats
+        // The scheduler is awake, so the leader is pushed: and the pass that pops it attaches
         // it on no trip, with nothing to order it against.
         let mut b = pool.enter(read());
         assert!(!has_sole_waiter(&pool));
@@ -2310,7 +2310,7 @@ mod direct_tests {
 
     /// A more urgent request for the key of a flight whose leader waits alone goes to the
     /// scheduler, which joins it and moves the flight up, and the leader is taken from where
-    /// it waited and seated at that urgency. So the flight goes as soon as the pool admits
+    /// it waited and attached at that urgency. So the flight goes as soon as the pool admits
     /// work that urgent, as a trip moved up does, with no slot given back.
     #[test]
     fn a_flight_moved_up_as_its_leader_waits_alone_goes_when_its_new_urgency_may() {
@@ -2480,7 +2480,7 @@ mod direct_tests {
     }
 
     #[test]
-    fn a_waiting_leader_that_gives_up_before_it_is_seated_leaves_its_riders_to_lead() {
+    fn a_waiting_leader_that_gives_up_before_it_is_attached_leaves_its_riders_to_lead() {
         let (pool, mut scheduler) = pool(1, Policy::for_slots(1));
         let mut a = pool.enter(Submission::new(Profile::read(), 1).with_key(1));
         let first = lead(&mut a);
@@ -2488,7 +2488,7 @@ mod direct_tests {
         let mut c = pool.enter(read());
         let mut d = pool.enter(read());
         drop(b);
-        // The scheduler refuses the leader, ends its flight, and seats the rest afresh: the
+        // The scheduler refuses the leader, ends its flight, and attaches the rest afresh: the
         // first of them leads the key's flight, and the other joins it.
         tick(&mut scheduler);
         tick(&mut scheduler);
@@ -2504,11 +2504,11 @@ mod direct_tests {
     }
 
     #[test]
-    fn a_waiting_leader_that_gives_up_once_seated_leaves_its_riders_unanswered() {
+    fn a_waiting_leader_that_gives_up_once_attached_leaves_its_riders_unanswered() {
         let (pool, mut scheduler) = pool(1, Policy::for_slots(1));
         let mut a = pool.enter(Submission::new(Profile::read(), 1).with_key(1));
         let first = lead(&mut a);
-        // Two leaders wait, so each is seated on a trip, for its place in the queue.
+        // Two leaders wait, so each is attached to a trip, for its place in the queue.
         let mut ahead = pool.enter(Submission::new(Profile::read(), 2).with_key(2));
         let b = pool.enter(read());
         let mut c = pool.enter(read());
@@ -2574,7 +2574,7 @@ mod direct_tests {
 
     /// Work the policy will not take neither rides a flight nor keeps one: the scheduler
     /// refuses it, as it refuses any such request, and a flight it began is ended with it,
-    /// with whoever joined in that moment seated afresh.
+    /// with whoever joined in that moment attached afresh.
     #[test]
     fn work_the_policy_will_not_take_is_refused_and_keeps_no_flight() {
         let mut policy = Policy::for_slots(2);
@@ -2632,7 +2632,7 @@ mod direct_tests {
     }
 
     #[test]
-    fn a_more_urgent_request_that_comes_before_the_leader_is_seated_moves_it_up_too() {
+    fn a_more_urgent_request_that_comes_before_the_leader_is_attached_moves_it_up_too() {
         let (pool, mut scheduler) = pool(1, Policy::for_slots(1));
         let mut a = pool.enter(Submission::new(Profile::read(), 1).with_key(1));
         let first = lead(&mut a);

@@ -150,7 +150,7 @@ fn state_is_read_off_the_role_and_the_reader_word() {
 }
 
 #[test]
-fn unseating_puts_a_seated_request_back_in_the_queue() {
+fn unseating_puts_a_attached_request_back_in_the_queue() {
     let attached = Request::new(COMMIT).attached(Role::Member, 9);
     let back = attached.detached();
     assert_eq!((back.role(), back.group()), (Role::None, 0));
@@ -164,7 +164,7 @@ fn unseating_puts_a_seated_request_back_in_the_queue() {
 }
 
 #[test]
-fn seating_is_off_the_queue_only() {
+fn attaching_is_off_the_queue_only() {
     let waiting = Request::new(COMMIT);
     assert!(
         catch_unwind(|| waiting.attached(Role::None, 0)).is_err(),
@@ -175,7 +175,7 @@ fn seating_is_off_the_queue_only() {
             .attached(Role::Follower, 1)
             .attached(Role::Leader, 2))
         .is_err(),
-        "already seated"
+        "already attached"
     );
     assert!(
         catch_unwind(|| waiting.cancelled().attached(Role::Follower, 1)).is_ok(),
@@ -299,7 +299,7 @@ fn a_cancel_fails_the_seat_decided_before_it() {
 }
 
 #[test]
-fn unseat_clears_the_seat_in_one_move_and_leaves_a_valid_word() {
+fn detach_clears_the_seat_in_one_move_and_leaves_a_valid_word() {
     let request = AtomicRequest::new(Request::new(COMMIT).attached(Role::Follower, 7));
     let prior = request.detach();
     assert_eq!(prior, Request::new(COMMIT).attached(Role::Follower, 7));

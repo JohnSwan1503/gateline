@@ -272,7 +272,7 @@ fn a_rider_may_join_in_flight_within_the_window() {
 }
 
 #[test]
-fn a_rider_cancelled_before_it_is_seated_leaves_no_ticket_on_the_trip() {
+fn a_rider_cancelled_before_it_is_attached_leaves_no_ticket_to_the_trip() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let read = Submission::new(Profile::read(), "work").with_key(7);
@@ -407,7 +407,7 @@ fn an_entry_that_outlives_its_request_is_not_taken_for_the_next_claim_of_its_ind
     );
     a.promote(Priority::Interactive);
     let dispatches = tick(&mut scheduler, now);
-    assert_eq!(dispatches.len(), 1, "seated from the interactive ring");
+    assert_eq!(dispatches.len(), 1, "attached from the interactive ring");
     assert_eq!(dispatches[0].leader, index);
     assert_eq!(
         best_effort.len(),
@@ -430,7 +430,7 @@ fn an_entry_that_outlives_its_request_is_not_taken_for_the_next_claim_of_its_ind
     best_effort.publish(blocked, Entry { index, generation }.to_bits());
     assert!(
         tick(&mut scheduler, now).is_empty(),
-        "neither entry of the old request seats the new one"
+        "neither entry of the old request attaches the new one"
     );
     assert_eq!(b.state(), State::Queued);
     assert_eq!(scheduler.waiting(), 0);
@@ -443,7 +443,7 @@ fn an_entry_that_outlives_its_request_is_not_taken_for_the_next_claim_of_its_ind
     // The held slot is published, stale too; behind it, the new request's own entry.
     best_effort.publish(held, Entry { index, generation }.to_bits());
     let dispatches = tick(&mut scheduler, now);
-    assert_eq!(dispatches.len(), 1, "seated once, from its own entry");
+    assert_eq!(dispatches.len(), 1, "attached once, from its own entry");
     assert_eq!(dispatches[0].leader, index);
     assert_eq!(pool.members(&dispatches[0]).collect::<Vec<_>>(), [index]);
     assert_eq!(b.state(), State::Scheduled);
@@ -482,7 +482,7 @@ fn an_entry_whose_serial_is_not_the_nodes_is_skipped_without_touching_the_node()
     assert_eq!(
         scheduler.waiting(),
         0,
-        "and nothing seated to wait for the slot"
+        "and nothing attached to wait for the slot"
     );
     assert_eq!(ticket.state(), State::Queued);
     assert_eq!(
@@ -492,7 +492,7 @@ fn an_entry_whose_serial_is_not_the_nodes_is_skipped_without_touching_the_node()
     );
     assert_eq!(node.generation(), generation);
 
-    // Once its producer publishes and the slot is back, the request's own entry seats it.
+    // Once its producer publishes and the slot is back, the request's own entry attaches it.
     interactive.publish(blocked, wrong.to_bits());
     pool.complete(&dispatches[0]);
     let dispatches = tick(&mut scheduler, now);
@@ -2138,7 +2138,7 @@ fn a_ride_of_a_finished_ticket_resolves_at_once() {
     let mut e = pool.follow(&a);
     assert!(
         tick(&mut scheduler, now).is_empty(),
-        "no trip: finished as it is seated"
+        "no trip: finished as it is attached"
     );
     assert_eq!(e.state(), State::Done);
     assert_eq!(responded(e.poll(&mut cx)), Some(42));
@@ -2172,8 +2172,8 @@ fn a_ride_of_a_rider_reads_the_leader() {
         ),
         (3, 1)
     );
-    // A ride of a rider not yet seated targets the rider, and follows it to the leader when
-    // the scheduler seats them both.
+    // A ride of a rider not yet attached targets the rider, and follows it to the leader when
+    // the scheduler attaches them both.
     let late = pool.submit(read);
     let mut following = pool.follow(&late);
     assert_eq!(leader_of(&following), late.index());
@@ -2196,9 +2196,9 @@ fn a_ride_of_a_rider_reads_the_leader() {
     assert_eq!(responded(following.poll(&mut cx)), Some(42));
 }
 
-/// A ride of a ride not yet seated targets that ride, not the request it names: the scheduler
-/// moves the ride's claim as it seats it, so what it named may be released under a later add.
-/// The scheduler follows both to the leader, and a ride of the seated ride goes straight there.
+/// A ride of a ride not yet attached targets that ride, not the request it names: the scheduler
+/// moves the ride's claim as it attaches it, so what it named may be released under a later add.
+/// The scheduler follows both to the leader, and a ride of the attached ride goes straight there.
 #[test]
 fn a_ride_of_a_waiting_ride_targets_the_ride() {
     let (pool, mut scheduler) = pool(1);
@@ -2249,7 +2249,7 @@ fn a_ride_of_a_waiting_ride_targets_the_ride() {
     assert_eq!(responded(third.poll(&mut cx)), Some(42));
 }
 
-/// A ride of a ride not yet seated, of a request already done: the scheduler finishes the first
+/// A ride of a ride not yet attached, of a request already done: the scheduler finishes the first
 /// ride at once and follows the second through it to the cell it reads.
 #[test]
 fn a_ride_of_a_waiting_ride_of_a_finished_request_reads_the_answer() {
@@ -2282,7 +2282,7 @@ fn a_ride_of_a_waiting_ride_of_a_finished_request_reads_the_answer() {
 }
 
 /// The same with both rides taken while the trip is in flight, and the trip retired in the
-/// pass that seats them: retiring comes before admitting, so both find the leader done.
+/// pass that attaches them: retiring comes before admitting, so both find the leader done.
 #[test]
 fn a_ride_of_a_waiting_ride_of_a_trip_that_retires_first_reads_the_answer() {
     let (pool, mut scheduler) = pool(1);
@@ -2311,10 +2311,10 @@ fn a_ride_of_a_waiting_ride_of_a_trip_that_retires_first_reads_the_answer() {
     assert_eq!(responded(second.poll(&mut cx)), Some(42));
 }
 
-/// A ride of a ride not yet seated, whose ticket drops before the scheduler pops it: the first
+/// A ride of a ride not yet attached, whose ticket drops before the scheduler pops it: the first
 /// ride is refused, and the second still follows it to the cell it read.
 #[test]
-fn a_ride_of_a_ride_dropped_before_it_is_seated_reads_the_answer() {
+fn a_ride_of_a_ride_dropped_before_it_is_attached_reads_the_answer() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -2337,10 +2337,10 @@ fn a_ride_of_a_ride_dropped_before_it_is_seated_reads_the_answer() {
 }
 
 /// A ride promoted past its target is popped while the target still waits in a lower ring. The
-/// scheduler seats the target first and the ride on its trip, and the ride's urgency moves the
+/// scheduler attaches the target first and the ride on its trip, and the ride's urgency moves the
 /// trip up, past work that was ahead of the target.
 #[test]
-fn a_ride_promoted_past_its_target_is_seated_after_it() {
+fn a_ride_promoted_past_its_target_is_attached_after_it() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -2381,9 +2381,9 @@ fn a_ride_promoted_past_its_target_is_seated_after_it() {
 
 /// The window [`Ticket::promote`] leaves open, by hand: the urgency is raised in the word, a
 /// ride is taken at it, and the scheduler passes before the promotion's push. The ride is
-/// popped from a ring its target is not in yet, and seated after it all the same.
+/// popped from a ring its target is not in yet, and attached after it all the same.
 #[test]
-fn a_ride_taken_mid_promotion_of_its_target_is_seated_after_it() {
+fn a_ride_taken_mid_promotion_of_its_target_is_attached_after_it() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -2407,7 +2407,7 @@ fn a_ride_taken_mid_promotion_of_its_target_is_seated_after_it() {
     );
     assert_eq!(dispatches[0].leader, target.index());
     assert_eq!(follower.state(), State::Scheduled);
-    // The promotion's push, late: the request it names is long seated.
+    // The promotion's push, late: the request it names is long attached.
     shared.push(target.index(), Priority::Critical);
     assert!(tick(&mut scheduler, now).is_empty());
     assert_eq!(pool.respond(target.index(), 42), Ok(()));
@@ -2419,9 +2419,9 @@ fn a_ride_taken_mid_promotion_of_its_target_is_seated_after_it() {
 /// The same window, with the ride taken before it opens: the ride sits behind its target in the
 /// ring they share, the target's urgency is raised in the word, and the scheduler passes before
 /// the promotion's push. The target's entry is left to the ring above, and the ride behind it is
-/// seated after the target all the same.
+/// attached after the target all the same.
 #[test]
-fn a_ride_popped_mid_promotion_of_its_target_is_seated_after_it() {
+fn a_ride_popped_mid_promotion_of_its_target_is_attached_after_it() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -2454,10 +2454,10 @@ fn a_ride_popped_mid_promotion_of_its_target_is_seated_after_it() {
 
 /// A ride's promotion, the other way round, by hand: the urgency is raised in the word, the
 /// scheduler pops the ride's first entry and leaves it to the ring above, and the promotion's
-/// push comes after the target is seated. The ride is seated from that entry, above its trip,
+/// push comes after the target is attached. The ride is attached from that entry, above its trip,
 /// and takes the trip up with it: no entry of it is left to.
 #[test]
-fn a_ride_seated_above_its_trip_moves_the_trip_up() {
+fn a_ride_attached_above_its_trip_moves_the_trip_up() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -2497,11 +2497,11 @@ fn a_ride_seated_above_its_trip_moves_the_trip_up() {
     assert_eq!(ahead.state(), State::Scheduled);
 }
 
-/// A ride of a ride of a ride, none seated, and the last promoted: it is popped first, and the
-/// scheduler seats the target and each ride below it before it, the deepest first, so each
-/// finds what it rides seated and all read the target's cell.
+/// A ride of a ride of a ride, none attached, and the last promoted: it is popped first, and the
+/// scheduler attaches the target and each ride below it before it, the deepest first, so each
+/// finds what it rides attached and all read the target's cell.
 #[test]
-fn a_ride_promoted_past_a_chain_of_waiting_rides_is_seated_after_them_all() {
+fn a_ride_promoted_past_a_chain_of_waiting_rides_is_attached_after_them_all() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -2547,7 +2547,7 @@ fn a_ride_promoted_past_a_chain_of_waiting_rides_is_seated_after_them_all() {
 /// The same sixty thousand long, on a thread with a small stack: the scheduler goes down the
 /// chain and back up it in a loop, with room it had from the start.
 #[test]
-fn a_ride_promoted_past_a_long_chain_is_seated_on_a_small_stack() {
+fn a_ride_promoted_past_a_long_chain_is_attached_to_a_small_stack() {
     const LINKS: u16 = if cfg!(miri) { 500 } else { 60_000 };
     let chain = || {
         let (pool, mut scheduler) = Pool::<(), Box<u64>>::new(1, LINKS + 1, Policy::for_slots(1));
@@ -2599,7 +2599,7 @@ fn a_ride_promoted_past_a_long_chain_is_seated_on_a_small_stack() {
         .unwrap();
 }
 
-/// A ride promoted past a keyed request that still waits: the request is seated first, as a
+/// A ride promoted past a keyed request that still waits: the request is attached first, as a
 /// rider of the trip its key names, and the ride follows it to that trip's leader.
 #[test]
 fn a_ride_promoted_past_a_waiting_keyed_rider_follows_it_to_the_leader() {
@@ -2678,7 +2678,7 @@ fn a_ride_of_a_refused_ride_is_refused() {
     assert_eq!(
         dispatches.len(),
         1,
-        "the target departs, seated before the ride"
+        "the target departs, attached before the ride"
     );
     assert_eq!(first.poll(&mut cx), Poll::Ready(Outcome::Rejected));
     let mut second = pool.follow(&first);
@@ -2706,7 +2706,7 @@ fn a_ride_of_a_refused_ride_is_refused() {
     );
 }
 
-/// A ride of a ride not yet seated, of a batch member: the first ride reads the member's cell,
+/// A ride of a ride not yet attached, of a batch member: the first ride reads the member's cell,
 /// and so does the second, not the cell of the member's trip leader.
 #[test]
 fn a_ride_of_a_waiting_ride_of_a_member_reads_the_members_answer() {
@@ -2734,8 +2734,8 @@ fn a_ride_of_a_waiting_ride_of_a_member_reads_the_members_answer() {
     );
 }
 
-/// Sixty thousand rides, each of the one before, all taken before the scheduler seats any, on a
-/// thread with a small stack. Each is followed to the leader as it is seated, so the last
+/// Sixty thousand rides, each of the one before, all taken before the scheduler attaches any, on a
+/// thread with a small stack. Each is followed to the leader as it is attached, so the last
 /// ticket out frees one index, not the chain.
 #[test]
 fn a_long_chain_of_rides_drops_on_a_small_stack() {
@@ -2822,7 +2822,7 @@ fn a_release_walks_a_chain_of_any_length_in_a_loop() {
 }
 
 /// The scheduler's adds do not look for the limit: a ride it follows to a leader at 2^30 readers,
-/// seated or done, is seated or finished all the same, and no pass panics.
+/// attached or done, is attached or finished all the same, and no pass panics.
 #[test]
 fn a_ride_followed_to_a_leader_at_the_limit_does_not_panic_the_scheduler() {
     let (pool, mut scheduler) = pool(1);
@@ -2838,7 +2838,7 @@ fn a_ride_followed_to_a_leader_at_the_limit_does_not_panic_the_scheduler() {
     let mut second = pool.follow(&first);
     word.reset(LIMIT);
     tick(&mut scheduler, now);
-    assert_eq!(leader_of(&second), index, "followed while seated");
+    assert_eq!(leader_of(&second), index, "followed while attached");
     assert_eq!(readers(&pool, index).count, LIMIT + 1);
     word.reset(3);
     assert_eq!(pool.respond(index, 42), Ok(()));
@@ -2862,7 +2862,7 @@ fn a_ride_followed_to_a_leader_at_the_limit_does_not_panic_the_scheduler() {
 }
 
 #[test]
-fn a_ride_dropped_before_it_is_seated_is_refused_and_leaves_its_target() {
+fn a_ride_dropped_before_it_is_attached_is_refused_and_leaves_its_target() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let a = pool.submit(Submission::new(Profile::write(), "work"));
@@ -3195,9 +3195,9 @@ fn driven(policy: Policy) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
     (pool, scheduler)
 }
 
-/// With no room the scheduler could only seat a submission and leave its trip waiting. So
+/// With no room the scheduler could only attach a submission and leave its trip waiting. So
 /// the submission marks its rank, as the scheduler would have, and rings nobody: whoever
-/// gives the slot back rings, and one pass seats the request and sends it off.
+/// gives the slot back rings, and one pass attaches the request and sends it off.
 #[test]
 fn a_submission_that_finds_no_room_marks_its_rank_and_rings_nobody() {
     let (pool, mut scheduler) = driven(Policy::for_slots(1));
@@ -3223,7 +3223,7 @@ fn a_submission_that_finds_no_room_marks_its_rank_and_rings_nobody() {
     pool.complete(&running[0]);
     assert!(scheduler.notified(), "by whoever gave the slot back");
     let next = tick(&mut scheduler, now);
-    assert_eq!(next.len(), 1, "seated and sent off by the one pass");
+    assert_eq!(next.len(), 1, "attached and sent off by the one pass");
     assert_eq!(next[0].leader, second.index());
     assert_eq!(pool.status().queued(), 0, "and nothing waits at its rank");
     pool.complete(&next[0]);
@@ -3399,7 +3399,7 @@ fn a_trip_open_to_riders_is_finished_by_the_scheduler() {
 /// rings for it as it completes the trip, and the pass that comes finishes it, reading the
 /// answer the runner put.
 #[test]
-fn a_ride_seated_after_its_trip_left_is_rung_for_and_finished_by_the_scheduler() {
+fn a_ride_attached_after_its_trip_left_is_rung_for_and_finished_by_the_scheduler() {
     let (pool, mut scheduler) = driven(Policy::for_slots(1));
     let now = Instant::now();
     let mut cx = Context::from_waker(Waker::noop());
@@ -3427,7 +3427,7 @@ fn a_ride_seated_after_its_trip_left_is_rung_for_and_finished_by_the_scheduler()
     assert_eq!(responded(Pin::new(&mut follower).poll(&mut cx)), Some(7));
 }
 
-/// A runner ends its trip and then finishes whom it was sent with. A ride, by name, seated
+/// A runner ends its trip and then finishes whom it was sent with. A ride, by name, attached
 /// on the trip between the two finds the trip over in the word its boarding returns, and the
 /// scheduler finishes it there and then: the runner read no word of it, and rings for
 /// nobody. Here the runner's completion is taken in its two halves, with a pass between.
@@ -3571,7 +3571,7 @@ fn a_submission_the_scheduler_has_something_to_decide_for_rings() {
     lingers.batch_linger = Duration::from_millis(1);
     assert!(
         !quiet(lingers, true, Submission::new(batch, "b").with_key(7)),
-        "a batch's hold counts from the pass that seats it"
+        "a batch's hold counts from the pass that attaches it"
     );
     let mut picky = one();
     picky.accepts = |profile| profile.priority() != Priority::Critical;
@@ -3645,8 +3645,8 @@ fn a_batch_with_one_seat_left_does_not_board() {
 }
 
 /// A batch the scheduler holds back to grow says so in its key's word. A request that
-/// would only be seated on it takes a seat there, and rings nobody; the last seat rings,
-/// and the pass that brings seats everyone and sends the batch off.
+/// would only be attached to it takes a seat there, and rings nobody; the last seat rings,
+/// and the pass that brings attaches everyone and sends the batch off.
 #[test]
 fn a_request_for_a_batch_that_boards_takes_a_seat_and_rings_nobody() {
     let (pool, mut scheduler) = holding();
@@ -3654,7 +3654,7 @@ fn a_request_for_a_batch_that_boards_takes_a_seat_and_rings_nobody() {
     let first = pool.submit(row());
     assert!(
         scheduler.notified(),
-        "the first of a batch is seated at once"
+        "the first of a batch is attached at once"
     );
     assert!(tick(&mut scheduler, now).is_empty(), "held back to grow");
     assert!(scheduler.try_park());
@@ -3699,7 +3699,7 @@ fn a_batch_that_boards_leaves_with_whoever_took_a_seat_when_its_hold_is_up() {
     assert!(scheduler.try_park());
     let rest: Vec<_> = (0..5).map(|_| pool.submit(asked())).collect();
     assert!(!scheduler.notified(), "none of them rings");
-    // A pass for something else seats them, and says again that the batch boards.
+    // A pass for something else attaches them, and says again that the batch boards.
     let (ticked, dispatches) = timed(&mut scheduler, now + linger / 2);
     assert!(dispatches.is_empty(), "still held");
     assert_eq!(ticked.wake_at, Some(now + linger));
@@ -3718,7 +3718,7 @@ fn a_batch_that_boards_leaves_with_whoever_took_a_seat_when_its_hold_is_up() {
     assert!(pool.shared().flights.look(9).free());
 }
 
-/// A request the scheduler must do more for than seat it on the batch rings, as it always
+/// A request the scheduler must do more for than attach it to the batch rings, as it always
 /// has: one for another key; one more urgent than the batch, which moves it up; one that
 /// asks for fewer aboard, or for less weight, which caps it.
 #[test]
@@ -3755,7 +3755,7 @@ fn a_request_a_boarding_batch_must_change_for_rings() {
 }
 
 /// A batch capped by weight does not board by its word, which has no room to say how much
-/// it still carries: whoever comes for it rings, and the scheduler seats it at once.
+/// it still carries: whoever comes for it rings, and the scheduler attaches it at once.
 #[test]
 fn a_batch_capped_by_weight_boards_through_the_scheduler() {
     let (pool, mut scheduler) = holding();

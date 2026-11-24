@@ -181,7 +181,7 @@ mod tests {
     type A = usize;
 
     /// One pass, and the departures it sent.
-    fn pass(scheduler: &mut Scheduler<P, A>) -> Vec<Dispatch> {
+    fn tick(scheduler: &mut Scheduler<P, A>) -> Vec<Dispatch> {
         let mut departures = Vec::new();
         scheduler.tick(Instant::now(), &mut |departure| departures.push(departure));
         departures
@@ -195,7 +195,7 @@ mod tests {
     fn a_job_answers_its_member_and_gives_the_slot_back_as_it_drops() {
         let (pool, mut scheduler) = Pool::<P, A>::new(1, 8, Policy::for_slots(1));
         let mut ticket = pool.submit(Submission::new(Profile::write(), "hello"));
-        let departures = pass(&mut scheduler);
+        let departures = tick(&mut scheduler);
         let job = pool.job(departures[0]);
         assert_eq!(job.slot(), 1);
         assert_eq!(job.dispatch(), &departures[0]);
@@ -211,7 +211,7 @@ mod tests {
         drop(members);
         drop(job);
         assert_eq!(pool.status().busy(), 0, "the slot is back");
-        pass(&mut scheduler);
+        tick(&mut scheduler);
         let Poll::Ready(Outcome::Done(answer)) = ticket.poll(&mut cx()) else {
             panic!("answered")
         };
@@ -224,15 +224,15 @@ mod tests {
         let (pool, mut scheduler) = Pool::<P, A>::new(1, 8, Policy::for_slots(1));
         // The slot is held, so the three gather into one batch while they wait.
         let mut held = pool.submit(Submission::new(Profile::write(), "held"));
-        let first = pass(&mut scheduler);
+        let first = tick(&mut scheduler);
         let mut tickets: Vec<_> = ["a", "bb", "ccc"]
             .into_iter()
             .map(|text| pool.submit(Submission::new(BATCHED, text).keyed(7)))
             .collect();
-        assert!(pass(&mut scheduler).is_empty());
+        assert!(tick(&mut scheduler).is_empty());
         drop(pool.job(first[0]));
         assert_eq!(held.poll(&mut cx()), Poll::Ready(Outcome::NoResponse));
-        let departures = pass(&mut scheduler);
+        let departures = tick(&mut scheduler);
         assert_eq!(departures.len(), 1, "one batch");
         let job = pool.job(departures[0]);
         let asked: Vec<_> = job
@@ -248,7 +248,7 @@ mod tests {
         }
         drop(asked);
         drop(job);
-        pass(&mut scheduler);
+        tick(&mut scheduler);
         let outcomes: Vec<_> = tickets
             .iter_mut()
             .map(|ticket| match ticket.poll(&mut cx()) {
@@ -264,7 +264,7 @@ mod tests {
     fn a_runner_that_panics_holds_no_slot_and_leaves_nobody_waiting() {
         let (pool, mut scheduler) = Pool::<P, A>::new(1, 8, Policy::for_slots(1));
         let mut ticket = pool.submit(Submission::new(Profile::write(), "hello"));
-        let departures = pass(&mut scheduler);
+        let departures = tick(&mut scheduler);
         let ran = catch_unwind(AssertUnwindSafe(|| {
             let job = pool.job(departures[0]);
             let member = job.members().next().expect("the one aboard");
@@ -273,17 +273,17 @@ mod tests {
         }));
         assert!(ran.is_err());
         assert_eq!(pool.status().busy(), 0, "the slot came back as it unwound");
-        pass(&mut scheduler);
+        tick(&mut scheduler);
         assert_eq!(ticket.poll(&mut cx()), Poll::Ready(Outcome::NoResponse));
         // And the pool goes on.
         let mut next = pool.submit(Submission::new(Profile::write(), "next"));
-        let departures = pass(&mut scheduler);
+        let departures = tick(&mut scheduler);
         let job = pool.job(departures[0]);
         for member in job.members() {
             member.respond(1).unwrap();
         }
         drop(job);
-        pass(&mut scheduler);
+        tick(&mut scheduler);
         assert!(matches!(
             next.poll(&mut cx()),
             Poll::Ready(Outcome::Done(answer)) if *answer == 1

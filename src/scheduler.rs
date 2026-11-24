@@ -171,11 +171,11 @@ pub struct Dispatch {
 /// expiring, deferred work running out of patience, a fence running out of patience. A
 /// driver sleeps until `next` or the next ring, whichever comes first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Passed {
+pub struct Tick {
     /// How many trips departed.
-    pub departed: usize,
+    pub dispatched: usize,
     /// When to pass again even if nothing rings.
-    pub next: Option<Instant>,
+    pub wake_at: Option<Instant>,
 }
 
 /// Where a pass gets the time. The core reads no clock of its own: a driver hands one to
@@ -483,9 +483,9 @@ impl<P, A> Scheduler<P, A> {
     /// panics, the pass unwinds part-way through, and what it had begun stays half done: a
     /// trip taken from its queue and not put back, say. No later pass repairs that.
     /// `Instant::now` does not panic.
-    pub fn tick(&mut self, mut clock: impl Clock, dispatch: &mut dyn FnMut(Dispatch)) -> Passed {
+    pub fn tick(&mut self, mut clock: impl Clock, dispatch: &mut dyn FnMut(Dispatch)) -> Tick {
         let mut now = Now::new(&mut clock);
-        probe!(Pass);
+        probe!(Tick);
         #[cfg(probe)]
         let did = {
             use crate::probe::{
@@ -510,9 +510,12 @@ impl<P, A> Scheduler<P, A> {
         }
         #[cfg(probe)]
         if did() == before {
-            probe!(PassIdle);
+            probe!(TickIdle);
         }
-        Passed { departed, next }
+        Tick {
+            dispatched: departed,
+            wake_at: next,
+        }
     }
 
     /// Say whether this pass leaves the pool with no room for interactive work, if that

@@ -38,7 +38,7 @@ use crate::{
         Request,
         Role,
     },
-    scheduler::Passed,
+    scheduler::Tick,
     trip::Progress,
 };
 
@@ -50,11 +50,11 @@ fn pool(slots: u16) -> (Pool<P, A>, Scheduler<P, A>) {
     Pool::new(slots, 32, Policy::for_slots(slots))
 }
 
-fn pass<P, A>(scheduler: &mut Scheduler<P, A>, now: Instant) -> Vec<Dispatch> {
+fn tick<P, A>(scheduler: &mut Scheduler<P, A>, now: Instant) -> Vec<Dispatch> {
     timed(scheduler, now).1
 }
 
-fn timed<P, A>(scheduler: &mut Scheduler<P, A>, now: Instant) -> (Passed, Vec<Dispatch>) {
+fn timed<P, A>(scheduler: &mut Scheduler<P, A>, now: Instant) -> (Tick, Vec<Dispatch>) {
     let mut departures = Vec::new();
     let passed = scheduler.tick(now, &mut |departure| departures.push(departure));
     (passed, departures)
@@ -90,7 +90,7 @@ fn solo_requests_each_take_a_slot_and_finish_as_their_runner_completes() {
     let c = pool.submit(Submission::new(Profile::write(), "work"));
     assert_eq!(a.state(), State::Queued);
 
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 2, "two slots");
     assert_eq!(pool.status().busy(), 2);
     assert_eq!(a.state(), State::Scheduled);
@@ -115,12 +115,12 @@ fn solo_requests_each_take_a_slot_and_finish_as_their_runner_completes() {
         "finished by their runners, with no pass"
     );
 
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1, "the third goes once a slot is back");
     assert_eq!((a.state(), b.state()), (State::Done, State::Done));
     assert_eq!(departures[0].leader, c.index());
     pool.complete(&departures[0]);
-    assert!(pass(&mut scheduler, now).is_empty());
+    assert!(tick(&mut scheduler, now).is_empty());
     assert_eq!(c.state(), State::Done);
 
     let index = a.index();
@@ -139,7 +139,7 @@ fn identical_reads_ride_one_trip() {
     let now = Instant::now();
     let read = Submission::new(Profile::read(), "work").keyed(7);
     let tickets: Vec<Ticket<'_, P, A>> = (0..3).map(|_| pool.submit(read)).collect();
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
     let departure = &departures[0];
     assert_eq!(pool.members(departure).count(), 3);
@@ -154,7 +154,7 @@ fn identical_reads_ride_one_trip() {
             .all(|t| t.request().trip() == departure.group)
     );
     pool.complete(departure);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert!(tickets.iter().all(|t| t.state() == State::Done));
 }
 
@@ -173,7 +173,7 @@ fn keys_made_by_hashing_agree_across_threads_and_share_a_trip() {
 
     let same: Vec<Ticket<'_, P, A>> = (0..3).map(|_| pool.submit(read("rows/7"))).collect();
     let other = pool.submit(read("rows/8"));
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1, "one slot, and one trip for the key");
     assert_eq!(pool.members(&departures[0]).count(), 3);
     assert_eq!(
@@ -186,9 +186,9 @@ fn keys_made_by_hashing_agree_across_threads_and_share_a_trip() {
             .all(|t| t.request().trip() == departures[0].group)
     );
     pool.complete(&departures[0]);
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(other.state(), State::Done);
 }
 
@@ -206,7 +206,7 @@ fn distinct_writes_batch_up_to_the_smallest_cap() {
             })
         })
         .collect();
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 2);
     assert_eq!(
         pool.members(&departures[0]).count(),
@@ -226,7 +226,7 @@ fn a_key_of_zero_shares_nothing() {
     let (pool, mut scheduler) = pool(4);
     let a = pool.submit(Submission::new(Profile::read(), "work"));
     let b = pool.submit(Submission::new(Profile::read(), "work"));
-    let departures = pass(&mut scheduler, Instant::now());
+    let departures = tick(&mut scheduler, Instant::now());
     assert_eq!(departures.len(), 2);
     assert_ne!(a.request().trip(), b.request().trip());
 }
@@ -237,10 +237,10 @@ fn a_rider_may_join_in_flight_within_the_window() {
     let now = Instant::now();
     let read = Submission::new(Profile::read(), "work").keyed(7);
     let a = pool.submit(read);
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
     let b = pool.submit(read);
-    assert!(pass(&mut scheduler, now).is_empty(), "no new trip");
+    assert!(tick(&mut scheduler, now).is_empty(), "no new trip");
     assert_eq!(b.request().role(), Role::Follower);
     assert_eq!(b.request().trip(), a.request().trip());
     assert_eq!(pool.trip(departures[0].group).cohort(u16::MAX), 2);
@@ -252,7 +252,7 @@ fn a_rider_may_join_in_flight_within_the_window() {
     let late = pool.submit(read);
     let after_window = now + scheduler.policy().coalesce_window(Priority::Interactive) * 2;
     assert!(
-        pass(&mut scheduler, after_window).is_empty(),
+        tick(&mut scheduler, after_window).is_empty(),
         "no slot for a new trip"
     );
     assert_eq!(
@@ -261,7 +261,7 @@ fn a_rider_may_join_in_flight_within_the_window() {
         "too late to ride: leads its own"
     );
     pool.complete(&departures[0]);
-    let departures = pass(&mut scheduler, after_window);
+    let departures = tick(&mut scheduler, after_window);
     assert_eq!(
         (a.state(), b.state()),
         (State::Done, State::Done),
@@ -280,7 +280,7 @@ fn a_rider_cancelled_before_it_is_seated_leaves_no_ticket_on_the_trip() {
     let rider = pool.submit(read);
     let index = rider.index();
     drop(rider);
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1, "the leader still departs");
     assert_eq!(
         pool.members(&departures[0]).collect::<Vec<_>>(),
@@ -305,13 +305,13 @@ fn a_rider_whose_trip_closes_as_it_joins_leads_a_new_one() {
     let now = Instant::now();
     let read = Submission::new(Profile::read(), "work").keyed(7);
     let leader = pool.submit(read);
-    let first = pass(&mut scheduler, now);
+    let first = tick(&mut scheduler, now);
     assert_eq!(first.len(), 1);
     let rider = pool.submit(read);
     // A runner's `complete` closes the trip word first and pushes it to be retired last.
     // This is the instant between: closed, and still the open trip for its key.
     pool.shared().trips.get(first[0].group).close();
-    let second = pass(&mut scheduler, now);
+    let second = tick(&mut scheduler, now);
     assert_eq!(second.len(), 1, "turned away from the trip: it leads");
     assert_eq!(second[0].leader, rider.index());
     assert_eq!(rider.request().role(), Role::Leader);
@@ -323,7 +323,7 @@ fn a_rider_whose_trip_closes_as_it_joins_leads_a_new_one() {
     );
     pool.complete(&first[0]);
     pool.complete(&second[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!((leader.state(), rider.state()), (State::Done, State::Done));
 }
 
@@ -337,7 +337,7 @@ fn cancelled_while_waiting_is_refused_and_freed() {
         pool.shared().requests.is_claimed(index),
         "the scheduler has the last touch"
     );
-    assert!(pass(&mut scheduler, Instant::now()).is_empty());
+    assert!(tick(&mut scheduler, Instant::now()).is_empty());
     assert!(!pool.shared().requests.is_claimed(index));
     assert_eq!(pool.status().busy(), 0);
 }
@@ -348,12 +348,12 @@ fn cancelled_on_a_trip_runs_regardless_and_is_freed_at_the_end() {
     let now = Instant::now();
     let ticket = pool.submit(Submission::new(Profile::write(), "work"));
     let index = ticket.index();
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
     drop(ticket);
     assert!(pool.shared().requests.is_claimed(index));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert!(!pool.shared().requests.is_claimed(index));
 }
 
@@ -362,20 +362,20 @@ fn a_promotion_moves_a_waiting_trip_up() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let busy = pool.submit(Submission::new(Profile::write(), "work"));
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
     let deferred = pool.submit(Submission::new(
         Profile::write().with_priority(Priority::Background),
         "work",
     ));
     let interactive = pool.submit(Submission::new(Profile::write(), "work"));
-    assert!(pass(&mut scheduler, now).is_empty(), "no slot");
+    assert!(tick(&mut scheduler, now).is_empty(), "no slot");
     assert_eq!(scheduler.waiting(), 2);
 
     deferred.promote(Priority::Critical);
     assert_eq!(deferred.request().profile().priority(), Priority::Critical);
     pool.complete(&departures[0]);
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
     assert_eq!(
         departures[0].leader,
@@ -397,7 +397,7 @@ fn an_entry_that_outlives_its_request_is_not_taken_for_the_next_claim_of_its_ind
     let a = pool.submit(Submission::new(low, "a"));
     let (index, serial) = (a.index(), pool.shared().requests.get(a.index()).serial());
     a.promote(Priority::Interactive);
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1, "seated from the interactive ring");
     assert_eq!(departures[0].leader, index);
     assert_eq!(
@@ -406,7 +406,7 @@ fn an_entry_that_outlives_its_request_is_not_taken_for_the_next_claim_of_its_ind
         "the stale entry waits behind the unpublished front"
     );
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(a.state(), State::Done);
     drop(a);
     assert!(!pool.shared().requests.is_claimed(index), "freed");
@@ -420,7 +420,7 @@ fn an_entry_that_outlives_its_request_is_not_taken_for_the_next_claim_of_its_ind
     // The front is published at last, as an entry of the index under the old serial.
     opportunistic.publish(blocked, Entry { index, serial }.to_bits());
     assert!(
-        pass(&mut scheduler, now).is_empty(),
+        tick(&mut scheduler, now).is_empty(),
         "neither entry of the old request seats the new one"
     );
     assert_eq!(b.state(), State::Queued);
@@ -433,7 +433,7 @@ fn an_entry_that_outlives_its_request_is_not_taken_for_the_next_claim_of_its_ind
 
     // The held slot is published, stale too; behind it, the new request's own entry.
     opportunistic.publish(held, Entry { index, serial }.to_bits());
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1, "seated once, from its own entry");
     assert_eq!(departures[0].leader, index);
     assert_eq!(pool.members(&departures[0]).collect::<Vec<_>>(), [index]);
@@ -452,7 +452,7 @@ fn an_entry_whose_serial_is_not_the_nodes_is_skipped_without_touching_the_node()
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let busy = pool.submit(Submission::new(Profile::write(), "busy"));
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1, "the one slot is taken");
     // The request's own entry waits behind a producer that has not published.
     let interactive = pool.shared().queue.ring(Priority::Interactive);
@@ -465,7 +465,7 @@ fn an_entry_whose_serial_is_not_the_nodes_is_skipped_without_touching_the_node()
         serial: serial.wrapping_add(1),
     };
     pool.shared().queue.push(Priority::Critical, wrong);
-    assert!(pass(&mut scheduler, now).is_empty());
+    assert!(tick(&mut scheduler, now).is_empty());
     assert!(
         pool.shared().queue.ring(Priority::Critical).is_empty(),
         "popped"
@@ -486,7 +486,7 @@ fn an_entry_whose_serial_is_not_the_nodes_is_skipped_without_touching_the_node()
     // Once its producer publishes and the slot is back, the request's own entry seats it.
     interactive.publish(blocked, wrong.to_bits());
     pool.complete(&departures[0]);
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
     assert_eq!(departures[0].leader, ticket.index());
     assert_eq!(busy.state(), State::Done);
@@ -497,16 +497,16 @@ fn deferred_goes_first_once_patience_runs_out() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let busy = pool.submit(Submission::new(Profile::write(), "work"));
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     let deferred = pool.submit(Submission::new(
         Profile::write().with_priority(Priority::Background),
         "work",
     ));
     let interactive = pool.submit(Submission::new(Profile::write(), "work"));
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     pool.complete(&departures[0]);
     let later = now + scheduler.policy().patience * 2;
-    let departures = pass(&mut scheduler, later);
+    let departures = tick(&mut scheduler, later);
     assert_eq!(
         departures[0].leader,
         deferred.index(),
@@ -521,12 +521,12 @@ fn an_exclusive_job_fences_drains_and_runs_alone() {
     let (pool, mut scheduler) = pool(2);
     let now = Instant::now();
     let busy = pool.submit(Submission::new(Profile::write(), "work"));
-    let running = pass(&mut scheduler, now);
+    let running = tick(&mut scheduler, now);
     assert_eq!(running.len(), 1);
 
     let exclusive = pool.submit(Submission::new(EXCLUSIVE, "work"));
     assert!(
-        pass(&mut scheduler, now).is_empty(),
+        tick(&mut scheduler, now).is_empty(),
         "waiting for the drain"
     );
     assert_eq!(pool.status().exclusive(), ExclusiveState::Draining);
@@ -534,14 +534,14 @@ fn an_exclusive_job_fences_drains_and_runs_alone() {
 
     let fenced_out = pool.submit(Submission::new(Profile::write(), "work"));
     assert!(
-        pass(&mut scheduler, now).is_empty(),
+        tick(&mut scheduler, now).is_empty(),
         "nothing ordinary passes a fence"
     );
     let probe = pool.submit(Submission::new(
         Profile::read().with_priority(Priority::Critical),
         "work",
     ));
-    let passing = pass(&mut scheduler, now);
+    let passing = tick(&mut scheduler, now);
     assert_eq!(passing.len(), 1, "brief critical work passes");
     assert!(passing[0].bypass);
     assert_eq!(passing[0].leader, probe.index());
@@ -549,18 +549,18 @@ fn an_exclusive_job_fences_drains_and_runs_alone() {
 
     pool.complete(&running[0]);
     assert_eq!(pool.status().busy(), 0, "drained");
-    let alone = pass(&mut scheduler, now);
+    let alone = tick(&mut scheduler, now);
     assert_eq!(alone.len(), 1, "the exclusive job goes");
     assert!(alone[0].exclusive);
     assert_eq!(alone[0].leader, exclusive.index());
     assert_eq!(pool.status().exclusive(), ExclusiveState::Held);
     assert_eq!(busy.state(), State::Done);
-    assert!(pass(&mut scheduler, now).is_empty(), "still fenced");
+    assert!(tick(&mut scheduler, now).is_empty(), "still fenced");
 
     pool.complete(&passing[0]);
     pool.complete(&alone[0]);
     assert_eq!(pool.status().exclusive(), ExclusiveState::Open);
-    let after = pass(&mut scheduler, now);
+    let after = tick(&mut scheduler, now);
     assert_eq!(after.len(), 1, "the fenced-out one goes at last");
     assert_eq!(after[0].leader, fenced_out.index());
     assert_eq!(
@@ -575,12 +575,12 @@ fn opportunistic_work_is_turned_away_when_there_is_no_room() {
     let now = Instant::now();
     assert_eq!(scheduler.policy().limits[Priority::BestEffort.index()], 1);
     let busy = pool.submit(Submission::new(Profile::write(), "work"));
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     let opportunistic =
         Submission::new(Profile::read().with_priority(Priority::BestEffort), "work").keyed(5);
     let prefetch = pool.submit(opportunistic);
     let rider = pool.submit(opportunistic);
-    assert!(pass(&mut scheduler, now).is_empty());
+    assert!(tick(&mut scheduler, now).is_empty());
     assert_eq!(
         (prefetch.state(), rider.state()),
         (State::Rejected, State::Rejected),
@@ -594,7 +594,7 @@ fn opportunistic_work_is_turned_away_when_there_is_no_room() {
     assert_eq!(abandoned, 1, "the trip's progress says it never went");
     assert_eq!(scheduler.waiting(), 0);
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(busy.state(), State::Done);
 }
 
@@ -611,7 +611,7 @@ fn a_raised_floor_holds_work_below_it_until_it_is_lowered() {
     let deferred = pool.submit(at(Priority::Background));
     let prefetch = pool.submit(at(Priority::BestEffort));
     let interactive = pool.submit(at(Priority::Interactive));
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1, "only what is at or above the floor");
     assert_eq!(departures[0].leader, interactive.index());
     assert_eq!(
@@ -641,7 +641,7 @@ fn a_raised_floor_holds_work_below_it_until_it_is_lowered() {
 
     pool.lower_floor(Priority::Background);
     assert!(!scheduler.park(), "lowering the floor rings");
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1, "and what waited goes");
     assert_eq!(departures[0].leader, deferred.index());
 }
@@ -671,20 +671,20 @@ fn a_held_back_batch_lets_the_queue_behind_it_go_and_departs_when_the_hold_is_up
     assert_eq!(batch.state(), State::Scheduled);
     assert_eq!(scheduler.waiting(), 1);
     assert_eq!(
-        passed.next,
+        passed.wake_at,
         Some(now + hold),
         "next is the hold expiry, from the pass that admitted it"
     );
     pool.complete(&departures[0]);
     let (passed, departures) = timed(&mut scheduler, now + hold / 2);
     assert!(departures.is_empty(), "still held");
-    assert_eq!(passed.next, Some(now + hold));
+    assert_eq!(passed.wake_at, Some(now + hold));
 
     let (passed, departures) = timed(&mut scheduler, now + hold);
     assert_eq!(departures.len(), 1, "the hold is up");
     assert_eq!(departures[0].leader, batch.index());
     assert_eq!(pool.members(&departures[0]).count(), 1, "it grew by nobody");
-    assert_eq!(passed.next, None);
+    assert_eq!(passed.wake_at, None);
 }
 
 #[test]
@@ -705,7 +705,7 @@ fn the_waiting_queues_allocate_nothing_once_warm() {
         let fresh: Vec<Ticket<'_, P, A>> = (0..if round % 2 == 1 { 3 } else { 1 })
             .map(|_| pool.submit(Submission::new(Profile::write(), "solo")))
             .collect();
-        let departures = pass(&mut scheduler, now);
+        let departures = tick(&mut scheduler, now);
         assert_eq!(departures.len(), 2, "the batch is held; two behind it go");
         for departure in &departures {
             pool.complete(departure);
@@ -740,7 +740,7 @@ fn next_is_the_earliest_of_the_hold_expiry_and_the_patience_deadline() {
     assert!(hold < patience);
     let now = Instant::now();
     let busy = pool.submit(Submission::new(Profile::write(), "busy"));
-    let running = pass(&mut scheduler, now);
+    let running = tick(&mut scheduler, now);
     assert_eq!(running.len(), 1);
 
     let deferred = pool.submit(Submission::new(
@@ -751,7 +751,7 @@ fn next_is_the_earliest_of_the_hold_expiry_and_the_patience_deadline() {
     let (passed, departures) = timed(&mut scheduler, admitted);
     assert!(departures.is_empty(), "no slot");
     assert_eq!(
-        passed.next,
+        passed.wake_at,
         Some(admitted + patience),
         "next is the patience deadline, from the pass that admitted it"
     );
@@ -764,7 +764,11 @@ fn next_is_the_earliest_of_the_hold_expiry_and_the_patience_deadline() {
     let batched = admitted + Duration::from_millis(1);
     let (passed, departures) = timed(&mut scheduler, batched);
     assert!(departures.is_empty());
-    assert_eq!(passed.next, Some(batched + hold), "the hold expires first");
+    assert_eq!(
+        passed.wake_at,
+        Some(batched + hold),
+        "the hold expires first"
+    );
 
     pool.complete(&running[0]);
     let (passed, departures) = timed(&mut scheduler, batched + hold);
@@ -775,7 +779,7 @@ fn next_is_the_earliest_of_the_hold_expiry_and_the_patience_deadline() {
         "interactive, hold up, patience not yet out"
     );
     assert_eq!(
-        passed.next,
+        passed.wake_at,
         Some(admitted + patience),
         "back to the patience deadline"
     );
@@ -785,7 +789,7 @@ fn next_is_the_earliest_of_the_hold_expiry_and_the_patience_deadline() {
     let (passed, departures) = timed(&mut scheduler, batched + hold);
     assert_eq!(departures.len(), 1);
     assert_eq!(departures[0].leader, deferred.index());
-    assert_eq!(passed.next, None, "nothing timed is left");
+    assert_eq!(passed.wake_at, None, "nothing timed is left");
 }
 
 #[test]
@@ -795,18 +799,18 @@ fn fence_patience_sends_the_exclusive_job_beside_a_straggler() {
     scheduler.policy_mut().drain_timeout = patience;
     let now = Instant::now();
     let straggler = pool.submit(Submission::new(Profile::write(), "slow"));
-    let running = pass(&mut scheduler, now);
+    let running = tick(&mut scheduler, now);
     assert_eq!(running.len(), 1);
 
     let exclusive = pool.submit(Submission::new(EXCLUSIVE, "migrate"));
     let (passed, departures) = timed(&mut scheduler, now);
     assert!(departures.is_empty(), "waiting for the drain");
     assert_eq!(pool.status().exclusive(), ExclusiveState::Draining);
-    assert_eq!(passed.next, Some(now + patience), "raised at `now`");
+    assert_eq!(passed.wake_at, Some(now + patience), "raised at `now`");
 
     let (passed, departures) = timed(&mut scheduler, now + patience / 2);
     assert!(departures.is_empty(), "still waiting");
-    assert_eq!(passed.next, Some(now + patience));
+    assert_eq!(passed.wake_at, Some(now + patience));
 
     let (passed, departures) = timed(&mut scheduler, now + patience);
     assert_eq!(departures.len(), 1, "out of patience: it goes");
@@ -814,13 +818,13 @@ fn fence_patience_sends_the_exclusive_job_beside_a_straggler() {
     assert_eq!(departures[0].leader, exclusive.index());
     assert_eq!(pool.status().exclusive(), ExclusiveState::Held);
     assert_eq!(pool.status().busy(), 1, "beside the straggler");
-    assert_eq!(passed.next, None);
+    assert_eq!(passed.wake_at, None);
     assert_eq!(straggler.state(), State::Scheduled);
 
     pool.complete(&running[0]);
     pool.complete(&departures[0]);
     assert_eq!(pool.status().exclusive(), ExclusiveState::Open);
-    pass(&mut scheduler, now + patience);
+    tick(&mut scheduler, now + patience);
     assert_eq!(
         (straggler.state(), exclusive.state()),
         (State::Done, State::Done)
@@ -832,14 +836,14 @@ fn an_exclusive_job_with_endless_patience_reports_no_deadline() {
     let (pool, mut scheduler) = pool(2);
     let now = Instant::now();
     let _busy = pool.submit(Submission::new(Profile::write(), "busy"));
-    assert_eq!(pass(&mut scheduler, now).len(), 1);
+    assert_eq!(tick(&mut scheduler, now).len(), 1);
     let _exclusive = pool.submit(Submission::new(EXCLUSIVE, "migrate"));
     let (passed, departures) = timed(&mut scheduler, now);
     assert!(departures.is_empty());
-    assert_eq!(passed.next, None, "a completion will ring");
+    assert_eq!(passed.wake_at, None, "a completion will ring");
     let (passed, departures) = timed(&mut scheduler, now + Duration::from_secs(3600));
     assert!(departures.is_empty(), "still waiting for the drain");
-    assert_eq!(passed.next, None);
+    assert_eq!(passed.wake_at, None);
 }
 
 #[test]
@@ -848,7 +852,7 @@ fn deferred_work_with_endless_patience_reports_no_deadline() {
     scheduler.policy_mut().patience = Duration::MAX;
     let now = Instant::now();
     let _busy = pool.submit(Submission::new(Profile::write(), "busy"));
-    assert_eq!(pass(&mut scheduler, now).len(), 1);
+    assert_eq!(tick(&mut scheduler, now).len(), 1);
     let _deferred = pool.submit(Submission::new(
         Profile::write().with_priority(Priority::Background),
         "deferred",
@@ -856,7 +860,7 @@ fn deferred_work_with_endless_patience_reports_no_deadline() {
     let (passed, departures) = timed(&mut scheduler, now);
     assert!(departures.is_empty(), "no slot");
     assert_eq!(
-        passed.next, None,
+        passed.wake_at, None,
         "a patience that never runs out names no moment to wake at"
     );
 }
@@ -964,7 +968,7 @@ fn timed_work_is_stamped_by_the_pass_that_admits_it_with_one_read() {
     );
     assert_eq!(reads, 1, "three deferred trips and a batch: one read");
     assert_eq!(
-        passed.next,
+        passed.wake_at,
         Some(admitted + hold),
         "the hold is up first, counted from the admitting pass"
     );
@@ -972,7 +976,7 @@ fn timed_work_is_stamped_by_the_pass_that_admits_it_with_one_read() {
     // patience is what is timed now, from the same pass.
     let (passed, departures) = timed(&mut scheduler, admitted + hold);
     assert!(departures.is_empty(), "no slot");
-    assert_eq!(passed.next, Some(admitted + patience));
+    assert_eq!(passed.wake_at, Some(admitted + patience));
     pool.complete(&running[0]);
 }
 
@@ -984,7 +988,7 @@ fn work_promoted_to_deferred_counts_its_patience_from_the_pass_that_moves_it() {
     let patience = scheduler.policy().patience;
     let now = Instant::now();
     let _busy = pool.submit(Submission::new(Profile::write(), "busy"));
-    let running = pass(&mut scheduler, now);
+    let running = tick(&mut scheduler, now);
     assert_eq!(running.len(), 1);
     // An exclusive job raises the fence and waits for the drain, for ever by default; the
     // opportunistic write behind it waits too, untimed.
@@ -997,19 +1001,19 @@ fn work_promoted_to_deferred_counts_its_patience_from_the_pass_that_moves_it() {
     assert!(departures.is_empty());
     assert_eq!(pool.status().exclusive(), ExclusiveState::Draining);
     assert_eq!(low.state(), State::Scheduled, "waiting behind the fence");
-    assert_eq!(passed.next, None, "nothing timed");
+    assert_eq!(passed.wake_at, None, "nothing timed");
 
     low.promote(Priority::Background);
     let moved = now + Duration::from_millis(3);
     let (passed, departures) = counted_timed(&mut scheduler, moved);
     assert!(departures.is_empty(), "still fenced");
     assert_eq!(
-        passed.next,
+        passed.wake_at,
         Some(moved + patience),
         "deferred now, from the pass that moved it"
     );
     let (passed, _) = counted_timed(&mut scheduler, moved + patience / 2);
-    assert_eq!(passed.next, Some(moved + patience), "and not again");
+    assert_eq!(passed.wake_at, Some(moved + patience), "and not again");
     pool.complete(&running[0]);
 }
 
@@ -1020,7 +1024,7 @@ fn a_batch_admitted_while_the_policy_held_none_is_not_held_by_a_hold_set_since()
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let _busy = pool.submit(Submission::new(Profile::write(), "busy"));
-    let running = pass(&mut scheduler, now);
+    let running = tick(&mut scheduler, now);
     let rows = pool.submit(
         Submission::new(Profile::write_batched(), "rows")
             .keyed(9)
@@ -1030,14 +1034,14 @@ fn a_batch_admitted_while_the_policy_held_none_is_not_held_by_a_hold_set_since()
     assert_eq!((departures.len(), reads), (0, 0), "no hold, no stamp");
     scheduler.policy_mut().batch_hold = Duration::from_secs(1);
     pool.complete(&running[0]);
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1, "not held");
     assert_eq!(departures[0].leader, rows.index());
     pool.complete(&departures[0]);
 }
 
 /// `timed`, through a function clock, as the drivers pass it.
-fn counted_timed<P, A>(scheduler: &mut Scheduler<P, A>, now: Instant) -> (Passed, Vec<Dispatch>) {
+fn counted_timed<P, A>(scheduler: &mut Scheduler<P, A>, now: Instant) -> (Tick, Vec<Dispatch>) {
     let mut departures = Vec::new();
     let passed = scheduler.tick(|| now, &mut |departure| departures.push(departure));
     (passed, departures)
@@ -1072,7 +1076,7 @@ fn a_pass_takes_at_most_a_ring_from_each_ring_and_rings_for_the_rest() {
         while queue.stalls() < 2 {
             thread::yield_now();
         }
-        assert!(pass(&mut scheduler, now).is_empty(), "nothing live in it");
+        assert!(tick(&mut scheduler, now).is_empty(), "nothing live in it");
         // Each pushes once the pass has made room: while it runs, or as soon after as the
         // system gives its thread a processor.
         let tickets: Vec<Ticket<'_, P, A>> = submitters
@@ -1085,13 +1089,13 @@ fn a_pass_takes_at_most_a_ring_from_each_ring_and_rings_for_the_rest() {
             "a ring's worth taken and no more: the two pushed as the pass made room are left"
         );
         assert!(!scheduler.park(), "rung: there is more to take");
-        let departures = pass(&mut scheduler, now);
+        let departures = tick(&mut scheduler, now);
         assert_eq!(departures.len(), 2, "the next pass takes them");
         assert!(queue.is_empty());
         for departure in &departures {
             pool.complete(departure);
         }
-        assert!(pass(&mut scheduler, now).is_empty());
+        assert!(tick(&mut scheduler, now).is_empty());
         assert!(scheduler.park(), "nothing more: it may sleep");
         assert!(tickets.iter().all(|ticket| ticket.state() == State::Done));
     });
@@ -1115,7 +1119,7 @@ fn stale_entries_of_requests_promoted_twice_are_swept_every_pass() {
             ticket.promote(Priority::Critical);
         }
         assert_eq!(queue.len(), 3 * usize::from(N), "one entry in each ring");
-        let departures = pass(&mut scheduler, now);
+        let departures = tick(&mut scheduler, now);
         assert_eq!(
             departures.len(),
             usize::from(N),
@@ -1125,7 +1129,7 @@ fn stale_entries_of_requests_promoted_twice_are_swept_every_pass() {
         for departure in &departures {
             pool.complete(departure);
         }
-        assert!(pass(&mut scheduler, now).is_empty());
+        assert!(tick(&mut scheduler, now).is_empty());
         assert!(tickets.iter().all(|ticket| ticket.state() == State::Done));
     }
     assert_eq!(queue.stalls(), 0, "no push ever found a ring full");
@@ -1181,7 +1185,8 @@ fn a_runner_inline_in_dispatch_that_submits_finds_room_in_its_ring() {
             previous = tickets;
         }
         drop(previous);
-        while !(scheduler.tick(now, &mut |d| pool.complete(&d)).departed == 0 && scheduler.park()) {
+        while !(scheduler.tick(now, &mut |d| pool.complete(&d)).dispatched == 0 && scheduler.park())
+        {
         }
         assert_eq!(
             pool.shared().queue.stalls(),
@@ -1224,14 +1229,14 @@ fn a_pass_ends_under_a_flood_of_requests_submitted_and_dropped() {
         // Each pass returns, however fast the flood refills what it frees.
         let deadline = Instant::now() + Duration::from_secs(if cfg!(miri) { 600 } else { 10 });
         for _ in 0..if cfg!(miri) { 3 } else { 200 } {
-            for departure in pass(&mut scheduler, Instant::now()) {
+            for departure in tick(&mut scheduler, Instant::now()) {
                 pool.complete(&departure);
             }
             assert!(Instant::now() < deadline, "passes did not end");
         }
         stop.store(true, Ordering::Relaxed);
     });
-    while !(pass(&mut scheduler, Instant::now()).is_empty() && scheduler.park()) {}
+    while !(tick(&mut scheduler, Instant::now()).is_empty() && scheduler.park()) {}
     assert_eq!(pool.status().busy(), 0);
     assert!(pool.shared().queue.is_empty());
 }
@@ -1248,7 +1253,7 @@ fn a_completion_caught_half_way_holds_up_no_other() {
     let now = Instant::now();
     let a = pool.submit(Submission::new(Profile::write(), "work"));
     let b = pool.submit(Submission::new(Profile::write(), "work"));
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 2);
     let (caught, done) = if departures[0].leader == a.index() {
         (&a, &b)
@@ -1261,12 +1266,12 @@ fn a_completion_caught_half_way_holds_up_no_other() {
     pool.shared()
         .retired
         .begin_put(usize::from(departures[0].group));
-    assert!(pass(&mut scheduler, now).is_empty());
+    assert!(tick(&mut scheduler, now).is_empty());
     assert_eq!(done.state(), State::Done, "retired past the one caught");
     assert_eq!(caught.state(), State::Scheduled, "which is not over yet");
     // It runs again.
     pool.complete(&departures[0]);
-    assert!(pass(&mut scheduler, now).is_empty());
+    assert!(tick(&mut scheduler, now).is_empty());
     assert_eq!(caught.state(), State::Done);
     assert_eq!(pool.status().busy(), 0);
 }
@@ -1281,7 +1286,7 @@ fn open_ended_holds_are_refused_by_the_default_policy() {
         Priority::Interactive,
     );
     let ticket = pool.submit(Submission::new(feed, "work"));
-    assert!(pass(&mut scheduler, Instant::now()).is_empty());
+    assert!(tick(&mut scheduler, Instant::now()).is_empty());
     assert_eq!(ticket.state(), State::Rejected);
 }
 
@@ -1314,9 +1319,9 @@ fn the_pool_fills_and_frees() {
     assert_eq!(ride.profile().priority(), Priority::Background);
     assert_eq!(ride.poll(&mut cx), Poll::Ready(Outcome::Full));
     drop((ride, full));
-    let departures = pass(&mut scheduler, Instant::now());
+    let departures = tick(&mut scheduler, Instant::now());
     pool.complete(&departures[0]);
-    pass(&mut scheduler, Instant::now());
+    tick(&mut scheduler, Instant::now());
     drop(a);
     assert_ne!(
         pool.submit(Submission::new(Profile::write(), "work"))
@@ -1363,7 +1368,7 @@ fn a_ticket_wakes_its_waker_once_when_finished() {
         Pin::new(&mut ticket).poll(&mut cx).is_pending(),
         "registering again is free"
     );
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert!(
         Pin::new(&mut ticket).poll(&mut cx).is_pending(),
         "under way"
@@ -1371,7 +1376,7 @@ fn a_ticket_wakes_its_waker_once_when_finished() {
     assert_eq!(counter.0.load(Ordering::Acquire), 0);
     assert_eq!(pool.respond(departures[0].leader, 7), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(counter.0.load(Ordering::Acquire), 1, "woken when finished");
     assert_eq!(
         Arc::strong_count(&counter),
@@ -1414,10 +1419,10 @@ fn a_waker_is_kept_for_its_ticket_and_dropped_as_the_index_is_freed() {
             ticket.poll(&mut Context::from_waker(waker)).is_pending(),
             "registered once"
         );
-        let departures = pass(scheduler, now);
+        let departures = tick(scheduler, now);
         assert_eq!(pool.respond(departures[0].leader, 7), Ok(()));
         pool.complete(&departures[0]);
-        pass(scheduler, now);
+        tick(scheduler, now);
         assert_eq!(
             answered(ticket.poll(&mut Context::from_waker(waker))),
             Some(7)
@@ -1453,11 +1458,11 @@ fn a_waker_is_kept_for_its_ticket_and_dropped_as_the_index_is_freed() {
             .poll(&mut Context::from_waker(&second_waker))
             .is_pending()
     );
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     drop(ticket);
     assert_eq!(Arc::strong_count(&second), 3, "kept until the finish");
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(
         (woken(&second), Arc::strong_count(&second)),
         (1, 2),
@@ -1476,12 +1481,12 @@ fn a_finish_before_the_first_poll_wakes_nobody() {
     let previous = Arc::new(Counter(AtomicUsize::new(0)));
     let waker = std::task::Waker::from(Arc::clone(&previous));
     let run = |scheduler: &mut Scheduler<P, A>| {
-        let departures = pass(scheduler, now);
+        let departures = tick(scheduler, now);
         for departure in &departures {
             assert_eq!(pool.respond(departure.leader, 1), Ok(()));
             pool.complete(departure);
         }
-        pass(scheduler, now);
+        tick(scheduler, now);
     };
     let mut ticket = pool.submit(Submission::new(Profile::write(), "one"));
     let index = ticket.index();
@@ -1520,7 +1525,7 @@ fn a_refusal_wakes_too() {
     );
     let mut ticket = pool.submit(Submission::new(feed, "work"));
     assert!(Pin::new(&mut ticket).poll(&mut cx).is_pending());
-    pass(&mut scheduler, Instant::now());
+    tick(&mut scheduler, Instant::now());
     assert_eq!(counter.0.load(Ordering::Acquire), 1);
     assert_eq!(
         Pin::new(&mut ticket).poll(&mut cx),
@@ -1536,7 +1541,7 @@ fn a_caller_sees_the_finish_as_one_step_and_one_wake() {
     let waker = std::task::Waker::from(Arc::clone(&counter));
     let mut ticket = pool.submit(Submission::new(Profile::write(), "work"));
     let index = ticket.index();
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(pool.respond(index, 7), Ok(()));
     assert!(
         ticket.poll(&mut Context::from_waker(&waker)).is_pending(),
@@ -1566,7 +1571,7 @@ fn a_caller_sees_the_finish_as_one_step_and_one_wake() {
         pool.complete(&departures[0]);
         completed.store(true, Ordering::Release);
     });
-    assert!(pass(&mut scheduler, now).is_empty());
+    assert!(tick(&mut scheduler, now).is_empty());
     assert_eq!(seen, [State::Scheduled, State::Done], "nothing between");
     assert_eq!(counter.0.load(Ordering::Acquire), 1, "and one wake");
     assert_eq!(ticket.request(), word, "the request word never moved");
@@ -1593,7 +1598,7 @@ fn the_runner_takes_each_members_payload_once() {
             })
         })
         .collect();
-    let departures = pass(&mut scheduler, Instant::now());
+    let departures = tick(&mut scheduler, Instant::now());
     assert_eq!(departures.len(), 1);
     assert_eq!(pool.members(&departures[0]).count(), 3);
     let payloads: Vec<Option<P>> = pool
@@ -1615,7 +1620,7 @@ fn answers_reach_callers_as_done() {
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let mut ticket = pool.submit(Submission::new(Profile::write(), "work"));
     assert!(ticket.poll(&mut cx).is_pending());
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(pool.respond(departures[0].leader, 42), Ok(()));
     assert_eq!(
         pool.respond(departures[0].leader, 43),
@@ -1627,7 +1632,7 @@ fn answers_reach_callers_as_done() {
         "answered but not finished"
     );
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(answered(ticket.poll(&mut cx)), Some(42));
 }
 
@@ -1640,10 +1645,10 @@ fn riders_read_the_leaders_answer_in_place() {
     let mut leader = pool.submit(read);
     let mut rider = pool.submit(read);
     let index = leader.index();
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
     let mut late = pool.submit(read);
-    assert!(pass(&mut scheduler, now).is_empty(), "rides in flight");
+    assert!(tick(&mut scheduler, now).is_empty(), "rides in flight");
     assert_eq!(late.request().role(), Role::Follower);
     assert_eq!(
         readers(&pool, index),
@@ -1655,7 +1660,7 @@ fn riders_read_the_leaders_answer_in_place() {
     );
     assert_eq!(pool.respond(departures[0].leader, 42), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(
         readers(&pool, index),
         Readers {
@@ -1705,10 +1710,10 @@ fn try_unwrap_takes_the_answer_only_for_the_sole_reader() {
     let mut leader = pool.submit(read);
     let mut rider = pool.submit(read);
     let index = leader.index();
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(pool.respond(index, 42), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     let Poll::Ready(Outcome::Done(a)) = leader.poll(&mut cx) else {
         panic!("answered")
     };
@@ -1742,10 +1747,10 @@ fn try_unwrap_frees_the_index_with_nothing_borrowed_from_the_cell() {
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let mut ticket = pool.submit(Submission::new(Profile::read(), ()));
     let index = ticket.index();
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert!(pool.respond(index, Box::new(7)).is_ok());
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     let Poll::Ready(Outcome::Done(answer)) = ticket.poll(&mut cx) else {
         panic!("answered")
     };
@@ -1763,7 +1768,7 @@ fn try_unwrap_frees_the_index_with_nothing_borrowed_from_the_cell() {
                 thread::yield_now();
             };
             assert_eq!(next.index(), index, "one index: the same cell");
-            let departures = pass(&mut scheduler, now);
+            let departures = tick(&mut scheduler, now);
             assert!(pool.respond(index, Box::new(8)).is_ok());
             pool.complete(&departures[0]);
         });
@@ -1780,7 +1785,7 @@ fn a_rider_dropped_in_flight_leaves_the_count_exact() {
     let mut leader = pool.submit(read);
     let rider = pool.submit(read);
     let (index, gone) = (leader.index(), rider.index());
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(readers(&pool, index).count, 2);
     drop(rider);
     assert_eq!(
@@ -1801,7 +1806,7 @@ fn a_rider_dropped_in_flight_leaves_the_count_exact() {
     );
     assert_eq!(pool.respond(index, 42), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert!(
         !pool.shared().requests.is_claimed(gone),
         "freed at the finish, once"
@@ -1828,11 +1833,11 @@ fn a_leader_dropped_in_flight_leaves_its_answer_to_its_riders() {
     let leader = pool.submit(read);
     let mut rider = pool.submit(read);
     let index = leader.index();
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     drop(leader);
     assert_eq!(pool.respond(index, 42), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert!(
         pool.shared().requests.is_claimed(index),
         "the rider still reads it"
@@ -1860,10 +1865,10 @@ fn the_index_is_freed_when_the_last_answer_drops() {
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let mut ticket = pool.submit(Submission::new(Profile::write(), "work"));
     let index = ticket.index();
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(pool.respond(index, 42), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     let Poll::Ready(Outcome::Done(first)) = ticket.poll(&mut cx) else {
         panic!("answered")
     };
@@ -1915,10 +1920,10 @@ fn a_fan_out_past_sixteen_bits_keeps_its_answer_and_frees_it_once() {
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let mut ticket = pool.submit(Submission::new(Profile::read(), ()));
     let index = ticket.index();
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert!(pool.respond(index, Box::new(7)).is_ok());
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     let Poll::Ready(Outcome::Done(answer)) = ticket.poll(&mut cx) else {
         panic!("answered")
     };
@@ -1945,10 +1950,10 @@ fn a_request_at_the_limit_turns_readers_away_and_carries_on() {
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let mut ticket = pool.submit(Submission::new(Profile::write(), "work"));
     let index = ticket.index();
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(pool.respond(index, 42), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     let Poll::Ready(Outcome::Done(answer)) = ticket.poll(&mut cx) else {
         panic!("answered")
     };
@@ -1989,16 +1994,16 @@ fn a_second_complete_is_nothing_and_a_made_up_one_is_wrong_counts_and_nothing_wo
     {
         let (pool, mut scheduler) = pool(2);
         let ticket = pool.submit(Submission::new(Profile::write(), "work"));
-        let departures = pass(&mut scheduler, now);
+        let departures = tick(&mut scheduler, now);
         pool.complete(&departures[0]);
         pool.complete(&departures[0]);
         assert_eq!(pool.status(), PoolStatus::new(2), "one slot back, not two");
-        assert!(pass(&mut scheduler, now).is_empty());
+        assert!(tick(&mut scheduler, now).is_empty());
         assert_eq!(ticket.state(), State::Done, "finished once");
         // Nor after the trip is retired, while its index names no other.
         pool.complete(&departures[0]);
         assert_eq!(pool.status(), PoolStatus::new(2));
-        assert!(pass(&mut scheduler, now).is_empty());
+        assert!(tick(&mut scheduler, now).is_empty());
     }
     let (pool, mut scheduler) = pool(2);
     pool.complete(&Dispatch {
@@ -2013,7 +2018,7 @@ fn a_second_complete_is_nothing_and_a_made_up_one_is_wrong_counts_and_nothing_wo
         pool.status(),
         PoolStatus::of(0, u8::MAX, opportunistic, ExclusiveState::Open, 2).with_weight(WEIGHT_ALL)
     );
-    assert!(pass(&mut scheduler, now).is_empty());
+    assert!(tick(&mut scheduler, now).is_empty());
 }
 
 /// A trip completed under its runner: its members read unanswered, the runner's answer lands
@@ -2029,10 +2034,10 @@ fn a_complete_under_the_runner_finishes_early_and_frees_each_index_once() {
     let mut leader = pool.submit(read());
     let mut rider = pool.submit(read());
     let (first, second) = (leader.index(), rider.index());
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
     pool.complete(&departures[0]);
-    assert!(pass(&mut scheduler, now).is_empty());
+    assert!(tick(&mut scheduler, now).is_empty());
     assert_eq!(leader.state(), State::Done);
     assert!(matches!(
         leader.poll(&mut cx),
@@ -2045,7 +2050,7 @@ fn a_complete_under_the_runner_finishes_early_and_frees_each_index_once() {
     assert_eq!(**answer, 9);
     assert_eq!(pool.payload(first).as_deref(), Some(&1));
     pool.complete(&departures[0]);
-    assert!(pass(&mut scheduler, now).is_empty());
+    assert!(tick(&mut scheduler, now).is_empty());
     assert_eq!(pool.status().floor(), Priority::BestEffort);
     drop(leader);
     assert_eq!(**answer, 9);
@@ -2064,7 +2069,7 @@ fn a_ride_of_a_ticket_in_flight_resolves_with_its_answer() {
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let mut a = pool.submit(Submission::new(Profile::write(), "work"));
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
     let mut e = pool.follow(&a);
     assert_eq!(
@@ -2072,13 +2077,13 @@ fn a_ride_of_a_ticket_in_flight_resolves_with_its_answer() {
         2,
         "the ride reads it from the start"
     );
-    assert!(pass(&mut scheduler, now).is_empty(), "no trip of its own");
+    assert!(tick(&mut scheduler, now).is_empty(), "no trip of its own");
     assert_eq!(e.request().role(), Role::Follower);
     assert_eq!(e.request().trip(), a.request().trip());
     assert_eq!(e.state(), State::Scheduled);
     assert_eq!(pool.respond(a.index(), 42), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     let Poll::Ready(Outcome::Done(x)) = a.poll(&mut cx) else {
         panic!("answered")
     };
@@ -2096,14 +2101,14 @@ fn a_ride_of_a_finished_ticket_resolves_at_once() {
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let a = pool.submit(Submission::new(Profile::write(), "work"));
     let index = a.index();
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(pool.respond(index, 42), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(a.state(), State::Done);
     let mut e = pool.follow(&a);
     assert!(
-        pass(&mut scheduler, now).is_empty(),
+        tick(&mut scheduler, now).is_empty(),
         "no trip: finished as it is seated"
     );
     assert_eq!(e.state(), State::Done);
@@ -2126,7 +2131,7 @@ fn a_ride_of_a_rider_reads_the_leader() {
     let leader = pool.submit(read);
     let rider = pool.submit(read);
     let index = leader.index();
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     let leader_of = |ticket: &Ticket<'_, P, A>| pool.shared().requests.get(ticket.index()).leader();
     let mut seated = pool.follow(&rider);
     assert_eq!(leader_of(&seated), index, "straight to the leader");
@@ -2143,7 +2148,7 @@ fn a_ride_of_a_rider_reads_the_leader() {
     let mut following = pool.follow(&late);
     assert_eq!(leader_of(&following), late.index());
     assert_eq!(readers(&pool, late.index()).count, 2);
-    assert!(pass(&mut scheduler, now).is_empty());
+    assert!(tick(&mut scheduler, now).is_empty());
     assert_eq!(late.request().role(), Role::Follower);
     assert_eq!(leader_of(&following), index, "followed");
     assert_eq!(
@@ -2156,7 +2161,7 @@ fn a_ride_of_a_rider_reads_the_leader() {
     );
     assert_eq!(pool.respond(index, 42), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(answered(seated.poll(&mut cx)), Some(42));
     assert_eq!(answered(following.poll(&mut cx)), Some(42));
 }
@@ -2188,7 +2193,7 @@ fn a_ride_of_a_waiting_ride_targets_the_ride() {
         ),
         (2, 2)
     );
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(
         (leader_of(&ride), leader_of(&second)),
         (leader.index(), leader.index()),
@@ -2208,7 +2213,7 @@ fn a_ride_of_a_waiting_ride_targets_the_ride() {
     drop(rider);
     assert_eq!(pool.respond(leader.index(), 42), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(answered(second.poll(&mut cx)), Some(42));
     assert_eq!(answered(third.poll(&mut cx)), Some(42));
 }
@@ -2221,13 +2226,13 @@ fn a_ride_of_a_waiting_ride_of_a_finished_request_reads_the_answer() {
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let leader = pool.submit(Submission::new(Profile::read(), "row"));
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(pool.respond(leader.index(), 42), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     let mut first = pool.follow(&leader);
     let mut second = pool.follow(&first);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(
         (
             answered(first.poll(&mut cx)),
@@ -2253,12 +2258,12 @@ fn a_ride_of_a_waiting_ride_of_a_trip_that_retires_first_reads_the_answer() {
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let leader = pool.submit(Submission::new(Profile::read(), "row"));
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     let mut first = pool.follow(&leader);
     let mut second = pool.follow(&first);
     assert_eq!(pool.respond(leader.index(), 42), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(
         (
             answered(first.poll(&mut cx)),
@@ -2283,12 +2288,12 @@ fn a_ride_of_a_ride_dropped_before_it_is_seated_reads_the_answer() {
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let leader = pool.submit(Submission::new(Profile::read(), "row"));
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     let first = pool.follow(&leader);
     let mut second = pool.follow(&first);
     let index = first.index();
     drop(first);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert!(
         !pool.shared().requests.is_claimed(index),
         "refused, and nobody reads through it"
@@ -2296,7 +2301,7 @@ fn a_ride_of_a_ride_dropped_before_it_is_seated_reads_the_answer() {
     assert_eq!(second.state(), State::Scheduled, "on the leader's trip");
     assert_eq!(pool.respond(leader.index(), 42), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(answered(second.poll(&mut cx)), Some(42));
 }
 
@@ -2309,7 +2314,7 @@ fn a_ride_promoted_past_its_target_is_seated_after_it() {
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let busy = pool.submit(Submission::new(Profile::write(), "work"));
-    let running = pass(&mut scheduler, now);
+    let running = tick(&mut scheduler, now);
     assert_eq!(running.len(), 1);
     let ahead = pool.submit(Submission::new(Profile::write(), "work"));
     let target = pool.submit(Submission::new(
@@ -2318,13 +2323,13 @@ fn a_ride_promoted_past_its_target_is_seated_after_it() {
     ));
     let mut ride = pool.follow(&target);
     ride.promote(Priority::Critical);
-    assert!(pass(&mut scheduler, now).is_empty(), "no slot");
+    assert!(tick(&mut scheduler, now).is_empty(), "no slot");
     assert_eq!(target.request().role(), Role::Leader);
     assert_eq!(ride.request().role(), Role::Follower);
     assert_eq!(ride.request().trip(), target.request().trip());
     assert_eq!(readers(&pool, target.index()).count, 2);
     pool.complete(&running[0]);
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
     assert_eq!(
         departures[0].leader,
@@ -2337,7 +2342,7 @@ fn a_ride_promoted_past_its_target_is_seated_after_it() {
     );
     assert_eq!(pool.respond(target.index(), 42), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(answered(ride.poll(&mut cx)), Some(42));
     assert_eq!(busy.state(), State::Done);
     assert_eq!(ahead.state(), State::Scheduled);
@@ -2363,7 +2368,7 @@ fn a_ride_taken_mid_promotion_of_its_target_is_seated_after_it() {
         .promote(Priority::Critical);
     let mut ride = pool.follow(&target);
     assert_eq!(ride.request().profile().priority(), Priority::Critical);
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(
         departures.len(),
         1,
@@ -2373,10 +2378,10 @@ fn a_ride_taken_mid_promotion_of_its_target_is_seated_after_it() {
     assert_eq!(ride.state(), State::Scheduled);
     // The promotion's push, late: the request it names is long seated.
     shared.push(target.index(), Priority::Critical);
-    assert!(pass(&mut scheduler, now).is_empty());
+    assert!(tick(&mut scheduler, now).is_empty());
     assert_eq!(pool.respond(target.index(), 42), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(answered(ride.poll(&mut cx)), Some(42));
 }
 
@@ -2401,15 +2406,15 @@ fn a_ride_popped_mid_promotion_of_its_target_is_seated_after_it() {
         .get(target.index())
         .word()
         .promote(Priority::Critical);
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
     assert_eq!(departures[0].leader, target.index());
     assert_eq!(ride.state(), State::Scheduled);
     shared.push(target.index(), Priority::Critical);
-    assert!(pass(&mut scheduler, now).is_empty());
+    assert!(tick(&mut scheduler, now).is_empty());
     assert_eq!(pool.respond(target.index(), 42), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(answered(ride.poll(&mut cx)), Some(42));
 }
 
@@ -2423,7 +2428,7 @@ fn a_ride_seated_above_its_trip_moves_the_trip_up() {
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let busy = pool.submit(Submission::new(Profile::write(), "work"));
-    let running = pass(&mut scheduler, now);
+    let running = tick(&mut scheduler, now);
     let ahead = pool.submit(Submission::new(Profile::write(), "work"));
     let target = pool.submit(Submission::new(
         Profile::write().with_priority(Priority::Background),
@@ -2436,14 +2441,14 @@ fn a_ride_seated_above_its_trip_moves_the_trip_up() {
         .get(ride.index())
         .word()
         .promote(Priority::Critical);
-    assert!(pass(&mut scheduler, now).is_empty(), "no slot");
+    assert!(tick(&mut scheduler, now).is_empty(), "no slot");
     assert_eq!(target.state(), State::Scheduled);
     assert_eq!(ride.state(), State::Queued, "left to the ring above");
     shared.push(ride.index(), Priority::Critical);
-    assert!(pass(&mut scheduler, now).is_empty(), "no slot");
+    assert!(tick(&mut scheduler, now).is_empty(), "no slot");
     assert_eq!(ride.request().trip(), target.request().trip());
     pool.complete(&running[0]);
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
     assert_eq!(
         departures[0].leader,
@@ -2452,7 +2457,7 @@ fn a_ride_seated_above_its_trip_moves_the_trip_up() {
     );
     assert_eq!(pool.respond(target.index(), 42), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(answered(ride.poll(&mut cx)), Some(42));
     assert_eq!(busy.state(), State::Done);
     assert_eq!(ahead.state(), State::Scheduled);
@@ -2471,7 +2476,7 @@ fn a_ride_promoted_past_a_chain_of_waiting_rides_is_seated_after_them_all() {
     let mut second = pool.follow(&first);
     let mut third = pool.follow(&second);
     third.promote(Priority::Critical);
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
     let leader_of = |ticket: &Ticket<'_, P, A>| pool.shared().requests.get(ticket.index()).leader();
     for ride in [&first, &second, &third] {
@@ -2494,7 +2499,7 @@ fn a_ride_promoted_past_a_chain_of_waiting_rides_is_seated_after_them_all() {
     );
     assert_eq!(pool.respond(target.index(), 42), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     for ride in [&mut first, &mut second, &mut third] {
         assert_eq!(answered(ride.poll(&mut cx)), Some(42));
     }
@@ -2520,7 +2525,7 @@ fn a_ride_promoted_past_a_long_chain_is_seated_on_a_small_stack() {
             .last()
             .expect("one at least")
             .promote(Priority::Critical);
-        let departures = pass(&mut scheduler, now);
+        let departures = tick(&mut scheduler, now);
         assert_eq!(departures.len(), 1);
         assert_eq!(
             pool.shared()
@@ -2534,7 +2539,7 @@ fn a_ride_promoted_past_a_long_chain_is_seated_on_a_small_stack() {
         );
         assert!(pool.respond(target.index(), Box::new(42)).is_ok());
         pool.complete(&departures[0]);
-        pass(&mut scheduler, now);
+        tick(&mut scheduler, now);
         for ride in &mut rides {
             let Poll::Ready(Outcome::Done(answer)) = ride.poll(&mut cx) else {
                 panic!("every ride reads the answer")
@@ -2563,14 +2568,14 @@ fn a_ride_promoted_past_a_waiting_keyed_rider_follows_it_to_the_leader() {
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let busy = pool.submit(Submission::new(Profile::write(), "work"));
-    let running = pass(&mut scheduler, now);
+    let running = tick(&mut scheduler, now);
     let read = Submission::new(Profile::read(), "row").keyed(7);
     let leader = pool.submit(read);
-    assert!(pass(&mut scheduler, now).is_empty(), "no slot");
+    assert!(tick(&mut scheduler, now).is_empty(), "no slot");
     let late = pool.submit(read);
     let mut ride = pool.follow(&late);
     ride.promote(Priority::Critical);
-    assert!(pass(&mut scheduler, now).is_empty(), "no slot");
+    assert!(tick(&mut scheduler, now).is_empty(), "no slot");
     assert_eq!(late.request().role(), Role::Follower);
     assert_eq!(ride.request().trip(), leader.request().trip());
     assert_eq!(
@@ -2585,11 +2590,11 @@ fn a_ride_promoted_past_a_waiting_keyed_rider_follows_it_to_the_leader() {
         (3, 1)
     );
     pool.complete(&running[0]);
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
     assert_eq!(pool.respond(leader.index(), 42), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(answered(ride.poll(&mut cx)), Some(42));
     drop(busy);
 }
@@ -2606,12 +2611,12 @@ fn a_ride_promoted_past_a_dropped_target_is_refused_with_it() {
     ride.promote(Priority::Critical);
     let index = target.index();
     drop(target);
-    assert!(pass(&mut scheduler, now).is_empty());
+    assert!(tick(&mut scheduler, now).is_empty());
     assert_eq!(ride.poll(&mut cx), Poll::Ready(Outcome::Rejected));
     assert_eq!(readers(&pool, index).count, 1, "the ride reads it still");
     drop(ride);
     assert!(!pool.shared().requests.is_claimed(index));
-    assert!(pass(&mut scheduler, now).is_empty(), "stale entries only");
+    assert!(tick(&mut scheduler, now).is_empty(), "stale entries only");
 }
 
 /// A ride the policy will not take is refused on its own account, and a ride of it reads what
@@ -2630,7 +2635,7 @@ fn a_ride_of_a_refused_ride_is_refused() {
     let target = pool.submit(Submission::new(Profile::read(), "row"));
     let mut first = pool.follow(&target);
     first.promote(Priority::Critical);
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(
         departures.len(),
         1,
@@ -2642,10 +2647,10 @@ fn a_ride_of_a_refused_ride_is_refused() {
     let mut third = pool.follow(&dropped);
     let index = first.index();
     drop((first, dropped));
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(pool.respond(target.index(), 42), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(second.poll(&mut cx), Poll::Ready(Outcome::Rejected));
     assert_eq!(third.poll(&mut cx), Poll::Ready(Outcome::Rejected));
     assert_eq!(
@@ -2674,13 +2679,13 @@ fn a_ride_of_a_waiting_ride_of_a_member_reads_the_members_answer() {
     let member = pool.submit(write);
     let mut first = pool.follow(&member);
     let mut second = pool.follow(&first);
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
     assert_eq!(member.request().role(), Role::Member);
     assert_eq!(pool.respond(leader.index(), 1), Ok(()));
     assert_eq!(pool.respond(member.index(), 2), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(
         (
             answered(first.poll(&mut cx)),
@@ -2701,17 +2706,17 @@ fn a_long_chain_of_rides_drops_on_a_small_stack() {
         let now = Instant::now();
         let mut cx = Context::from_waker(std::task::Waker::noop());
         let leader = pool.submit(Submission::new(Profile::read(), ()));
-        let departures = pass(&mut scheduler, now);
+        let departures = tick(&mut scheduler, now);
         assert!(pool.respond(leader.index(), Box::new(42)).is_ok());
         pool.complete(&departures[0]);
-        pass(&mut scheduler, now);
+        tick(&mut scheduler, now);
         let mut rides = Vec::with_capacity(LINKS.into());
         rides.push(pool.follow(&leader));
         for _ in 1..LINKS {
             let next = pool.follow(rides.last().expect("one at least"));
             rides.push(next);
         }
-        pass(&mut scheduler, now);
+        tick(&mut scheduler, now);
         let mut last = rides.pop().expect("one at least");
         let Poll::Ready(Outcome::Done(answer)) = last.poll(&mut cx) else {
             panic!("the last reads the leader's answer")
@@ -2788,24 +2793,24 @@ fn a_ride_followed_to_a_leader_at_the_limit_does_not_panic_the_scheduler() {
     let index = leader.index();
     let word = pool.shared().requests.get(index).readers();
     let leader_of = |ticket: &Ticket<'_, P, A>| pool.shared().requests.get(ticket.index()).leader();
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     let first = pool.follow(&leader);
     let mut second = pool.follow(&first);
     word.reset(LIMIT);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(leader_of(&second), index, "followed while seated");
     assert_eq!(readers(&pool, index).count, LIMIT + 1);
     word.reset(3);
     assert_eq!(pool.respond(index, 42), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(answered(second.poll(&mut cx)), Some(42));
 
     let third = pool.follow(&leader);
     let mut fourth = pool.follow(&third);
     word.reset(LIMIT);
     word.finish();
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(leader_of(&fourth), index, "followed while done");
     assert_eq!(fourth.state(), State::Done);
     assert_eq!(readers(&pool, index).count, LIMIT + 1);
@@ -2830,7 +2835,7 @@ fn a_ride_dropped_before_it_is_seated_is_refused_and_leaves_its_target() {
         2,
         "the scheduler leaves on its behalf"
     );
-    assert_eq!(pass(&mut scheduler, now).len(), 1, "the target departs");
+    assert_eq!(tick(&mut scheduler, now).len(), 1, "the target departs");
     assert!(
         !pool.shared().requests.is_claimed(index),
         "refused and freed"
@@ -2850,10 +2855,10 @@ fn a_ride_of_a_refused_ticket_is_refused() {
     );
     let refused = pool.submit(Submission::new(feed, "work"));
     let index = refused.index();
-    assert!(pass(&mut scheduler, Instant::now()).is_empty());
+    assert!(tick(&mut scheduler, Instant::now()).is_empty());
     assert_eq!(refused.state(), State::Rejected);
     let mut e = pool.follow(&refused);
-    assert!(pass(&mut scheduler, Instant::now()).is_empty());
+    assert!(tick(&mut scheduler, Instant::now()).is_empty());
     assert_eq!(e.poll(&mut cx), Poll::Ready(Outcome::Rejected));
     assert_eq!(readers(&pool, index).count, 2, "read until the ride drops");
     drop(e);
@@ -2891,13 +2896,13 @@ fn a_batch_member_gets_its_own_answer() {
     let mut leader = pool.submit(write);
     let mut member = pool.submit(write);
     let mut unanswered = pool.submit(write);
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
     assert_eq!(member.request().role(), Role::Member);
     assert_eq!(pool.respond(leader.index(), 1), Ok(()));
     assert_eq!(pool.respond(member.index(), 2), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(answered(leader.poll(&mut cx)), Some(1));
     assert_eq!(answered(member.poll(&mut cx)), Some(2));
     assert_eq!(
@@ -2916,9 +2921,9 @@ fn a_trip_the_runner_does_not_answer_is_unanswered() {
     let mut leader = pool.submit(read);
     let mut rider = pool.submit(read);
     let (index, gone) = (leader.index(), rider.index());
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(leader.poll(&mut cx), Poll::Ready(Outcome::NoResponse));
     assert_eq!(rider.poll(&mut cx), Poll::Ready(Outcome::NoResponse));
     drop(rider);
@@ -2943,7 +2948,7 @@ fn a_ticket_dropped_while_waiting_frees_its_payload_when_refused() {
         2,
         "in the cell, awaiting the scheduler"
     );
-    assert!(pass(&mut scheduler, Instant::now()).is_empty(), "refused");
+    assert!(tick(&mut scheduler, Instant::now()).is_empty(), "refused");
     assert!(!pool.shared().requests.is_claimed(index));
     assert_eq!(
         Arc::strong_count(&payload),
@@ -2960,12 +2965,12 @@ fn a_ticket_dropped_with_its_answer_untaken_frees_the_answer() {
     let answer = Arc::new(());
     let ticket = pool.submit(Submission::new(Profile::write(), Arc::clone(&payload)));
     let index = ticket.index();
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
     // The runner answers without ever taking the payload.
     assert_eq!(pool.respond(index, Arc::clone(&answer)), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(ticket.state(), State::Done);
     assert_eq!(
         (Arc::strong_count(&payload), Arc::strong_count(&answer)),
@@ -2991,7 +2996,7 @@ fn a_ticket_dropped_in_flight_has_its_payload_dropped_by_the_finish() {
     let payload = Arc::new(());
     let ticket = pool.submit(Submission::new(Profile::write(), Arc::clone(&payload)));
     let index = ticket.index();
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
     drop(ticket);
     assert_eq!(
@@ -3000,7 +3005,7 @@ fn a_ticket_dropped_in_flight_has_its_payload_dropped_by_the_finish() {
         "in the cell: the runner may still take it"
     );
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert!(!pool.shared().requests.is_claimed(index));
     assert_eq!(
         Arc::strong_count(&payload),
@@ -3019,7 +3024,7 @@ fn a_leader_dropped_in_flight_has_its_payload_dropped_once_its_last_reader_is_ou
     let leader = pool.submit(read.clone());
     let mut rider = pool.submit(read);
     let index = leader.index();
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(
         pool.members(&departures[0]).collect::<Vec<_>>(),
         [index, rider.index()]
@@ -3028,7 +3033,7 @@ fn a_leader_dropped_in_flight_has_its_payload_dropped_once_its_last_reader_is_ou
     // The runner answers the leader and takes no payload.
     assert_eq!(pool.respond(index, 42), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     let Poll::Ready(Outcome::Done(answer)) = rider.poll(&mut cx) else {
         panic!("answered")
     };
@@ -3054,11 +3059,11 @@ fn an_untaken_payload_is_dropped_by_the_time_the_last_answer_drops() {
     let payload = Arc::new(());
     let mut ticket = pool.submit(Submission::new(Profile::write(), Arc::clone(&payload)));
     let index = ticket.index();
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     // The runner answers without ever taking the payload.
     assert_eq!(pool.respond(index, 42), Ok(()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     let Poll::Ready(Outcome::Done(answer)) = ticket.poll(&mut cx) else {
         panic!("answered")
     };
@@ -3108,7 +3113,7 @@ fn a_scheduler_thread_serves_callers_until_told_to_stop() {
             loop {
                 departed += scheduler
                     .tick(Instant::now(), &mut |d| done.push(d))
-                    .departed;
+                    .dispatched;
                 for departure in done.drain(..) {
                     pool.complete(&departure);
                 }
@@ -3160,7 +3165,7 @@ fn a_submission_that_finds_no_room_marks_its_rank_and_rings_nobody() {
     let rank = queued_bit(Profile::write().priority());
     let _first = pool.submit(Submission::new(Profile::write(), "a"));
     assert!(scheduler.rung(), "with room, there is a departure to make");
-    let running = pass(&mut scheduler, now);
+    let running = tick(&mut scheduler, now);
     assert_eq!(running.len(), 1);
     assert!(scheduler.park());
 
@@ -3171,12 +3176,12 @@ fn a_submission_that_finds_no_room_marks_its_rank_and_rings_nobody() {
 
     pool.complete(&running[0]);
     assert!(scheduler.rung(), "by whoever gave the slot back");
-    let next = pass(&mut scheduler, now);
+    let next = tick(&mut scheduler, now);
     assert_eq!(next.len(), 1, "seated and sent off by the one pass");
     assert_eq!(next[0].leader, second.index());
     assert_eq!(pool.status().queued(), 0, "and nothing waits at its rank");
     pool.complete(&next[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert_eq!(pool.status().busy(), 0);
 }
 
@@ -3190,7 +3195,7 @@ fn a_lease_given_back_rings_for_a_submission_that_marked_its_rank() {
         panic!("room")
     };
     // A pass since the lease took the slot has said that the pool is full.
-    assert!(pass(&mut scheduler, Instant::now()).is_empty());
+    assert!(tick(&mut scheduler, Instant::now()).is_empty());
     assert!(scheduler.park());
     let submitted = pool.submit(Submission::new(Profile::write(), "b"));
     assert!(!scheduler.rung());
@@ -3201,17 +3206,17 @@ fn a_lease_given_back_rings_for_a_submission_that_marked_its_rank() {
         scheduler.rung(),
         "a lease behind a marked rank is the scheduler's"
     );
-    assert!(pass(&mut scheduler, Instant::now()).is_empty());
+    assert!(tick(&mut scheduler, Instant::now()).is_empty());
     assert!(scheduler.park());
 
     drop(lease);
     assert!(scheduler.rung(), "the give-back finds the mark");
-    let sent = pass(&mut scheduler, Instant::now());
+    let sent = tick(&mut scheduler, Instant::now());
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].leader, submitted.index(), "in the order they came");
     assert!(Pin::new(&mut behind).poll(&mut cx).is_pending());
     pool.complete(&sent[0]);
-    pass(&mut scheduler, Instant::now());
+    tick(&mut scheduler, Instant::now());
     assert!(matches!(
         Pin::new(&mut behind).poll(&mut cx),
         Poll::Ready(Ok(_))
@@ -3231,14 +3236,14 @@ fn a_submission_to_a_pool_that_filled_since_the_last_pass_rings_and_the_next_doe
     };
     let first = pool.submit(Submission::new(Profile::write(), "a"));
     assert!(scheduler.rung(), "no pass has seen the pool full");
-    assert!(pass(&mut scheduler, Instant::now()).is_empty());
+    assert!(tick(&mut scheduler, Instant::now()).is_empty());
     assert!(scheduler.park());
     let _second = pool.submit(Submission::new(Profile::write(), "b"));
     assert!(!scheduler.rung(), "the pass it rang for has");
 
     drop(lease);
     assert!(scheduler.rung(), "the give-back finds the rank marked");
-    let sent = pass(&mut scheduler, Instant::now());
+    let sent = tick(&mut scheduler, Instant::now());
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].leader, first.index());
 }
@@ -3250,7 +3255,7 @@ fn a_submission_that_owes_a_ring_rings_though_it_finds_no_room() {
     let (pool, mut scheduler) = driven(Policy::for_slots(1));
     let now = Instant::now();
     let _first = pool.submit(Submission::new(Profile::write(), "a"));
-    assert_eq!(pass(&mut scheduler, now).len(), 1);
+    assert_eq!(tick(&mut scheduler, now).len(), 1);
     assert!(scheduler.park());
     let second = pool.submit(Submission::new(Profile::write(), "b"));
     assert!(!scheduler.rung());
@@ -3275,11 +3280,11 @@ fn a_pass_says_when_it_leaves_the_pool_full_and_when_it_leaves_room() {
     let tight = || pool.shared().tight.load(Ordering::Relaxed);
     assert!(!tight());
     let _first = pool.submit(Submission::new(Profile::write(), "a"));
-    let sent = pass(&mut scheduler, now);
+    let sent = tick(&mut scheduler, now);
     assert_eq!(sent.len(), 1);
     assert!(tight(), "the pass took the one slot");
     pool.complete(&sent[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert!(!tight(), "and the pass after found it back");
 }
 
@@ -3301,7 +3306,7 @@ fn a_batch_is_finished_by_its_runner_with_no_pass_and_no_ring() {
         .into_iter()
         .map(|name| pool.submit(Submission::new(batched, name).keyed(9)))
         .collect();
-    let sent = pass(&mut scheduler, now);
+    let sent = tick(&mut scheduler, now);
     assert_eq!(sent.len(), 1);
     let members: Vec<u16> = pool.members(&sent[0]).collect();
     assert_eq!(members.len(), 3, "one batch");
@@ -3319,7 +3324,7 @@ fn a_batch_is_finished_by_its_runner_with_no_pass_and_no_ring() {
             Some(A::from(index))
         );
     }
-    assert!(pass(&mut scheduler, now).is_empty());
+    assert!(tick(&mut scheduler, now).is_empty());
     assert_eq!(pool.trip(sent[0].group).progress(), Progress::Done);
 }
 
@@ -3332,14 +3337,14 @@ fn a_trip_open_to_riders_is_finished_by_the_scheduler() {
     let now = Instant::now();
     let mut cx = Context::from_waker(Waker::noop());
     let mut ticket = pool.submit(Submission::new(Profile::read(), "a").keyed(5));
-    let sent = pass(&mut scheduler, now);
+    let sent = tick(&mut scheduler, now);
     assert_eq!(sent.len(), 1);
     assert!(scheduler.park());
     assert_eq!(pool.respond(ticket.index(), 7), Ok(()));
     pool.complete(&sent[0]);
     assert!(scheduler.rung());
     assert!(Pin::new(&mut ticket).poll(&mut cx).is_pending());
-    assert!(pass(&mut scheduler, now).is_empty());
+    assert!(tick(&mut scheduler, now).is_empty());
     assert_eq!(answered(Pin::new(&mut ticket).poll(&mut cx)), Some(7));
 }
 
@@ -3353,10 +3358,10 @@ fn a_ride_seated_after_its_trip_left_is_rung_for_and_finished_by_the_scheduler()
     let now = Instant::now();
     let mut cx = Context::from_waker(Waker::noop());
     let mut ridden = pool.submit(Submission::new(Profile::write(), "a"));
-    let sent = pass(&mut scheduler, now);
+    let sent = tick(&mut scheduler, now);
     assert_eq!(sent.len(), 1);
     let mut ride = pool.follow(&ridden);
-    assert!(pass(&mut scheduler, now).is_empty());
+    assert!(tick(&mut scheduler, now).is_empty());
     assert_eq!(ride.state(), State::Scheduled, "aboard the trip in flight");
     assert!(scheduler.park());
     assert_eq!(pool.respond(ridden.index(), 7), Ok(()));
@@ -3368,7 +3373,7 @@ fn a_ride_seated_after_its_trip_left_is_rung_for_and_finished_by_the_scheduler()
         "finished by its runner"
     );
     assert!(Pin::new(&mut ride).poll(&mut cx).is_pending());
-    assert!(pass(&mut scheduler, now).is_empty());
+    assert!(tick(&mut scheduler, now).is_empty());
     assert_eq!(answered(Pin::new(&mut ride).poll(&mut cx)), Some(7));
 }
 
@@ -3382,7 +3387,7 @@ fn a_ride_that_boards_as_its_runner_ends_the_trip_is_finished_by_the_scheduler()
     let now = Instant::now();
     let mut cx = Context::from_waker(Waker::noop());
     let mut ridden = pool.submit(Submission::new(Profile::write(), "a"));
-    let sent = pass(&mut scheduler, now);
+    let sent = tick(&mut scheduler, now);
     let departure = sent[0];
     assert_eq!(pool.respond(ridden.index(), 7), Ok(()));
     let shared = pool.shared();
@@ -3391,7 +3396,7 @@ fn a_ride_that_boards_as_its_runner_ends_the_trip_is_finished_by_the_scheduler()
     let (prior, late) = trip.end();
     assert!(!late);
     let mut ride = pool.follow(&ridden);
-    assert!(pass(&mut scheduler, now).is_empty());
+    assert!(tick(&mut scheduler, now).is_empty());
     assert_eq!(
         answered(Pin::new(&mut ride).poll(&mut cx)),
         Some(7),
@@ -3407,7 +3412,7 @@ fn a_ride_that_boards_as_its_runner_ends_the_trip_is_finished_by_the_scheduler()
         Ringer::Waits,
     );
     assert_eq!(answered(Pin::new(&mut ridden).poll(&mut cx)), Some(7));
-    assert!(pass(&mut scheduler, now).is_empty());
+    assert!(tick(&mut scheduler, now).is_empty());
     assert_eq!(pool.status().busy(), 0);
 }
 
@@ -3420,7 +3425,7 @@ fn a_runner_finishes_whom_its_trip_was_sent_with_not_whom_its_departure_names() 
     let now = Instant::now();
     let a = pool.submit(Submission::new(Profile::write(), "a"));
     let b = pool.submit(Submission::new(Profile::write(), "b"));
-    let sent = pass(&mut scheduler, now);
+    let sent = tick(&mut scheduler, now);
     assert_eq!(sent.len(), 2);
     let (of_a, of_b) = if sent[0].leader == a.index() {
         (sent[0], sent[1])
@@ -3450,11 +3455,11 @@ fn a_pool_with_no_trips_to_spare_has_its_scheduler_finish_every_member() {
     let now = Instant::now();
     let mut cx = Context::from_waker(Waker::noop());
     let mut ticket = pool.submit(Submission::new(Profile::write(), "a"));
-    let sent = pass(&mut scheduler, now);
+    let sent = tick(&mut scheduler, now);
     assert_eq!(pool.respond(ticket.index(), 7), Ok(()));
     pool.complete(&sent[0]);
     assert!(Pin::new(&mut ticket).poll(&mut cx).is_pending());
-    assert!(pass(&mut scheduler, now).is_empty());
+    assert!(tick(&mut scheduler, now).is_empty());
     assert_eq!(answered(Pin::new(&mut ticket).poll(&mut cx)), Some(7));
 }
 
@@ -3470,7 +3475,7 @@ fn a_submission_the_scheduler_has_something_to_decide_for_rings() {
             pool.hand_clock(Instant::now);
         }
         let _first = pool.submit(Submission::new(Profile::write(), "a"));
-        assert_eq!(pass(&mut scheduler, Instant::now()).len(), 1);
+        assert_eq!(tick(&mut scheduler, Instant::now()).len(), 1);
         assert!(scheduler.park());
         let _second = pool.submit(asked);
         !scheduler.rung()
@@ -3528,7 +3533,7 @@ fn a_mark_with_nothing_waiting_behind_it_is_cleared_by_the_next_pass() {
     pool.shared()
         .ledger
         .queue(queued_bit(Priority::Interactive));
-    assert!(pass(&mut scheduler, Instant::now()).is_empty());
+    assert!(tick(&mut scheduler, Instant::now()).is_empty());
     assert_eq!(pool.status().queued(), 0);
     assert!(scheduler.park());
 }
@@ -3555,11 +3560,11 @@ fn a_pass_says_when_it_leaves_a_batch_that_boards_and_when_it_leaves_none() {
     let now = Instant::now();
     assert!(!pool.shared().terms.boards());
     let _first = pool.submit(row());
-    assert!(pass(&mut scheduler, now).is_empty(), "held back to grow");
+    assert!(tick(&mut scheduler, now).is_empty(), "held back to grow");
     assert!(pool.shared().terms.boards());
     let _second = pool.submit(row());
     let _third = pool.submit(row());
-    assert_eq!(pass(&mut scheduler, now).len(), 1, "full, and sent off");
+    assert_eq!(tick(&mut scheduler, now).len(), 1, "full, and sent off");
     assert!(!pool.shared().terms.boards(), "and nothing boards");
 }
 
@@ -3575,12 +3580,12 @@ fn a_batch_with_one_seat_left_does_not_board() {
             .sharing_at_most(2)
     };
     let _first = pool.submit(pair());
-    assert!(pass(&mut scheduler, now).is_empty(), "held back to grow");
+    assert!(tick(&mut scheduler, now).is_empty(), "held back to grow");
     assert!(scheduler.park());
     assert!(!pool.shared().flights.look(9).boards());
     let _second = pool.submit(pair());
     assert!(scheduler.rung());
-    assert_eq!(pass(&mut scheduler, now).len(), 1, "full, and sent off");
+    assert_eq!(tick(&mut scheduler, now).len(), 1, "full, and sent off");
 }
 
 /// A batch the scheduler holds back to grow says so in its key's word. A request that
@@ -3592,7 +3597,7 @@ fn a_request_for_a_batch_that_boards_takes_a_seat_and_rings_nobody() {
     let now = Instant::now();
     let first = pool.submit(row());
     assert!(scheduler.rung(), "the first of a batch is seated at once");
-    assert!(pass(&mut scheduler, now).is_empty(), "held back to grow");
+    assert!(tick(&mut scheduler, now).is_empty(), "held back to grow");
     assert!(scheduler.park());
     assert!(pool.shared().flights.look(9).boards());
 
@@ -3602,7 +3607,7 @@ fn a_request_for_a_batch_that_boards_takes_a_seat_and_rings_nobody() {
     let third = pool.submit(row());
     assert!(scheduler.rung(), "the last seat: a full batch leaves");
 
-    let departures = pass(&mut scheduler, now);
+    let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
     let aboard: Vec<u16> = pool.members(&departures[0]).collect();
     assert_eq!(aboard, [first.index(), second.index(), third.index()]);
@@ -3611,7 +3616,7 @@ fn a_request_for_a_batch_that_boards_takes_a_seat_and_rings_nobody() {
         assert!(pool.respond(member, 1).is_ok());
     }
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now);
+    tick(&mut scheduler, now);
     assert!(
         pool.shared().flights.look(9).free(),
         "and the key is nobody's"
@@ -3631,26 +3636,26 @@ fn a_batch_that_boards_leaves_with_whoever_took_a_seat_when_its_hold_is_up() {
     let first = pool.submit(asked());
     let (passed, departures) = timed(&mut scheduler, now);
     assert!(departures.is_empty());
-    assert_eq!(passed.next, Some(now + hold));
+    assert_eq!(passed.wake_at, Some(now + hold));
     assert!(scheduler.park());
     let rest: Vec<_> = (0..5).map(|_| pool.submit(asked())).collect();
     assert!(!scheduler.rung(), "none of them rings");
     // A pass for something else seats them, and says again that the batch boards.
     let (passed, departures) = timed(&mut scheduler, now + hold / 2);
     assert!(departures.is_empty(), "still held");
-    assert_eq!(passed.next, Some(now + hold));
+    assert_eq!(passed.wake_at, Some(now + hold));
     assert!(rest.iter().all(|ticket| ticket.state() == State::Scheduled));
     assert!(scheduler.park());
     let late = pool.submit(asked());
     assert!(!scheduler.rung());
 
-    let departures = pass(&mut scheduler, now + hold);
+    let departures = tick(&mut scheduler, now + hold);
     assert_eq!(departures.len(), 1, "the hold is up");
     let aboard: Vec<u16> = pool.members(&departures[0]).collect();
     assert_eq!(aboard.len(), 7);
     assert_eq!((aboard[0], aboard[6]), (first.index(), late.index()));
     pool.complete(&departures[0]);
-    pass(&mut scheduler, now + hold);
+    tick(&mut scheduler, now + hold);
     assert!(pool.shared().flights.look(9).free());
 }
 
@@ -3662,7 +3667,7 @@ fn a_request_a_boarding_batch_must_change_for_rings() {
     fn rings(asked: Submission<P>) -> bool {
         let (pool, mut scheduler) = holding();
         let _first = pool.submit(row());
-        assert!(pass(&mut scheduler, Instant::now()).is_empty());
+        assert!(tick(&mut scheduler, Instant::now()).is_empty());
         assert!(scheduler.park());
         let _second = pool.submit(asked);
         scheduler.rung()
@@ -3692,12 +3697,12 @@ fn a_request_a_boarding_batch_must_change_for_rings() {
 fn a_batch_capped_by_weight_boards_through_the_scheduler() {
     let (pool, mut scheduler) = holding();
     let _first = pool.submit(row().carrying_at_most(2));
-    assert!(pass(&mut scheduler, Instant::now()).is_empty(), "held");
+    assert!(tick(&mut scheduler, Instant::now()).is_empty(), "held");
     assert!(scheduler.park());
     assert!(!pool.shared().flights.look(9).boards());
     let _second = pool.submit(row());
     assert!(scheduler.rung());
-    let departures = pass(&mut scheduler, Instant::now());
+    let departures = tick(&mut scheduler, Instant::now());
     assert_eq!(departures.len(), 1, "full, by weight");
     assert_eq!(pool.members(&departures[0]).count(), 2);
 }

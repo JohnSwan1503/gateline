@@ -408,7 +408,7 @@ fn stress_many_seeds() {
     }
 }
 
-fn pass(scheduler: &mut Scheduler<P, A>) -> Vec<Dispatch> {
+fn tick(scheduler: &mut Scheduler<P, A>) -> Vec<Dispatch> {
     let mut departures = Vec::new();
     scheduler.tick(Instant::now(), &mut |departure| departures.push(departure));
     departures
@@ -436,16 +436,16 @@ fn an_exclusive_leasing_dropped_while_draining_lowers_the_fence() {
     let held = fast(&pool, Profile::write());
     let mut job = pool.acquire(exclusive_profile(Priority::Interactive));
     assert!(job.poll(&mut cx()).is_pending());
-    assert!(pass(&mut scheduler).is_empty());
+    assert!(tick(&mut scheduler).is_empty());
     assert_eq!(pool.status().exclusive(), ExclusiveState::Draining);
     drop(job);
     drop(held);
     assert!(
-        pass(&mut scheduler).is_empty(),
+        tick(&mut scheduler).is_empty(),
         "granted to nobody: completed by the scheduler"
     );
     assert_eq!(pool.status().exclusive(), ExclusiveState::Open, "lowered");
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(pool.status(), PoolStatus::new(2));
     let again = fast(&pool, Profile::write());
     drop(again);
@@ -462,14 +462,14 @@ fn a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
     assert!(job.poll(&mut cx()).is_pending());
     core::mem::forget(job);
     assert!(
-        pass(&mut scheduler).is_empty(),
+        tick(&mut scheduler).is_empty(),
         "granted, to a caller that will never poll"
     );
     assert_eq!(pool.status().exclusive(), ExclusiveState::Held);
     let mut next = pool.acquire(Profile::write());
     assert!(next.poll(&mut cx()).is_pending());
     for _ in 0..3 {
-        pass(&mut scheduler);
+        tick(&mut scheduler);
     }
     assert!(
         next.poll(&mut cx()).is_pending(),
@@ -480,10 +480,10 @@ fn a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
     let (pool2, mut scheduler2) = Pool::<P, A>::new(2, 8, Policy::for_slots(2));
     let ticket = pool2.submit(Submission::new(exclusive_profile(Priority::Interactive), 1));
     core::mem::forget(ticket);
-    let departures = pass(&mut scheduler2);
+    let departures = tick(&mut scheduler2);
     assert_eq!(departures.len(), 1);
     pool2.complete(&departures[0]);
-    pass(&mut scheduler2);
+    tick(&mut scheduler2);
     assert_eq!(
         pool2.status().exclusive(),
         ExclusiveState::Open,
@@ -505,7 +505,7 @@ fn the_onset_window_lets_fast_leases_pass_a_pushed_request() {
         drop(fast(&pool, Profile::write()));
     }
     let barging = fast(&pool, Profile::write());
-    let departures = pass(&mut scheduler);
+    let departures = tick(&mut scheduler);
     assert!(departures.is_empty(), "the ticket finds the slot taken");
     assert_eq!(
         pool.status().queued(),
@@ -516,10 +516,10 @@ fn the_onset_window_lets_fast_leases_pass_a_pushed_request() {
         "from now on, no passing"
     );
     drop(barging);
-    let departures = pass(&mut scheduler);
+    let departures = tick(&mut scheduler);
     assert_eq!(departures.len(), 1);
     pool.complete(&departures[0]);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert!(matches!(
         ticket.poll(&mut cx()),
         Poll::Ready(Outcome::NoResponse)
@@ -545,7 +545,7 @@ fn opportunistic_work_is_refused_while_a_lessees_add_is_in_flight() {
             .ledger
             .take(Priority::Critical, 1, crate::ledger::Limit::slots(u16::MAX));
     assert!(in_flight.is_ok());
-    assert!(pass(&mut scheduler).is_empty());
+    assert!(tick(&mut scheduler).is_empty());
     assert!(
         matches!(ticket.poll(&mut cx()), Poll::Ready(Outcome::Rejected)),
         "refused for a count held across both looks"

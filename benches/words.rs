@@ -750,7 +750,7 @@ type Calls = fn(&Pool<u64, u64>, &mut Scheduler<u64, u64>, &mut Context<'_>) -> 
 /// How many operations a caller-runs row does at a time.
 const CALLS: usize = 64;
 
-fn pass(scheduler: &mut Scheduler<u64, u64>) {
+fn tick(scheduler: &mut Scheduler<u64, u64>) {
     scheduler.tick(Instant::now, &mut |_| {
         unreachable!("callers run their own work")
     });
@@ -786,16 +786,16 @@ fn leases_handed_over(
     for _ in 0..CALLS {
         let mut next = pool.acquire(Profile::write());
         assert!(next.poll(cx).is_pending());
-        pass(scheduler);
+        tick(scheduler);
         drop(held);
-        pass(scheduler);
+        tick(scheduler);
         let Poll::Ready(Ok(granted)) = next.poll(cx) else {
             panic!("handed the slot")
         };
         held = granted;
     }
     drop(held);
-    pass(scheduler);
+    tick(scheduler);
     CALLS
 }
 
@@ -828,13 +828,13 @@ fn enters_as(
         let asked = Submission::new(Profile::read(), 7);
         let asked = if keyed { asked.keyed(7) } else { asked };
         let mut entering = pool.enter(asked);
-        pass(scheduler);
+        tick(scheduler);
         let Poll::Ready(Entered::Leader(lead)) = entering.poll(cx) else {
             panic!("a key of its own: it leads")
         };
         let _ = lead.respond(7);
         lead.finish();
-        pass(scheduler);
+        tick(scheduler);
     }
     CALLS
 }

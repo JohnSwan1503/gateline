@@ -275,8 +275,8 @@ where
         return;
     };
     for _ in 0..COMBINE {
-        probe!(PassCaller);
-        if scheduler.tick(Instant::now, dispatch).next.is_some() {
+        probe!(TickCaller);
+        if scheduler.tick(Instant::now, dispatch).wake_at.is_some() {
             break;
         }
         if scheduler.park() {
@@ -363,17 +363,17 @@ async fn serve<P, A>(mut seat: impl Seat<P, A>, wake: Arc<Wake>, timer: Option<S
     let mut armed: Option<Instant> = None;
     loop {
         let (passed, rung) = seat.with(|scheduler, dispatch| {
-            probe!(PassDriver);
+            probe!(TickDriver);
             let passed = scheduler.tick(Instant::now, dispatch);
             (passed, scheduler.rung())
         });
-        if wake.stop.load(Ordering::Acquire) && passed.departed == 0 {
+        if wake.stop.load(Ordering::Acquire) && passed.dispatched == 0 {
             return;
         }
         // A unit of the task's budget for the pass and one for each trip sent: a task that
         // keeps finding work yields when its budget runs out. A pass is charged a budget's
         // worth at most, so even a pass that sent thousands yields once, not once a hundred.
-        for _ in 0..=passed.departed.min(BUDGET) {
+        for _ in 0..=passed.dispatched.min(BUDGET) {
             consume_budget().await;
         }
         if rung {
@@ -382,7 +382,7 @@ async fn serve<P, A>(mut seat: impl Seat<P, A>, wake: Arc<Wake>, timer: Option<S
             continue;
         }
         debug_assert!(
-            passed.next.is_none() || timer.is_some(),
+            passed.wake_at.is_none() || timer.is_some(),
             "a deadline from a policy that times nothing"
         );
         poll_fn(|cx| {
@@ -390,7 +390,7 @@ async fn serve<P, A>(mut seat: impl Seat<P, A>, wake: Arc<Wake>, timer: Option<S
             if wake.stop.load(Ordering::Acquire) || !seat.with(|scheduler, _| scheduler.park()) {
                 return Poll::Ready(());
             }
-            match (passed.next, timer.as_mut().as_pin_mut()) {
+            match (passed.wake_at, timer.as_mut().as_pin_mut()) {
                 (Some(deadline), Some(mut sleep)) => {
                     if armed != Some(deadline) {
                         sleep.as_mut().reset(deadline.into());

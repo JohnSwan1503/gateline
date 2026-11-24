@@ -208,8 +208,8 @@ pub use request::State;
 pub use scheduler::{
     Clock,
     Dispatch,
-    Passed,
     Scheduler,
+    Tick,
 };
 
 /// The README's examples, compiled and run with the doctests. The tour needs the tokio driver,

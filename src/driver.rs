@@ -140,7 +140,7 @@ fn serve<P, A>(
     let mut spin = Spin::new();
     loop {
         let passed = scheduler.tick(Instant::now, &mut dispatch);
-        if control.stop.load(Ordering::Acquire) && passed.departed == 0 {
+        if control.stop.load(Ordering::Acquire) && passed.dispatched == 0 {
             return;
         }
         if scheduler.rung() {
@@ -149,11 +149,11 @@ fn serve<P, A>(
         }
         let ceiling = Duration::from_nanos(control.ceiling.load(Ordering::Relaxed));
         let idle = Instant::now();
-        if spin.wait(&scheduler, &control.stop, ceiling, idle, passed.next) {
+        if spin.wait(&scheduler, &control.stop, ceiling, idle, passed.wake_at) {
             continue;
         }
         if scheduler.park() {
-            match passed.next {
+            match passed.wake_at {
                 Some(deadline) => {
                     thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
                 }
@@ -509,7 +509,7 @@ mod loom_combining {
 
     impl Host {
         /// A pass, by whoever holds the lock: look, then take what was pushed.
-        fn pass(&self, seen: &mut usize) {
+        fn tick(&self, seen: &mut usize) {
             self.bell.looking();
             *seen = self.pushed.load(Ordering::Acquire);
         }
@@ -526,7 +526,7 @@ mod loom_combining {
                 return;
             };
             for _ in 0..passes {
-                self.pass(&mut seen);
+                self.tick(&mut seen);
                 if self.bell.park() {
                     return;
                 }
@@ -539,7 +539,7 @@ mod loom_combining {
         /// The driver's turn: a pass under the lock, its waker registered, then the bell parked
         /// under the lock. `true` if it went to sleep.
         fn drive(&self, waker: &Waker) -> bool {
-            self.pass(&mut self.seen.lock().unwrap());
+            self.tick(&mut self.seen.lock().unwrap());
             self.waker.register(waker);
             let _held = self.seen.lock().unwrap();
             self.bell.park()

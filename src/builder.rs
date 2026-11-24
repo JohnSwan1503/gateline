@@ -140,8 +140,8 @@ impl<Req, Res> Builder<Req, Res> {
     ///
     /// By default opportunistic work stops at half the slots, deferred work at three
     /// quarters, and interactive and critical work use them all.
-    pub fn slot_limit(mut self, urgency: Priority, slots: u16) -> Builder<Req, Res> {
-        self.policy.slot_limits[urgency.index()] = slots;
+    pub fn slot_limit(mut self, priority: Priority, slots: u16) -> Builder<Req, Res> {
+        self.policy.slot_limits[priority.index()] = slots;
         self
     }
 
@@ -152,15 +152,15 @@ impl<Req, Res> Builder<Req, Res> {
     /// the total can pass it by one piece of work.
     ///
     /// By default weight limits nothing.
-    pub fn weight_limit(mut self, urgency: Priority, weight: u32) -> Builder<Req, Res> {
-        self.policy.weight_limits[urgency.index()] = weight;
+    pub fn weight_limit(mut self, priority: Priority, weight: u32) -> Builder<Req, Res> {
+        self.policy.weight_limits[priority.index()] = weight;
         self
     }
 
     /// How long deferred work can be kept waiting by a steady stream of interactive work.
     /// Once it has waited this long it goes first. By default a tenth of a second.
-    pub fn starvation_timeout(mut self, patience: Duration) -> Builder<Req, Res> {
-        self.policy.starvation_timeout = patience;
+    pub fn starvation_timeout(mut self, starvation_timeout: Duration) -> Builder<Req, Res> {
+        self.policy.starvation_timeout = starvation_timeout;
         self
     }
 
@@ -177,8 +177,8 @@ impl<Req, Res> Builder<Req, Res> {
 
     /// How long a batch that could still grow is kept back to let more work join it. By
     /// default not at all: a batch is whatever gathered while it waited for a slot.
-    pub fn batch_linger(mut self, hold: Duration) -> Builder<Req, Res> {
-        self.policy.batch_linger = hold;
+    pub fn batch_linger(mut self, linger: Duration) -> Builder<Req, Res> {
+        self.policy.batch_linger = linger;
         self
     }
 
@@ -192,12 +192,12 @@ impl<Req, Res> Builder<Req, Res> {
     /// The pool, and its scheduler with nothing driving it: for a
     /// [`driver`] function, or to call [`Scheduler::tick`] by hand, as a test does.
     pub fn build(self) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
-        let room = self.max_requests.unwrap_or_else(|| {
+        let max_requests = self.max_requests.unwrap_or_else(|| {
             self.slots
                 .saturating_mul(REQUESTS_PER_SLOT)
                 .max(MIN_REQUESTS)
         });
-        Pool::new(self.slots, room, self.policy)
+        Pool::new(self.slots, max_requests, self.policy)
     }
 }
 
@@ -214,7 +214,7 @@ where
     /// The handle stops the thread. Dropping it leaves the thread running for as long as the
     /// process does.
     pub fn spawn(self) -> (Pool<Req, Res>, driver::Handle) {
-        self.spawn_with(answer_nothing)
+        self.spawn_with(complete_without_response)
     }
 
     /// The pool, with its scheduler running on a thread of its own, for work that is
@@ -249,7 +249,7 @@ where
     /// Panics outside a tokio runtime, or in one built without `enable_time`.
     #[cfg(feature = "tokio")]
     pub fn spawn_tokio(self) -> (Pool<Req, Res>, driver::tokio::Handle) {
-        self.spawn_tokio_with(answer_nothing)
+        self.spawn_tokio_with(complete_without_response)
     }
 
     /// As [`spawn_with`](Builder::spawn_with), with the scheduler as a task on the tokio
@@ -314,7 +314,7 @@ where
 /// What a pool with no runner does with submitted work: ends it at once, with no answer, so
 /// its caller reads [`Outcome::NoResponse`](crate::Outcome::NoResponse) and its slot goes
 /// back.
-fn answer_nothing<Req, Res>(pool: &Pool<Req, Res>, dispatch: Dispatch) {
+fn complete_without_response<Req, Res>(pool: &Pool<Req, Res>, dispatch: Dispatch) {
     pool.complete(&dispatch);
 }
 
@@ -373,18 +373,21 @@ mod tests {
         assert_eq!(policy.coalesce_window, default.coalesce_window);
         assert_eq!(policy.batch_linger, default.batch_linger);
         assert_eq!(pool.status().slots(), 8);
-        assert_eq!(room(&pool), 256);
+        assert_eq!(max_requests(&pool), 256);
         // Never too little to be useful, and never past what an index can name.
-        assert_eq!(room(&Pool::<(), ()>::builder(1).build().0), 64);
-        assert_eq!(room(&Pool::<(), ()>::builder(4_000).build().0), u16::MAX);
+        assert_eq!(max_requests(&Pool::<(), ()>::builder(1).build().0), 64);
         assert_eq!(
-            room(&Pool::<(), ()>::builder(8).max_requests(3).build().0),
+            max_requests(&Pool::<(), ()>::builder(4_000).build().0),
+            u16::MAX
+        );
+        assert_eq!(
+            max_requests(&Pool::<(), ()>::builder(8).max_requests(3).build().0),
             3
         );
     }
 
     /// How many requests `pool` takes before it says it is full.
-    fn room(pool: &Pool<(), ()>) -> u16 {
+    fn max_requests(pool: &Pool<(), ()>) -> u16 {
         let mut held = Vec::new();
         loop {
             let ticket = pool.submit(Submission::new(Profile::write(), ()));
@@ -424,11 +427,11 @@ mod tests {
     #[test]
     fn a_spawned_pool_leases_and_answers_a_submission_with_nothing() {
         let (pool, scheduler) = Pool::<u8, u8>::builder(1).spawn();
-        let lease = block_on(pool.acquire(Profile::write())).expect("not refused");
-        assert_eq!(lease.slot(), 1);
+        let permit = block_on(pool.acquire(Profile::write())).expect("not refused");
+        assert_eq!(permit.slot(), 1);
         // Behind the lease, so through the scheduler: nothing performs it, and it is ended.
         let ticket = pool.submit(Submission::new(Profile::write(), 7));
-        drop(lease);
+        drop(permit);
         assert_eq!(block_on(ticket), Outcome::NoResponse);
         // The slot came back.
         assert!(block_on(pool.acquire(Profile::write())).is_ok());
@@ -453,11 +456,11 @@ mod tests {
             }
         });
         let ticket = pool.submit(Submission::new(Profile::write(), 7));
-        let Outcome::Done(answer) = block_on(ticket) else {
+        let Outcome::Done(response) = block_on(ticket) else {
             panic!("answered")
         };
-        assert_eq!(*answer, 8);
-        drop(answer);
+        assert_eq!(*response, 8);
+        drop(response);
         scheduler.stop();
         scheduler.join().unwrap();
         runner.join().unwrap();
@@ -473,9 +476,9 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let (pool, scheduler) = Pool::<(), ()>::builder(1).spawn_tokio();
-            let lease = pool.acquire(Profile::write()).await.expect("not refused");
+            let permit = pool.acquire(Profile::write()).await.expect("not refused");
             let ticket = pool.submit(Submission::new(Profile::write(), ()));
-            drop(lease);
+            drop(permit);
             assert_eq!(ticket.await, Outcome::NoResponse);
             scheduler.stop();
             scheduler.join().await.unwrap();
@@ -493,11 +496,11 @@ mod tests {
                     });
                 });
             let ticket = pool.submit(Submission::new(Profile::write(), 7));
-            let Outcome::Done(answer) = ticket.await else {
+            let Outcome::Done(response) = ticket.await else {
                 panic!("answered")
             };
-            assert_eq!(*answer, 8);
-            drop(answer);
+            assert_eq!(*response, 8);
+            drop(response);
             scheduler.stop();
             scheduler.join().await.unwrap();
         });

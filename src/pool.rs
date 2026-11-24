@@ -414,11 +414,11 @@ impl<Req, Res> Shared<Req, Res> {
     /// [`notify`](Shared::notify), saying what the ringer does next.
     #[inline]
     pub(crate) fn notify_as(&self, notifier: Notifier) {
-        probe!(Ring);
+        probe!(Notify);
         if self.park_state.notify()
             && let Some(wake) = self.wake.get()
         {
-            probe!(RingParked);
+            probe!(NotifyParked);
             wake(notifier);
         }
     }
@@ -999,12 +999,12 @@ impl<Req, Res> Pool<Req, Res> {
         let shared = &*self.shared;
         let owed = match lease::take(shared, profile, weight) {
             Ok(slot) => {
-                probe!(LeaseFast);
+                probe!(AcquireFast);
                 return Acquire::ready(self, slot, weight);
             }
             Err(owed) => owed,
         };
-        probe!(LeaseQueued);
+        probe!(AcquireQueued);
         let Some(index) = shared.requests.claim() else {
             // The ring the fast path's undo owed, with no submission to make it; the caller
             // runs on with the error.

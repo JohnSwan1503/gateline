@@ -146,14 +146,14 @@ where
     Res: Send + 'static,
 {
     let (wake, timer) = wire(&scheduler);
-    let ring = Arc::clone(&wake);
+    let for_notify = Arc::clone(&wake);
     pool.hand_clock(Instant::now);
-    pool.on_notify(move || wake_driver(&ring.waker));
-    let seat = Own {
+    pool.on_notify(move || wake_driver(&for_notify.waker));
+    let access = Own {
         scheduler,
         dispatch,
     };
-    let task = tokio::spawn(serve(seat, Arc::clone(&wake), timer));
+    let task = tokio::spawn(serve(access, Arc::clone(&wake), timer));
     Handle { wake, task }
 }
 
@@ -201,21 +201,21 @@ where
     let (wake, timer) = wire(&scheduler);
     let dispatch = Arc::new(dispatch);
     let passes = Arc::clone(&dispatch);
-    let seat = Arc::new(Mutex::new(Some(Own {
+    let access = Arc::new(Mutex::new(Some(Own {
         scheduler,
         dispatch: move |work| passes(work),
     })));
-    let (ring, ringers) = (Arc::clone(&wake), Arc::clone(&seat));
+    let (for_notify, notifiers) = (Arc::clone(&wake), Arc::clone(&access));
     pool.hand_clock(Instant::now);
-    pool.on_notify_as(move |ringer| match ringer {
-        Notifier::Waits => combine(&ringers, &ring.waker),
+    pool.on_notify_as(move |notifier| match notifier {
+        Notifier::Waits => combine(&notifiers, &for_notify.waker),
         // It has work of its own to get on with: the task's wake is cheaper to it than a pass.
-        Notifier::RunsOn => wake_driver(&ring.waker),
+        Notifier::RunsOn => wake_driver(&for_notify.waker),
     });
     // A caller that forms its own departure dispatches it too, with no lock: the scheduler
     // has no part in it.
     pool.on_direct(move |work| dispatch(work));
-    let task = tokio::spawn(serve(Shared(seat), Arc::clone(&wake), timer));
+    let task = tokio::spawn(serve(Shared(access), Arc::clone(&wake), timer));
     Handle { wake, task }
 }
 
@@ -258,11 +258,11 @@ const COMBINE: usize = 4;
 /// woken to a quiet bell would park at once and pass nothing.
 ///
 /// Once the task has ended there is no scheduler to pass with, and nobody to wake.
-fn combine<Req, Res, D>(seat: &Mutex<Option<Own<Req, Res, D>>>, waker: &SharedWaker)
+fn combine<Req, Res, D>(access: &Mutex<Option<Own<Req, Res, D>>>, waker: &SharedWaker)
 where
     D: FnMut(Dispatch),
 {
-    let Ok(mut held) = seat.try_lock() else {
+    let Ok(mut held) = access.try_lock() else {
         probe!(CombineBusy);
         wake_driver(waker);
         return;
@@ -313,14 +313,14 @@ impl<Req, Res, D> Drop for Shared<Req, Res, D> {
 
 /// Where the task finds its scheduler: its own, or one it shares with ringers. The task's loop
 /// is the same either way, and the one that shares nothing takes no lock.
-trait Seat<Req, Res> {
+trait SchedulerAccess<Req, Res> {
     fn with<R>(
         &mut self,
         turn: impl FnOnce(&mut Scheduler<Req, Res>, &mut dyn FnMut(Dispatch)) -> R,
     ) -> R;
 }
 
-impl<Req, Res, D: FnMut(Dispatch)> Seat<Req, Res> for Own<Req, Res, D> {
+impl<Req, Res, D: FnMut(Dispatch)> SchedulerAccess<Req, Res> for Own<Req, Res, D> {
     #[inline]
     fn with<R>(
         &mut self,
@@ -330,7 +330,7 @@ impl<Req, Res, D: FnMut(Dispatch)> Seat<Req, Res> for Own<Req, Res, D> {
     }
 }
 
-impl<Req, Res, D: FnMut(Dispatch)> Seat<Req, Res> for Shared<Req, Res, D> {
+impl<Req, Res, D: FnMut(Dispatch)> SchedulerAccess<Req, Res> for Shared<Req, Res, D> {
     /// A pass that panicked under the lock left the scheduler half way through one, which no
     /// later pass repairs; see [`Scheduler::tick`]. So the poison is passed on, and ends the
     /// task.
@@ -356,42 +356,47 @@ impl<Req, Res, D: FnMut(Dispatch)> Seat<Req, Res> for Shared<Req, Res, D> {
 /// in, so its wake finds the waker, or crosses the registration and has the registrar wake
 /// itself; a ring before the park makes the park fail and the task pass again. A stop stores
 /// its flag, then wakes, so the wait either sees the flag or is woken.
-async fn serve<Req, Res>(mut seat: impl Seat<Req, Res>, wake: Arc<Wake>, timer: Option<Sleep>) {
+async fn serve<Req, Res>(
+    mut access: impl SchedulerAccess<Req, Res>,
+    wake: Arc<Wake>,
+    timer: Option<Sleep>,
+) {
     let _unregister = Unregister(&wake.waker);
     let mut timer = pin!(timer);
     // The deadline the timer is set to, so it is reset only when the deadline moves.
     let mut armed: Option<Instant> = None;
     loop {
-        let (passed, rung) = seat.with(|scheduler, dispatch| {
+        let (tick, notified) = access.with(|scheduler, dispatch| {
             probe!(TickDriver);
-            let passed = scheduler.tick(Instant::now, dispatch);
-            (passed, scheduler.notified())
+            let tick = scheduler.tick(Instant::now, dispatch);
+            (tick, scheduler.notified())
         });
-        if wake.stop.load(Ordering::Acquire) && passed.dispatched == 0 {
+        if wake.stop.load(Ordering::Acquire) && tick.dispatched == 0 {
             return;
         }
         // A unit of the task's budget for the pass and one for each trip sent: a task that
         // keeps finding work yields when its budget runs out. A pass is charged a budget's
         // worth at most, so even a pass that sent thousands yields once, not once a hundred.
-        for _ in 0..=passed.dispatched.min(BUDGET) {
+        for _ in 0..=tick.dispatched.min(BUDGET) {
             consume_budget().await;
         }
-        if rung {
+        if notified {
             // Rung during the pass, by a caller or by a runner's complete: pass again, with
             // no need to register or park first.
             continue;
         }
         debug_assert!(
-            passed.wake_at.is_none() || timer.is_some(),
+            tick.wake_at.is_none() || timer.is_some(),
             "a deadline from a policy that times nothing"
         );
         poll_fn(|cx| {
             wake.waker.register(cx.waker());
-            if wake.stop.load(Ordering::Acquire) || !seat.with(|scheduler, _| scheduler.try_park())
+            if wake.stop.load(Ordering::Acquire)
+                || !access.with(|scheduler, _| scheduler.try_park())
             {
                 return Poll::Ready(());
             }
-            match (passed.wake_at, timer.as_mut().as_pin_mut()) {
+            match (tick.wake_at, timer.as_mut().as_pin_mut()) {
                 (Some(deadline), Some(mut sleep)) => {
                     if armed != Some(deadline) {
                         sleep.as_mut().reset(deadline.into());

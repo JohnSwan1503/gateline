@@ -1034,7 +1034,7 @@ mod tests {
                 .get(leader.index())
                 .word()
                 .load()
-                .trip(),
+                .group(),
             slot: other,
             leader: leader.index(),
             last: rider.index(),

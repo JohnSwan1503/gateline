@@ -148,7 +148,11 @@ fn identical_reads_ride_one_trip() {
     assert_eq!(tickets[0].request().role(), Role::Leader);
     assert_eq!(tickets[1].request().role(), Role::Follower);
     assert_eq!(tickets[2].request().role(), Role::Follower);
-    assert!(tickets.iter().all(|t| t.request().trip() == dispatch.group));
+    assert!(
+        tickets
+            .iter()
+            .all(|t| t.request().group() == dispatch.group)
+    );
     pool.complete(dispatch);
     tick(&mut scheduler, now);
     assert!(tickets.iter().all(|t| t.state() == State::Done));
@@ -179,7 +183,7 @@ fn keys_made_by_hashing_agree_across_threads_and_share_a_trip() {
     );
     assert!(
         same.iter()
-            .all(|t| t.request().trip() == dispatches[0].group)
+            .all(|t| t.request().group() == dispatches[0].group)
     );
     pool.complete(&dispatches[0]);
     let dispatches = tick(&mut scheduler, now);
@@ -224,7 +228,7 @@ fn a_key_of_zero_shares_nothing() {
     let b = pool.submit(Submission::new(Profile::read(), "work"));
     let dispatches = tick(&mut scheduler, Instant::now());
     assert_eq!(dispatches.len(), 2);
-    assert_ne!(a.request().trip(), b.request().trip());
+    assert_ne!(a.request().group(), b.request().group());
 }
 
 #[test]
@@ -238,7 +242,7 @@ fn a_rider_may_join_in_flight_within_the_window() {
     let b = pool.submit(read);
     assert!(tick(&mut scheduler, now).is_empty(), "no new trip");
     assert_eq!(b.request().role(), Role::Follower);
-    assert_eq!(b.request().trip(), a.request().trip());
+    assert_eq!(b.request().group(), a.request().group());
     assert_eq!(pool.trip(dispatches[0].group).cohort(u16::MAX), 2);
     assert_eq!(
         pool.members(&dispatches[0]).collect::<Vec<_>>(),
@@ -311,7 +315,7 @@ fn a_rider_whose_trip_closes_as_it_joins_leads_a_new_one() {
     assert_eq!(second.len(), 1, "turned away from the trip: it leads");
     assert_eq!(second[0].leader, rider.index());
     assert_eq!(rider.request().role(), Role::Leader);
-    assert_ne!(rider.request().trip(), first[0].group);
+    assert_ne!(rider.request().group(), first[0].group);
     assert_eq!(
         pool.trip(first[0].group).tickets(),
         1,
@@ -448,7 +452,7 @@ fn an_entry_that_outlives_its_request_is_not_taken_for_the_next_claim_of_its_ind
     assert_eq!(dispatches[0].leader, index);
     assert_eq!(pool.members(&dispatches[0]).collect::<Vec<_>>(), [index]);
     assert_eq!(b.state(), State::Scheduled);
-    assert_eq!(b.request().trip(), dispatches[0].group);
+    assert_eq!(b.request().group(), dispatches[0].group);
     assert_eq!(
         pool.trip(dispatches[0].group).progress(),
         Progress::Underway,
@@ -599,8 +603,8 @@ fn opportunistic_work_is_turned_away_when_there_is_no_room() {
         (State::Rejected, State::Rejected),
         "turned away, its rider too: it never went"
     );
-    assert_eq!(prefetch.request().trip(), 0, "and sits nowhere");
-    assert_eq!(rider.request().trip(), 0);
+    assert_eq!(prefetch.request().group(), 0, "and sits nowhere");
+    assert_eq!(rider.request().group(), 0);
     let abandoned = (1..=pool.shared().trips.capacity())
         .filter(|&trip| pool.trip(trip).progress() == Progress::Abandoned)
         .count();
@@ -2095,7 +2099,7 @@ fn a_ride_of_a_ticket_in_flight_resolves_with_its_answer() {
     );
     assert!(tick(&mut scheduler, now).is_empty(), "no trip of its own");
     assert_eq!(e.request().role(), Role::Follower);
-    assert_eq!(e.request().trip(), a.request().trip());
+    assert_eq!(e.request().group(), a.request().group());
     assert_eq!(e.state(), State::Scheduled);
     assert_eq!(pool.respond(a.index(), 42), Ok(()));
     pool.complete(&dispatches[0]);
@@ -2344,7 +2348,7 @@ fn a_ride_promoted_past_its_target_is_seated_after_it() {
     assert!(tick(&mut scheduler, now).is_empty(), "no slot");
     assert_eq!(target.request().role(), Role::Leader);
     assert_eq!(ride.request().role(), Role::Follower);
-    assert_eq!(ride.request().trip(), target.request().trip());
+    assert_eq!(ride.request().group(), target.request().group());
     assert_eq!(readers(&pool, target.index()).count, 2);
     pool.complete(&running[0]);
     let dispatches = tick(&mut scheduler, now);
@@ -2464,7 +2468,7 @@ fn a_ride_seated_above_its_trip_moves_the_trip_up() {
     assert_eq!(ride.state(), State::Queued, "left to the ring above");
     shared.push(ride.index(), Priority::Critical);
     assert!(tick(&mut scheduler, now).is_empty(), "no slot");
-    assert_eq!(ride.request().trip(), target.request().trip());
+    assert_eq!(ride.request().group(), target.request().group());
     pool.complete(&running[0]);
     let dispatches = tick(&mut scheduler, now);
     assert_eq!(dispatches.len(), 1);
@@ -2596,7 +2600,7 @@ fn a_ride_promoted_past_a_waiting_keyed_rider_follows_it_to_the_leader() {
     ride.promote(Priority::Critical);
     assert!(tick(&mut scheduler, now).is_empty(), "no slot");
     assert_eq!(late.request().role(), Role::Follower);
-    assert_eq!(ride.request().trip(), leader.request().trip());
+    assert_eq!(ride.request().group(), leader.request().group());
     assert_eq!(
         pool.shared().requests.get(ride.index()).leader(),
         leader.index()

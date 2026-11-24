@@ -1072,7 +1072,7 @@ impl<Req, Res> Pool<Req, Res> {
         // that leader lands before the finish or after the claim, and the leader is not
         // released under it either way.
         let target = match of_node.leader() {
-            leader if leader != 0 && word.role().on_trip() => leader,
+            leader if leader != 0 && word.role().in_group() => leader,
             _ => of.index,
         };
         requests.get(target).readers().add();

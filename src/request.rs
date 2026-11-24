@@ -57,7 +57,7 @@
 //! // A request's word, and the reader word beside it, as the arena holds them.
 //! let node = Node::new();
 //! let request = node.word();
-//! let trip = 7;
+//! let group = 7;
 //!
 //! // The scheduler found a trip this request can ride.
 //! let seen = request.load();
@@ -65,7 +65,7 @@
 //!     && !seen.history().cancelled()
 //!     && seen.profile().sharing().coalesces()
 //! {
-//!     match request.seat(seen, Role::Follower, trip) {
+//!     match request.attach(seen, Role::Follower, group) {
 //!         Ok(_) => { /* it rides */ }
 //!         Err(now) => { /* something moved it; decide again from `now` */ }
 //!     }
@@ -77,7 +77,7 @@
 //! // the reader word. The request word does not move.
 //! node.readers().finish();
 //! assert_eq!(node.state(), State::Done);
-//! assert_eq!(request.load(), seen.seated(Role::Follower, trip));
+//! assert_eq!(request.load(), seen.attached(Role::Follower, group));
 //! ```
 
 pub mod atomic;
@@ -111,7 +111,7 @@ pub struct Request {
     /// How it sits on its trip. Written once.
     role: Role,
     /// Which trip. Written once, with the role.
-    trip: u16,
+    group: u16,
 }
 
 const _: () = {
@@ -130,7 +130,7 @@ impl Request {
             profile,
             history: History::Empty,
             role: Role::None,
-            trip: 0,
+            group: 0,
         }
     }
 
@@ -140,14 +140,14 @@ impl Request {
         profile: Profile,
         history: History,
         role: Role,
-        trip: u16,
+        group: u16,
     ) -> Option<Request> {
-        if role.on_trip() || trip == 0 {
+        if role.in_group() || group == 0 {
             Some(Request {
                 profile,
                 history,
                 role,
-                trip,
+                group,
             })
         } else {
             None
@@ -156,9 +156,9 @@ impl Request {
 
     /// Raise urgency to `urgency` if that is higher. Never lowers it.
     #[cfg(any(test, feature = "internals"))]
-    pub const fn promoted(self, urgency: crate::profile::Priority) -> Request {
+    pub const fn promoted(self, priority: crate::profile::Priority) -> Request {
         Request {
-            profile: self.profile.promoted(urgency),
+            profile: self.profile.promoted(priority),
             ..self
         }
     }
@@ -181,25 +181,29 @@ impl Request {
     #[cfg_attr(feature = "internals", doc = "```compile_fail")]
     #[cfg_attr(not(feature = "internals"), doc = "```ignore")]
     /// use gateline::{profile::Profile, internals::{Request, Role}};
-    /// let _ = const { Request::new(Profile::read()).seated(Role::Follower, 1).seated(Role::Leader, 2) };
+    /// let _ = const { Request::new(Profile::read()).attached(Role::Follower, 1).attached(Role::Leader, 2) };
     /// ```
     #[inline]
-    pub const fn seated(self, role: Role, trip: u16) -> Request {
+    pub const fn attached(self, role: Role, group: u16) -> Request {
         assert!(
-            !self.role.on_trip(),
+            !self.role.in_group(),
             "only a request sitting nowhere can be seated"
         );
-        assert!(role.on_trip(), "a seat is a role on a trip");
-        Request { role, trip, ..self }
+        assert!(role.in_group(), "a seat is a role on a trip");
+        Request {
+            role,
+            group,
+            ..self
+        }
     }
 
     /// Off its trip, sitting nowhere, as if never seated: a finish after this reads refused,
     /// not done.
     #[cfg(any(test, feature = "internals"))]
-    pub const fn unseated(self) -> Request {
+    pub const fn detached(self) -> Request {
         Request {
             role: Role::None,
-            trip: 0,
+            group: 0,
             ..self
         }
     }
@@ -211,7 +215,7 @@ impl Request {
     #[inline(always)]
     pub const fn to_bits(self) -> u64 {
         let [p0, p1, p2, p3] = self.profile.to_bits().to_ne_bytes();
-        let [t0, t1] = self.trip.to_ne_bytes();
+        let [t0, t1] = self.group.to_ne_bytes();
         u64::from_ne_bytes([
             p0,
             p1,
@@ -273,23 +277,23 @@ impl Request {
         self.role
     }
 
-    pub const fn trip(&self) -> u16 {
-        self.trip
+    pub const fn group(&self) -> u16 {
+        self.group
     }
 }
 
 /// A profile word, in the profile lane of a request word.
-const fn profile_lane(word: u32) -> u64 {
+const fn profile_field(word: u32) -> u64 {
     let [p0, p1, p2, p3] = word.to_ne_bytes();
     u64::from_ne_bytes([p0, p1, p2, p3, 0, 0, 0, 0])
 }
 
 /// The word with only this history recorded, to OR into a packed request.
-const fn history_lane(history: History) -> u64 {
+const fn history_field(history: History) -> u64 {
     u64::from_ne_bytes([0, 0, 0, 0, history.discriminant(), 0, 0, 0])
 }
 
 /// The word with every role and trip bit set, to clear from a packed request.
-const fn seat_lane() -> u64 {
+const fn attachment_field() -> u64 {
     u64::from_ne_bytes([0, 0, 0, 0, 0, u8::MAX, u8::MAX, u8::MAX])
 }

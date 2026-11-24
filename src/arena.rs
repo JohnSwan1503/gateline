@@ -17,18 +17,18 @@
 //! use gateline::{
 //!     internals::{
 //!         Slab,
-//!         AtomicTrip,
-//!         Trip,
+//!         AtomicGroup,
+//!         Group,
 //!     },
 //!     profile::Sharing,
 //! };
 //!
-//! let trips = Slab::new(64, |_| AtomicTrip::new(Trip::new(Sharing::Unshared, 0)));
-//! let index = trips.claim().expect("room");
+//! let groups = Slab::new(64, |_| AtomicGroup::new(Group::new(Sharing::Unshared, 0)));
+//! let index = groups.claim().expect("room");
 //! assert_ne!(index, 0, "zero means none");
-//! trips.get(index).reset(Trip::new(Sharing::Any, 2));
+//! groups.get(index).reset(Group::new(Sharing::Any, 2));
 //! // ... publish `index` in a request word, run the trip, finish its members ...
-//! trips.release(index);
+//! groups.release(index);
 //! ```
 
 #[cfg(test)]

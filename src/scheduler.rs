@@ -135,7 +135,7 @@ use crate::{
         Role,
         State,
     },
-    trip::Trip,
+    trip::Group,
 };
 
 /// How many times a pass looks for a slot for a lease that is all that waits, before it seats
@@ -725,8 +725,8 @@ impl<Req, Res> Scheduler<Req, Res> {
         shared
             .trips
             .get(trip)
-            .reset(Trip::new(Sharing::Unshared, node.weight()));
-        shared.trips.get(trip).depart(slot);
+            .reset(Group::new(Sharing::Unshared, node.weight()));
+        shared.trips.get(trip).start(slot);
         shared.heads[usize::from(trip)]
             .store(u64::from(leader), core::sync::atomic::Ordering::Relaxed);
         let dispatch = Dispatch {
@@ -783,8 +783,8 @@ impl<Req, Res> Scheduler<Req, Res> {
         shared
             .trips
             .get(trip)
-            .reset(Trip::new(profile.sharing(), weight));
-        shared.trips.get(trip).depart(slot);
+            .reset(Group::new(profile.sharing(), weight));
+        shared.trips.get(trip).start(slot);
         shared.heads[usize::from(trip)]
             .store(u64::from(leader), core::sync::atomic::Ordering::Relaxed);
         let left = shared.flights.since(key);
@@ -1365,7 +1365,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             refuse(&self.shared, index);
             return;
         };
-        self.shared.trips.get(trip).reset(Trip::new(open, weight));
+        self.shared.trips.get(trip).reset(Group::new(open, weight));
         if !seat_word(&self.shared, index, word, Role::Leader, trip) {
             if held {
                 self.shared.flights.unhold(key);
@@ -1438,7 +1438,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         shared
             .trips
             .get(trip)
-            .reset(Trip::new(Sharing::Unshared, node.weight()));
+            .reset(Group::new(Sharing::Unshared, node.weight()));
         if !seat_word(shared, index, word, Role::Leader, trip) {
             // Cancelled at this instant.
             shared.trips.release(trip);
@@ -1677,7 +1677,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             // to, no room left or too much weight, so only a runner closing it this instant
             // costs a seat and an unseat.
             let seen = self.shared.trips.get(trip).load();
-            if !(seen.admits(kind, cap) && seen.bears(weight, most)) {
+            if !(seen.admits(kind, cap) && seen.fits_weight(weight, most)) {
                 continue;
             }
             let role = if kind == Sharing::Coalesce {
@@ -1797,7 +1797,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             // runner rings for already.
             if standing.runs
                 && standing.late == 0
-                && shared.trips.get(trip).board_late().progress().over()
+                && shared.trips.get(trip).join_late().progress().over()
             {
                 // Its runner ended the trip with no word of this ride, and rings for
                 // nobody: but what the ride reads was answered before that, or never will
@@ -1996,7 +1996,12 @@ impl<Req, Res> Scheduler<Req, Res> {
         if standing.key == 0 || standing.weight_cap != u16::MAX {
             return;
         }
-        let aboard = self.shared.trips.get(trip).load().cohort(standing.cap);
+        let aboard = self
+            .shared
+            .trips
+            .get(trip)
+            .load()
+            .members_up_to(standing.cap);
         let seats = standing.cap.saturating_sub(aboard);
         if seats < 2 {
             // Whoever takes the last seat rings, as it would with nothing said.
@@ -2040,7 +2045,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         let expiry = since?.saturating_add(hold);
         let word = self.shared.trips.get(trip).load();
         (word.open().batches()
-            && word.cohort(cap) < cap
+            && word.members_up_to(cap) < cap
             && word.weight() < weight_cap
             && now.nanos(&self.shared) < expiry)
             .then_some(expiry)
@@ -2256,7 +2261,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             sent_with(standing.leader, standing.last, standing.runs),
             core::sync::atomic::Ordering::Relaxed,
         );
-        self.shared.trips.get(trip).depart(slot);
+        self.shared.trips.get(trip).start(slot);
         standing.departed = Some(departed);
         let dispatch = Dispatch {
             group: trip,

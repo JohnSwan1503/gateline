@@ -11,15 +11,15 @@ use crate::{
 /// A stronger effect ranks after a weaker one, so `>=` reads "at least".
 ///
 /// The low two bits of the discriminant are what the effect *withholds* from sharers, in
-/// [`Sharing`] bits, and [`Effect::WRITES`] is set when state changes. Each variant keeps the bits
+/// [`Sharing`] bits, and [`Access::WRITES`] is set when state changes. Each variant keeps the bits
 /// of the one before it, so like [`Priority`](crate::profile::Priority) this is a thermometer
-/// code: the OR of two effects is the stronger one, and [`Effect::allows`] is the complement of
+/// code: the OR of two effects is the stronger one, and [`Access::allows`] is the complement of
 /// the low bits, not a table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
-pub enum Effect {
+pub enum Access {
     /// Nothing changes. Callers may ride it or batch it.
-    ReadOnly = 0b000,
+    Read = 0b000,
     /// State changes. Callers may batch it, and may ride it too: an identical write riding one
     /// already in flight is applied once and answered twice, which is what an idempotent commit
     /// wants, and a caller that marks a write rideable vouches for exactly that.
@@ -36,13 +36,13 @@ pub enum Effect {
     Exclusive = 0b111,
 }
 
-lane!(Effect {
-    ReadOnly,
+lane!(Access {
+    Read,
     Write,
     Exclusive
 });
 
-impl Effect {
+impl Access {
     /// The bit set when state changes.
     pub const WRITES: u8 = 0b100;
 
@@ -55,28 +55,28 @@ impl Effect {
     /// Does state change?
     #[inline(always)]
     pub const fn writes(self) -> bool {
-        self.discriminant() & Effect::WRITES != 0
+        self.discriminant() & Access::WRITES != 0
     }
 
-    /// Position in [`Effect::ALL`]: 0 to 2, for tables.
+    /// Position in [`Access::ALL`]: 0 to 2, for tables.
     #[inline(always)]
     pub const fn index(self) -> usize {
         match self {
-            Effect::ReadOnly => 0,
-            Effect::Write => 1,
-            Effect::Exclusive => 2,
+            Access::Read => 0,
+            Access::Write => 1,
+            Access::Exclusive => 2,
         }
     }
 }
 
 // The OR of any two effects is the stronger one, and the bits grant what the docs say.
-thermometer!(Effect);
+thermometer!(Access);
 
 const _: () = {
-    assert!(matches!(Effect::ReadOnly.allows(), Sharing::Any));
-    assert!(!Effect::ReadOnly.writes());
-    assert!(matches!(Effect::Write.allows(), Sharing::Any));
-    assert!(Effect::Write.writes());
-    assert!(matches!(Effect::Exclusive.allows(), Sharing::Unshared));
-    assert!(Effect::Exclusive.writes());
+    assert!(matches!(Access::Read.allows(), Sharing::Any));
+    assert!(!Access::Read.writes());
+    assert!(matches!(Access::Write.allows(), Sharing::Any));
+    assert!(Access::Write.writes());
+    assert!(matches!(Access::Exclusive.allows(), Sharing::Unshared));
+    assert!(Access::Exclusive.writes());
 };

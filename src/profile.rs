@@ -1,6 +1,6 @@
 //! A pool does not care what a request is *called*; it cares how the request will behave once
 //! it has a slot. A [`Profile`] is that behaviour in four knobs: what the request changes
-//! ([`Effect`]), how long it keeps the slot ([`Hold`]), whether others may share the trip
+//! ([`Access`]), how long it keeps the slot ([`Hold`]), whether others may share the trip
 //! ([`Sharing`]), and how soon it needs one ([`Priority`]). Translating a caller's own domain
 //! enum (say `Commit` / `Read`) into a profile is the caller's job.
 //!
@@ -31,11 +31,11 @@
 //! The low two bits of effect, hold and sharing are one lane: effect and hold say what they
 //! withhold there and sharing says what it needs, so a profile holds together exactly when
 //! nothing it needs is withheld, `sharing & (effect | hold) == 0`. [`Profile::try_new`] and
-//! [`Profile::from_bits`] are that one mask. Bit 2 is each knob's own property. Effect and
+//! [`Profile::from_bits`] are that one mask. Bit 2 is each knob's own property. Access and
 //! urgency are thermometer codes: each level keeps the bits of the one below, so the OR of two
 //! is the higher and `>=` is "at least". Hold is not a chain, so its bits are plain properties.
 //!
-//! Effect, hold and sharing are fixed for the life of a request. Priority only rises, by one
+//! Access, hold and sharing are fixed for the life of a request. Priority only rises, by one
 //! `fetch_or` on the request word that holds the profile.
 
 mod effect;
@@ -48,7 +48,7 @@ mod tests;
 
 use core::hint::cold_path;
 
-pub use effect::Effect;
+pub use effect::Access;
 pub use hold::Hold;
 pub use sharing::Sharing;
 pub use urgency::Priority;
@@ -64,7 +64,7 @@ pub use urgency::Priority;
 #[repr(C)]
 pub struct Profile {
     /// How does this request affect the resource? Fixed for the life of the request.
-    effect: Effect,
+    access: Access,
     /// How long does it keep the slot? Fixed for the life of the request.
     hold: Hold,
     /// May others share the trip? Only ever narrows.
@@ -78,13 +78,13 @@ impl Profile {
     /// `None` if `sharing` asks for more than `effect` and `hold` grant.
     #[inline(always)]
     pub const fn try_new(
-        effect: Effect,
+        effect: Access,
         hold: Hold,
         sharing: Sharing,
         urgency: Priority,
     ) -> Option<Profile> {
         let profile = Profile {
-            effect,
+            access: effect,
             hold,
             sharing,
             priority: urgency,
@@ -105,7 +105,7 @@ impl Profile {
     ///
     /// ```compile_fail
     /// use gateline::profile::{
-    ///     Effect,
+    ///     Access,
     ///     Hold,
     ///     Profile,
     ///     Sharing,
@@ -113,7 +113,7 @@ impl Profile {
     /// };
     /// let _ = const {
     ///     Profile::new(
-    ///         Effect::Write,
+    ///         Access::Write,
     ///         Hold::Long,
     ///         Sharing::Batch,
     ///         Priority::Background
@@ -126,7 +126,7 @@ impl Profile {
     ///
     /// ```
     /// use gateline::profile::{
-    ///     Effect,
+    ///     Access,
     ///     Hold,
     ///     Priority,
     ///     Profile,
@@ -134,7 +134,7 @@ impl Profile {
     /// };
     /// let _ = const {
     ///     Profile::new(
-    ///         Effect::Write,
+    ///         Access::Write,
     ///         Hold::Brief,
     ///         Sharing::Coalesce,
     ///         Priority::Interactive,
@@ -142,7 +142,7 @@ impl Profile {
     /// };
     /// ```
     #[inline]
-    pub const fn new(effect: Effect, hold: Hold, sharing: Sharing, urgency: Priority) -> Profile {
+    pub const fn new(effect: Access, hold: Hold, sharing: Sharing, urgency: Priority) -> Profile {
         let Some(profile) = Profile::try_new(effect, hold, sharing, urgency) else {
             panic!("inconsistent profile: sharing needs more than effect and hold grant")
         };
@@ -154,7 +154,7 @@ impl Profile {
     #[inline]
     pub const fn read() -> Profile {
         Profile::new(
-            Effect::ReadOnly,
+            Access::Read,
             Hold::Brief,
             Sharing::Coalesce,
             Priority::Interactive,
@@ -165,7 +165,7 @@ impl Profile {
     #[inline]
     pub const fn write() -> Profile {
         Profile::new(
-            Effect::Write,
+            Access::Write,
             Hold::Brief,
             Sharing::Unshared,
             Priority::Interactive,
@@ -178,7 +178,7 @@ impl Profile {
     #[inline]
     pub const fn read_batched() -> Profile {
         Profile::new(
-            Effect::ReadOnly,
+            Access::Read,
             Hold::Brief,
             Sharing::Batch,
             Priority::Interactive,
@@ -189,7 +189,7 @@ impl Profile {
     #[inline]
     pub const fn write_batched() -> Profile {
         Profile::new(
-            Effect::Write,
+            Access::Write,
             Hold::Brief,
             Sharing::Batch,
             Priority::Interactive,
@@ -237,7 +237,7 @@ impl Profile {
     #[inline(always)]
     pub const fn to_bits(self) -> u32 {
         u32::from_ne_bytes([
-            self.effect.discriminant(),
+            self.access.discriminant(),
             self.hold.discriminant(),
             self.sharing.discriminant(),
             self.priority.discriminant(),
@@ -249,7 +249,7 @@ impl Profile {
     pub const fn from_bits(bits: u32) -> Option<Profile> {
         let [effect, hold, sharing, urgency] = bits.to_ne_bytes();
         if let (Some(effect), Some(hold), Some(sharing), Some(urgency)) = (
-            Effect::try_from_discriminant(effect),
+            Access::try_from_discriminant(effect),
             Hold::try_from_discriminant(hold),
             Sharing::try_from_discriminant(sharing),
             Priority::try_from_discriminant(urgency),
@@ -282,8 +282,8 @@ impl Profile {
 // Getters
 impl Profile {
     /// What the work does to the resource.
-    pub const fn effect(&self) -> Effect {
-        self.effect
+    pub const fn access(&self) -> Access {
+        self.access
     }
 
     /// How long it keeps its slot.
@@ -304,7 +304,7 @@ impl Profile {
     /// What the effect and hold together let callers share.
     #[inline]
     pub const fn allows(&self) -> Sharing {
-        self.effect.allows().and(self.hold.allows())
+        self.access.allows().and(self.hold.allows())
     }
 }
 

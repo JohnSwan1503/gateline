@@ -157,7 +157,7 @@ use crate::{
         release,
     },
     profile::{
-        Effect,
+        Access,
         Priority,
         Profile,
         Sharing,
@@ -727,7 +727,7 @@ pub(crate) fn take<P, A>(
     profile: Profile,
     weight: u16,
 ) -> Result<u16, bool> {
-    if matches!(profile.effect(), Effect::Exclusive) || !shared.terms.may_take(profile) {
+    if matches!(profile.access(), Access::Exclusive) || !shared.terms.may_take(profile) {
         return Err(false);
     }
     let urgency = profile.priority();
@@ -952,7 +952,7 @@ pub(crate) fn wait_alone<P, A>(
 fn write_in<P, A>(shared: &Shared<P, A>, index: u16, profile: Profile, weight: u16) -> Wait {
     let urgency = profile.priority();
     if urgency < Priority::Interactive
-        || matches!(profile.effect(), Effect::Exclusive)
+        || matches!(profile.access(), Access::Exclusive)
         || shared.clock.get().is_none()
         || !shared.terms.may_take(profile)
         || !shared.bell.is_asleep()
@@ -1159,7 +1159,7 @@ fn fly_by<P, A>(
     if !shared.terms.rides()
         || !sharing.coalesces()
         || node.batch_max() != u16::MAX
-        || matches!(profile.effect(), Effect::Exclusive)
+        || matches!(profile.access(), Access::Exclusive)
     {
         return Err(());
     }

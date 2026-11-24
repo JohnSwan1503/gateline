@@ -9,14 +9,14 @@ use crate::lane::lane;
 /// [`Sharing::from_bits`] is total and the set operations here are the bit operations on the
 /// discriminants.
 ///
-/// A [`Profile`] carries the sharing its request asks for, and each [`Effect`] and [`Hold`]
+/// A [`Profile`] carries the sharing its request asks for, and each [`Access`] and [`Hold`]
 /// variant allows one. A profile exists only when what its effect and hold allow covers what
 /// it asks for. The three enums carry these same two bits in the same two positions of their
 /// discriminants, effect and hold as what they *withhold* and sharing as what it asks for, so
 /// the check is one mask on the packed word, not a table. `Unshared` asks for nothing, so it
 /// is zero, and giving up a way of sharing is clearing its bit.
 ///
-/// [`Effect`]: crate::profile::Effect
+/// [`Access`]: crate::profile::Access
 /// [`Hold`]: crate::profile::Hold
 /// [`Profile`]: crate::profile::Profile
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

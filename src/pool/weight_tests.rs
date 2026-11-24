@@ -18,7 +18,7 @@ use crate::{
         queued_bit,
     },
     profile::{
-        Effect,
+        Access,
         Hold,
         Priority,
         Profile,
@@ -385,7 +385,7 @@ fn what_passes_a_fence_and_the_job_behind_it_move_no_weight() {
     let _held = pool.submit(work(3));
     let before = pass(&mut scheduler);
     let exclusive = Profile::new(
-        Effect::Exclusive,
+        Access::Exclusive,
         Hold::Brief,
         Sharing::Unshared,
         Priority::Interactive,

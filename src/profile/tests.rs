@@ -8,8 +8,8 @@ use super::*;
 /// How many of the 48 effect/hold/sharing triples hold together.
 const CONSISTENT: usize = 26;
 
-fn triples() -> impl Iterator<Item = (Effect, Hold, Sharing)> {
-    Effect::ALL.into_iter().flat_map(|effect| {
+fn triples() -> impl Iterator<Item = (Access, Hold, Sharing)> {
+    Access::ALL.into_iter().flat_map(|effect| {
         Hold::ALL.into_iter().flat_map(move |hold| {
             Sharing::ALL
                 .into_iter()
@@ -28,9 +28,9 @@ fn profiles() -> impl Iterator<Item = Profile> {
 
 #[test]
 fn index_all_and_discriminant_agree() {
-    for (i, v) in Effect::ALL.iter().enumerate() {
+    for (i, v) in Access::ALL.iter().enumerate() {
         assert_eq!(v.index(), i);
-        assert_eq!(Effect::try_from_discriminant(v.discriminant()), Some(*v));
+        assert_eq!(Access::try_from_discriminant(v.discriminant()), Some(*v));
     }
     for (i, v) in Hold::ALL.iter().enumerate() {
         assert_eq!(v.index(), i);
@@ -62,10 +62,10 @@ fn urgency_is_a_thermometer_code() {
 
 #[test]
 fn effect_is_a_thermometer_code() {
-    for a in Effect::ALL {
-        for b in Effect::ALL {
+    for a in Access::ALL {
+        for b in Access::ALL {
             assert_eq!(
-                Effect::try_from_discriminant(a.discriminant() | b.discriminant()),
+                Access::try_from_discriminant(a.discriminant() | b.discriminant()),
                 Some(a.max(b))
             );
             if a <= b {
@@ -75,25 +75,25 @@ fn effect_is_a_thermometer_code() {
     }
     for junk in [0b001, 0b010, 0b011, 0b101, 0b110, 0b1000] {
         assert_eq!(
-            Effect::try_from_discriminant(junk),
+            Access::try_from_discriminant(junk),
             None,
             "{junk:#05b} names no effect"
         );
     }
-    assert!(!Effect::ReadOnly.writes());
-    assert!(Effect::Write.writes());
-    assert!(Effect::Exclusive.writes());
+    assert!(!Access::Read.writes());
+    assert!(Access::Write.writes());
+    assert!(Access::Exclusive.writes());
 }
 
 #[test]
 fn what_each_effect_and_hold_allows_is_the_documented_table() {
-    assert_eq!(Effect::ReadOnly.allows(), Sharing::Any);
+    assert_eq!(Access::Read.allows(), Sharing::Any);
     assert_eq!(
-        Effect::Write.allows(),
+        Access::Write.allows(),
         Sharing::Any,
         "an idempotent write rides"
     );
-    assert_eq!(Effect::Exclusive.allows(), Sharing::Unshared);
+    assert_eq!(Access::Exclusive.allows(), Sharing::Unshared);
 
     assert_eq!(Hold::Brief.allows(), Sharing::Any);
     assert_eq!(Hold::Long.allows(), Sharing::Coalesce);
@@ -165,7 +165,7 @@ fn only_exclusive_and_pinned_work_share_nothing() {
     let mut built = 0;
     for (effect, hold, sharing) in triples() {
         let profile = Profile::try_new(effect, hold, sharing, Priority::Interactive);
-        if effect == Effect::Exclusive && sharing != Sharing::Unshared {
+        if effect == Access::Exclusive && sharing != Sharing::Unshared {
             assert!(profile.is_none(), "exclusive work shares nothing");
         }
         if hold == Hold::Pinned && sharing != Sharing::Unshared {
@@ -177,7 +177,7 @@ fn only_exclusive_and_pinned_work_share_nothing() {
         if sharing == Sharing::Unshared {
             assert!(profile.is_some(), "singular work needs nothing");
         }
-        if effect != Effect::Exclusive && matches!(hold, Hold::Brief | Hold::OpenEnded) {
+        if effect != Access::Exclusive && matches!(hold, Hold::Brief | Hold::OpenEnded) {
             assert!(
                 profile.is_some(),
                 "short of exclusive, brief work shares freely"
@@ -188,7 +188,7 @@ fn only_exclusive_and_pinned_work_share_nothing() {
     assert_eq!(built, CONSISTENT);
     assert!(
         Profile::try_new(
-            Effect::Write,
+            Access::Write,
             Hold::Brief,
             Sharing::Coalesce,
             Priority::Interactive
@@ -198,7 +198,7 @@ fn only_exclusive_and_pinned_work_share_nothing() {
     );
     assert!(
         Profile::try_new(
-            Effect::Write,
+            Access::Write,
             Hold::Brief,
             Sharing::Any,
             Priority::Interactive
@@ -211,15 +211,12 @@ fn only_exclusive_and_pinned_work_share_nothing() {
 #[test]
 fn the_ready_made_profiles_are_what_they_say() {
     let made = |effect, sharing| Profile::new(effect, Hold::Brief, sharing, Priority::Interactive);
-    assert_eq!(Profile::read(), made(Effect::ReadOnly, Sharing::Coalesce));
-    assert_eq!(
-        Profile::read_batched(),
-        made(Effect::ReadOnly, Sharing::Batch)
-    );
-    assert_eq!(Profile::write(), made(Effect::Write, Sharing::Unshared));
+    assert_eq!(Profile::read(), made(Access::Read, Sharing::Coalesce));
+    assert_eq!(Profile::read_batched(), made(Access::Read, Sharing::Batch));
+    assert_eq!(Profile::write(), made(Access::Write, Sharing::Unshared));
     assert_eq!(
         Profile::write_batched(),
-        made(Effect::Write, Sharing::Batch)
+        made(Access::Write, Sharing::Batch)
     );
 }
 
@@ -294,7 +291,7 @@ fn from_bits_rejects_junk() {
     assert_eq!(
         Profile::from_bits(word([0b100, 0b000, 0b01, 0b011])),
         Some(Profile::new(
-            Effect::Write,
+            Access::Write,
             Hold::Brief,
             Sharing::Coalesce,
             Priority::Interactive
@@ -304,7 +301,7 @@ fn from_bits_rejects_junk() {
     assert_eq!(
         Profile::from_bits(word([0b100, 0b000, 0b11, 0b011])),
         Some(Profile::new(
-            Effect::Write,
+            Access::Write,
             Hold::Brief,
             Sharing::Any,
             Priority::Interactive
@@ -314,7 +311,7 @@ fn from_bits_rejects_junk() {
     assert_eq!(
         Profile::from_bits(0),
         Some(Profile::new(
-            Effect::ReadOnly,
+            Access::Read,
             Hold::Brief,
             Sharing::Unshared,
             Priority::BestEffort

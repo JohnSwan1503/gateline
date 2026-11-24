@@ -116,7 +116,7 @@ fn settled<'a>(ticket: &mut Ticket<'a, u64, u64>) -> Outcome<'a, u64, u64> {
 /// The answer in `outcome`, by value; a panic if there is none.
 fn answer(outcome: Outcome<'_, u64, u64>) -> u64 {
     match outcome {
-        Outcome::Done(answer) => *answer,
+        Outcome::Done(response) => *response,
         other => panic!("{other:?}: no answer"),
     }
 }
@@ -416,12 +416,12 @@ fn a_runtime_without_a_timer_drives_a_policy_that_times_nothing() {
         policy.starvation_timeout = Duration::MAX;
         let (pool, handle) = serve_with(policy);
         for i in 0..20u64 {
-            let urgency = if i % 2 == 0 {
+            let priority = if i % 2 == 0 {
                 Priority::Background
             } else {
                 Priority::Interactive
             };
-            let ticket = pool.submit(Submission::new(Profile::write().with_priority(urgency), i));
+            let ticket = pool.submit(Submission::new(Profile::write().with_priority(priority), i));
             assert_eq!(answer(ticket.await), 2 * i);
         }
         handle.stop();
@@ -440,9 +440,9 @@ fn a_runtime_without_a_timer_is_refused_at_spawn_if_the_policy_times_anything() 
 #[test]
 fn a_held_batch_departs_when_the_timer_says_its_hold_is_up() {
     block_on(async {
-        let hold = Duration::from_millis(20);
+        let linger = Duration::from_millis(20);
         let mut policy = Policy::for_slots(2);
-        policy.batch_linger = hold;
+        policy.batch_linger = linger;
         let (pool, handle) = serve_with(policy);
         // Twice, so the one timer is set, fires, and is set again.
         for round in 0..2u64 {
@@ -454,7 +454,7 @@ fn a_held_batch_departs_when_the_timer_says_its_hold_is_up() {
             );
             assert_eq!(answer(ticket.await), 2 * (21 + round));
             let waited = started.elapsed();
-            assert!(waited >= hold, "held for its hold: {waited:?}");
+            assert!(waited >= linger, "held for its hold: {waited:?}");
             assert!(
                 waited < Duration::from_secs(2),
                 "and sent when it was up: {waited:?}"
@@ -561,12 +561,12 @@ fn a_ride_of_a_submission_its_caller_dispatched_reads_its_answer() {
         // Ridden while it flies.
         let ticket = pool.submit(Submission::new(Profile::write(), 5));
         assert_eq!(pool.status().busy(), 1, "departed as it was submitted");
-        let ride = pool.follow(&ticket);
+        let follower = pool.follow(&ticket);
         tokio::task::yield_now().await;
         let dispatch = flown.lock().unwrap().pop_front().expect("dispatched");
         let _ = runner.respond(dispatch.leader, 50);
         runner.complete(&dispatch);
-        assert_eq!(answer(ride.await), 50);
+        assert_eq!(answer(follower.await), 50);
         assert_eq!(answer(ticket.await), 50);
         // Ridden after it ended, with no pass between.
         let ticket = pool.submit(Submission::new(Profile::write(), 6));
@@ -574,8 +574,8 @@ fn a_ride_of_a_submission_its_caller_dispatched_reads_its_answer() {
         let _ = runner.respond(dispatch.leader, 60);
         runner.complete(&dispatch);
         assert_eq!(pool.status().busy(), 0, "ended alone");
-        let ride = pool.follow(&ticket);
-        assert_eq!(answer(ride.await), 60);
+        let follower = pool.follow(&ticket);
+        assert_eq!(answer(follower.await), 60);
         assert_eq!(answer(ticket.await), 60);
         handle.stop();
         handle.join().await.unwrap();
@@ -673,18 +673,18 @@ fn tasks_that_share_slots(slots: u16, tasks: usize, combining: bool) -> (usize, 
                 tokio::spawn(async move {
                     start.wait().await;
                     for round in 0..ROUNDS {
-                        let mut leasing = pool.acquire(Profile::write());
-                        let waited = leasing.index() != 0;
+                        let mut acquire = pool.acquire(Profile::write());
+                        let waited = acquire.index() != 0;
                         if (round + task) % 13 == 5 {
                             // Polled once, and given up if that was not enough.
-                            let once = std::future::poll_fn(|cx| Poll::Ready(leasing.poll(cx)));
-                            if let Poll::Ready(lease) = once.await {
-                                drop(lease.expect("nothing here is refused"));
+                            let once = std::future::poll_fn(|cx| Poll::Ready(acquire.poll(cx)));
+                            if let Poll::Ready(permit) = once.await {
+                                drop(permit.expect("nothing here is refused"));
                             }
                             continue;
                         }
-                        let lease = leasing.await.expect("nothing here is refused");
-                        if lease.queued() {
+                        let permit = acquire.await.expect("nothing here is refused");
+                        if permit.queued() {
                             granted.fetch_add(1, Ordering::Relaxed);
                         } else if waited {
                             handed.fetch_add(1, Ordering::Relaxed);
@@ -693,7 +693,7 @@ fn tasks_that_share_slots(slots: u16, tasks: usize, combining: bool) -> (usize, 
                         peak.fetch_max(now, Ordering::AcqRel);
                         tokio::task::yield_now().await;
                         holding.fetch_sub(1, Ordering::AcqRel);
-                        drop(lease);
+                        drop(permit);
                     }
                 })
             })
@@ -816,26 +816,26 @@ fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
         read.push(format!("dropped: busy {}", pool.status().busy()));
 
         // Ridden, and the ticket dropped before the ride is seated, and after.
-        for seated_first in [false, true] {
+        for attached_first in [false, true] {
             let ticket = pool.submit(Submission::new(Profile::write(), 3));
             pass().await;
-            let ride = pool.follow(&ticket);
-            if seated_first {
+            let follower = pool.follow(&ticket);
+            if attached_first {
                 pass().await;
             }
             drop(ticket);
             pass().await;
             perform(10);
             pass().await;
-            read.push(format!("ride of a dropped ticket: {:?}", ride.await));
+            read.push(format!("ride of a dropped ticket: {:?}", follower.await));
         }
 
         // Ridden, and the ride dropped while it flies.
         let ticket = pool.submit(Submission::new(Profile::write(), 4));
         pass().await;
-        let ride = pool.follow(&ticket);
+        let follower = pool.follow(&ticket);
         pass().await;
-        drop(ride);
+        drop(follower);
         pass().await;
         perform(10);
         read.push(format!("ride dropped: {:?}", ticket.await));
@@ -843,13 +843,13 @@ fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
         // A ride of a ride, the first made before the departure ends and the second after.
         let ticket = pool.submit(Submission::new(Profile::write(), 5));
         pass().await;
-        let ride = pool.follow(&ticket);
+        let follower = pool.follow(&ticket);
         pass().await;
         perform(10);
         pass().await;
-        let again = pool.follow(&ride);
+        let again = pool.follow(&follower);
         read.push(format!("a ride's ride: {:?}", again.await));
-        read.push(format!("the ride: {:?}", ride.await));
+        read.push(format!("the ride: {:?}", follower.await));
         read.push(format!("the ticket: {:?}", ticket.await));
 
         pass().await;
@@ -927,17 +927,17 @@ fn callers_that_dispatch_ride_promote_and_drop_at_once() {
                             match (i + task) % 6 {
                                 0 => assert_eq!(answer(ticket.await), 2 * payload),
                                 1 => {
-                                    let ride = pool.follow(&ticket);
+                                    let follower = pool.follow(&ticket);
                                     // A ride of index zero is one the pool had no room for.
-                                    if ride.index() != 0 {
-                                        assert_eq!(answer(ride.await), 2 * payload);
+                                    if follower.index() != 0 {
+                                        assert_eq!(answer(follower.await), 2 * payload);
                                     }
                                     assert_eq!(answer(ticket.await), 2 * payload);
                                 }
                                 2 => {
-                                    let ride = pool.follow(&ticket);
+                                    let follower = pool.follow(&ticket);
                                     drop(ticket);
-                                    let _ = ride.await;
+                                    let _ = follower.await;
                                 }
                                 3 => {
                                     ticket.promote(Priority::Critical);
@@ -945,9 +945,9 @@ fn callers_that_dispatch_ride_promote_and_drop_at_once() {
                                 }
                                 4 => drop(ticket),
                                 _ => {
-                                    let ride = pool.follow(&ticket);
+                                    let follower = pool.follow(&ticket);
                                     assert_eq!(answer(ticket.await), 2 * payload);
-                                    drop(ride);
+                                    drop(follower);
                                 }
                             }
                         }

@@ -3,7 +3,7 @@ use crate::bitfield::{
     or_closed,
 };
 
-/// What has happened to the group that cannot unhappen: it departed, which is to say took a
+/// What has happened to the group that cannot unhappen: it started, which is to say took a
 /// slot, and it is over. Each recorded at most once and never erased, so the field only ever
 /// gains bits and recording one is a `fetch_or`. Every combination is a progress, so the field
 /// is closed under OR.

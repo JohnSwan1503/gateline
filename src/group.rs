@@ -1,36 +1,37 @@
 //! A group is what takes a slot: a leader's work and whoever shares it. The leader's
 //! [`Profile`](crate::profile::Profile) says what the work is; the group word says who may
-//! still join, how far along it is, how many are aboard and how heavy they are, and which
+//! still join, how far along it is, how many have joined and how heavy they are, and which
 //! slot it holds.
 //!
-//! A request that joins no open group leads a fresh one, so every attached request is on exactly
-//! one group and an unshared request is a group of one. Groups live in a [`Slab`](crate::slab::Slab),
-//! indexed by the `u16` in the request word's group field, with zero reserved to mean none.
+//! A request that joins no open group leads a fresh one, so every attached request is in exactly
+//! one group and an unshared request is a group of one. Groups live in a
+//! [`Slab`](crate::slab::Slab), indexed by the `u16` in the request word's group field, with zero
+//! reserved to mean none.
 //!
 //! ## The word
 //!
 //! ```text
 //! bits    field      moves
 //!  0..8   open      who may still join, a Sharing; narrows only (fetch_and). Batching ends
-//!                   at dispatch, riding when the policy's window does
-//!  8..16  progress  0b01 departed, 0b10 over; each recorded once (fetch_or). And 0b100
-//!                   beside them, which no `Group` carries: somebody boarded after the group
+//!                   at dispatch, coalescing when the policy's window does
+//!  8..16  progress  0b01 started, 0b10 over; each recorded once (fetch_or). And 0b100
+//!                   beside them, which no `Group` carries: somebody joined after the group
 //!                   left, whom its runner was not sent with; see `AtomicGroup::join_late`
-//! 16..32  tickets   one per member, the leader's first; fetch_add by joiners
+//! 16..32  members   one place per member, the leader's first; fetch_add by joiners
 //! 32..48  weight    what the leader and the batch weigh; fetch_add by joiners. A follower
 //!                   adds none
-//! 48..64  slot      the slot it holds; written once, with departed
+//! 48..64  slot      the slot it holds; written once, with started
 //! ```
 //!
-//! Joining is one `fetch_add`, and the word it returns is the ticket. The ticket is good if
+//! Joining is one `fetch_add`, and the word it returns is the joiner's place. The place is good if
 //! that word still admitted the joiner: open to its kind, not over, and below the cap. A
-//! ticket that is not good is void. It costs nothing and is never undone, and the member who
+//! place that is not good is void. It costs nothing and is never undone, and the member who
 //! fills the group closes it, so a flood stops at the next load rather than the next add. The
-//! cohort is therefore the tickets below the cap, and the exact figure at any moment is in
+//! members are therefore the places below the cap, and the exact figure at any moment is in
 //! the word a field operation returns.
 //!
 //! Open and progress are monotone, so like the request word they bound the changes they can
-//! make. Tickets and weight are not, until the group closes, so a compare-and-swap loop on a
+//! make. Members and weight are not, until the group closes, so a compare-and-swap loop on a
 //! forming group retries once per join. Nothing here needs one: dispatch is a narrowing then
 //! a record, two instructions, and the word is valid between them.
 #![cfg_attr(feature = "internals", doc = "```")]
@@ -45,10 +46,10 @@
 //! };
 //!
 //! let cap = 8;
-//! // A leader whose work may be ridden or batched, weighing 2.
+//! // A leader whose work may be followed or batched, weighing 2.
 //! let group = AtomicGroup::new(Group::new(Sharing::Any, 2));
 //!
-//! // Two callers join: one rides, one batches. Each is one fetch_add.
+//! // Two callers join: one follows, one batches. Each is one fetch_add.
 //! assert_eq!(group.join(Sharing::Coalesce, cap, 0, u16::MAX), Ok(1));
 //! assert_eq!(group.join(Sharing::Batch, cap, 3, u16::MAX), Ok(2));
 //! assert!(
@@ -56,7 +57,7 @@
 //!     "it would weigh more than this joiner will share"
 //! );
 //!
-//! // The scheduler took slot 7 and sends it off. Batching ends here; riding may go on.
+//! // The scheduler took slot 7 and sends it off. Batching ends here; coalescing may go on.
 //! let before = group.start(7);
 //! assert_eq!(before.members_up_to(cap), 3);
 //! assert_eq!(group.progress(), Progress::Underway);
@@ -99,11 +100,11 @@ use crate::{
     },
 };
 
-/// Who may still join, how far along, how many aboard, how heavy, and which slot: eight
-/// bytes, open, progress, tickets, weight, slot, in that order in memory, so
+/// Who may still join, how far along, how many have joined, how heavy, and which slot: eight
+/// bytes, open, progress, members, weight, slot, in that order in memory, so
 /// [`Group::to_bits`] is free and an [`AtomicGroup`] can hold one and move it in place.
 ///
-/// A group exists only if it holds a slot exactly when it has departed, and is not open to
+/// A group exists only if it holds a slot exactly when it has started, and is not open to
 /// batching once it has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(C)]
@@ -112,11 +113,11 @@ pub struct Group {
     open: Sharing,
     /// What has happened that cannot unhappen. Only ever recorded.
     progress: Progress,
-    /// Members so far, the leader's ticket first. Only ever grows.
+    /// Members so far, the leader's place first. Only ever grows.
     members: u16,
     /// What the leader and the members batched with it weigh. Settled at dispatch.
     weight: u16,
-    /// The slot it holds. Written once, with departed; zero means none.
+    /// The slot it holds. Written once, with started; zero means none.
     slot: u16,
 }
 
@@ -142,7 +143,7 @@ impl Group {
         }
     }
 
-    /// `None` unless `slot` is set exactly when `progress` has departed, and `open` does not
+    /// `None` unless `slot` is set exactly when `progress` has started, and `open` does not
     /// batch once it has.
     #[inline(always)]
     pub const fn try_new(
@@ -181,7 +182,7 @@ impl Group {
         self.narrowed(Sharing::Any)
     }
 
-    /// One more ticket handed out.
+    /// One more place handed out.
     #[cfg(any(test, feature = "internals"))]
     pub const fn with_member(self) -> Group {
         Group {
@@ -190,7 +191,7 @@ impl Group {
         }
     }
 
-    /// `weight` more aboard.
+    /// `weight` more in it.
     #[cfg(any(test, feature = "internals"))]
     pub const fn weighed(self, weight: u16) -> Group {
         Group {
@@ -199,17 +200,17 @@ impl Group {
         }
     }
 
-    /// Departed on `slot`. Batching ends; riding is the window's business.
+    /// Started on `slot`. Batching ends; coalescing is the window's business.
     ///
     /// ## Panics
     ///
-    /// Panics if `slot` is zero or the group has already departed. In a `const` that panic is
+    /// Panics if `slot` is zero or the group has already started. In a `const` that panic is
     /// a build error.
     #[cfg(any(test, feature = "internals"))]
     #[inline]
     pub const fn started(self, slot: u16) -> Group {
         assert!(slot != 0, "slot zero means none");
-        assert!(!self.progress.started(), "a group departs once");
+        assert!(!self.progress.started(), "a group starts once");
         Group {
             open: self.open.without(Sharing::Batch),
             progress: self.progress.record(Progress::Underway),
@@ -218,7 +219,7 @@ impl Group {
         }
     }
 
-    /// Over: done if it departed, abandoned if not.
+    /// Over: done if it started, abandoned if not.
     #[cfg(any(test, feature = "internals"))]
     pub const fn finished(self) -> Group {
         Group {
@@ -230,7 +231,7 @@ impl Group {
 
 // Bits
 impl Group {
-    /// The group's bytes as one 64bit word. memory order: open, progress, tickets, weight,
+    /// The group's bytes as one 64bit word. memory order: open, progress, members, weight,
     /// slot.
     #[inline(always)]
     pub const fn to_bits(self) -> u64 {
@@ -276,8 +277,8 @@ impl Group {
     /// ## Safety
     ///
     /// `bits` must decode under [`Group::from_bits`]. A word from [`Group::to_bits`] qualifies,
-    /// and so does one that has since had open bits cleared, progress bits OR'd in, tickets or
-    /// weight added within their fields, a slot OR'd in once with departed after batching was
+    /// and so does one that has since had open bits cleared, progress bits OR'd in, members or
+    /// weight added within their fields, a slot OR'd in once with started after batching was
     /// cleared, or a whole `Group` swapped in, which is all an [`AtomicGroup`] ever does to one.
     #[inline(always)]
     pub const unsafe fn from_bits_unchecked(bits: u64) -> Group {
@@ -312,7 +313,7 @@ impl Group {
         self.slot
     }
 
-    /// How many are aboard: the tickets below `cap`.
+    /// How many have joined: the places below `cap`.
     #[inline(always)]
     pub const fn members_up_to(&self, cap: u16) -> u16 {
         if self.members < cap {
@@ -322,14 +323,14 @@ impl Group {
         }
     }
 
-    /// Would a joiner of this `kind`, [`Sharing::Coalesce`] or [`Sharing::Batch`], get a good ticket?
-    /// Open to it, not over, and room below `cap`.
+    /// Would a joiner of this `kind`, [`Sharing::Coalesce`] or [`Sharing::Batch`], get a good
+    /// place? Open to it, not over, and room below `cap`.
     #[inline(always)]
     pub const fn admits(&self, kind: Sharing, cap: u16) -> bool {
         !self.progress.over() && self.open.covers(kind) && self.members < cap
     }
 
-    /// Would the group weigh at most `most` with `weight` more aboard? What keeps a batch
+    /// Would the group weigh at most `most` with `weight` more in it? What keeps a batch
     /// under its members' weight cap, and the weight within its field.
     #[inline(always)]
     pub const fn fits_weight(&self, weight: u16, most: u16) -> bool {
@@ -359,11 +360,11 @@ const fn weight_field(weight: u16) -> u64 {
     u64::from_ne_bytes([0, 0, 0, 0, w0, w1, 0, 0])
 }
 
-/// Somebody boarded after the group left: a bit beside the progress field's two, which no
+/// Somebody joined after the group left: a bit beside the progress field's two, which no
 /// [`Group`] carries and every [`AtomicGroup`] read takes off. Whoever ends the group reads it in
 /// the word its end returns ([`AtomicGroup::end`]), and whoever sets it reads there whether
 /// the group had ended ([`AtomicGroup::join_late`]): each moves the word once, so of an end
-/// and a boarding at the same instant one sees the other.
+/// and a late join at the same instant one sees the other.
 const LATE: u64 = u64::from_ne_bytes([0, 0b100, 0, 0, 0, 0, 0, 0]);
 
 /// The word with only `slot` in the slot field, to OR into a packed group.
@@ -375,10 +376,10 @@ const fn slot_field(slot: u16) -> u64 {
 /// A group that can change while others read it. Every field moves by one instruction, and
 /// every word ever stored is a valid group.
 ///
-/// [`join`] is one `fetch_add` of a ticket and the joiner's weight. [`narrow`] and [`close`]
+/// [`join`] is one `fetch_add` of a place and the joiner's weight. [`narrow`] and [`close`]
 /// are one `fetch_and` on the open field. [`start`] is a narrowing then a record; [`finish`]
-/// is a record. Each returns the group as it was, so the caller sees the cohort and weight at
-/// that moment. Tickets must stay within their field, which is the caller's cap to keep; the
+/// is a record. Each returns the group as it was, so the caller sees the members and weight at
+/// that moment. Members must stay within their field, which is the caller's cap to keep; the
 /// weight does, since a joiner the group cannot bear is rejected.
 ///
 /// [`join`]: AtomicGroup::join
@@ -433,24 +434,24 @@ impl AtomicGroup {
     }
 
     /// Open to no one. One `fetch_and`. Returns the group as it was, so `prior.members_up_to(cap)`
-    /// is the cohort that will travel.
+    /// counts the members that will travel.
     #[inline]
     pub fn close(&self) -> Group {
         self.narrow(Sharing::Any)
     }
 }
 
-// Tickets and weight
+// Members and weight
 impl AtomicGroup {
     /// Join as a `kind` of member, [`Sharing::Coalesce`] or [`Sharing::Batch`], weighing `weight`,
-    /// if the group admits one, see [`Group::admits`], and would weigh at most `most` with it
-    /// aboard, see [`Group::fits_weight`].
+    /// if the group admits one, see [`Group::admits`], and would weigh at most `most` with it,
+    /// see [`Group::fits_weight`].
     ///
-    /// One load to reject what cannot join, then one `fetch_add` of the ticket and the
-    /// weight together, whose returned word is the ticket. `Ok` carries a good ticket's number.
-    /// `Err` carries the word that rejected the joiner, and the ticket, if one was taken,
+    /// One load to reject what cannot join, then one `fetch_add` of the place and the
+    /// weight together, whose returned word is the place. `Ok` carries a good place's number.
+    /// `Err` carries the word that rejected the joiner, and the place, if one was taken,
     /// is void: it stays, and its weight is taken back, one `fetch_sub`. The member who fills
-    /// the group closes it, as does a void ticket past the cap, so a flood stops at the load.
+    /// the group closes it, as does a void place past the cap, so a flood stops at the load.
     ///
     /// The weight is asked of the load alone. The scheduler is the one joiner there is, and a
     /// runner that closes or finishes a group under a join moves no weight, so what the load
@@ -487,13 +488,13 @@ impl AtomicGroup {
 
 // Progress field
 impl AtomicGroup {
-    /// Depart on `slot`. Ends batching with one `fetch_and`, then records departed and the
+    /// Start on `slot`. Ends batching with one `fetch_and`, then records started and the
     /// slot with one `fetch_or`; the word is valid between them. Returns the group as it was
-    /// just before departing, so `prior.members_up_to(cap)` is the cohort that batched.
+    /// just before starting, so `prior.members_up_to(cap)` counts the members that batched.
     ///
     /// ## Panics
     ///
-    /// Panics if `slot` is zero. A group departs once; a second dispatch is a bug, caught in
+    /// Panics if `slot` is zero. A group starts once; a second dispatch is a bug, caught in
     /// debug builds.
     #[inline]
     pub fn start(&self, slot: u16) -> Group {
@@ -503,19 +504,19 @@ impl AtomicGroup {
             progress_field(Progress::Underway) | slot_field(slot),
             Ordering::AcqRel,
         ));
-        debug_assert!(!prior.progress().started(), "a group departs once");
+        debug_assert!(!prior.progress().started(), "a group starts once");
         prior
     }
 
     /// Over. One `fetch_or` of the over bit, which reads as `Abandoned` in a group that never
-    /// departed and `Done` on one that did. Returns the group as it was.
+    /// started and `Done` on one that did. Returns the group as it was.
     #[inline]
     pub fn finish(&self) -> Group {
         self.end().0
     }
 
     /// Over, as [`finish`](AtomicGroup::finish) is, the same one `fetch_or`; and whether
-    /// somebody had boarded after it left ([`join_late`](AtomicGroup::join_late)), whom
+    /// somebody had joined after it left ([`join_late`](AtomicGroup::join_late)), whom
     /// whoever ends the group was not sent with and owes the scheduler word of.
     #[inline]
     pub fn end(&self) -> (Group, bool) {
@@ -525,9 +526,9 @@ impl AtomicGroup {
         (Self::decode(prior), prior & LATE != 0)
     }
 
-    /// Somebody boards a group that has left, by the scheduler's hand. One `fetch_or`, which
-    /// returns the group as it was. If it was not over, whoever ends it reads of the boarder
-    /// in the word its [`end`](AtomicGroup::end) returns. If it was, nobody will: the boarder
+    /// Somebody joins a group that has left, by the scheduler's hand. One `fetch_or`, which
+    /// returns the group as it was. If it was not over, whoever ends it reads of the joiner
+    /// in the word its [`end`](AtomicGroup::end) returns. If it was, nobody will: the joiner
     /// is the scheduler's to see to.
     #[inline]
     pub fn join_late(&self) -> Group {
@@ -539,11 +540,11 @@ impl AtomicGroup {
 impl AtomicGroup {
     fn decode(bits: u64) -> Group {
         // SAFETY: the word was written by `new` or `reset` from a `Group`, then only ever had
-        // open bits cleared, progress bits OR'd in, tickets or weight added within their
+        // open bits cleared, progress bits OR'd in, members or weight added within their
         // fields, the slot OR'd in by `start` after it cleared batching, or a whole `Group`
-        // swapped in, or the bit for a late boarder OR'd in, which is taken off here. Every
+        // swapped in, or the bit for a late joiner OR'd in, which is taken off here. Every
         // two-bit value is a sharing and a progress, the number fields admit anything, and
-        // departed and the slot are only ever set together.
+        // started and the slot are only ever set together.
         unsafe { Group::from_bits_unchecked(bits & !LATE) }
     }
 }
@@ -568,13 +569,13 @@ mod loom_tests {
 
     /// The scheduler attaches a follower to a group that has left, by name, as its runner ends the
     /// group having finished whom it was sent with. One of the two sees the other: the
-    /// runner reads of the follower in the word its end returns, and rings for the scheduler
-    /// to finish it; or the scheduler reads that the group is over in the word its boarding
+    /// runner reads of the follower in the word its end returns, and notifies the scheduler
+    /// to finish it; or the scheduler reads that the group is over in the word its late join
     /// returns, and finishes the follower there and then, with the response the runner put
     /// before the end there to read. Never neither, which strands the follower, and never
     /// both, which finishes it twice.
     #[test]
-    fn loom_a_follower_that_boards_as_its_group_ends_is_seen_by_one_side() {
+    fn loom_a_follower_that_joins_as_its_group_ends_is_seen_by_one_side() {
         loom::model(|| {
             let group = Arc::new(AtomicGroup::new(Group::new(Sharing::Unshared, 1)));
             group.start(3);
@@ -598,7 +599,10 @@ mod loom_tests {
                 );
             }
             let rang = runner.join().unwrap();
-            assert!(over != rang, "seen by one side: over {over}, rang {rang}");
+            assert!(
+                over != rang,
+                "seen by one side: over {over}, notified {rang}"
+            );
             assert_eq!(group.load().progress(), Progress::Done);
         });
     }

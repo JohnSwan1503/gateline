@@ -894,7 +894,7 @@ mod loom_tests {
             let status = Arc::new(AtomicPoolStatus::new(PoolStatus::new(1).taken(1)));
             let park_state = Arc::new(AtomicParkState::new());
             let published = published_policy([1; 4]);
-            let lessee = {
+            let holder = {
                 let (status, park_state, published) = (
                     Arc::clone(&status),
                     Arc::clone(&park_state),
@@ -903,7 +903,7 @@ mod loom_tests {
                 thread::spawn(move || give_back(&status, &park_state, &published))
             };
             let (took, parked) = scheduler(&status, &park_state, I, Limit::slots(1));
-            let woke = lessee.join().unwrap();
+            let woke = holder.join().unwrap();
             assert!(
                 took || !parked || woke,
                 "parked by a free slot, with nobody to wake it"

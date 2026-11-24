@@ -201,10 +201,10 @@ where
 {
     let (wake, timer) = wire(&scheduler);
     let dispatch = Arc::new(dispatch);
-    let passes = Arc::clone(&dispatch);
+    let for_ticks = Arc::clone(&dispatch);
     let access = Arc::new(Mutex::new(Some(Own {
         scheduler,
-        dispatch: move |work| passes(work),
+        dispatch: move |work| for_ticks(work),
     })));
     let (for_notify, notifiers) = (Arc::clone(&wake), Arc::clone(&access));
     pool.hand_clock(Instant::now);

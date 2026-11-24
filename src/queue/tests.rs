@@ -74,7 +74,7 @@ fn ring_wraps_round_for_many_laps() {
 fn a_position_claimed_but_not_published_holds_the_front() {
     let (ring, mut head) = Ring::new(4);
     // A producer that has its position but has not written yet.
-    let ticket = ring.claim_position();
+    let position = ring.claim_position();
     ring.push(2);
     assert_eq!(ring.len(), 2);
     assert_eq!(
@@ -83,7 +83,7 @@ fn a_position_claimed_but_not_published_holds_the_front() {
         "the front is not published; the one behind it is"
     );
     assert_eq!(head.peek(), None);
-    ring.publish(ticket, 1);
+    ring.publish(position, 1);
     assert_eq!(head.pop(), Some(1));
     assert_eq!(head.pop(), Some(2));
 }

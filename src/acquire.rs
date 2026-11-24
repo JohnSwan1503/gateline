@@ -1458,10 +1458,10 @@ pub(crate) fn finish_flight<Req, Res>(shared: &Shared<Req, Res>, leader: u16, ke
             send_one_on(shared, follower);
         } else {
             // Read before the finish, which may free the follower's index for a claimer.
-            let rode = if own == 0 { node.leader() } else { 0 };
+            let followed = if own == 0 { node.leader() } else { 0 };
             let readers = share_response(cell, node, leader);
-            if rode != 0 {
-                leave(shared, rode);
+            if followed != 0 {
+                leave(shared, followed);
             }
             if readers.deserted() {
                 // Its caller had gone: nobody reads it, and it is released here.
@@ -2963,12 +2963,12 @@ mod loom_tests {
             // The leader, as `wait_alone_or_finish` has it.
             let rested = settle(&words.sole_waiter, &words.status, &words.published, WAITER)
                 == Settled::SoleWaiter;
-            let rang = rested && moved_up(&flights, 7, I);
+            let notified = rested && moved_up(&flights, 7, I);
             let (raised, found) = scheduler.join().unwrap();
             assert!(raised, "nothing else moves the word");
             assert!(rested, "one slot, and it is held");
             assert!(
-                found || rang,
+                found || notified,
                 "it rests as the sole waiter under a flight moved up, and nobody will attach it"
             );
         });

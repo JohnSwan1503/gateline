@@ -41,7 +41,7 @@ fn the_word_is_one_word_and_the_slots_sit_beside_it() {
 }
 
 #[test]
-fn fence_is_a_thermometer_within_one_fence() {
+fn the_exclusive_state_is_a_thermometer_within_one_exclusive_job() {
     for exclusive in ExclusiveState::ALL.iter() {
         assert_eq!(
             ExclusiveState::try_from_discriminant(exclusive.discriminant()),
@@ -59,7 +59,7 @@ fn fence_is_a_thermometer_within_one_fence() {
     assert_eq!(
         ExclusiveState::try_from_discriminant(0b10),
         None,
-        "held without raised"
+        "held without draining"
     );
     assert!(!ExclusiveState::Open.is_active() && !ExclusiveState::Open.is_held());
     assert!(ExclusiveState::Draining.is_active() && !ExclusiveState::Draining.is_held());
@@ -78,12 +78,12 @@ fn new_is_empty_open_and_admits_everything() {
         assert!(pool.admits(priority, Limit::slots(8)), "{priority:?}");
         assert!(!pool.admits(priority, Limit::slots(0)), "a limit of none");
     }
-    assert!(!pool.admits_bypass(8), "nothing to pass while open");
+    assert!(!pool.admits_bypass(8), "nothing to bypass while open");
     assert!(!pool.drained());
 }
 
 #[test]
-fn admits_checks_floor_fence_limit_and_room() {
+fn admits_checks_floor_exclusive_state_limit_and_room() {
     let pool = PoolStatus::new(4).floor_raised(Priority::Background);
     assert!(
         !pool.admits(Priority::BestEffort, Limit::slots(4)),
@@ -120,21 +120,21 @@ fn admits_checks_floor_fence_limit_and_room() {
     let draining = pool.taken(1).draining();
     assert!(
         !draining.admits(Priority::Critical, Limit::slots(4)),
-        "fenced"
+        "draining"
     );
     assert!(draining.admits_bypass(1));
     assert!(
         !draining.bypass_taken().admits_bypass(1),
-        "beside-room is the policy's"
+        "the bypass slots are the policy's"
     );
     assert!(
         draining.exclusive_held().admits_bypass(1),
         "while the job runs too"
     );
-    assert!(draining.drained(), "one busy, fence raised");
+    assert!(draining.drained(), "one busy, draining");
     assert!(!draining.taken(1).drained());
     assert!(!draining.released(1).drained());
-    assert!(!pool.taken(1).drained(), "no fence, no one to start");
+    assert!(!pool.taken(1).drained(), "no drain, no one to start");
 }
 
 #[test]
@@ -171,7 +171,7 @@ fn value_moves_match_the_atomic_ones() {
     assert_eq!(
         pool.draining().exclusive_held().draining().exclusive(),
         ExclusiveState::Held,
-        "raising held is held"
+        "draining held is held"
     );
     assert_eq!(
         pool.exclusive_held().opened().exclusive(),
@@ -197,9 +197,9 @@ fn every_pool_has_a_word_of_its_own_and_reads_back() {
     assert_eq!(count, 4 * 3 * 5);
 }
 
-/// No word is junk: the floor is as many priorities up as it has bits set, and the fence is held
-/// if its high bit is. The moves only ever store thermometer codes, and a word that is not one
-/// still reads as a pool.
+/// No word is junk: the floor is as many priorities up as it has bits set, and the exclusive state
+/// is held if its high bit is. The moves only ever store thermometer codes, and a word that is not
+/// one still reads as a pool.
 #[test]
 fn every_word_is_a_pool() {
     let pool = AtomicPoolStatus::new(PoolStatus::new(8));
@@ -337,12 +337,12 @@ fn take_is_rejected_at_the_load_or_undone_after_the_add() {
     assert_eq!(rejected.busy(), 2, "rejected at the load");
     assert_eq!(pool.load().busy(), 2, "nothing added");
 
-    // A rival lands between a consumer's load and its add: the add comes back over the limit
+    // A rival lands between a take's load and its add: the add comes back over the limit
     // and is undone.
     let pool = AtomicPoolStatus::new(PoolStatus::new(8));
     pool.take(I, 1, Limit::slots(2)).unwrap();
     let seen = pool.load();
-    assert!(seen.admits(I, Limit::slots(2)), "what the consumer saw");
+    assert!(seen.admits(I, Limit::slots(2)), "what the take saw");
     pool.take(I, 1, Limit::slots(2)).unwrap();
     let prior = pool.pool(pool.word.fetch_add(busy_field(1), Ordering::AcqRel));
     assert!(
@@ -359,7 +359,7 @@ fn take_is_rejected_at_the_load_or_undone_after_the_add() {
 }
 
 #[test]
-fn the_release_that_drains_a_raised_fence_knows_it() {
+fn the_release_that_completes_the_drain_knows_it() {
     let pool = AtomicPoolStatus::new(PoolStatus::new(4));
     pool.take(I, 1, Limit::slots(4)).unwrap();
     pool.take(I, 1, Limit::slots(4)).unwrap();
@@ -371,7 +371,7 @@ fn the_release_that_drains_a_raised_fence_knows_it() {
     assert_eq!(pool.load().exclusive(), ExclusiveState::Draining);
     assert!(
         pool.take(Priority::Critical, 1, Limit::slots(4)).is_err(),
-        "fenced, even for critical"
+        "draining, even for critical"
     );
     assert!(!pool.release(1).drained(), "one still in");
     assert!(
@@ -383,7 +383,7 @@ fn the_release_that_drains_a_raised_fence_knows_it() {
     assert_eq!(pool.take_bypass(1).map(|p| p.bypass()), Ok(0));
     assert!(
         pool.take_bypass(1).is_err(),
-        "only as much beside it as the policy allows"
+        "only as many bypass slots as the policy allows"
     );
     assert_eq!(pool.release_bypass().bypass(), 1);
     assert_eq!(pool.end_exclusive().exclusive(), ExclusiveState::Held);
@@ -392,13 +392,13 @@ fn the_release_that_drains_a_raised_fence_knows_it() {
         pool.take(Priority::BestEffort, 1, Limit::slots(4)).is_ok(),
         "open again"
     );
-    assert!(pool.take_bypass(1).is_err(), "nothing to pass while open");
+    assert!(pool.take_bypass(1).is_err(), "nothing to bypass while open");
 
     let empty = AtomicPoolStatus::new(PoolStatus::new(4));
     assert_eq!(
         empty.begin_drain().busy(),
         0,
-        "nothing to drain: the raiser holds at once"
+        "nothing to drain: the caller holds exclusive at once"
     );
 }
 
@@ -548,7 +548,7 @@ fn the_queue_field_sits_above_the_floor_and_each_moves_alone() {
 }
 
 #[test]
-fn a_lease_is_admitted_only_with_nothing_queued_at_or_above_it() {
+fn an_acquire_is_admitted_only_with_nothing_queued_at_or_above_it() {
     let pool = PoolStatus::new(8);
     for priority in Priority::ALL {
         assert!(
@@ -582,7 +582,7 @@ fn a_lease_is_admitted_only_with_nothing_queued_at_or_above_it() {
         !pool
             .draining()
             .admits_fast(Priority::Critical, Limit::slots(8)),
-        "fenced"
+        "draining"
     );
     assert!(
         !pool
@@ -627,7 +627,7 @@ fn a_lease_is_admitted_only_with_nothing_queued_at_or_above_it() {
 }
 
 #[test]
-fn a_release_is_awaited_while_groups_are_queued_or_a_fence_drains() {
+fn a_release_is_awaited_while_groups_are_queued_or_the_pool_drains() {
     let pool = PoolStatus::new(4).taken(1);
     assert!(!pool.awaited(), "nobody waits on it");
     assert!(pool.with_queued(queued_bit(Priority::BestEffort)).awaited());
@@ -637,11 +637,11 @@ fn a_release_is_awaited_while_groups_are_queued_or_a_fence_drains() {
     );
     assert!(pool.draining().exclusive_held().awaited());
 
-    // A lease's add that comes back rejected is undone, and the undo says whether it was
+    // An acquire's add that comes back rejected is undone, and the undo says whether it was
     // awaited: the scheduler may have been rejected by the add.
     let atomic = AtomicPoolStatus::new(PoolStatus::new(2).taken(1));
     let seen = atomic.load();
-    assert!(seen.admits_fast(I, Limit::slots(2)), "what the lessee saw");
+    assert!(seen.admits_fast(I, Limit::slots(2)), "what the caller saw");
     atomic.queue(queued_bit(I));
     let prior = atomic.pool(atomic.word.fetch_add(busy_field(1), Ordering::AcqRel));
     assert!(
@@ -649,12 +649,12 @@ fn a_release_is_awaited_while_groups_are_queued_or_a_fence_drains() {
         "the add came back marked"
     );
     let undone = atomic.release(1);
-    assert!(undone.awaited(), "so the undo rings");
+    assert!(undone.awaited(), "so the undo notifies the scheduler");
     assert_eq!(atomic.load().busy(), 1);
 }
 
 #[test]
-fn no_mark_is_above_the_highest() {
+fn no_weight_limit_is_above_the_highest() {
     assert_eq!(Limit::WEIGHT_MAX, 1 << 30);
     assert_eq!(Limit::slots(4), Limit::new(4, u32::MAX));
     assert_eq!(Limit::slots(4), Limit::new(4, Limit::WEIGHT_MAX));
@@ -671,29 +671,33 @@ fn no_mark_is_above_the_highest() {
             "packs and reads back"
         );
     }
-    // Admitted below the highest mark, the heaviest group there is leaves the field half empty.
+    // Admitted below the highest weight limit, the heaviest group there is leaves the field half
+    // empty.
     let most = Limit::WEIGHT_MAX - 1 + u32::from(u16::MAX);
     assert!(most < WEIGHT_ALL / 2 + u32::from(u16::MAX) + 1);
     let pool = PoolStatus::new(u16::MAX).with_weight(Limit::WEIGHT_MAX - 1);
-    assert!(pool.admits(I, Limit::slots(u16::MAX)), "below every mark");
+    assert!(
+        pool.admits(I, Limit::slots(u16::MAX)),
+        "below every weight limit"
+    );
     assert_eq!(pool.taken(u16::MAX).weight(), most, "and counted whole");
     assert!(
         !pool.taken(1).admits(I, Limit::slots(u16::MAX)),
-        "at the highest mark, whatever the limit asked"
+        "at the highest weight limit, whatever the limit asked"
     );
 }
 
 #[test]
-fn work_is_admitted_while_the_weight_in_flight_is_below_its_mark() {
+fn work_is_admitted_while_the_weight_in_flight_is_below_its_weight_limit() {
     let pool = PoolStatus::new(8);
     let limit = Limit::new(8, 10);
     assert!(pool.admits(I, limit));
-    assert!(!pool.admits(I, Limit::new(8, 0)), "a mark of none");
+    assert!(!pool.admits(I, Limit::new(8, 0)), "a weight limit of none");
     assert!(pool.taken(9).admits(I, limit), "below it");
     assert!(!pool.taken(10).admits(I, limit), "at it");
     assert!(
         pool.taken(10).admits(I, Limit::slots(8)),
-        "no mark, no matter"
+        "no weight limit, no matter"
     );
     assert!(
         !pool.taken(3).taken(3).admits(I, Limit::new(2, 10)),
@@ -703,13 +707,15 @@ fn work_is_admitted_while_the_weight_in_flight_is_below_its_mark() {
     assert!(!pool.taken(9).admits_fast(I, Limit::new(8, 9)));
     assert!(pool.taken(9).admits_fast(I, limit));
 
-    // What is admitted is not weighed against the mark: it goes whole, and the next waits.
+    // What is admitted is not weighed against the weight limit: it goes whole, and the next waits.
     let atomic = AtomicPoolStatus::new(pool);
     assert_eq!(atomic.take(I, 25, limit).map(|p| p.weight()), Ok(0));
     assert_eq!(atomic.load().weight(), 25);
-    let rejected = atomic.take(I, 1, limit).expect_err("over the mark");
+    let rejected = atomic.take(I, 1, limit).expect_err("over the weight limit");
     assert_eq!((rejected.busy(), rejected.weight()), (1, 25));
-    let undone = atomic.take_fast(I, 2, limit).expect_err("for a lease too");
+    let undone = atomic
+        .take_fast(I, 2, limit)
+        .expect_err("for an acquire too");
     assert_eq!(
         (undone.busy(), undone.weight()),
         (2, 27),
@@ -726,7 +732,7 @@ fn work_is_admitted_while_the_weight_in_flight_is_below_its_mark() {
     assert_eq!(atomic.release(2).weight(), 2);
     assert_eq!(atomic.load(), pool);
 
-    // Passing a fence moves no weight.
+    // Bypassing the exclusive state moves no weight.
     atomic.begin_drain();
     atomic.take_bypass(1).unwrap();
     assert_eq!(atomic.load().weight(), 0);
@@ -734,11 +740,11 @@ fn work_is_admitted_while_the_weight_in_flight_is_below_its_mark() {
     assert_eq!(atomic.end_exclusive().weight(), 0);
 }
 
-/// Consumers of unequal weight race for a pool whose mark only some of them fit under at once.
-/// A take that stuck saw the weight below the mark, so it never passes the mark by a whole
-/// consumer's weight; and every weight taken is given back.
+/// Takes of unequal weight race for a pool whose weight limit only some of them fit under at
+/// once. A take that stuck saw the weight below the limit, so it never goes over the limit by a
+/// whole take's weight; and every weight taken is given back.
 #[test]
-fn concurrent_weighted_takes_stay_within_a_group_of_the_mark() {
+fn concurrent_weighted_takes_stay_within_a_group_of_the_weight_limit() {
     const WEIGHT_LIMIT: u32 = 12;
     const HEAVIEST: u16 = 7;
     let (rounds, takes) = if cfg!(miri) { (2, 50) } else { (20, 500) };
@@ -773,7 +779,7 @@ fn concurrent_weighted_takes_stay_within_a_group_of_the_mark() {
         assert!(taken > 0);
         assert!(
             peak.load(Ordering::Acquire) < WEIGHT_LIMIT as usize + usize::from(HEAVIEST),
-            "never a whole group over the mark"
+            "never a whole group over the weight limit"
         );
         assert_eq!(pool.load(), PoolStatus::new(8), "everything given back");
     }

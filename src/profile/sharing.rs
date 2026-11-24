@@ -1,4 +1,4 @@
-use crate::lane::lane;
+use crate::lane::bitfield;
 
 /// Whether requests with the same [key](crate::Submission::key) may share a group, and whether
 /// they share its response: they *coalesce* (share the group and the response) or *batch*
@@ -48,7 +48,7 @@ pub enum Sharing {
     Any = 0b11,
 }
 
-lane!(Sharing {
+bitfield!(Sharing {
     Unshared,
     Coalesce,
     Batch,

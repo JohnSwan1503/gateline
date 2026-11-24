@@ -17,8 +17,8 @@ use core::task::Waker;
 
 use crate::{
     lane::{
-        lane,
-        records,
+        bitfield,
+        or_closed,
     },
     sync::{
         AtomicU8,
@@ -44,7 +44,7 @@ pub enum Attendance {
     Crossed = 0b11,
 }
 
-lane!(Attendance {
+bitfield!(Attendance {
     Idle,
     Registering,
     Waking,
@@ -65,7 +65,7 @@ impl Attendance {
 }
 
 // Recording is OR: the lane is closed under it.
-records!(Attendance);
+or_closed!(Attendance);
 
 /// Word left for the finisher at the slot: wake again. A third bit, beside the lane's two and
 /// never without `Waking`. A wake that finds another finisher holding the slot sets it, by a

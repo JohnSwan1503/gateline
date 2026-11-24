@@ -1,6 +1,6 @@
 use crate::{
     lane::{
-        lane,
+        bitfield,
         thermometer,
     },
     profile::sharing::Sharing,
@@ -36,7 +36,7 @@ pub enum Access {
     Exclusive = 0b111,
 }
 
-lane!(Access {
+bitfield!(Access {
     Read,
     Write,
     Exclusive

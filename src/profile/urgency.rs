@@ -1,5 +1,5 @@
 use crate::lane::{
-    lane,
+    bitfield,
     thermometer,
 };
 
@@ -39,7 +39,7 @@ pub enum Priority {
     Critical = 0b111,
 }
 
-lane!(Priority {
+bitfield!(Priority {
     BestEffort,
     Background,
     Interactive,

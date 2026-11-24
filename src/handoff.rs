@@ -7,7 +7,7 @@
 use core::mem::MaybeUninit;
 
 use crate::{
-    lane::lane,
+    lane::bitfield,
     sync::{
         AtomicU8,
         Ordering,
@@ -33,7 +33,7 @@ pub enum Hand {
     Lent = 4,
 }
 
-lane!(Hand {
+bitfield!(Hand {
     Empty,
     Filling,
     Full,

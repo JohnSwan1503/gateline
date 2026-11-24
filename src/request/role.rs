@@ -1,5 +1,5 @@
 use crate::lane::{
-    lane,
+    bitfield,
     thermometer,
 };
 
@@ -19,7 +19,7 @@ pub enum Role {
     Leader = 0b111,
 }
 
-lane!(Role {
+bitfield!(Role {
     None,
     Follower,
     Member,

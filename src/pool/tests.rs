@@ -144,7 +144,7 @@ fn identical_reads_ride_one_trip() {
     let dispatch = &dispatches[0];
     assert_eq!(pool.members(dispatch).count(), 3);
     assert_eq!(dispatch.leader, tickets[0].index());
-    assert_eq!(pool.trip(dispatch.group).cohort(u16::MAX), 3);
+    assert_eq!(pool.trip(dispatch.group).members_up_to(u16::MAX), 3);
     assert_eq!(tickets[0].request().role(), Role::Leader);
     assert_eq!(tickets[1].request().role(), Role::Follower);
     assert_eq!(tickets[2].request().role(), Role::Follower);
@@ -243,7 +243,7 @@ fn a_rider_may_join_in_flight_within_the_window() {
     assert!(tick(&mut scheduler, now).is_empty(), "no new trip");
     assert_eq!(b.request().role(), Role::Follower);
     assert_eq!(b.request().group(), a.request().group());
-    assert_eq!(pool.trip(dispatches[0].group).cohort(u16::MAX), 2);
+    assert_eq!(pool.trip(dispatches[0].group).members_up_to(u16::MAX), 2);
     assert_eq!(
         pool.members(&dispatches[0]).collect::<Vec<_>>(),
         [a.index()],
@@ -288,11 +288,11 @@ fn a_rider_cancelled_before_it_is_seated_leaves_no_ticket_on_the_trip() {
     );
     let trip = pool.trip(dispatches[0].group);
     assert_eq!(
-        trip.tickets(),
+        trip.member_count(),
         1,
         "every ticket belongs to a member in the list"
     );
-    assert_eq!(trip.cohort(u16::MAX), 1);
+    assert_eq!(trip.members_up_to(u16::MAX), 1);
     assert!(
         !pool.shared().requests.is_claimed(index),
         "refused and freed"
@@ -317,7 +317,7 @@ fn a_rider_whose_trip_closes_as_it_joins_leads_a_new_one() {
     assert_eq!(rider.request().role(), Role::Leader);
     assert_ne!(rider.request().group(), first[0].group);
     assert_eq!(
-        pool.trip(first[0].group).tickets(),
+        pool.trip(first[0].group).member_count(),
         1,
         "no ticket on the closed trip"
     );

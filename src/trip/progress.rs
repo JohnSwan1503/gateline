@@ -29,7 +29,7 @@ bitfield!(Progress {
 
 impl Progress {
     #[inline(always)]
-    pub const fn departed(self) -> bool {
+    pub const fn started(self) -> bool {
         self.discriminant() & Progress::Underway.discriminant() != 0
     }
 

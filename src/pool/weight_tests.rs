@@ -280,7 +280,11 @@ fn a_batch_weighs_what_its_members_do_and_riders_weigh_nothing() {
     // A rider that joins in flight changes nothing the completion gives back.
     let _late = pool.submit(read);
     assert!(tick(&mut scheduler).is_empty());
-    assert_eq!(pool.trip(dispatches[1].group).tickets(), 4, "it joined");
+    assert_eq!(
+        pool.trip(dispatches[1].group).member_count(),
+        4,
+        "it joined"
+    );
     assert_eq!(pool.status().weight(), 18);
     pool.complete(&dispatches[1]);
     assert_eq!(pool.status().weight(), 12);

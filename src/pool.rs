@@ -159,8 +159,8 @@ use crate::{
         Scheduler,
     },
     trip::{
-        AtomicTrip,
-        Trip,
+        AtomicGroup,
+        Group,
     },
 };
 
@@ -173,7 +173,7 @@ use crate::{
 pub struct Shared<Req, Res> {
     /// Each request index's node, answer cell and payload cell, on a line of their own.
     pub(crate) requests: Records<Req, Res>,
-    pub(crate) trips: Slab<AtomicTrip>,
+    pub(crate) trips: Slab<AtomicGroup>,
     pub(crate) slots: Slab<()>,
     pub(crate) ledger: AtomicPoolStatus,
     pub(crate) queue: Queue,
@@ -613,7 +613,9 @@ impl<Req, Res> Pool<Req, Res> {
         let (retired, retired_head) = Stack::new(3 * (usize::from(trips) + 1));
         let shared = Arc::new(Shared {
             requests: Records::new(requests),
-            trips: Slab::new(trips, |_| AtomicTrip::new(Trip::new(Sharing::Unshared, 0))),
+            trips: Slab::new(trips, |_| {
+                AtomicGroup::new(Group::new(Sharing::Unshared, 0))
+            }),
             // Spread over up to sixteen lines, so the threads that lease slots without the
             // scheduler each claim and release on a line of their own.
             slots: Slab::spread(slots, usize::from(slots).div_ceil(16), |_| ()),
@@ -1174,7 +1176,7 @@ impl<Req, Res> Pool<Req, Res> {
     }
 
     #[cfg(test)]
-    pub(crate) fn trip(&self, trip: u16) -> Trip {
+    pub(crate) fn trip(&self, trip: u16) -> Group {
         self.shared.trips.get(trip).load()
     }
 
@@ -1245,7 +1247,7 @@ fn conclude<Req, Res>(shared: &Shared<Req, Res>, dispatch: &Dispatch, side: u32,
         debug_assert!(false, "a trip is completed once");
         return;
     }
-    if side != LED && prior.progress().departed() {
+    if side != LED && prior.progress().started() {
         // Read after the moves above found the trip departed, so it is this trip's.
         let sent =
             shared.heads[usize::from(dispatch.group)].load(core::sync::atomic::Ordering::Relaxed);

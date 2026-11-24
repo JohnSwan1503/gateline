@@ -625,17 +625,17 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// handed: a bug, but one safe code can write, and acting on it would finish members whose
     /// payloads their leader may hold lent, and free them under it. It is dropped.
     ///
-    /// A pass takes the pile once, and what ends while it goes through that waits for the
+    /// A pass takes the stack once, and what ends while it goes through that waits for the
     /// next pass, which whoever put it there rings for: a second look at the top is a second
-    /// claim on the line every putter writes, and sixteen tasks submitting to four slots
+    /// claim on the line every pusher writes, and sixteen tasks submitting to four slots
     /// read 689 ns a request with it against 663 without. All but what the pass puts there
-    /// itself, a lost group it ends with nobody left to lead it: for that it takes the pile
+    /// itself, a lost group it ends with nobody left to lead it: for that it takes the stack
     /// again, so a pass retires what it finds lost.
     fn retire(&mut self) {
         while self.retire_taken() {}
     }
 
-    /// Take the pile and retire what is on it. Returns whether this ended a group itself, and
+    /// Take the stack and retire what is on it. Returns whether this ended a group itself, and
     /// so put one there.
     fn retire_taken(&mut self) -> bool {
         self.retired.take_all();

@@ -11,44 +11,44 @@ use crate::{
 /// Set in a word whose value has another under it: its place holds that one's word.
 const UNDER: u64 = 1 << 63;
 
-/// What has ended and waits for the scheduler: a pile of `u32`s that any number of threads
+/// What has ended and waits for the scheduler: a stack of `u32`s that any number of threads
 /// put things on, and that the one [`StackConsumer`] takes whole. A put is one read of the top and
-/// one compare-and-swap, and a store between them when the pile is not empty. Taking the pile
+/// one compare-and-swap, and a store between them when the stack is not empty. Taking the stack
 /// is one swap, and each value off it that has another under it one load.
 ///
-/// Every value is put at a place, a number that is its putter's alone until the taker has
+/// Every value is put at a place, a number that is its pusher's alone until the consumer has
 /// handed the value over: a group's index, say, for whoever completes the group. The top is
 /// one word, the value last put with its place, and a place holds the word that was on top
-/// when its value went on, if one was. Nothing else is written, so a pile has no capacity to
+/// when its value went on, if one was. Nothing else is written, so a stack has no capacity to
 /// run out of: it holds each place once at most.
 ///
-/// No thread here can hold another up, which is why what has ended goes on a pile and not in
-/// a [`Ring`](super::Ring). A putter the system takes off its processor before its
-/// compare-and-swap has put nothing yet: the others go on over it, the taker takes what is
+/// No thread here can hold another up, which is why what has ended goes on a stack and not in
+/// a [`Ring`](super::Ring). A pusher the system takes off its processor before its
+/// compare-and-swap has put nothing yet: the others go on over it, the consumer takes what is
 /// there, and all that waits for that thread is its own value. In a ring it would hold the
 /// front, and everything behind it. The ring keeps the order things came in, which the
-/// requests it carries are owed, and the pile does not: the last put is the first taken.
+/// requests it carries are owed, and the stack does not: the last put is the first taken.
 pub struct Stack {
     /// The value on top, in the low half, the place it was put at, plus one, above it, and
-    /// [`UNDER`] if that place holds another: zero for an empty pile. Moved by a putter's
-    /// compare-and-swap and by the taker's swap, and by nothing else.
+    /// [`UNDER`] if that place holds another: zero for an empty stack. Moved by a pusher's
+    /// compare-and-swap and by the consumer's swap, and by nothing else.
     top: CachePadded<AtomicU64>,
-    /// By place: the word its putter found on top, when it found one. Written by the place's
-    /// putter before its compare-and-swap, and read by the taker after its swap, and only for
+    /// By place: the word its pusher found on top, when it found one. Written by the place's
+    /// pusher before its compare-and-swap, and read by the consumer after its swap, and only for
     /// a value put with [`UNDER`].
     places: Box<[AtomicU64]>,
 }
 
 /// The one handle that takes from a [`Stack`]. Taking takes `&mut self`, so there is exactly
-/// one taker, enforced by the borrow checker rather than by convention.
+/// one consumer, enforced by the borrow checker rather than by convention.
 pub struct StackConsumer {
     stack: Arc<Stack>,
-    /// What is left of the pile it took: the word of the next value, or zero.
+    /// What is left of the stack it took: the word of the next value, or zero.
     rest: u64,
 }
 
 impl Stack {
-    /// A pile with `places` places, `0..places`, and its one taker.
+    /// A stack with `places` places, `0..places`, and its one consumer.
     pub fn new(places: usize) -> (Arc<Stack>, StackConsumer) {
         assert!(
             u32::try_from(places).is_ok_and(|places| places < 1 << 31),
@@ -71,12 +71,12 @@ impl Stack {
         self.places.len()
     }
 
-    /// Put `value` on, at `place`. Nobody else puts at `place` until the taker has popped this
+    /// Put `value` on, at `place`. Nobody else puts at `place` until the consumer has popped this
     /// value: two puts at one place lose whatever lay under the first, or tie the pile in a
     /// loop.
     ///
-    /// A value put on an empty pile is in the top word whole, and its place is neither
-    /// written nor read: whoever puts it and the taker each ask for one line of memory, the
+    /// A value put on an empty stack is in the top word whole, and its place is neither
+    /// written nor read: whoever puts it and the consumer each ask for one line of memory, the
     /// top's. A value put over another costs each of them its place's line as well. With
     /// every value's place written and read, one thread putting and one taking as fast as
     /// they could read 29 ns a value against 14, and sixteen tasks submitting to four slots
@@ -84,7 +84,7 @@ impl Stack {
     ///
     /// ## Panics
     ///
-    /// Panics if `place` is past the pile's places.
+    /// Panics if `place` is past the stack's places.
     #[inline]
     pub fn push(&self, place: usize, value: u32) {
         let cell = &self.places[place];
@@ -97,7 +97,7 @@ impl Stack {
                 cell.store(top, Ordering::Relaxed);
                 mine | UNDER
             };
-            // Released, for the taker's swap to acquire. Whoever takes this takes what lies
+            // Released, for the consumer's swap to acquire. Whoever takes this takes what lies
             // under it too, put by other threads, and reads their places as well: each of
             // their compare-and-swaps released its own, and every one since has carried
             // that on, as a read-modify-write does whatever its ordering.
@@ -114,13 +114,13 @@ impl Stack {
     /// What a put takes to be on top, for its first compare-and-swap: a load.
     ///
     /// Any guess is a right one to begin with. The compare-and-swap puts a value over the
-    /// top the putter took for it and over no other, and its place holds that same word; a
+    /// top the pusher took for it and over no other, and its place holds that same word; a
     /// refused one says what is on top instead. So what the load returns decides how many
-    /// times a put goes round, and nothing about the pile it leaves.
+    /// times a put goes round, and nothing about the stack it leaves.
     ///
     /// A load, and not a read that writes, which asks for the top's line to write twice
     /// where this asks once: 50 ns a value against 14 for the one thread putting and one
-    /// taking, and 675 ns against 663 for the sixteen tasks. And not an empty pile taken on
+    /// taking, and 675 ns against 663 for the sixteen tasks. And not an empty stack taken on
     /// trust, with no read: a put over a value is then refused once, and a refusal costs, 61
     /// ns against 47 for a request submitted, scheduled and completed on one thread,
     /// sixty-four at a time.
@@ -133,7 +133,7 @@ impl Stack {
     /// The same guess where loom can follow it, a `fetch_or` of no bits: the one instruction
     /// here that is not the one shipped. Loom goes by the last access a thread made to a
     /// word, so a load ahead of the compare-and-swap hides the compare-and-swap from every
-    /// other thread's reads of the top, and the model of two putters and the taker ran 36
+    /// other thread's reads of the top, and the model of two pushers and the consumer ran 36
     /// executions with the load where it runs 328,739 with this.
     #[cfg(loom)]
     #[inline(always)]
@@ -148,7 +148,7 @@ impl Stack {
     }
 }
 
-/// A putter caught before its compare-and-swap, for tests.
+/// A pusher caught before its compare-and-swap, for tests.
 #[cfg(test)]
 impl Stack {
     /// All that a put at `place` has done by then, and no more: the top it found, written in
@@ -163,8 +163,8 @@ impl Stack {
 }
 
 impl StackConsumer {
-    /// Take the pile, whole: what is on it is this taker's to [`pop`](StackConsumer::pop), and the
-    /// pile is empty for whoever puts next. It does nothing while values of the last pile it
+    /// Take the stack, whole: what is on it is this consumer's to [`pop`](StackConsumer::pop), and the
+    /// stack is empty for whoever puts next. It does nothing while values of the last stack it
     /// took are left.
     #[inline]
     pub fn take_all(&mut self) {
@@ -177,8 +177,8 @@ impl StackConsumer {
         }
     }
 
-    /// The next value of the pile this taker took, the latest put first, and `None` once it
-    /// has handed them all over. Nothing put since it took the pile is among them.
+    /// The next value of the stack this consumer took, the latest put first, and `None` once it
+    /// has handed them all over. Nothing put since it took the stack is among them.
     ///
     /// The place a value was put at is free for the next put as this returns: what lay under
     /// it has been read already.
@@ -208,14 +208,14 @@ mod tests {
     use super::*;
     use crate::sync::AtomicU32;
 
-    /// The next value, off a pile taken now if the last one is spent.
+    /// The next value, off a stack taken now if the last one is spent.
     fn next(consumer: &mut StackConsumer) -> Option<u32> {
         consumer.take_all();
         consumer.pop()
     }
 
     #[test]
-    fn the_last_put_is_the_first_taken_and_a_pile_is_taken_whole() {
+    fn the_last_put_is_the_first_taken_and_a_stack_is_taken_whole() {
         let (stack, mut consumer) = Stack::new(4);
         assert_eq!(stack.places(), 4);
         assert!(stack.is_empty());
@@ -225,10 +225,10 @@ mod tests {
         stack.push(0, 10);
         stack.push(3, 30);
         assert!(!stack.is_empty());
-        assert_eq!(consumer.pop(), None, "nothing before the pile is taken");
+        assert_eq!(consumer.pop(), None, "nothing before the stack is taken");
         consumer.take_all();
         assert!(stack.is_empty(), "taken whole");
-        // What is put while a pile is being handed over waits for the next one.
+        // What is put while a stack is being handed over waits for the next one.
         stack.push(1, 11);
         assert_eq!(consumer.pop(), Some(30));
         consumer.take_all();
@@ -275,7 +275,7 @@ mod tests {
     #[test]
     fn a_put_caught_half_way_holds_up_nothing() {
         let (stack, mut consumer) = Stack::new(4);
-        // On an empty pile it has written nothing at all.
+        // On an empty stack it has written nothing at all.
         stack.begin_push(0);
         assert!(stack.is_empty(), "nothing is put yet");
         stack.push(1, 11);
@@ -285,8 +285,8 @@ mod tests {
         consumer.take_all();
         assert_eq!(consumer.pop(), Some(13));
         assert_eq!(consumer.pop(), Some(11));
-        assert_eq!(consumer.pop(), None, "and the taker waits for nobody");
-        // The threads run again. The second finds an empty pile now, and its place still
+        assert_eq!(consumer.pop(), None, "and the consumer waits for nobody");
+        // The threads run again. The second finds an empty stack now, and its place still
         // names the value that was on top when it first looked.
         stack.push(2, 12);
         stack.push(0, 10);
@@ -309,7 +309,7 @@ mod tests {
         assert_eq!(consumer.pop(), Some(0));
         assert_eq!(consumer.pop(), Some(u32::MAX));
         assert_eq!(consumer.pop(), None);
-        // A zero at place zero, alone, is not an empty pile.
+        // A zero at place zero, alone, is not an empty stack.
         stack.push(0, 0);
         assert!(!stack.is_empty());
         consumer.take_all();
@@ -326,14 +326,14 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "thirty-one bits")]
-    fn a_pile_has_places_a_word_can_name() {
+    fn a_stack_has_places_a_word_can_name() {
         let _ = Stack::new(1 << 31);
     }
 
-    /// Putters each with places of their own, putting again as soon as the taker has popped
+    /// Pushers each with places of their own, putting again as soon as the consumer has popped
     /// what they put: everything put is popped once.
     #[test]
-    fn many_putters_and_one_taker_lose_nothing() {
+    fn many_pushers_and_one_consumer_lose_nothing() {
         const PUSHERS: u32 = 8;
         const EACH: u32 = if cfg!(miri) { 40 } else { 20_000 };
         let (stack, mut consumer) = Stack::new(PUSHERS as usize);
@@ -343,7 +343,7 @@ mod tests {
                 let (stack, taken) = (Arc::clone(&stack), Arc::clone(&taken));
                 thread::spawn(move || {
                     for i in 0..EACH {
-                        // Its place is its own again once the taker has popped the last.
+                        // Its place is its own again once the consumer has popped the last.
                         while taken[pusher as usize].load(Ordering::Acquire) != i {
                             thread::yield_now();
                         }
@@ -380,16 +380,16 @@ mod loom_tests {
 
     use super::*;
 
-    /// The next value, off a pile taken now if the last one is spent.
+    /// The next value, off a stack taken now if the last one is spent.
     fn next(consumer: &mut StackConsumer) -> Option<u32> {
         consumer.take_all();
         consumer.pop()
     }
 
-    /// Two putters and the taker at once: everything put is popped once, whichever of them
-    /// the taker's swap falls between.
+    /// Two pushers and the consumer at once: everything put is popped once, whichever of them
+    /// the consumer's swap falls between.
     #[test]
-    fn loom_what_is_put_on_a_pile_is_taken_once() {
+    fn loom_what_is_put_on_a_stack_is_taken_once() {
         loom::model(|| {
             let (stack, mut consumer) = Stack::new(3);
             let pushers: Vec<_> = [vec![(0, 10)], vec![(1, 11), (2, 12)]]
@@ -419,7 +419,7 @@ mod loom_tests {
         });
     }
 
-    /// A place is put at again as soon as its value is popped, while the taker still holds
+    /// A place is put at again as soon as its value is popped, while the consumer still holds
     /// what lay under it and another thread puts: nothing under it is lost, and nothing is
     /// popped twice. This is a group whose leader went away, popped and led on, and ended by
     /// its next leader before the pass that popped it is over.
@@ -452,10 +452,10 @@ mod loom_tests {
         });
     }
 
-    /// A putter kept from its compare-and-swap while the value it found on top is taken,
+    /// A pusher kept from its compare-and-swap while the value it found on top is taken,
     /// popped, and put again at the same place over another: the top is the word it found,
     /// its compare-and-swap goes through, and it is right to. Its place names the value under
-    /// it, and what lies under that one is read from that one's place when the pile is taken.
+    /// it, and what lies under that one is read from that one's place when the stack is taken.
     #[test]
     fn loom_a_put_over_a_value_taken_and_put_again_is_over_what_that_is_over_now() {
         loom::model(|| {
@@ -481,11 +481,11 @@ mod loom_tests {
         });
     }
 
-    /// A putter the system holds before its compare-and-swap holds nobody else: here it is a
-    /// thread that has not yet run, and the other's put and the taker's pop both end without
+    /// A pusher the system holds before its compare-and-swap holds nobody else: here it is a
+    /// thread that has not yet run, and the other's put and the consumer's pop both end without
     /// it.
     #[test]
-    fn loom_a_put_under_way_holds_up_neither_another_put_nor_the_taker() {
+    fn loom_a_put_under_way_holds_up_neither_another_put_nor_the_consumer() {
         loom::model(|| {
             let (stack, mut consumer) = Stack::new(2);
             let slow = {

@@ -269,9 +269,9 @@ stacks 103 to 350.
     caught. A model that passes is only as good as the mutants it has been shown to catch:
     `acquire.rs`'s six for the waiter of one catch seven, and the older words' models have
     not all been put to that. And one instruction is shipped that is not the one modelled,
-    for the same reason: a put on the pile of what has ended reads the top first by a load,
-    and under loom by a `fetch_or` of no bits. With the load the model of two putters and
-    the taker ran 36 executions, and with the other 328,739. Any first guess is a right one
+    for the same reason: a put on the stack of what has ended reads the top first by a load,
+    and under loom by a `fetch_or` of no bits. With the load the model of two pushers and
+    the consumer ran 36 executions, and with the other 328,739. Any first guess is a right one
     there, since the compare-and-swap that follows checks it.
 14. **Two leases with the scheduler keep each other there.** A lease the scheduler attaches
     waits in a group with its rank marked, and the lease that comes next finds the mark and
@@ -318,9 +318,9 @@ one round of 300, each of the two times that was tried, and in one of nine besid
 threads. A dump of one showed 62 places of a table of sixty-four held by leases given back
 and not yet retired.
 
-Now whoever ends a group puts it on a pile, `queue::Stack`: one read of the top, one
-compare-and-swap, and between them, when the pile is not empty, one store to a place of its
-own. The scheduler takes the pile whole by one swap. A thread caught before its
+Now whoever ends a group puts it on a stack, `queue::Stack`: one read of the top, one
+compare-and-swap, and between them, when the stack is not empty, one store to a place of its
+own. The scheduler takes the stack whole by one swap. A thread caught before its
 compare-and-swap has put nothing yet, and holds up nobody. None in the same 300 rounds, run
 turn about with the ring's; none in 150 runs of the whole suite on two processors; and none
 in 4,000 runs of two tasks handing one slot to each other.
@@ -332,11 +332,11 @@ build's layout moves those rows. With sixteen tasks for four slots on four worke
 reads 324.6 and 325.2, an entry 417.6 and 426.5, and a submission 675.3 and 654.5; with a
 slot for each task nothing moves.
 
-Three things about the pile's form keep it there, each measured against the pile without
+Three things about the stack's form keep it there, each measured against the stack without
 it: sixteen tasks submitting to four slots, 663 ns a request as it is, and 693 with the ring
-in the same tree. The value at the bottom of the pile is in the top word whole, so a pile
+in the same tree. The value at the bottom of the stack is in the top word whole, so a stack
 of one costs whoever puts it and the scheduler the top's line and no other: 680 with every
-value in a place. A pass takes the pile once, and what ends meanwhile waits for the next:
+value in a place. A pass takes the stack once, and what ends meanwhile waits for the next:
 689 with a second look at the top. And a put reads the top first by a load: 675 by a read
 that writes, and for one thread putting while another takes, 50 ns a value against 14.
 
@@ -603,11 +603,11 @@ threads to a scheduler thread nothing got worse: woken callers, one at a time, 4
 
 ### A runner that finishes whom it was sent with
 
-Built on 2026-11-13. A runner's `complete` put its group on the pile and rang, and the
+Built on 2026-11-13. A runner's `complete` put its group on the stack and rang, and the
 scheduler's next pass finished every member and woke it: a second pass for every
 submission, after the one that sent it, and every caller woken from the scheduler's
 worker. Now a runner finishes the members it was sent with and wakes them itself, as a
-semaphore's releaser or a batcher's oneshot does, and leaves the group on the pile for
+semaphore's releaser or a batcher's oneshot does, and leaves the group on the stack for
 whatever pass comes next. It rings only if the scheduler has something to do now: a rank
 marked that the slot lets through, the fence, or a lease or a leader that waits alone,
 which is what a lease given back rings for; or a ride, taken by name, attached to the group
@@ -679,7 +679,7 @@ that would only be attached to it takes a seat there, by one compare-and-swap af
 pushes, and rings nobody; whoever takes the last seat rings, since a full batch goes at
 once. Every pass takes those words back before it looks at its rings, so whoever took a
 seat is in a ring by then and is attached by that pass, and says them again as it leaves a
-batch held. A batch says nothing with one seat left, since its taker would ring anyway, nor
+batch held. A batch says nothing with one seat left, since its consumer would ring anyway, nor
 one whose weight is capped, which the word has no room for. Loom has the seat and the pass
 that takes the word back, on the real rings:
 `loom_a_request_that_takes_a_seat_and_does_not_ring_is_found_by_the_pass`.

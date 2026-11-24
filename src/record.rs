@@ -22,7 +22,7 @@
 //! answer aligned more strictly than the line starts its cell, state and all, on a later one,
 //! and the record pads to its alignment: an answer aligned to 256 puts the cell at byte 256 and
 //! makes the record 1,024 bytes. A payload or an answer too big to share the first line spills
-//! onto the lines after it, which only that value's giver and taker touch. The payload cell's
+//! onto the lines after it, which only that value's giver and consumer touch. The payload cell's
 //! state shares the first line only while the answer cell fits in what the node leaves of it.
 //!
 //! ## What an index costs

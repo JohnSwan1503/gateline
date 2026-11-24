@@ -330,7 +330,7 @@ away part way, the next request aboard calls, for a read.
 - **No allocation after `Pool::new`.** Every table is sized when the pool is made. The
   benchmarks count allocations, and every row reads zero per operation.
 - **One scheduler.** One thread or task forms every group and orders whatever waits. Callers
-  hand it work through lock-free rings, whoever ends a group puts it on a pile the scheduler
+  hand it work through lock-free rings, whoever ends a group puts it on a stack the scheduler
   takes whole, and each is woken through its own waker. A runner that ends a group nothing can
   still board finishes and wakes whoever it was sent with itself, and rings only if a slot is
   wanted, so a submission costs one pass and not two. A caller that leaves it nothing to

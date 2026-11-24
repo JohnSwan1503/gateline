@@ -88,7 +88,7 @@ const AGAIN: u8 = 0b100;
 /// whoever [`take`]s the waker for good, under `Waking`, once no poller is left; the finisher
 /// only reads it, under `Waking`, and two reads do not race. Nothing in the state byte orders
 /// that read after the last write, though, so whoever hands the slot from one poller, or one
-/// taker, to the next must: that is why [`register`] and [`take`] are `unsafe`. In the pool the
+/// consumer, to the next must: that is why [`register`] and [`take`] are `unsafe`. In the pool the
 /// arena does it: a request index is freed with a release and claimed with an acquire, and a
 /// ticket polls with `&mut self`.
 ///

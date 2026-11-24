@@ -2528,7 +2528,7 @@ mod loom_tests {
             },
         };
 
-        use crate::waker::AtomicWaker;
+        use crate::waker::UniqueWaker;
 
         struct Flag(AtomicBool);
 
@@ -2541,7 +2541,7 @@ mod loom_tests {
         loom::model(|| {
             let word = Arc::new(AtomicLease::new());
             word.reset(true);
-            let waker = Arc::new(AtomicWaker::new());
+            let waker = Arc::new(UniqueWaker::new());
             let scheduler = {
                 let (word, waker) = (Arc::clone(&word), Arc::clone(&waker));
                 thread::spawn(move || {

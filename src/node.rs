@@ -33,7 +33,7 @@ use crate::{
         State,
     },
     sync,
-    waker::AtomicWaker,
+    waker::UniqueWaker,
 };
 
 /// What a caller asks for, and what it hands the runner to do it with.
@@ -173,7 +173,7 @@ pub struct Node {
     /// Whom to wake when the request is finished or refused. Kept across the polls of one
     /// claim, so a ticket polled again by the same task registers nothing, and woken in place;
     /// taken out by whoever frees the index. See [`Node::register`].
-    waker: AtomicWaker,
+    waker: UniqueWaker,
     /// Who still reads the answer cell, and whether the scheduler is done with the request.
     readers: AtomicReaders,
     /// For a rider, the request whose cell holds its answer; zero for anyone else. Set by the
@@ -204,7 +204,7 @@ impl Node {
             weight: AtomicU16::new(0),
             batch_max: AtomicU16::new(0),
             weight_max: AtomicU16::new(0),
-            waker: AtomicWaker::new(),
+            waker: UniqueWaker::new(),
             readers: AtomicReaders::new(Readers {
                 count: 0,
                 finished: false,
@@ -346,7 +346,7 @@ impl Node {
     /// that takes the waker out, runs at the same time, and every earlier registration or take
     /// of the waker happens before this call. A ticket polls with `&mut self`, and its claim
     /// came from the arena, whose release by the index's last holder, after its take, the claim
-    /// acquired. See [`AtomicWaker::register`].
+    /// acquired. See [`UniqueWaker::register`].
     #[inline]
     pub unsafe fn register(&self, waker: &Waker) {
         // SAFETY: the caller is the one poller, after every other write of the slot.
@@ -355,7 +355,7 @@ impl Node {
 
     /// Wake whoever registered, and leave them registered. By whoever finishes the request,
     /// or grants it something: one `fetch_or`, one `wake_by_ref`, one compare-and-swap,
-    /// holding the slot for the `wake_by_ref`; see [`AtomicWaker`'s hold](AtomicWaker#the-hold).
+    /// holding the slot for the `wake_by_ref`; see [`UniqueWaker`'s hold](UniqueWaker#the-hold).
     #[inline]
     pub fn wake(&self) {
         self.waker.wake();

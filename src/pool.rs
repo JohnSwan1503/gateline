@@ -1710,7 +1710,7 @@ impl<Req, Res: Eq> Eq for Response<'_, Req, Res> {}
 /// `fetch_or` on the reader word, the only move that finishes a request. If nobody was
 /// reading, the request is released here, its waker with it; otherwise its caller is woken in
 /// place, by reference, and whoever is last out releases it, waker and all. The wake holds the
-/// waker slot while the waker's `wake_by_ref` runs; see `AtomicWaker`.
+/// waker slot while the waker's `wake_by_ref` runs; see `UniqueWaker`.
 ///
 /// By the scheduler, of every request it seats; and by whoever ends a direct departure nobody
 /// joined, of its one request. One finisher a request either way.

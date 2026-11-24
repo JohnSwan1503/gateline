@@ -19,13 +19,13 @@ use std::{
 #[allow(missing_docs)]
 pub enum Event {
     /// A `Scheduler::tick`.
-    Pass,
+    Tick,
     /// A pass that retired, admitted and sent nothing.
-    PassIdle,
+    TickIdle,
     /// A pass made by the driver's own task or thread.
-    PassDriver,
+    TickDriver,
     /// A pass made by a caller in the driver's place.
-    PassCaller,
+    TickCaller,
     Retired,
     Admitted,
     Departed,
@@ -60,10 +60,10 @@ pub const EVENTS: usize = 20;
 
 /// Their names, by index.
 pub const NAMES: [&str; EVENTS] = [
-    "pass",
-    "pass_idle",
-    "pass_driver",
-    "pass_caller",
+    "tick",
+    "tick_idle",
+    "tick_driver",
+    "tick_caller",
     "retired",
     "admitted",
     "departed",

@@ -3041,7 +3041,7 @@ mod loom_tests {
         /// what the ring holds, and then takes whoever waits alone, ahead of the rest, as
         /// `Scheduler::admit` does. Nothing here is ever given a slot, so what is seated
         /// waits, and its rank is marked before the scheduler sleeps.
-        fn pass(&mut self, words: &Words, ring: &Pushed) {
+        fn tick(&mut self, words: &Words, ring: &Pushed) {
             for _ in 0..2 {
                 words.bell.looking();
                 while let Some(request) = ring.pop(&mut self.popped) {
@@ -3103,10 +3103,10 @@ mod loom_tests {
                     thread::spawn(move || words.wait(&ring))
                 };
                 let mut seats = Seats::new();
-                seats.pass(&words, &ring);
+                seats.tick(&words, &ring);
                 let settled = lease.join().unwrap();
                 // The pass its push rang for, if it was pushed.
-                seats.pass(&words, &ring);
+                seats.tick(&words, &ring);
                 let other = seats.seated(OTHER).expect("pushed before any pass looked");
                 match seats.seated(LEASE) {
                     Some(lease) => assert!(
@@ -3153,11 +3153,11 @@ mod loom_tests {
                 })
             };
             let mut seats = Seats::new();
-            seats.pass(&words, &ring);
+            seats.tick(&words, &ring);
             let settled = lease.join().unwrap();
             let after = later.join().unwrap();
             // The pass the push rang for.
-            seats.pass(&words, &ring);
+            seats.tick(&words, &ring);
             if let Some(other) = seats.seated(OTHER) {
                 assert!(after);
                 let lease = seats.seated(LEASE);

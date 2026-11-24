@@ -125,7 +125,7 @@ fn pool(slots: u16, requests: u16) -> (Pooled, Scheduler<(), ()>) {
     Pool::new(slots, requests, Policy::for_slots(slots))
 }
 
-fn pass(scheduler: &mut Scheduler<(), ()>) {
+fn tick(scheduler: &mut Scheduler<(), ()>) {
     scheduler.tick(Instant::now(), &mut |_| {
         unreachable!("a layer leases: nothing is dispatched")
     });
@@ -195,7 +195,7 @@ fn requests_wait_for_a_slot_and_the_service_is_not_called_until_then() {
     assert!(first.as_mut().poll(&mut cx()).is_pending());
     let mut second = call(&mut service, 4);
     assert!(second.as_mut().poll(&mut cx()).is_pending());
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert!(second.as_mut().poll(&mut cx()).is_pending());
     assert_eq!(
         *seen.called.lock().unwrap(),
@@ -205,7 +205,7 @@ fn requests_wait_for_a_slot_and_the_service_is_not_called_until_then() {
 
     seen.held.store(false, Ordering::SeqCst);
     assert_eq!(first.as_mut().poll(&mut cx()), Poll::Ready(Ok(4)));
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(second.as_mut().poll(&mut cx()), Poll::Ready(Ok(8)));
     assert_eq!(*seen.called.lock().unwrap(), [2, 4]);
     assert_eq!(
@@ -213,7 +213,7 @@ fn requests_wait_for_a_slot_and_the_service_is_not_called_until_then() {
         1,
         "one slot, one at a time"
     );
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(pool.status().busy(), 0);
 }
 
@@ -241,17 +241,17 @@ fn the_more_urgent_request_goes_first() {
     let mut urgent = call(&mut service, 100);
     assert!(ordinary.as_mut().poll(&mut cx()).is_pending());
     assert!(urgent.as_mut().poll(&mut cx()).is_pending());
-    pass(&mut scheduler);
+    tick(&mut scheduler);
 
     seen.held.store(false, Ordering::SeqCst);
     assert_eq!(holder.as_mut().poll(&mut cx()), Poll::Ready(Ok(4)));
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert!(
         ordinary.as_mut().poll(&mut cx()).is_pending(),
         "asked first, and less urgent"
     );
     assert_eq!(urgent.as_mut().poll(&mut cx()), Poll::Ready(Ok(200)));
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(ordinary.as_mut().poll(&mut cx()), Poll::Ready(Ok(8)));
     assert_eq!(*seen.called.lock().unwrap(), [2, 100, 4]);
 }
@@ -279,7 +279,7 @@ fn a_weight_counts_against_the_mark() {
     assert_eq!(pool.status().weight(), 12);
     let mut light = call(&mut service, 2);
     assert!(light.as_mut().poll(&mut cx()).is_pending());
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert!(
         light.as_mut().poll(&mut cx()).is_pending(),
         "three slots free, and the weight in flight over the mark"
@@ -287,9 +287,9 @@ fn a_weight_counts_against_the_mark() {
 
     seen.held.store(false, Ordering::SeqCst);
     assert_eq!(heavy.as_mut().poll(&mut cx()), Poll::Ready(Ok(24)));
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(light.as_mut().poll(&mut cx()), Poll::Ready(Ok(4)));
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(pool.status().weight(), 0);
 }
 
@@ -303,13 +303,13 @@ fn a_response_dropped_while_it_waits_leaves_the_queue() {
     assert!(holder.as_mut().poll(&mut cx()).is_pending());
     let mut waiting = call(&mut service, 4);
     assert!(waiting.as_mut().poll(&mut cx()).is_pending());
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     drop(waiting);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
 
     seen.held.store(false, Ordering::SeqCst);
     assert_eq!(holder.as_mut().poll(&mut cx()), Poll::Ready(Ok(4)));
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(pool.status().busy(), 0, "nobody was granted the slot");
     assert_eq!(
         *seen.called.lock().unwrap(),
@@ -319,7 +319,7 @@ fn a_response_dropped_while_it_waits_leaves_the_queue() {
 
     // Its place in the table is free again once the scheduler has retired what it refused:
     // two more can wait at once.
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     seen.held.store(true, Ordering::SeqCst);
     let mut holder = call(&mut service, 6);
     assert!(holder.as_mut().poll(&mut cx()).is_pending());
@@ -340,10 +340,10 @@ fn a_response_dropped_under_way_gives_its_slot_back() {
     assert!(fast.as_mut().poll(&mut cx()).is_pending());
     let mut granted = call(&mut service, 4);
     assert!(granted.as_mut().poll(&mut cx()).is_pending());
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     drop(fast);
     assert_eq!(seen.flying.load(Ordering::SeqCst), 0);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert!(granted.as_mut().poll(&mut cx()).is_pending());
     assert_eq!(
         seen.flying.load(Ordering::SeqCst),
@@ -351,7 +351,7 @@ fn a_response_dropped_under_way_gives_its_slot_back() {
         "the second is under the slot"
     );
     drop(granted);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(pool.status().busy(), 0);
 }
 
@@ -371,13 +371,13 @@ fn a_response_never_polled_gives_back_what_it_was_given() {
     let mut holder = call(&mut service, 4);
     assert!(holder.as_mut().poll(&mut cx()).is_pending());
     let unpolled = call(&mut service, 6);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     seen.held.store(false, Ordering::SeqCst);
     assert_eq!(holder.as_mut().poll(&mut cx()), Poll::Ready(Ok(8)));
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(pool.status().busy(), 1, "granted to the one that waits");
     drop(unpolled);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(pool.status().busy(), 0);
     assert_eq!(*seen.called.lock().unwrap(), [4], "never called for either");
 }
@@ -423,7 +423,7 @@ fn work_the_pool_turns_away_says_so() {
     assert!(holder.as_mut().poll(&mut cx()).is_pending());
     let mut spare = call(&mut service, 100);
     assert!(spare.as_mut().poll(&mut cx()).is_pending());
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(
         spare.as_mut().poll(&mut cx()),
         Poll::Ready(Err(Error::Rejected))
@@ -448,7 +448,7 @@ fn the_service_polled_ready_is_the_one_called() {
     assert!(second.as_mut().poll(&mut cx()).is_pending());
     seen.held.store(false, Ordering::SeqCst);
     assert_eq!(first.as_mut().poll(&mut cx()), Poll::Ready(Ok(4)));
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(second.as_mut().poll(&mut cx()), Poll::Ready(Ok(8)));
 }
 

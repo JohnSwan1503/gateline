@@ -43,7 +43,7 @@ fn marked(weights: [u32; 4]) -> (Pool<P, A>, Scheduler<P, A>) {
 }
 
 /// A pass by a clock that stands still: a rider is in its window however long the test took.
-fn pass(scheduler: &mut Scheduler<P, A>) -> Vec<Dispatch> {
+fn tick(scheduler: &mut Scheduler<P, A>) -> Vec<Dispatch> {
     let mut departures = Vec::new();
     scheduler.tick(still(), &mut |departure| departures.push(departure));
     departures
@@ -93,7 +93,7 @@ fn a_trip_takes_its_slot_with_its_weight_and_gives_both_back() {
     let _light = pool.submit(work(1));
     let _heavy = pool.submit(work(40));
     let _none = pool.submit(work(0));
-    let departures = pass(&mut scheduler);
+    let departures = tick(&mut scheduler);
     assert_eq!(departures.len(), 3);
     let ledger = pool.status();
     assert_eq!((ledger.busy(), ledger.weight()), (3, 41));
@@ -102,7 +102,7 @@ fn a_trip_takes_its_slot_with_its_weight_and_gives_both_back() {
     assert_eq!((ledger.busy(), ledger.weight()), (2, 1), "the heavy one's");
     pool.complete(&departures[0]);
     pool.complete(&departures[2]);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(pool.status(), PoolStatus::new(4));
 }
 
@@ -112,7 +112,7 @@ fn work_waits_while_the_weight_in_flight_is_at_its_mark_and_goes_when_it_is_unde
     let _a = pool.submit(work(6));
     let _b = pool.submit(work(6));
     let c = pool.submit(work(1));
-    let departures = pass(&mut scheduler);
+    let departures = tick(&mut scheduler);
     assert_eq!(
         departures.len(),
         2,
@@ -131,7 +131,7 @@ fn work_waits_while_the_weight_in_flight_is_at_its_mark_and_goes_when_it_is_unde
     // The completion that brings the weight under the mark is the one the scheduler hears of.
     pool.complete(&departures[0]);
     assert_eq!(pool.status().weight(), 6);
-    let departures = pass(&mut scheduler);
+    let departures = tick(&mut scheduler);
     assert_eq!(departures.len(), 1);
     assert_eq!(departures[0].leader, c.index());
     assert_eq!(pool.status().weight(), 7);
@@ -144,11 +144,11 @@ fn each_urgency_goes_by_its_own_mark() {
     // critical whatever is, and opportunistic work never.
     let (pool, mut scheduler) = marked([0, 5, 20, u32::MAX]);
     let _held = pool.submit(work(6));
-    assert_eq!(pass(&mut scheduler).len(), 1);
+    assert_eq!(tick(&mut scheduler).len(), 1);
     let deferred = pool.submit(Submission::new(at(Priority::Background), "work"));
     let mut shed = pool.submit(Submission::new(at(Priority::BestEffort), "work"));
     let interactive = pool.submit(work(30));
-    let departures = pass(&mut scheduler);
+    let departures = tick(&mut scheduler);
     assert_eq!(departures.len(), 1);
     assert_eq!(
         departures[0].leader,
@@ -166,7 +166,7 @@ fn each_urgency_goes_by_its_own_mark() {
     // Thirty-six is over interactive work's mark too. Critical work has none.
     let next = pool.submit(work(1));
     let critical = pool.submit(Submission::new(at(Priority::Critical), "work").weighing(u16::MAX));
-    let departures = pass(&mut scheduler);
+    let departures = tick(&mut scheduler);
     assert_eq!(departures.len(), 1);
     assert_eq!(departures[0].leader, critical.index());
     assert_eq!(next.state(), State::Scheduled);
@@ -187,7 +187,7 @@ fn a_give_back_rings_only_when_it_brings_the_weight_under_a_waiting_ranks_mark()
     let two = fast(&pool, Profile::write(), 2);
     assert_eq!(pool.status().weight(), 9);
     let mut deferred = queued(&pool, at(Priority::Background), 1);
-    assert!(pass(&mut scheduler).is_empty());
+    assert!(tick(&mut scheduler).is_empty());
     assert_eq!(pool.status().queued(), queued_bit(Priority::Background));
     assert!(scheduler.park());
 
@@ -202,12 +202,12 @@ fn a_give_back_rings_only_when_it_brings_the_weight_under_a_waiting_ranks_mark()
     assert!(!pool.bell().is_rung());
     drop(three);
     assert!(pool.bell().is_rung(), "four in flight: under the mark");
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     let lease = granted(&mut deferred);
     assert!(lease.queued());
     assert_eq!(pool.status().weight(), 5);
     drop((lease, four));
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(pool.status(), PoolStatus::new(4));
 }
 
@@ -216,9 +216,9 @@ fn a_lease_the_scheduler_grants_gives_back_the_weight_it_asked_with() {
     let (pool, mut scheduler) = marked([10; 4]);
     let held = fast(&pool, Profile::write(), 10);
     let mut waiting = queued(&pool, Profile::write(), 7);
-    assert!(pass(&mut scheduler).is_empty());
+    assert!(tick(&mut scheduler).is_empty());
     drop(held);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     let lease = granted(&mut waiting);
     assert_eq!(pool.status().weight(), 7, "the weight its request carried");
     drop(lease);
@@ -228,11 +228,11 @@ fn a_lease_the_scheduler_grants_gives_back_the_weight_it_asked_with() {
     let held = fast(&pool, Profile::write(), 10);
     let waiting = queued(&pool, Profile::write(), 7);
     drop(held);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(pool.status().weight(), 7, "granted, and not yet taken");
     drop(waiting);
     assert_eq!(pool.status().weight(), 0);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(pool.status(), PoolStatus::new(4));
 }
 
@@ -248,7 +248,7 @@ fn a_fast_path_turned_away_by_the_weight_leaves_none_behind() {
     );
     drop(waiting);
     drop(held);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(pool.status(), PoolStatus::new(4));
 }
 
@@ -264,7 +264,7 @@ fn a_batch_weighs_what_its_members_do_and_riders_weigh_nothing() {
         .keyed(7)
         .weighing(6);
     let _riders: Vec<_> = (0..3).map(|_| pool.submit(read)).collect();
-    let departures = pass(&mut scheduler);
+    let departures = tick(&mut scheduler);
     assert_eq!(departures.len(), 2);
     assert_eq!(pool.members(&departures[0]).count(), 3);
     assert_eq!(pool.trip(departures[0].group).weight(), 12, "3 + 4 + 5");
@@ -278,13 +278,13 @@ fn a_batch_weighs_what_its_members_do_and_riders_weigh_nothing() {
 
     // A rider that joins in flight changes nothing the completion gives back.
     let _late = pool.submit(read);
-    assert!(pass(&mut scheduler).is_empty());
+    assert!(tick(&mut scheduler).is_empty());
     assert_eq!(pool.trip(departures[1].group).tickets(), 4, "it joined");
     assert_eq!(pool.status().weight(), 18);
     pool.complete(&departures[1]);
     assert_eq!(pool.status().weight(), 12);
     pool.complete(&departures[0]);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(pool.status(), PoolStatus::new(4));
 }
 
@@ -305,7 +305,7 @@ fn a_batch_grows_to_the_least_weight_any_member_will_carry() {
     .into_iter()
     .map(|submission| pool.submit(submission))
     .collect();
-    let departures = pass(&mut scheduler);
+    let departures = tick(&mut scheduler);
     let trips: Vec<(usize, u16)> = departures
         .iter()
         .map(|departure| {
@@ -344,7 +344,7 @@ fn a_batch_never_outgrows_its_weight_lane() {
         .into_iter()
         .map(|weight| pool.submit(write.weighing(weight)))
         .collect();
-    let departures = pass(&mut scheduler);
+    let departures = tick(&mut scheduler);
     let weights: Vec<u16> = departures
         .iter()
         .map(|departure| pool.trip(departure.group).weight())
@@ -358,7 +358,7 @@ fn a_batch_never_outgrows_its_weight_lane() {
         assert_eq!(pool.trip(departure.group).slot(), departure.slot);
         pool.complete(departure);
     }
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(pool.status(), PoolStatus::new(4));
 }
 
@@ -369,7 +369,7 @@ fn a_batch_full_by_weight_is_not_held_back_to_grow() {
     let write = Submission::new(Profile::write_batched(), "work");
     let full = pool.submit(write.keyed(1).weighing(8).carrying_at_most(8));
     let room = pool.submit(write.keyed(2).weighing(7).carrying_at_most(8));
-    let departures = pass(&mut scheduler);
+    let departures = tick(&mut scheduler);
     assert_eq!(
         departures.len(),
         1,
@@ -387,7 +387,7 @@ fn a_batch_full_by_weight_is_not_held_back_to_grow() {
 fn what_passes_a_fence_and_the_job_behind_it_move_no_weight() {
     let (pool, mut scheduler) = marked([10; 4]);
     let _held = pool.submit(work(3));
-    let before = pass(&mut scheduler);
+    let before = tick(&mut scheduler);
     let exclusive = Profile::new(
         Access::Exclusive,
         Hold::Brief,
@@ -396,11 +396,11 @@ fn what_passes_a_fence_and_the_job_behind_it_move_no_weight() {
     );
     let _job = pool.submit(Submission::new(exclusive, "job").weighing(500));
     assert!(
-        pass(&mut scheduler).is_empty(),
+        tick(&mut scheduler).is_empty(),
         "the fence is up, and drains"
     );
     let _probe = pool.submit(Submission::new(at(Priority::Critical), "probe").weighing(700));
-    let passing = pass(&mut scheduler);
+    let passing = tick(&mut scheduler);
     assert_eq!(passing.len(), 1, "the probe passes the fence");
     assert!(passing[0].bypass);
     assert_eq!(pool.status().weight(), 3, "unweighed");
@@ -408,7 +408,7 @@ fn what_passes_a_fence_and_the_job_behind_it_move_no_weight() {
     assert_eq!(pool.status().weight(), 3);
     pool.complete(&before[0]);
     assert_eq!(pool.status().weight(), 0);
-    let job = pass(&mut scheduler);
+    let job = tick(&mut scheduler);
     assert_eq!(job.len(), 1);
     assert!(job[0].exclusive);
     assert_eq!(
@@ -417,7 +417,7 @@ fn what_passes_a_fence_and_the_job_behind_it_move_no_weight() {
         "the fence is its hold on the pool"
     );
     pool.complete(&job[0]);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(pool.status(), PoolStatus::new(4));
 }
 
@@ -434,7 +434,7 @@ fn work_a_caller_leads_is_weighed_as_it_is_for_a_runner() {
     let mut a = pool.enter(write.weighing(6));
     let mut b = pool.enter(write.weighing(5));
     let mut c = pool.enter(work(1));
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     let lead = poll(&mut a).expect("the first leads the batch");
     assert_eq!(lead.members().count(), 2);
     assert_eq!(pool.status().weight(), 11);
@@ -442,11 +442,11 @@ fn work_a_caller_leads_is_weighed_as_it_is_for_a_runner() {
     assert!(poll(&mut c).is_none(), "over the mark: it waits");
     lead.finish();
     assert_eq!(pool.status().weight(), 0);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     let lead = poll(&mut c).expect("and goes once the batch is done");
     assert_eq!(pool.status().weight(), 1);
     lead.finish();
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     drop((a, b, c));
     assert_eq!(pool.status(), PoolStatus::new(4));
 }
@@ -456,17 +456,17 @@ fn new_marks_reach_leases_at_the_next_pass() {
     let (pool, mut scheduler) = marked([10; 4]);
     let held = fast(&pool, Profile::write(), 10);
     let mut waiting = queued(&pool, Profile::write(), 1);
-    assert!(pass(&mut scheduler).is_empty());
+    assert!(tick(&mut scheduler).is_empty());
     scheduler.policy_mut().weights = [u32::MAX; 4];
     assert_eq!(
         scheduler.policy().limit(Priority::Interactive),
         Limit::slots(4)
     );
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     let lease = granted(&mut waiting);
     assert_eq!(pool.status().weight(), 11);
     drop(fast(&pool, Profile::write(), 1));
     drop((lease, held));
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(pool.status(), PoolStatus::new(4));
 }

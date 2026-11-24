@@ -104,7 +104,7 @@ type Res = u32;
 /// One solo write, start to finish, on this thread: submit; a pass, which departs it and
 /// whose dispatch is the runner, completing it on the spot; a pass, which finishes it; and
 /// the drop of the ticket, which frees the index.
-fn solo(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Instant) {
+fn unshared(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Instant) {
     let ticket = pool.submit(Submission::new(Profile::write(), "solo"));
     scheduler.tick(now, &mut |dispatch| pool.complete(&dispatch));
     scheduler.tick(now, &mut |_| unreachable!("nothing else waits"));
@@ -113,8 +113,8 @@ fn solo(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Instant
 }
 
 /// Three identical keyed reads, start to finish, on this thread: the first leads a trip and
-/// the other two ride it, which the dispatch checks before completing it as `solo` does.
-fn ride(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Instant) {
+/// the other two ride it, which the dispatch checks before completing it as `unshared` does.
+fn coalesce(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Instant) {
     let read = Submission::new(Profile::read(), "ride").with_key(7);
     let tickets = [(); 3].map(|()| pool.submit(read));
     scheduler.tick(now, &mut |dispatch| {
@@ -137,14 +137,14 @@ fn a_warm_pool_allocates_nothing_per_solo_request_or_per_trip_of_three() {
     let now = Instant::now();
     // Warm, so that what is counted is the steady state.
     for _ in 0..4 {
-        solo(&pool, &mut scheduler, now);
-        ride(&pool, &mut scheduler, now);
+        unshared(&pool, &mut scheduler, now);
+        coalesce(&pool, &mut scheduler, now);
     }
 
     const REQUESTS: usize = 16;
     let before = tally();
     for _ in 0..REQUESTS {
-        solo(&pool, &mut scheduler, now);
+        unshared(&pool, &mut scheduler, now);
     }
     assert_eq!(
         tally().since(before),
@@ -155,7 +155,7 @@ fn a_warm_pool_allocates_nothing_per_solo_request_or_per_trip_of_three() {
     const GROUPS: usize = 8;
     let before = tally();
     for _ in 0..GROUPS {
-        ride(&pool, &mut scheduler, now);
+        coalesce(&pool, &mut scheduler, now);
     }
     assert_eq!(
         tally().since(before),
@@ -165,7 +165,7 @@ fn a_warm_pool_allocates_nothing_per_solo_request_or_per_trip_of_three() {
 }
 
 /// One lease the fast path takes, start to finish: take it, poll it out, drop it.
-fn fast_lease(pool: &Pool<Req, Res>) {
+fn fast_permit(pool: &Pool<Req, Res>) {
     let mut acquire = pool.acquire(Profile::write());
     let Poll::Ready(Ok(permit)) = acquire.poll(&mut Context::from_waker(std::task::Waker::noop()))
     else {
@@ -177,7 +177,7 @@ fn fast_lease(pool: &Pool<Req, Res>) {
 /// One lease the scheduler grants, start to finish, with every slot held: queue it; a pass,
 /// which finds no room and marks its rank; give a slot back; a pass, which grants it; poll it
 /// out and drop it, which completes the trip; a pass, which retires it.
-fn granted_lease(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Instant) {
+fn granted_permit(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Instant) {
     let cx = &mut Context::from_waker(std::task::Waker::noop());
     let held = [(); 4].map(|()| {
         let mut acquire = pool.acquire(Profile::write());
@@ -205,12 +205,12 @@ fn a_warm_pool_allocates_nothing_per_lease_taken_at_once_or_granted() {
     let (pool, mut scheduler) = Pool::<Req, Res>::new(4, 64, Policy::for_slots(4));
     let now = Instant::now();
     for _ in 0..4 {
-        fast_lease(&pool);
-        granted_lease(&pool, &mut scheduler, now);
+        fast_permit(&pool);
+        granted_permit(&pool, &mut scheduler, now);
     }
     let before = tally();
     for _ in 0..16 {
-        fast_lease(&pool);
+        fast_permit(&pool);
     }
     assert_eq!(
         tally().since(before),
@@ -219,7 +219,7 @@ fn a_warm_pool_allocates_nothing_per_lease_taken_at_once_or_granted() {
     );
     let before = tally();
     for _ in 0..8 {
-        granted_lease(&pool, &mut scheduler, now);
+        granted_permit(&pool, &mut scheduler, now);
     }
     assert_eq!(
         tally().since(before),

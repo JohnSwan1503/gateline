@@ -1182,7 +1182,7 @@ mod tests {
             let handle = crate::driver::tokio::spawn_combining(pool.clone(), scheduler, |_| {
                 unreachable!("callers run their own work")
             });
-            let (led, lost_leads, rode) = (
+            let (led, leaders_lost, followed) = (
                 Arc::new(AtomicU64::new(0)),
                 Arc::new(AtomicU64::new(0)),
                 Arc::new(AtomicU64::new(0)),
@@ -1190,8 +1190,11 @@ mod tests {
             let tasks: Vec<_> = (0..16u64)
                 .map(|task| {
                     let pool = pool.clone();
-                    let (led, lost_leads, rode) =
-                        (Arc::clone(&led), Arc::clone(&lost_leads), Arc::clone(&rode));
+                    let (led, leaders_lost, followed) = (
+                        Arc::clone(&led),
+                        Arc::clone(&leaders_lost),
+                        Arc::clone(&followed),
+                    );
                     tokio::spawn(async move {
                         let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ (task + 1);
                         for _ in 0..if cfg!(miri) { 12 } else { 2_000 } {
@@ -1213,7 +1216,7 @@ mod tests {
                                     if seed.is_multiple_of(4) {
                                         // Gone mid-flight.
                                         drop(leader);
-                                        lost_leads.fetch_add(1, Ordering::Relaxed);
+                                        leaders_lost.fetch_add(1, Ordering::Relaxed);
                                     } else {
                                         let _ = leader.respond(key * 10);
                                         leader.finish();
@@ -1222,7 +1225,7 @@ mod tests {
                                 }
                                 Entered::Done(response) => {
                                     assert_eq!(*response, key * 10, "the key's answer");
-                                    rode.fetch_add(1, Ordering::Relaxed);
+                                    followed.fetch_add(1, Ordering::Relaxed);
                                 }
                                 // Every leader of its trip went away.
                                 Entered::NoResponse => {}
@@ -1250,7 +1253,7 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
             assert_eq!(pool.status().busy(), 0, "every slot came back");
-            assert!(led.load(Ordering::Relaxed) > 0 && lost_leads.load(Ordering::Relaxed) > 0);
+            assert!(led.load(Ordering::Relaxed) > 0 && leaders_lost.load(Ordering::Relaxed) > 0);
             handle.stop();
             handle.join().await.unwrap();
         });
@@ -1272,13 +1275,13 @@ mod tests {
     /// again, up to three rounds, so a pool in which joining never works still fails.
     #[cfg(feature = "tokio")]
     fn flights_under_callers_that_come_and_go(combining: bool, slots: u16, callers: u64) {
-        flights_held(combining, slots, callers, std::time::Duration::ZERO);
+        flights_lingering(combining, slots, callers, std::time::Duration::ZERO);
     }
 
     /// The same, under a policy that holds a batch back for `hold` to grow, so that the
     /// requests that batch take seats in batches that board.
     #[cfg(feature = "tokio")]
-    fn flights_held(combining: bool, slots: u16, callers: u64, linger: std::time::Duration) {
+    fn flights_lingering(combining: bool, slots: u16, callers: u64, linger: std::time::Duration) {
         assert!(
             (0..3).any(|_| flights_round(combining, slots, callers, linger)),
             "nobody joined a flight in three rounds"
@@ -1552,13 +1555,13 @@ mod tests {
     #[cfg(feature = "tokio")]
     #[test]
     fn stress_flights_beside_batches_that_board() {
-        flights_held(false, 3, 16, std::time::Duration::from_micros(200));
+        flights_lingering(false, 3, 16, std::time::Duration::from_micros(200));
     }
 
     #[cfg(feature = "tokio")]
     #[test]
     fn stress_flights_beside_batches_that_board_combining() {
-        flights_held(true, 3, 16, std::time::Duration::from_micros(200));
+        flights_lingering(true, 3, 16, std::time::Duration::from_micros(200));
     }
 
     /// Sixteen tasks share work by four keys under the tokio driver, where callers join one
@@ -1698,10 +1701,10 @@ mod direct_tests {
     }
 
     fn tick(scheduler: &mut Scheduler<u64, u64>) {
-        pass_at(scheduler, still());
+        tick_at(scheduler, still());
     }
 
-    fn pass_at(scheduler: &mut Scheduler<u64, u64>, now: Instant) {
+    fn tick_at(scheduler: &mut Scheduler<u64, u64>, now: Instant) {
         scheduler.tick(now, &mut |_| unreachable!("callers run their own work"));
     }
 
@@ -1716,7 +1719,7 @@ mod direct_tests {
         }
     }
 
-    fn answered(enter: &mut Enter<'_, u64, u64>) -> u64 {
+    fn responded(enter: &mut Enter<'_, u64, u64>) -> u64 {
         match poll(enter) {
             Poll::Ready(Entered::Done(response)) => *response,
             _ => panic!("reads its leader's answer"),
@@ -1785,7 +1788,7 @@ mod direct_tests {
         assert_eq!(leader.respond(8), Ok(()));
         leader.finish();
         // The leader answered it: nothing waits on the scheduler.
-        assert_eq!(answered(&mut b), 8);
+        assert_eq!(responded(&mut b), 8);
         drop(b);
         at_rest(&pool);
         // And the key leads at once again.
@@ -1834,7 +1837,7 @@ mod direct_tests {
         assert_eq!(slot(&pool, 7), (true, true, 0), "on the flight's list");
         assert_eq!(leader.respond(8), Ok(()));
         leader.finish();
-        assert_eq!(answered(&mut c), 8);
+        assert_eq!(responded(&mut c), 8);
         drop((a, c));
         tick(&mut scheduler);
         at_rest(&pool);
@@ -1856,7 +1859,7 @@ mod direct_tests {
         assert_eq!(leader.respond(3), Ok(()));
         leader.finish();
         for follower in [&mut b, &mut c] {
-            assert_eq!(answered(follower), 3);
+            assert_eq!(responded(follower), 3);
         }
         drop((b, c));
         at_rest(&pool);
@@ -1874,7 +1877,7 @@ mod direct_tests {
         drop(b);
         assert_eq!(leader.respond(4), Ok(()));
         leader.finish();
-        assert_eq!(answered(&mut c), 4);
+        assert_eq!(responded(&mut c), 4);
         drop(c);
         at_rest(&pool);
         // Every index is free again: the one given up was finished with the rest. And a
@@ -1974,7 +1977,7 @@ mod direct_tests {
             "not its to join: the scheduler's"
         );
         assert_eq!(slot(&pool, 7), (true, false, 0), "and on no list");
-        pass_at(&mut scheduler, moved());
+        tick_at(&mut scheduler, moved());
         let second = lead(&mut b);
         assert_ne!(
             second.slot(),
@@ -1985,13 +1988,13 @@ mod direct_tests {
         assert_eq!(slot(&pool, 7), (true, false, 1), "beside the flight");
         // A caller that comes now finds the key held, and is seated on the trip.
         let mut c = pool.enter(read());
-        pass_at(&mut scheduler, moved());
+        tick_at(&mut scheduler, moved());
         assert!(poll(&mut c).is_pending());
         first.finish();
         assert_eq!(second.respond(5), Ok(()));
         second.finish();
-        pass_at(&mut scheduler, moved());
-        assert_eq!(answered(&mut c), 5);
+        tick_at(&mut scheduler, moved());
+        assert_eq!(responded(&mut c), 5);
         drop(c);
         at_rest(&pool);
         // The trip retired, the key is its callers' again: the next leads at once.
@@ -2001,7 +2004,7 @@ mod direct_tests {
         assert_eq!(slot(&pool, 7), (true, true, 0));
         assert_eq!(third.respond(6), Ok(()));
         third.finish();
-        assert_eq!(answered(&mut e), 6);
+        assert_eq!(responded(&mut e), 6);
         drop(e);
         at_rest(&pool);
     }
@@ -2074,7 +2077,7 @@ mod direct_tests {
         assert_eq!(second.respond(2), Ok(()));
         second.finish();
         for follower in [&mut c, &mut d, &mut e] {
-            assert_eq!(answered(follower), 2);
+            assert_eq!(responded(follower), 2);
         }
         drop((c, d, e));
         at_rest(&pool);
@@ -2117,7 +2120,7 @@ mod direct_tests {
         assert_eq!(second.respond(4), Ok(()));
         second.finish();
         for follower in [&mut c, &mut d] {
-            assert_eq!(answered(follower), 4);
+            assert_eq!(responded(follower), 4);
         }
         assert!(poll(&mut e).is_pending(), "not on the flight's list");
         scheduler.tick(moved_since_grant, &mut |_| unreachable!());
@@ -2130,7 +2133,7 @@ mod direct_tests {
     /// How far the clock of the test below has moved on, in nanoseconds.
     static TICKED_LATER: AtomicU64 = AtomicU64::new(0);
 
-    fn moved_since_pass() -> Instant {
+    fn moved_since_tick() -> Instant {
         still() + Duration::from_nanos(TICKED_LATER.load(Ordering::Relaxed))
     }
 
@@ -2139,18 +2142,18 @@ mod direct_tests {
     #[test]
     fn a_flight_granted_by_a_pass_counts_its_window_from_that_pass() {
         let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
-        pool.hand_clock(moved_since_pass);
+        pool.hand_clock(moved_since_tick);
         let mut a = pool.enter(Submission::new(Profile::read(), 1).with_key(1));
         let first = lead(&mut a);
         let mut ahead = pool.enter(Submission::new(Profile::read(), 2).with_key(2));
         let mut b = pool.enter(read());
-        scheduler.tick(moved_since_pass, &mut |_| unreachable!());
+        scheduler.tick(moved_since_tick, &mut |_| unreachable!());
         first.finish();
-        scheduler.tick(moved_since_pass, &mut |_| unreachable!());
+        scheduler.tick(moved_since_tick, &mut |_| unreachable!());
         let second = lead(&mut ahead);
         TICKED_LATER.store(5_000_000, Ordering::Relaxed);
         second.finish();
-        scheduler.tick(moved_since_pass, &mut |_| unreachable!());
+        scheduler.tick(moved_since_tick, &mut |_| unreachable!());
         let third = lead(&mut b);
         // Half a millisecond after that pass: in the window.
         TICKED_LATER.store(5_500_000, Ordering::Relaxed);
@@ -2161,13 +2164,13 @@ mod direct_tests {
         let mut d = pool.enter(read());
         assert_eq!(third.respond(4), Ok(()));
         third.finish();
-        assert_eq!(answered(&mut c), 4);
+        assert_eq!(responded(&mut c), 4);
         assert!(poll(&mut d).is_pending(), "not on the flight's list");
-        scheduler.tick(moved_since_pass, &mut |_| unreachable!());
+        scheduler.tick(moved_since_tick, &mut |_| unreachable!());
         let fourth = lead(&mut d);
         fourth.finish();
         drop(c);
-        scheduler.tick(moved_since_pass, &mut |_| unreachable!());
+        scheduler.tick(moved_since_tick, &mut |_| unreachable!());
         at_rest(&pool);
     }
 
@@ -2179,7 +2182,7 @@ mod direct_tests {
         (pool, scheduler)
     }
 
-    fn waits_alone(pool: &Pool<u64, u64>) -> bool {
+    fn has_sole_waiter(pool: &Pool<u64, u64>) -> bool {
         pool.shared().sole_waiter.waiter() != 0
     }
 
@@ -2190,7 +2193,7 @@ mod direct_tests {
         let first = lead(&mut a);
         let mut b = pool.enter(read());
         assert!(
-            waits_alone(&pool),
+            has_sole_waiter(&pool),
             "no push: it waits where a give-back finds it"
         );
         assert!(!scheduler.notified(), "and nobody rang");
@@ -2206,7 +2209,7 @@ mod direct_tests {
         assert!(poll(&mut c).is_pending());
         // The slot goes from hand to hand: the flight leaves on it, with no pass.
         first.finish();
-        assert!(!waits_alone(&pool));
+        assert!(!has_sole_waiter(&pool));
         assert_eq!(pool.shared().flights.look(7).waits(), 0, "it has left");
         assert!(!scheduler.notified(), "nothing for the scheduler to do");
         assert_eq!(pool.status().busy(), 1, "the slot never went back");
@@ -2214,7 +2217,7 @@ mod direct_tests {
         assert_eq!(second.members().count(), 1);
         assert_eq!(second.respond(5), Ok(()));
         second.finish();
-        assert_eq!(answered(&mut c), 5);
+        assert_eq!(responded(&mut c), 5);
         drop(c);
         at_rest(&pool);
     }
@@ -2226,9 +2229,9 @@ mod direct_tests {
         let first = lead(&mut a);
         let b = pool.enter(read());
         let mut c = pool.enter(read());
-        assert!(waits_alone(&pool));
+        assert!(has_sole_waiter(&pool));
         drop(b);
-        assert!(!waits_alone(&pool), "taken back out");
+        assert!(!has_sole_waiter(&pool), "taken back out");
         assert!(
             scheduler.notified(),
             "whoever joined is the scheduler's to seat"
@@ -2283,10 +2286,10 @@ mod direct_tests {
         // The scheduler is awake, so the leader is pushed: and the pass that pops it seats
         // it on no trip, with nothing to order it against.
         let mut b = pool.enter(read());
-        assert!(!waits_alone(&pool));
+        assert!(!has_sole_waiter(&pool));
         tick(&mut scheduler);
         assert!(scheduler.try_park());
-        assert!(waits_alone(&pool));
+        assert!(has_sole_waiter(&pool));
         assert_eq!(slot(&pool, 7), (true, false, 0));
         first.finish();
         assert!(!scheduler.notified());
@@ -2318,7 +2321,7 @@ mod direct_tests {
         let mut a = pool.enter(Submission::new(Profile::read(), 1).with_key(1));
         let first = lead(&mut a);
         let mut b = pool.enter(read());
-        assert!(waits_alone(&pool), "interactive work has its one slot");
+        assert!(has_sole_waiter(&pool), "interactive work has its one slot");
         let urgent = Profile::read().with_priority(Priority::Critical);
         let mut c = pool.enter(Submission::new(urgent, 7).with_key(7));
         assert!(
@@ -2327,7 +2330,7 @@ mod direct_tests {
         );
         tick(&mut scheduler);
         assert_eq!(slot(&pool, 7), (true, true, 0), "joined to it");
-        assert!(!waits_alone(&pool), "and its leader is the scheduler's");
+        assert!(!has_sole_waiter(&pool), "and its leader is the scheduler's");
         let second = lead(&mut b);
         assert_eq!(
             pool.status().busy(),
@@ -2336,7 +2339,7 @@ mod direct_tests {
         );
         assert_eq!(second.respond(9), Ok(()));
         second.finish();
-        assert_eq!(answered(&mut c), 9);
+        assert_eq!(responded(&mut c), 9);
         drop(c);
         first.finish();
         tick(&mut scheduler);
@@ -2351,11 +2354,11 @@ mod direct_tests {
         let mut a = pool.enter(Submission::new(Profile::read(), 1).with_key(1));
         let first = lead(&mut a);
         let mut b = pool.enter(read());
-        assert!(waits_alone(&pool));
+        assert!(has_sole_waiter(&pool));
         let urgent = Profile::read().with_priority(Priority::Critical);
         let mut c = pool.enter(Submission::new(urgent, 7).with_key(7));
         tick(&mut scheduler);
-        assert!(!waits_alone(&pool), "its leader is the scheduler's");
+        assert!(!has_sole_waiter(&pool), "its leader is the scheduler's");
         let critical = Priority::Critical.index() as u8;
         assert_eq!(pool.shared().flights.look(7).waits(), critical);
         assert!(scheduler.try_park());
@@ -2366,8 +2369,8 @@ mod direct_tests {
         let second = lead(&mut b);
         assert_eq!(second.respond(9), Ok(()));
         second.finish();
-        assert_eq!(answered(&mut c), 9);
-        assert_eq!(answered(&mut d), 9);
+        assert_eq!(responded(&mut c), 9);
+        assert_eq!(responded(&mut d), 9);
         drop((c, d));
         tick(&mut scheduler);
         at_rest(&pool);
@@ -2381,13 +2384,13 @@ mod direct_tests {
         let mut a = pool.enter(Submission::new(Profile::read(), 1).with_key(1));
         let first = lead(&mut a);
         let mut b = pool.enter(read());
-        assert!(waits_alone(&pool));
+        assert!(has_sole_waiter(&pool));
         let urgent = Profile::read().with_priority(Priority::Critical);
         // Critical work for another key, with no room and the place for one taken.
         let mut other = pool.enter(Submission::new(urgent, 9).with_key(9));
         let mut c = pool.enter(Submission::new(urgent, 7).with_key(7));
         tick(&mut scheduler);
-        assert!(!waits_alone(&pool));
+        assert!(!has_sole_waiter(&pool));
         first.finish();
         tick(&mut scheduler);
         let second = lead(&mut other);
@@ -2397,7 +2400,7 @@ mod direct_tests {
         let third = lead(&mut b);
         assert_eq!(third.respond(3), Ok(()));
         third.finish();
-        assert_eq!(answered(&mut c), 3);
+        assert_eq!(responded(&mut c), 3);
         drop(c);
         tick(&mut scheduler);
         at_rest(&pool);
@@ -2415,17 +2418,17 @@ mod direct_tests {
         let mut a = pool.enter(Submission::new(Profile::read(), 1).with_key(1));
         let first = lead(&mut a);
         let mut b = pool.enter(read());
-        assert!(waits_alone(&pool));
+        assert!(has_sole_waiter(&pool));
         let mut submitted = pool.submit(read());
         tick(&mut scheduler);
         assert_eq!(slot(&pool, 7), (true, true, 0), "joined, by the scheduler");
         assert!(
-            waits_alone(&pool),
+            has_sole_waiter(&pool),
             "no more urgent than the flight: its leader waits where it did"
         );
         submitted.promote(Priority::Critical);
         tick(&mut scheduler);
-        assert!(!waits_alone(&pool));
+        assert!(!has_sole_waiter(&pool));
         let second = lead(&mut b);
         assert_eq!(
             pool.status().busy(),
@@ -2454,7 +2457,7 @@ mod direct_tests {
         let mut a = pool.enter(Submission::new(Profile::read(), 1).with_key(1));
         let first = lead(&mut a);
         let mut b = pool.enter(read());
-        assert!(waits_alone(&pool));
+        assert!(has_sole_waiter(&pool));
         let mut submitted = pool.submit(read());
         // The scheduler's hold, and the word it shows: a flight that waits.
         let seen = pool.shared().flights.reserve(7);
@@ -2495,7 +2498,7 @@ mod direct_tests {
         let second = lead(&mut c);
         assert_eq!(second.respond(3), Ok(()));
         second.finish();
-        assert_eq!(answered(&mut d), 3);
+        assert_eq!(responded(&mut d), 3);
         drop(d);
         at_rest(&pool);
     }
@@ -2621,7 +2624,7 @@ mod direct_tests {
         let second = lead(&mut b);
         assert_eq!(second.respond(1), Ok(()));
         second.finish();
-        assert_eq!(answered(&mut c), 1);
+        assert_eq!(responded(&mut c), 1);
         drop(c);
         tick(&mut scheduler);
         lead(&mut ahead).finish();

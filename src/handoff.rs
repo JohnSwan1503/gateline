@@ -411,13 +411,13 @@ mod loom_tests {
         loom::model(|| {
             let cell = Arc::new(Handoff::new());
             cell.put(1u8).unwrap();
-            let taker = {
+            let consumer = {
                 let cell = Arc::clone(&cell);
                 thread::spawn(move || cell.take())
             };
             // SAFETY: this thread is the cell's one giver.
             let put = unsafe { cell.put_owned(2u8) };
-            let taken = taker.join().unwrap();
+            let taken = consumer.join().unwrap();
             assert_eq!(taken, Some(1), "the take came first or found it full");
             match put {
                 Ok(()) => assert_eq!(cell.take(), Some(2)),
@@ -434,13 +434,13 @@ mod loom_tests {
         loom::model(|| {
             let cell = Arc::new(Handoff::new());
             cell.put(7u8).unwrap();
-            let taker = {
+            let consumer = {
                 let cell = Arc::clone(&cell);
                 thread::spawn(move || cell.take())
             };
             // SAFETY: nothing clears the cell before the reference is read, below.
             let lent = unsafe { cell.lend() }.copied();
-            let taken = taker.join().unwrap();
+            let taken = consumer.join().unwrap();
             assert!(lent.is_some() != taken.is_some(), "exactly one has it");
             assert_eq!(lent.or(taken), Some(7));
             if lent.is_some() {

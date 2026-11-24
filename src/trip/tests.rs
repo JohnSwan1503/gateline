@@ -9,7 +9,7 @@ use super::*;
 
 const CAP: u16 = 4;
 
-fn trips() -> impl Iterator<Item = Group> {
+fn groups() -> impl Iterator<Item = Group> {
     Sharing::ALL.into_iter().flat_map(|open| {
         Progress::ALL.into_iter().flat_map(move |progress| {
             [
@@ -20,8 +20,8 @@ fn trips() -> impl Iterator<Item = Group> {
                 (u16::MAX, u16::MAX, u16::MAX),
             ]
             .into_iter()
-            .filter_map(move |(tickets, weight, slot)| {
-                Group::try_new(open, progress, tickets, weight, slot)
+            .filter_map(move |(members, weight, slot)| {
+                Group::try_new(open, progress, members, weight, slot)
             })
         })
     })
@@ -125,7 +125,7 @@ fn value_moves_match_the_atomic_ones() {
 fn bits_round_trip_every_trip() {
     let mut seen = HashSet::new();
     let mut count = 0;
-    for group in trips() {
+    for group in groups() {
         let bits = group.to_bits();
         assert_eq!(Group::from_bits(bits), Some(group));
         assert_eq!(unsafe { Group::from_bits_unchecked(bits) }, group);
@@ -297,7 +297,7 @@ fn finish_is_done_or_abandoned() {
 fn concurrent_joins_hand_out_distinct_tickets_up_to_the_cap() {
     for _ in 0..if cfg!(miri) { 2 } else { 20 } {
         let group = Arc::new(AtomicGroup::new(Group::new(Sharing::Any, 1)));
-        let tickets: Vec<u16> = (0..16)
+        let members: Vec<u16> = (0..16)
             .map(|i| {
                 let group = Arc::clone(&group);
                 let kind = if i % 2 == 0 {
@@ -311,7 +311,7 @@ fn concurrent_joins_hand_out_distinct_tickets_up_to_the_cap() {
             .into_iter()
             .filter_map(|thread| thread.join().unwrap())
             .collect();
-        let distinct: HashSet<u16> = tickets.iter().copied().collect();
+        let distinct: HashSet<u16> = members.iter().copied().collect();
         assert_eq!(
             distinct.len(),
             7,

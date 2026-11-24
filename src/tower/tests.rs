@@ -33,7 +33,7 @@ use crate::{
 #[derive(Default)]
 pub(super) struct Seen {
     /// Requests under way now, and the most there have been at once.
-    pub(super) flying: AtomicUsize,
+    pub(super) in_flight: AtomicUsize,
     pub(super) most: AtomicUsize,
     /// Every request, in the order the service was called with it.
     pub(super) called: Mutex<Vec<u32>>,
@@ -71,8 +71,8 @@ impl Future for Doubling {
     fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
         if !self.counted {
             self.counted = true;
-            let flying = self.seen.flying.fetch_add(1, Ordering::SeqCst) + 1;
-            self.seen.most.fetch_max(flying, Ordering::SeqCst);
+            let in_flight = self.seen.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.seen.most.fetch_max(in_flight, Ordering::SeqCst);
         }
         if self.seen.held.load(Ordering::SeqCst) {
             return Poll::Pending;
@@ -87,7 +87,7 @@ impl Future for Doubling {
 impl Drop for Doubling {
     fn drop(&mut self) {
         if self.counted {
-            self.seen.flying.fetch_sub(1, Ordering::SeqCst);
+            self.seen.in_flight.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -161,7 +161,7 @@ fn a_request_takes_a_slot_and_gives_it_back_with_its_response() {
     let mut response = call(&mut service, 4);
     assert_eq!(pool.status().busy(), 1, "asked for as it is called");
     assert!(response.as_mut().poll(&mut cx()).is_pending());
-    assert_eq!(seen.flying.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.in_flight.load(Ordering::SeqCst), 1);
 
     seen.held.store(false, Ordering::SeqCst);
     assert_eq!(response.as_mut().poll(&mut cx()), Poll::Ready(Ok(8)));
@@ -170,7 +170,7 @@ fn a_request_takes_a_slot_and_gives_it_back_with_its_response() {
         0,
         "back with the response, before the future drops"
     );
-    assert_eq!(seen.flying.load(Ordering::SeqCst), 0);
+    assert_eq!(seen.in_flight.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -342,11 +342,11 @@ fn a_response_dropped_under_way_gives_its_slot_back() {
     assert!(granted.as_mut().poll(&mut cx()).is_pending());
     tick(&mut scheduler);
     drop(fast);
-    assert_eq!(seen.flying.load(Ordering::SeqCst), 0);
+    assert_eq!(seen.in_flight.load(Ordering::SeqCst), 0);
     tick(&mut scheduler);
     assert!(granted.as_mut().poll(&mut cx()).is_pending());
     assert_eq!(
-        seen.flying.load(Ordering::SeqCst),
+        seen.in_flight.load(Ordering::SeqCst),
         1,
         "the second is under the slot"
     );

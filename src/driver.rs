@@ -514,9 +514,9 @@ mod loom_combining {
             *seen = self.pushed.load(Ordering::Acquire);
         }
 
-        /// A producer: push, ring, and if the ring found the bell parked, combine, with `passes`
+        /// A producer: push, ring, and if the ring found the bell parked, combine, with `ticks`
         /// to spend.
-        fn produce(&self, passes: usize) {
+        fn produce(&self, ticks: usize) {
             self.pushed.fetch_add(1, Ordering::Release);
             if !self.park_state.notify() {
                 return;
@@ -525,7 +525,7 @@ mod loom_combining {
                 self.waker.wake();
                 return;
             };
-            for _ in 0..passes {
+            for _ in 0..ticks {
                 self.tick(&mut seen);
                 if self.park_state.park() {
                     return;
@@ -550,7 +550,7 @@ mod loom_combining {
     /// nobody woke it or it was woken and parked again, then a pass, its own or a producer's,
     /// saw both pushes, and the bell is left parked, so the next ring finds a scheduler to wake
     /// or to stand in for.
-    fn model(passes: usize) {
+    fn model(ticks: usize) {
         loom::model(move || {
             let host = Arc::new(Host {
                 seen: Mutex::new(0),
@@ -562,7 +562,7 @@ mod loom_combining {
             let producers: Vec<_> = (0..2)
                 .map(|_| {
                     let host = Arc::clone(&host);
-                    thread::spawn(move || host.produce(passes))
+                    thread::spawn(move || host.produce(ticks))
                 })
                 .collect();
             let waker = Waker::from(StdArc::clone(&flag));

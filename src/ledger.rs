@@ -874,7 +874,7 @@ mod loom_tests {
         (false, park_state.park())
     }
 
-    fn terms(limits: [u16; 4]) -> Arc<PublishedPolicy> {
+    fn published_policy(limits: [u16; 4]) -> Arc<PublishedPolicy> {
         Arc::new(PublishedPolicy::new(limits.map(Limit::slots), |_| true))
     }
 
@@ -887,7 +887,7 @@ mod loom_tests {
         loom::model(|| {
             let status = Arc::new(AtomicPoolStatus::new(PoolStatus::new(1).taken(1)));
             let park_state = Arc::new(AtomicParkState::new());
-            let published = terms([1; 4]);
+            let published = published_policy([1; 4]);
             let lessee = {
                 let (status, park_state, published) = (
                     Arc::clone(&status),
@@ -913,7 +913,7 @@ mod loom_tests {
         loom::model(|| {
             let status = Arc::new(AtomicPoolStatus::new(PoolStatus::new(1).taken(1)));
             let park_state = Arc::new(AtomicParkState::new());
-            let published = terms([1; 4]);
+            let published = published_policy([1; 4]);
             let first = {
                 let (status, park_state, published) = (
                     Arc::clone(&status),
@@ -958,7 +958,7 @@ mod loom_tests {
         loom::model(|| {
             let status = Arc::new(AtomicPoolStatus::new(PoolStatus::new(2).taken(1).taken(1)));
             let park_state = Arc::new(AtomicParkState::new());
-            let published = terms([1, 1, 2, 2]);
+            let published = published_policy([1, 1, 2, 2]);
             let holders: Vec<_> = (0..2)
                 .map(|_| {
                     let (status, park_state, published) = (
@@ -1031,7 +1031,7 @@ mod loom_tests {
                     .with_queued(queued_bit(B)),
             ));
             let park_state = Arc::new(AtomicParkState::new());
-            let published = terms([1, 1, 3, 3]);
+            let published = published_policy([1, 1, 3, 3]);
             let holder = {
                 let (status, park_state, published) = (
                     Arc::clone(&status),

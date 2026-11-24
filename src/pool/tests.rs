@@ -62,7 +62,7 @@ fn timed<Req, Res>(scheduler: &mut Scheduler<Req, Res>, now: Instant) -> (Tick, 
 
 /// The answer `poll` carries, by value; `None` for anything else. The reader it hands out is
 /// dropped here.
-fn answered(poll: Poll<Outcome<'_, Req, Res>>) -> Option<Res> {
+fn responded(poll: Poll<Outcome<'_, Req, Res>>) -> Option<Res> {
     match poll {
         Poll::Ready(Outcome::Done(response)) => Some(*response),
         _ => None,
@@ -1412,10 +1412,10 @@ fn a_ticket_wakes_its_waker_once_when_finished() {
         3,
         "woken by reference: the slot keeps its clone"
     );
-    assert_eq!(answered(Pin::new(&mut ticket).poll(&mut cx)), Some(7));
+    assert_eq!(responded(Pin::new(&mut ticket).poll(&mut cx)), Some(7));
     assert_eq!(counter.0.load(Ordering::Acquire), 1);
     assert_eq!(
-        answered(Pin::new(&mut ticket).poll(&mut cx)),
+        responded(Pin::new(&mut ticket).poll(&mut cx)),
         Some(7),
         "the answer stays put: polling again reads it again"
     );
@@ -1453,7 +1453,7 @@ fn a_waker_is_kept_for_its_ticket_and_dropped_as_the_index_is_freed() {
         pool.complete(&dispatches[0]);
         tick(scheduler, now);
         assert_eq!(
-            answered(ticket.poll(&mut Context::from_waker(waker))),
+            responded(ticket.poll(&mut Context::from_waker(waker))),
             Some(7)
         );
         drop(ticket);
@@ -1522,7 +1522,7 @@ fn a_finish_before_the_first_poll_wakes_nobody() {
     assert!(ticket.poll(&mut Context::from_waker(&waker)).is_pending());
     run(&mut scheduler);
     assert_eq!(
-        answered(ticket.poll(&mut Context::from_waker(&waker))),
+        responded(ticket.poll(&mut Context::from_waker(&waker))),
         Some(1)
     );
     drop(ticket);
@@ -1662,7 +1662,7 @@ fn answers_reach_callers_as_done() {
     );
     pool.complete(&dispatches[0]);
     tick(&mut scheduler, now);
-    assert_eq!(answered(ticket.poll(&mut cx)), Some(42));
+    assert_eq!(responded(ticket.poll(&mut cx)), Some(42));
 }
 
 #[test]
@@ -1848,7 +1848,7 @@ fn a_rider_dropped_in_flight_leaves_the_count_exact() {
         },
         "left on the rider's behalf"
     );
-    assert_eq!(answered(leader.poll(&mut cx)), Some(42));
+    assert_eq!(responded(leader.poll(&mut cx)), Some(42));
     drop(leader);
     assert!(!pool.shared().requests.is_claimed(index));
 }
@@ -2141,7 +2141,7 @@ fn a_ride_of_a_finished_ticket_resolves_at_once() {
         "no trip: finished as it is seated"
     );
     assert_eq!(e.state(), State::Done);
-    assert_eq!(answered(e.poll(&mut cx)), Some(42));
+    assert_eq!(responded(e.poll(&mut cx)), Some(42));
     drop(a);
     assert!(
         pool.shared().requests.is_claimed(index),
@@ -2192,8 +2192,8 @@ fn a_ride_of_a_rider_reads_the_leader() {
     assert_eq!(pool.respond(index, 42), Ok(()));
     pool.complete(&dispatches[0]);
     tick(&mut scheduler, now);
-    assert_eq!(answered(attached.poll(&mut cx)), Some(42));
-    assert_eq!(answered(following.poll(&mut cx)), Some(42));
+    assert_eq!(responded(attached.poll(&mut cx)), Some(42));
+    assert_eq!(responded(following.poll(&mut cx)), Some(42));
 }
 
 /// A ride of a ride not yet seated targets that ride, not the request it names: the scheduler
@@ -2245,8 +2245,8 @@ fn a_ride_of_a_waiting_ride_targets_the_ride() {
     assert_eq!(pool.respond(leader.index(), 42), Ok(()));
     pool.complete(&dispatches[0]);
     tick(&mut scheduler, now);
-    assert_eq!(answered(second.poll(&mut cx)), Some(42));
-    assert_eq!(answered(third.poll(&mut cx)), Some(42));
+    assert_eq!(responded(second.poll(&mut cx)), Some(42));
+    assert_eq!(responded(third.poll(&mut cx)), Some(42));
 }
 
 /// A ride of a ride not yet seated, of a request already done: the scheduler finishes the first
@@ -2266,8 +2266,8 @@ fn a_ride_of_a_waiting_ride_of_a_finished_request_reads_the_answer() {
     tick(&mut scheduler, now);
     assert_eq!(
         (
-            answered(first.poll(&mut cx)),
-            answered(second.poll(&mut cx))
+            responded(first.poll(&mut cx)),
+            responded(second.poll(&mut cx))
         ),
         (Some(42), Some(42))
     );
@@ -2297,8 +2297,8 @@ fn a_ride_of_a_waiting_ride_of_a_trip_that_retires_first_reads_the_answer() {
     tick(&mut scheduler, now);
     assert_eq!(
         (
-            answered(first.poll(&mut cx)),
-            answered(second.poll(&mut cx))
+            responded(first.poll(&mut cx)),
+            responded(second.poll(&mut cx))
         ),
         (Some(42), Some(42))
     );
@@ -2308,7 +2308,7 @@ fn a_ride_of_a_waiting_ride_of_a_trip_that_retires_first_reads_the_answer() {
         !pool.shared().requests.is_claimed(index),
         "nobody reads through it"
     );
-    assert_eq!(answered(second.poll(&mut cx)), Some(42));
+    assert_eq!(responded(second.poll(&mut cx)), Some(42));
 }
 
 /// A ride of a ride not yet seated, whose ticket drops before the scheduler pops it: the first
@@ -2333,7 +2333,7 @@ fn a_ride_of_a_ride_dropped_before_it_is_seated_reads_the_answer() {
     assert_eq!(pool.respond(leader.index(), 42), Ok(()));
     pool.complete(&dispatches[0]);
     tick(&mut scheduler, now);
-    assert_eq!(answered(second.poll(&mut cx)), Some(42));
+    assert_eq!(responded(second.poll(&mut cx)), Some(42));
 }
 
 /// A ride promoted past its target is popped while the target still waits in a lower ring. The
@@ -2374,7 +2374,7 @@ fn a_ride_promoted_past_its_target_is_seated_after_it() {
     assert_eq!(pool.respond(target.index(), 42), Ok(()));
     pool.complete(&dispatches[0]);
     tick(&mut scheduler, now);
-    assert_eq!(answered(follower.poll(&mut cx)), Some(42));
+    assert_eq!(responded(follower.poll(&mut cx)), Some(42));
     assert_eq!(busy.state(), State::Done);
     assert_eq!(ahead.state(), State::Scheduled);
 }
@@ -2413,7 +2413,7 @@ fn a_ride_taken_mid_promotion_of_its_target_is_seated_after_it() {
     assert_eq!(pool.respond(target.index(), 42), Ok(()));
     pool.complete(&dispatches[0]);
     tick(&mut scheduler, now);
-    assert_eq!(answered(follower.poll(&mut cx)), Some(42));
+    assert_eq!(responded(follower.poll(&mut cx)), Some(42));
 }
 
 /// The same window, with the ride taken before it opens: the ride sits behind its target in the
@@ -2449,7 +2449,7 @@ fn a_ride_popped_mid_promotion_of_its_target_is_seated_after_it() {
     assert_eq!(pool.respond(target.index(), 42), Ok(()));
     pool.complete(&dispatches[0]);
     tick(&mut scheduler, now);
-    assert_eq!(answered(follower.poll(&mut cx)), Some(42));
+    assert_eq!(responded(follower.poll(&mut cx)), Some(42));
 }
 
 /// A ride's promotion, the other way round, by hand: the urgency is raised in the word, the
@@ -2492,7 +2492,7 @@ fn a_ride_seated_above_its_trip_moves_the_trip_up() {
     assert_eq!(pool.respond(target.index(), 42), Ok(()));
     pool.complete(&dispatches[0]);
     tick(&mut scheduler, now);
-    assert_eq!(answered(follower.poll(&mut cx)), Some(42));
+    assert_eq!(responded(follower.poll(&mut cx)), Some(42));
     assert_eq!(busy.state(), State::Done);
     assert_eq!(ahead.state(), State::Scheduled);
 }
@@ -2540,7 +2540,7 @@ fn a_ride_promoted_past_a_chain_of_waiting_rides_is_seated_after_them_all() {
     pool.complete(&dispatches[0]);
     tick(&mut scheduler, now);
     for follower in [&mut first, &mut second, &mut third] {
-        assert_eq!(answered(follower.poll(&mut cx)), Some(42));
+        assert_eq!(responded(follower.poll(&mut cx)), Some(42));
     }
 }
 
@@ -2634,7 +2634,7 @@ fn a_ride_promoted_past_a_waiting_keyed_rider_follows_it_to_the_leader() {
     assert_eq!(pool.respond(leader.index(), 42), Ok(()));
     pool.complete(&dispatches[0]);
     tick(&mut scheduler, now);
-    assert_eq!(answered(follower.poll(&mut cx)), Some(42));
+    assert_eq!(responded(follower.poll(&mut cx)), Some(42));
     drop(busy);
 }
 
@@ -2727,8 +2727,8 @@ fn a_ride_of_a_waiting_ride_of_a_member_reads_the_members_answer() {
     tick(&mut scheduler, now);
     assert_eq!(
         (
-            answered(first.poll(&mut cx)),
-            answered(second.poll(&mut cx))
+            responded(first.poll(&mut cx)),
+            responded(second.poll(&mut cx))
         ),
         (Some(2), Some(2))
     );
@@ -2844,7 +2844,7 @@ fn a_ride_followed_to_a_leader_at_the_limit_does_not_panic_the_scheduler() {
     assert_eq!(pool.respond(index, 42), Ok(()));
     pool.complete(&dispatches[0]);
     tick(&mut scheduler, now);
-    assert_eq!(answered(second.poll(&mut cx)), Some(42));
+    assert_eq!(responded(second.poll(&mut cx)), Some(42));
 
     let third = pool.follow(&leader);
     let mut fourth = pool.follow(&third);
@@ -2856,7 +2856,7 @@ fn a_ride_followed_to_a_leader_at_the_limit_does_not_panic_the_scheduler() {
     assert_eq!(readers(&pool, index).count, LIMIT + 1);
     word.reset(5);
     word.finish();
-    assert_eq!(answered(fourth.poll(&mut cx)), Some(42));
+    assert_eq!(responded(fourth.poll(&mut cx)), Some(42));
     drop((leader, first, second, third, fourth));
     assert!(!pool.shared().requests.is_claimed(index));
 }
@@ -2943,8 +2943,8 @@ fn a_batch_member_gets_its_own_answer() {
     assert_eq!(pool.respond(member.index(), 2), Ok(()));
     pool.complete(&dispatches[0]);
     tick(&mut scheduler, now);
-    assert_eq!(answered(leader.poll(&mut cx)), Some(1));
-    assert_eq!(answered(member.poll(&mut cx)), Some(2));
+    assert_eq!(responded(leader.poll(&mut cx)), Some(1));
+    assert_eq!(responded(member.poll(&mut cx)), Some(2));
     assert_eq!(
         no_response.poll(&mut cx),
         Poll::Ready(Outcome::NoResponse),
@@ -3366,7 +3366,7 @@ fn a_batch_is_finished_by_its_runner_with_no_pass_and_no_ring() {
     for ticket in &mut tickets {
         let index = ticket.index();
         assert_eq!(
-            answered(Pin::new(ticket).poll(&mut cx)),
+            responded(Pin::new(ticket).poll(&mut cx)),
             Some(Res::from(index))
         );
     }
@@ -3391,7 +3391,7 @@ fn a_trip_open_to_riders_is_finished_by_the_scheduler() {
     assert!(scheduler.notified());
     assert!(Pin::new(&mut ticket).poll(&mut cx).is_pending());
     assert!(tick(&mut scheduler, now).is_empty());
-    assert_eq!(answered(Pin::new(&mut ticket).poll(&mut cx)), Some(7));
+    assert_eq!(responded(Pin::new(&mut ticket).poll(&mut cx)), Some(7));
 }
 
 /// A ride, by name, of a request whose trip has left for a runner that finishes whom it was
@@ -3418,13 +3418,13 @@ fn a_ride_seated_after_its_trip_left_is_rung_for_and_finished_by_the_scheduler()
     pool.complete(&sent[0]);
     assert!(scheduler.notified(), "for the ride");
     assert_eq!(
-        answered(Pin::new(&mut followed).poll(&mut cx)),
+        responded(Pin::new(&mut followed).poll(&mut cx)),
         Some(7),
         "finished by its runner"
     );
     assert!(Pin::new(&mut follower).poll(&mut cx).is_pending());
     assert!(tick(&mut scheduler, now).is_empty());
-    assert_eq!(answered(Pin::new(&mut follower).poll(&mut cx)), Some(7));
+    assert_eq!(responded(Pin::new(&mut follower).poll(&mut cx)), Some(7));
 }
 
 /// A runner ends its trip and then finishes whom it was sent with. A ride, by name, seated
@@ -3448,7 +3448,7 @@ fn a_ride_that_boards_as_its_runner_ends_the_trip_is_finished_by_the_scheduler()
     let mut follower = pool.follow(&followed);
     assert!(tick(&mut scheduler, now).is_empty());
     assert_eq!(
-        answered(Pin::new(&mut follower).poll(&mut cx)),
+        responded(Pin::new(&mut follower).poll(&mut cx)),
         Some(7),
         "finished at once"
     );
@@ -3461,7 +3461,7 @@ fn a_ride_that_boards_as_its_runner_ends_the_trip_is_finished_by_the_scheduler()
         late,
         Notifier::Waits,
     );
-    assert_eq!(answered(Pin::new(&mut followed).poll(&mut cx)), Some(7));
+    assert_eq!(responded(Pin::new(&mut followed).poll(&mut cx)), Some(7));
     assert!(tick(&mut scheduler, now).is_empty());
     assert_eq!(pool.status().busy(), 0);
 }
@@ -3510,7 +3510,7 @@ fn a_pool_with_no_trips_to_spare_has_its_scheduler_finish_every_member() {
     pool.complete(&sent[0]);
     assert!(Pin::new(&mut ticket).poll(&mut cx).is_pending());
     assert!(tick(&mut scheduler, now).is_empty());
-    assert_eq!(answered(Pin::new(&mut ticket).poll(&mut cx)), Some(7));
+    assert_eq!(responded(Pin::new(&mut ticket).poll(&mut cx)), Some(7));
 }
 
 /// What the scheduler has something to decide for rings as it always has: with room; with
@@ -3723,7 +3723,7 @@ fn a_batch_that_boards_leaves_with_whoever_took_a_seat_when_its_hold_is_up() {
 /// asks for fewer aboard, or for less weight, which caps it.
 #[test]
 fn a_request_a_boarding_batch_must_change_for_rings() {
-    fn rings(asked: Submission<Req>) -> bool {
+    fn notifies(asked: Submission<Req>) -> bool {
         let (pool, mut scheduler) = holding();
         let _first = pool.submit(row());
         assert!(tick(&mut scheduler, Instant::now()).is_empty());
@@ -3731,23 +3731,23 @@ fn a_request_a_boarding_batch_must_change_for_rings() {
         let _second = pool.submit(asked);
         scheduler.notified()
     }
-    assert!(!rings(row()));
-    assert!(rings(
+    assert!(!notifies(row()));
+    assert!(notifies(
         Submission::new(Profile::write_batched(), "row")
             .with_key(8)
             .with_max_batch_size(3)
     ));
     let urgent = Profile::write_batched().with_priority(Priority::Critical);
-    assert!(rings(
+    assert!(notifies(
         Submission::new(urgent, "row")
             .with_key(9)
             .with_max_batch_size(3)
     ));
-    assert!(rings(row().with_max_batch_size(2)));
-    assert!(rings(row().with_max_batch_weight(8)));
+    assert!(notifies(row().with_max_batch_size(2)));
+    assert!(notifies(row().with_max_batch_weight(8)));
     // And less urgent work boards it as it stands.
     let later = Profile::write_batched().with_priority(Priority::Background);
-    assert!(!rings(
+    assert!(!notifies(
         Submission::new(later, "row")
             .with_key(9)
             .with_max_batch_size(3)

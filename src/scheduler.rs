@@ -5,76 +5,78 @@
 //! Everything it shares it moves by the words' single-instruction operations, so nothing here
 //! takes a lock and nothing here loops on contention.
 //!
-//! A tick is: [`AtomicParkState::begin_tick`](crate::queue::AtomicParkState::begin_tick), then retire the groups runners
-//! have completed, then admit what callers have pushed, then send what can go.
+//! A tick is: [`AtomicParkState::begin_tick`](crate::queue::AtomicParkState::begin_tick), then
+//! retire the groups runners have completed, then attach what callers have pushed, then send
+//! what can go.
 //!
 //! Retiring a group finishes its members, in order, the leader first. A follower reads its
 //! leader's response in place, as one more reader of the leader's cell, counted on the leader
 //! when the follower joined; the cell lives while any reader count holds it, whatever the order
 //! of finishing, so the plain order asks nothing special of the common unshared group.
 //!
-//! Admitting a request means attaching it to a group, but for a lease that is all that waits,
-//! which gets a slot with no group or waits where a give-back finds it; see `settle_sole`. If
-//! a request's key names an open group that admits its kind, it joins, riding if the work is
+//! Attaching a request means putting it in a group, but for an acquire that is all that waits,
+//! which gets a slot with no group or waits where a give-back finds it; see `settle_sole`. If a
+//! request's key names an open group that admits its kind, it joins, coalescing if the work is
 //! identical or batching if it is merely to the same group, and is a follower or member of that
 //! group. Otherwise it leads a new group, which waits for a slot in the order it came, by
-//! priority. A promotion is a request pushed again into a
-//! higher ring: when it comes round, its group moves up. An explicit ride, from
-//! [`Pool::follow`](crate::pool::Pool::follow), names the request it rides instead of a key. It is
-//! followed to the cell that request reads, and attached to the group of the request whose cell
-//! that is, or finished at once if that request already was; see `resolve_target`. A ride is decided
-//! after what it rides: if that still waits when the ride comes round, it is attached first;
-//! see `attach`.
+//! priority. A promotion is a request pushed again into a higher ring: when it comes round, its
+//! group moves up. An explicit follower, from [`Pool::follow`](crate::pool::Pool::follow),
+//! names the request it follows instead of a key. It is resolved to the cell that request
+//! reads, and attached to the group of the request whose cell that is, or finished at once if
+//! that request already was; see `resolve_target`. A follower is decided after what it follows:
+//! if that still waits when the follower comes round, it is attached first; see `attach`.
 //!
-//! Sending a group means taking a slot from the pool status, which is optimistic and never loops,
-//! then claiming a slot index, departing the group, and handing a [`Dispatch`] to the runner:
-//! the dispatch closure, or, for a request whose caller runs it, that caller, through its lease
-//! word (see [`acquire`](crate::acquire)). A group that cannot take a slot marks its rank queued in
-//! the pool status before it is left waiting, so a lease taken without the scheduler does not pass
-//! it, and a release from then on rings if it would let that rank's take through; the mark is
-//! cleared once nothing at that rank waits.
-//! An exclusive group instead raises the fence and goes when the ordinary count has drained,
-//! which the pool status tells the scheduler on its next tick, or when the policy's starvation timeout for
-//! the drain runs out, beside whatever is still busy; brief critical work may pass the fence
-//! meanwhile. A batch with room is held back for the policy's hold to let it grow, and the
-//! queue behind it is not. Best-effort work that finds no room is rejected rather than queued:
-//! its group is abandoned and every request on it is detached and rejected, so each reads as
-//! rejected, never as done.
+//! Sending a group means taking a slot from the pool status, which is optimistic and never
+//! loops, then claiming a slot index, starting the group, and handing a [`Dispatch`] to the
+//! runner: the dispatch closure, or, for a request whose caller runs it, that caller, through
+//! its grant word (see [`acquire`](crate::acquire)). A group that cannot take a slot marks its
+//! rank queued in the pool status before it is left waiting, so a permit taken without the
+//! scheduler does not pass it, and a release from then on notifies the scheduler if it would
+//! let that rank's take through; the mark is cleared once nothing at that rank waits. An
+//! exclusive group instead starts the drain and goes when the ordinary count has drained, which
+//! the pool status tells the scheduler on its next tick, or when the policy's drain timeout
+//! runs out, beside whatever is still busy; brief critical work may bypass the exclusive state
+//! meanwhile. A batch with room lingers for the policy's batch linger to let it grow, and the
+//! queue behind it does not. Best-effort work that finds no room is rejected rather than
+//! queued: its group is abandoned and every request in it is detached and rejected, so each
+//! reads as rejected, never as done.
 //!
 //! A caller under a driver may form a dispatch of its own, with no group. Work that shares
 //! nothing does when nothing is left to decide: room, and nothing waiting at its priority or
-//! above; see `acquire::dispatch_direct`. The scheduler hears of it only if a request rides it by
-//! name, and then gives it a group as it stands, whose end is retired as any group's is; see
-//! `adopt`.
+//! above; see `acquire::dispatch_direct`. The scheduler hears of it only if a request follows
+//! it by name, and then gives it a group as it stands, whose end is retired as any group's is;
+//! see `adopt`.
 //!
-//! Work that rides by its key leads or joins its key's *flight*, in the key's slot of the
-//! pool's [`flights`](crate::flights), and a flight's leader responds and wakes whoever
-//! joined it, with no tick; see `acquire::enter_flight`. The scheduler hears of a flight three ways:
+//! Work that coalesces by its key leads or joins its key's *flight*, in the key's slot of the
+//! pool's [`flights`](crate::flights), and a flight's leader responds to and wakes whoever
+//! joined it, with no tick; see `acquire::enter_flight`. The scheduler hears of a flight three
+//! ways:
 //!
 //! - Its leader found no room and comes for a slot. It is queued in a group that is only its
-//!   place in line, and when that group would depart, the slot is handed to the leader as a
+//!   place in line, and when that group would start, the slot is handed to the leader as a
 //!   grant and the group forgotten; see `lead_flight` and `hand_flight`.
-//! - A request comes for the key that could not join the flight itself: submitted, or
-//!   entered with no driver's clock, or more urgent than a flight that waits, or too late
-//!   for one that left. Before the scheduler leads a group for a key it has no group open for,
-//!   it holds the key's slot, so that no caller leads or joins there. A flight the hold
-//!   shows is joined on the request's behalf, as its caller would have joined it, if the
-//!   policy lets it ride; see `follow_flight`. A slot the hold shows empty is given back to
-//!   the callers, with the request as the next flight's leader, if it is one that may lead;
-//!   see `Flights::yield_to`. Otherwise the request leads a group here, and the key is the
+//! - A request comes for the key that could not join the flight itself: submitted, or entered
+//!   with no driver's clock, or more urgent than a flight that waits, or too late for one that
+//!   left. Before the scheduler leads a group for a key it has no group open for, it reserves
+//!   the key's slot, so that no caller leads or joins there. A flight the reservation shows is
+//!   joined on the request's behalf, as its caller would have joined it, if the policy lets it
+//!   follow; see `follow_flight`. A slot the reservation shows empty is given back to the
+//!   callers, with the request as the next flight's leader, if it is one that may lead; see
+//!   `Flights::yield_to`. Otherwise the request leads a group here, and the key is the
 //!   scheduler's until that group is retired.
-//! - Its leader went away with requests aboard. The flight is handed over whole, under a
-//!   hold, and given a group, to be led again or ended as the policy says; see `adopt_lost`.
+//! - Its leader went away with requests that had joined. The flight is handed over whole, under
+//!   a reservation, and given a group, to be led again or ended as the policy says; see
+//!   `adopt_lost`.
 //!
 //! Time is the tick's to read, not the caller's: a tick reads its [`Clock`] at most once, and
-//! only for a decision that needs it. Background work's starvation timeout and a batch's hold count from
-//! the tick that attaches the group's leader, which stamps the group only if one of them will be
-//! asked of it: a background group, or a batch while the policy holds batches. A group that becomes
-//! background by a promotion is stamped by the tick that moves it, unless it was already. So
-//! unkeyed, undeferred, unheld work costs no clock read anywhere, and a tick that has only such
-//! work reads none. The one read a caller makes is of the clock its driver handed the pool:
-//! as it leads a flight, for when the flight left, or as it joins one that has left, for the
-//! policy's ride window.
+//! only for a decision that needs it. Background work's starvation timeout and a batch's linger
+//! count from the tick that attaches the group's leader, which stamps the group only if one of
+//! them will be asked of it: a background group, or a batch while the policy lets batches
+//! linger. A group that becomes background by a promotion is stamped by the tick that moves it,
+//! unless it was already. So unkeyed work that is neither background nor lingering costs no
+//! clock read anywhere, and a tick that has only such work reads none. The one read a caller
+//! makes is of the clock its driver handed the pool: as it leads a flight, for when the flight
+//! left, or as it joins one that has left, for the policy's coalesce window.
 
 mod keys;
 
@@ -138,8 +140,8 @@ use crate::{
     },
 };
 
-/// How many times a tick looks for a slot for a lease that is all that waits, before it attaches
-/// the lease as it would any other; see `settle_sole`.
+/// How many times a tick looks for a slot for an acquire that is all that waits, before it
+/// attaches the acquire as it would any other; see `settle_sole`.
 const LOOKS: usize = 4;
 
 /// A group handed to a slot. The runner walks its members with
@@ -150,39 +152,40 @@ const LOOKS: usize = 4;
 pub struct Dispatch {
     /// The group's index: what [`Pool::complete`](crate::pool::Pool::complete) retires. Zero
     /// for a submission its own caller dispatched, which has no group unless something comes to
-    /// ride it; `complete` ends that one by its leader.
+    /// follow it; `complete` ends that one by its leader.
     pub group: u16,
     /// The slot it holds, `1..=slots`: which connection or worker, say, performs it. Nothing
     /// else holds the slot until the group is completed.
     pub slot: u16,
     /// The request that leads it, and the first of its members.
     pub leader: u16,
-    /// The last request aboard when it departed. The members are the leader, then each one
-    /// that joined after it, to here. A follower that joins in flight joins after this one and is
-    /// not among them: it reads the leader's response, in the leader's cell.
+    /// The last request that had joined when it started. The members are the leader, then each
+    /// one that joined after it, to here. A follower that joins in flight joins after this one
+    /// and is not among them: it reads the leader's response, in the leader's cell.
     pub last: u16,
-    /// The exclusive job. It holds the fence until completed.
+    /// The exclusive job. It holds exclusive until completed.
     pub exclusive: bool,
-    /// Admitted past a raised fence, in a bypass slot.
+    /// Admitted past the exclusive state, in a bypass slot.
     pub bypass: bool,
 }
 
-/// What a tick did, and when the scheduler next has something timed to do: a batch hold
-/// expiring, background work running out of starvation timeout, a fence running out of starvation timeout. A
-/// driver sleeps until `next` or the next ring, whichever comes first.
+/// What a tick did, and when the scheduler next has something timed to do: a batch linger
+/// expiring, background work's starvation timeout running out, the drain timeout running out. A
+/// driver sleeps until `wake_at` or the next notification, whichever comes first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tick {
-    /// How many groups departed.
+    /// How many groups were dispatched.
     pub dispatched: usize,
-    /// When to pass again even if nothing rings.
+    /// When to tick again even if nothing notifies the scheduler.
     pub wake_at: Option<Instant>,
 }
 
 /// Where a tick gets the time. The core reads no clock of its own: a driver hands one to
 /// [`Scheduler::tick`]. An [`Instant`] is a clock stopped there. A function, such as
 /// `Instant::now`, is read at most once a tick, and only if the tick has something timed to
-/// decide: a ride window, a batch hold, background work's starvation timeout, or the fence's. Unkeyed,
-/// undeferred, unheld work, and an idle tick, read nothing.
+/// decide: a coalesce window, a batch linger, background work's starvation timeout, or the
+/// drain timeout. Unkeyed work that is neither background nor lingering, and an idle tick, read
+/// nothing.
 ///
 /// Those two are the only clocks: the trait is sealed, so it names what `tick` accepts and
 /// adds nothing anyone implements.
@@ -215,12 +218,12 @@ impl<F: FnMut() -> Instant> Clock for F {
     }
 }
 
-/// A clock for tests, stopped: every reading is the same, a day after the first, which is
-/// later than the beginning of any pool a run of the tests makes. Handed to a pool and passed
-/// by, it keeps what a test decides from turning on how long the machine took over it. A
-/// millisecond's ride window is otherwise missed by a test the system takes off its processor
-/// between two lines, and always under Miri, whose clock moves with the code it runs. A test
-/// that wants time to have passed adds to it.
+/// A clock for tests, stopped: every reading is the same, a day after the first, which is later
+/// than the beginning of any pool a run of the tests makes. Handed to a pool and ticked by, it
+/// keeps what a test decides from turning on how long the machine took over it. A millisecond's
+/// coalesce window is otherwise missed by a test the system takes off its processor between two
+/// lines, and always under Miri, whose clock moves with the code it runs. A test that wants
+/// time to have passed adds to it.
 #[cfg(test)]
 pub(crate) fn still() -> Instant {
     static AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -278,34 +281,34 @@ struct GroupInfo {
     last: u16,
     priority: Priority,
     /// When the tick that attached the leader read its clock, in nanoseconds since the pool
-    /// began, for a group that something counts time from: background work, whose starvation timeout runs
-    /// from here, and a batch while the policy holds batches, whose hold does. A group that
-    /// becomes background later is stamped then. `None` for any other group, which is attached with
-    /// no clock read and is never asked.
+    /// began, for a group that something counts time from: background work, whose starvation
+    /// timeout runs from here, and a batch while the policy lets batches linger, whose linger
+    /// does. A group that becomes background later is stamped then. `None` for any other group,
+    /// which is attached with no clock read and is never asked.
     since: Option<u64>,
     started_at: Option<Instant>,
     exclusive: bool,
     /// The leader's caller runs the group: its dispatch is granted to it, not dispatched.
     caller_runs: bool,
-    /// The dispatch as it was sent, for a group that is re-led or ended after its leader went
+    /// The dispatch as it was sent, for a group that is retried or ended after its leader went
     /// away.
     sent: Option<Dispatch>,
     /// The group is only its leader's place in the queue: the request leads the flight in its
-    /// key's [slot](crate::flights), where whoever shares it gathers, and waits here for a
-    /// slot of the pool. Nothing joins the group, it names no key, and as it departs the slot
+    /// key's [slot](crate::flights), where whoever shares it gathers, and waits here for a slot
+    /// of the pool. Nothing joins the group, it names no key, and as it is dispatched the slot
     /// is handed to the leader and the group forgotten; see `hand_flight`.
     flight: bool,
     /// It went to a runner that finishes the members it was sent with as it completes the
     /// group (`pool::finish_sent`), so their links are not this scheduler's to write from
     /// then on, nor to read once the group is over.
     runs: bool,
-    /// The first to board after the group left for such a runner, and zero if nobody has:
-    /// whoever boards after is linked from it, to `last`, and all of them are this
+    /// The first to join after the group left for such a runner, and zero if nobody has:
+    /// whoever joins after is linked from it, to `last`, and all of them are this
     /// scheduler's to finish.
     late: u16,
 }
 
-/// Who a departed group is handed to.
+/// Who a started group is handed to.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RunBy {
     /// The dispatch closure's runner.
@@ -319,7 +322,7 @@ enum RunBy {
 
 /// What came of trying to send a group.
 enum Attempt {
-    /// It departed: hand it over, to whoever runs it.
+    /// It started: hand it over, to whoever runs it.
     Dispatched(Dispatch, RunBy),
     /// It cannot take a slot now, and waits.
     Blocked,
@@ -345,7 +348,7 @@ impl GroupInfo {
 }
 
 /// What the scheduler publishes for callers that take a slot or join a flight without it:
-/// each priority's limit and `accepts`, for leases, and each priority's ride window in
+/// each priority's limit and `accepts`, for acquires, and each priority's coalesce window in
 /// nanoseconds, for flights.
 type Published = (
     [Limit; 4],
@@ -369,16 +372,18 @@ pub struct Scheduler<Req, Res> {
     /// Groups waiting for a slot, by priority, in order, each with room for every group from the
     /// start. Entries may be stale; see `dispatch_waiting`.
     waiting: [VecDeque<u16>; 4],
-    /// Where `dispatch_waiting` parks what it keeps while it scans a queue. Empty between ticks, and
-    /// keeps its buffer.
+    /// Where `dispatch_waiting` parks what it keeps while it scans a queue. Empty between
+    /// ticks, and keeps its buffer.
     scratch: VecDeque<u16>,
-    /// The exclusive group that has raised the fence, and when it did, until it is retired.
+    /// The exclusive group that has started the drain, and when it did, until it is retired.
     exclusive: Option<(u16, Instant)>,
-    /// By request index: was the explicit ride there rejected for anything but a cancel? A ride
-    /// of one that was is rejected too; see `resolve_target`. Written as `attach_follower` decides each ride.
+    /// By request index: was the explicit follower there rejected for anything but a cancel? A
+    /// follower of one that was is rejected too; see `resolve_target`. Written as
+    /// `attach_follower` decides each follower.
     rejected: Vec<bool>,
-    /// Rides put off while what they ride is attached first, the last put off the first attached;
-    /// see `attach`. Empty between seats, with room for every request from the start.
+    /// Followers put off while what they follow is attached first, the last put off the first
+    /// attached; see `attach`. Empty between attaches, with room for every request from the
+    /// start.
     first: Vec<u16>,
     /// By priority: the most a tick takes from that ring, its capacity. See `attach_queued`.
     shares: [usize; 4],
@@ -392,7 +397,7 @@ pub struct Scheduler<Req, Res> {
     tight: bool,
     /// What was last published to callers, to see the policy change.
     published: Published,
-    /// The keys of the batches this scheduler has said board, in their keys' words, since
+    /// The keys of the batches this scheduler has said are open, in their keys' words, since
     /// its last tick began; see `open_batch`.
     open_batches: Vec<u64>,
     /// What this scheduler last said in `PublishedPolicy::open_batches`, which it alone stores.
@@ -462,27 +467,28 @@ impl<Req, Res> Scheduler<Req, Res> {
     }
 
     /// The policy, to change between ticks. The next tick decides by it, and stores its limits
-    /// and `accepts` for [leases taken without the scheduler](crate::pool::Pool::acquire), which
-    /// go by the old ones until then.
+    /// and `accepts` for [permits taken without the scheduler](crate::pool::Pool::acquire),
+    /// which go by the old ones until then.
     pub fn policy_mut(&mut self) -> &mut Policy {
         &mut self.policy
     }
 
-    /// One tick: look, retire, admit, depart. `next` is the soonest moment something changes
-    /// with no ring to say so: a batch hold expiring, background work running out of starvation timeout,
-    /// an exclusive job running out of starvation timeout for the drain.
+    /// One tick: look, retire, attach, dispatch. `wake_at` is the soonest moment something
+    /// changes with no notification to say so: a batch linger expiring, background work's
+    /// starvation timeout running out, an exclusive job's drain timeout running out.
     ///
     /// The time comes from `clock`: an [`Instant`], or a function such as `Instant::now` that
     /// the tick reads only if it has something timed to decide; see [`Clock`].
     ///
-    /// A tick is bounded. It takes at most a ring's capacity from each priority's ring, which is
-    /// all a ring can hold, so it sweeps everything that was waiting when it began, stale
-    /// entries included, and only entries pushed while it runs can reach the bound: a flood
-    /// of requests submitted and dropped as fast as the tick frees their indices. Then it
-    /// leaves the rest for the next tick and rings the bell, so [`try_park`](Scheduler::try_park) says
-    /// to pass again, and dispatches and the driver's turn to yield are not held up. And it
-    /// retires what had ended when it came to that: a group that ends later in the tick is the
-    /// next tick's, which whoever ended it rings for.
+    /// A tick is bounded. It takes at most a ring's capacity from each priority's ring, which
+    /// is all a ring can hold, so it sweeps everything that was waiting when it began, stale
+    /// entries included, and only entries pushed while it runs can reach the bound: a flood of
+    /// requests submitted and dropped as fast as the tick frees their indices. Then it leaves
+    /// the rest for the next tick and notifies the scheduler, so
+    /// [`try_park`](Scheduler::try_park) says to tick again, and dispatches and the driver's
+    /// turn to yield are not held up. And it retires what had ended when it came to that: a
+    /// group that ends later in the tick is the next tick's, which whoever ended it notifies
+    /// the scheduler for.
     ///
     /// The clock, like `dispatch`, is the caller's code running inside the tick. If either
     /// panics, the tick unwinds part-way through, and what it had begun stays half done: a
@@ -543,32 +549,33 @@ impl<Req, Res> Scheduler<Req, Res> {
     }
 
     /// After a tick that found nothing more to do: may the thread sleep? `true` if nothing has
-    /// rung since the tick looked, and from then on the next ring calls what
-    /// [`Pool::on_notify`](crate::pool::Pool::on_notify) set, once. `false` if something rang
-    /// meanwhile: tick again. One `fetch_or`.
+    /// notified the scheduler since the tick looked, and from then on the next notification
+    /// calls what [`Pool::on_notify`](crate::pool::Pool::on_notify) set, once. `false` if
+    /// something notified it meanwhile: tick again. One `fetch_or`.
     pub fn try_park(&self) -> bool {
         self.shared.park_state.park()
     }
 
-    /// Has anything rung since the last tick looked? One load and no write, so a driver that
-    /// spins before it parks can watch it without taking the bell's line from producers, and
-    /// without telling them it sleeps: a ring while it spins costs the producer no wake.
+    /// Has anything notified the scheduler since the last tick looked? One load and no write,
+    /// so a driver that spins before it parks can watch it without taking the park state's line
+    /// from producers, and without telling them it sleeps: a notification while it spins costs
+    /// the producer no wake.
     #[inline]
     pub(crate) fn notified(&self) -> bool {
         self.shared.park_state.is_notified()
     }
 
-    /// Ring the bell, as a producer does, with nobody to wake: for whoever passed in the
+    /// Notify the scheduler, as a producer does, with nobody to wake: for whoever ticked in the
     /// driver's place and now wakes it, so that its park fails and it ticks for itself.
     #[cfg(feature = "tokio")]
     pub(crate) fn notify(&self) {
         self.shared.park_state.notify();
     }
 
-    /// Could a tick ever name a time to pass again? Only if the policy times something: a
-    /// batch hold, background work's starvation timeout, or the fence's, short enough to name a moment;
-    /// a hold or a starvation timeout as long as `Duration::MAX` never runs out. A driver with no timer
-    /// of its own may ask before it relies on not needing one.
+    /// Could a tick ever name a time to tick again? Only if the policy times something: a batch
+    /// linger, background work's starvation timeout, or the drain timeout, short enough to name
+    /// a moment; a linger or a timeout as long as `Duration::MAX` never runs out. A driver with
+    /// no timer of its own may ask before it relies on not needing one.
     #[cfg(feature = "tokio")]
     pub(crate) fn times_anything(&self) -> bool {
         let policy = &self.policy;
@@ -590,13 +597,14 @@ impl<Req, Res> Scheduler<Req, Res> {
         self.waiting.iter().map(VecDeque::capacity).sum::<usize>() + self.scratch.capacity()
     }
 
-    /// Leases taken without the scheduler go by its limits and `accepts`: store them again if
+    /// Permits taken without the scheduler go by its limits and `accepts`: store them again if
     /// the policy has changed since. Two compares when it has not.
     ///
-    /// A give-back decides whether to ring by the limits, read after the pool status word it moved;
-    /// see `acquire::wanted`. So once new limits are stored, the marks already in the pool status are
-    /// marked again, one `fetch_or` that changes no bit: a give-back whose word comes after it
-    /// reads the new limits, and one whose word came before is in the word this tick takes by.
+    /// A give-back decides whether to notify the scheduler by the limits, read after the pool
+    /// status word it moved; see `acquire::wanted`. So once new limits are stored, the marks
+    /// already in the pool status are marked again, one `fetch_or` that changes no bit: a
+    /// give-back whose word comes after it reads the new limits, and one whose word came before
+    /// is in the word this tick takes by.
     fn publish_policy(&mut self) {
         let (limits, may_take) = (self.policy.every_limit(), self.policy.accepts);
         let windows = self.policy.coalesce_windows();
@@ -625,12 +633,12 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// handed: a bug, but one safe code can write, and acting on it would finish members whose
     /// payloads their leader may hold lent, and free them under it. It is dropped.
     ///
-    /// A tick takes the stack once, and what ends while it goes through that waits for the
-    /// next tick, which whoever put it there rings for: a second look at the top is a second
-    /// claim on the line every pusher writes, and sixteen tasks submitting to four slots
-    /// read 689 ns a request with it against 663 without. All but what the tick puts there
-    /// itself, a lost group it ends with nobody left to lead it: for that it takes the stack
-    /// again, so a tick retires what it finds lost.
+    /// A tick takes the stack once, and what ends while it goes through that waits for the next
+    /// tick, which whoever put it there notifies the scheduler for: a second look at the top is
+    /// a second claim on the line every pusher writes, and sixteen tasks submitting to four
+    /// slots read 689 ns a request with it against 663 without. All but what the tick puts
+    /// there itself, a lost group it ends with nobody left to lead it: for that it takes the
+    /// stack again, so a tick retires what it finds lost.
     fn retire(&mut self) {
         while self.retire_taken() {}
     }
@@ -653,7 +661,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             };
             if entry & LEADER_LOST != 0 {
                 if direct && group == 0 {
-                    // A flight lost with somebody aboard: it has no group until now.
+                    // A flight lost after somebody joined: it has no group until now.
                     group = self.adopt_lost(entry as u16);
                 }
                 ended |= self.retry_lost(group);
@@ -671,13 +679,16 @@ impl<Req, Res> Scheduler<Req, Res> {
                 let word = self.shared.groups.get(group);
                 word.close();
                 let weight = word.finish().weight();
-                let sent = done.sent.expect("adopted as it flew");
+                let sent = done.sent.expect("adopted in flight");
                 self.shared.slots.release(sent.slot);
                 self.shared.status.release(weight);
             }
-            debug_assert!(!done.flight, "a flight's group is forgotten as it departs");
+            debug_assert!(
+                !done.flight,
+                "a flight's group is forgotten as it is dispatched"
+            );
             // Whoever the group left with: its runner finished them, if it says so, and their
-            // links are not to be read. Then whoever boarded after it left such a runner.
+            // links are not to be read. Then whoever joined after it left such a runner.
             if entry & DONE == 0 {
                 let last = match (done.late, done.sent) {
                     (0, _) | (_, None) => done.last,
@@ -704,9 +715,9 @@ impl<Req, Res> Scheduler<Req, Res> {
     }
 
     /// Give the direct dispatch the request at `leader` leads a group of the scheduler's own,
-    /// as it stands, departed on its slot with its leader aboard, so that an explicit ride of
-    /// it has a group to be attached to, and so that it is retired as any group is. Returns the
-    /// group.
+    /// as it stands, started on its slot with its leader attached, so that an explicit follower
+    /// of it has a group to be attached to, and so that it is retired as any group is. Returns
+    /// the group.
     ///
     /// For work that shares nothing, whose grant word the scheduler has just marked adopted:
     /// the dispatch stands until the scheduler ends it, since whoever runs it can no longer
@@ -757,19 +768,19 @@ impl<Req, Res> Scheduler<Req, Res> {
         group
     }
 
-    /// A flight was lost, its leader gone before finishing, with somebody aboard: give it a
-    /// group of the scheduler's own, as it stands, departed on its slot, with its leader and
-    /// everyone on its list aboard, so that it is led again or ended as any lost group is,
+    /// A flight was lost, its leader gone before finishing, after somebody joined: give it a
+    /// group of the scheduler's own, as it stands, started on its slot, with its leader and
+    /// everyone on its list attached, so that it is led again or ended as any lost group is,
     /// and retired as any group is. Returns the group.
     ///
-    /// Its leader closed its list as it went, and left the head of it in its own link, with
-    /// a hold on the key in the scheduler's name, taken before the slot was freed: so no
-    /// flight for the key has begun since, the moment this one left is still in the slot,
-    /// and the group is named for the key under that hold, as any group the scheduler leads
+    /// Its leader closed its list as it went, and left the head of it in its own link, with a
+    /// reservation on the key in the scheduler's name, taken before the slot was freed: so no
+    /// flight for the key has begun since, the moment this one left is still in the slot, and
+    /// the group is named for the key under that reservation, as any group the scheduler leads
     /// for a key is. Each request on the list is attached to the group as a follower, as the
     /// scheduler attaches any follower: one more reader of the leader's cell, whose response it
-    /// reads, and a link from the member before. One whose key is not the leader's, two
-    /// keys with one tag, is sent back to be attached afresh.
+    /// reads, and a link from the member before. One whose key is not the leader's, two keys
+    /// with one tag, is sent back to be attached afresh.
     #[cold]
     #[inline(never)]
     fn adopt_lost(&mut self, leader: u16) -> u16 {
@@ -837,8 +848,8 @@ impl<Req, Res> Scheduler<Req, Res> {
             runs: false,
             late: 0,
         });
-        // One hold for each key named in the table: the leader's, unless a group the
-        // scheduler leads for the key holds it already.
+        // One reservation for each key named in the table: the leader's, unless a group the
+        // scheduler leads for the key has reserved it already.
         if self.open.get(key).is_some() {
             shared.flights.unreserve(key);
         } else {
@@ -848,17 +859,17 @@ impl<Req, Res> Scheduler<Req, Res> {
         group
     }
 
-    /// A request of `priority` is aboard the flight `seen` shows in `key`'s slot, which waits
+    /// A request of `priority` has joined the flight `seen` shows in `key`'s slot, which waits
     /// for its slot of the pool; `seen` is the word as it stands, under this scheduler's
-    /// hold. The flight moves up to that priority if it is higher: in its word, and on the
-    /// group its leader waits on, if it has come for one.
+    /// reservation. The flight moves up to that priority if it is higher: in its word, and on
+    /// the group its leader waits on, if it has come for one.
     ///
-    /// The word is what every party goes by. A leader that has yet to come for its place in
-    /// the queue is given a group at the priority its word says ([`lead_flight`]). A leader
-    /// that waits alone, where whoever gives a slot back hands it that slot, is taken from
-    /// there by the tick that moved it up and attached at that priority (`settle_sole`), or
-    /// finds its word moved up as it comes to rest there, and rings. And a caller no more
-    /// urgent than the flight now waits at joins it by the word, with no tick.
+    /// The word is what every party goes by. A leader that has yet to come for its place in the
+    /// queue is given a group at the priority its word says ([`lead_flight`]). A leader that
+    /// waits as the sole waiter, where whoever gives a slot back hands it that slot, is taken
+    /// from there by the tick that moved it up and attached at that priority (`settle_sole`),
+    /// or finds its word moved up as it comes to rest there, and notifies the scheduler. And a
+    /// caller no more urgent than the flight now waits at joins it by the word, with no tick.
     ///
     /// A swap that fails found the flight gone: it left at that instant, on a slot somebody
     /// gave back, or ended, and has nothing to move up.
@@ -876,11 +887,11 @@ impl<Req, Res> Scheduler<Req, Res> {
     }
 
     /// The request at `index`, which the scheduler joined to a flight
-    /// ([`follow_flight`](Scheduler::ride_flight)) and which is in no group, was promoted to
+    /// ([`follow_flight`](Scheduler::follow_flight)) and which is in no group, was promoted to
     /// `priority`: the flight moves up, if it still waits. Which flight, the scheduler noted
     /// as it joined the request, by its leader; the note may be of a flight that is over,
-    /// so the list of the flight the hold shows is walked for the request first, and the
-    /// move is a swap from the word the hold returned, as for a ride put beside it
+    /// so the list of the flight the reservation shows is walked for the request first, and the
+    /// move is a swap from the word the reservation returned, as for a follower put beside it
     /// ([`follow_beside`](Scheduler::follow_beside)).
     #[cold]
     #[inline(never)]
@@ -898,25 +909,26 @@ impl<Req, Res> Scheduler<Req, Res> {
         self.shared.flights.unreserve(key);
     }
 
-    /// `index` is an explicit ride of `target`, a request the scheduler joined to the flight
-    /// in its key's slot ([`follow_flight`](Scheduler::ride_flight)), which is still on that
-    /// flight's list: it will read its leader's response, and nothing says whose yet. The ride
-    /// is joined to the same flight, beside it, as one more request on the list for whoever
-    /// ends the flight to answer and wake; with no window, as a ride of a request in a group
-    /// has none, and moving a flight that waits up to its own priority. It keeps its claim
-    /// on `target`, and the word of it, until whoever ends the flight moves it to the
-    /// leader's cell (`acquire::finish_flight`); so a ride that is sent back with a flight that will
-    /// not carry it is a ride of `target` still.
+    /// `index` is an explicit follower of `target`, a request the scheduler joined to the
+    /// flight in its key's slot ([`follow_flight`](Scheduler::follow_flight)), which is still
+    /// on that flight's list: it will read its leader's response, and nothing says whose yet.
+    /// The follower is joined to the same flight, beside it, as one more request on the list
+    /// for whoever ends the flight to respond to and wake; with no window, as a follower of a
+    /// request in a group has none, and moving a flight that waits up to its own priority. It
+    /// keeps its claim on `target`, and the word of it, until whoever ends the flight moves it
+    /// to the leader's cell (`acquire::finish_flight`); so a follower that is sent back with a
+    /// flight that will not carry it is a follower of `target` still.
     ///
     /// Which flight that is, the scheduler noted as it joined `target`: by its leader, whose
     /// key picks the slot. The note may be of a flight that is over, and the leader's index
-    /// another request's by now, leading another flight. So the list of the flight the hold
-    /// shows is walked for `target` first, and the swap that follows is from the word the
-    /// hold returned: it takes only if that flight stood all the while, with `target` on it.
+    /// another request's by now, leading another flight. So the list of the flight the
+    /// reservation shows is walked for `target` first, and the swap that follows is from the
+    /// word the reservation returned: it takes only if that flight stood all the while, with
+    /// `target` on it.
     ///
-    /// If the flight ended first, `target` is being answered at this instant, on another
+    /// If the flight ended first, `target` is getting its response at this instant, on another
     /// thread, or has been handed on to the scheduler, and its entry is on its way: the
-    /// ride is pushed again, to be decided by the tick that finds `target` decided.
+    /// follower is pushed again, to be decided by the tick that finds `target` decided.
     #[cold]
     #[inline(never)]
     fn follow_beside(&mut self, index: u16, word: Request, target: u16, now: &mut Now<'_>) {
@@ -955,10 +967,10 @@ impl<Req, Res> Scheduler<Req, Res> {
         shared.push(index, word.profile().priority());
     }
 
-    /// For a ride of the request at `owner`, which is attached to no group: the group of the
-    /// direct dispatch it leads, adopted here if it still flies, or `None` if its end came
-    /// first. Work that shares nothing, so its grant word arbitrates; a ticket holds the
-    /// request, so the index is still its own.
+    /// For a follower of the request at `owner`, which is attached to no group: the group of
+    /// the direct dispatch it leads, adopted here if it is still in flight, or `None` if its
+    /// end came first. Work that shares nothing, so its grant word arbitrates; a ticket holds
+    /// the request, so the index is still its own.
     #[cold]
     #[inline(never)]
     fn adopt_followed(&mut self, owner: u16) -> Option<u16> {
@@ -970,12 +982,12 @@ impl<Req, Res> Scheduler<Req, Res> {
             .then(|| self.adopt(owner))
     }
 
-    /// The caller leading `group` went away before finishing it. If the policy re-leads the
-    /// leader's profile, grant the group, slot and all, to the next member aboard whose caller
-    /// runs its own work and has not gone: one swap on its grant word, which a member giving up
-    /// at that instant finds, and loses the group again. Otherwise, or with nobody to lead it,
-    /// complete it, so its members read what the leader left them, and the slot comes back.
-    /// Returns whether it completed it.
+    /// The caller leading `group` went away before finishing it. If the policy retries the
+    /// leader's profile, grant the group, slot and all, to the next member in the group whose
+    /// caller runs its own work and has not gone: one swap on its grant word, which a member
+    /// giving up at that instant finds, and loses the group again. Otherwise, or with nobody to
+    /// lead it, complete it, so its members read what the leader left them, and the slot comes
+    /// back. Returns whether it completed it.
     fn retry_lost(&mut self, group: u16) -> bool {
         let Some(info) = self.groups[group as usize].as_ref() else {
             return false;
@@ -984,7 +996,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             return false;
         };
         let (head, last) = (info.leader, info.last);
-        // Followers that joined in flight are aboard too.
+        // Followers that joined in flight are in the group too.
         dispatch.last = last;
         let shared = &self.shared;
         let profile = shared.requests.get(head).word().load().profile();
@@ -1010,21 +1022,22 @@ impl<Req, Res> Scheduler<Req, Res> {
     }
 
     /// Requests callers have pushed: attach each to a group, or act on its promotion, the most
-    /// urgent ring first. Each ring gives a tick at most its share, its capacity: as many as
-    /// it can hold, so whatever it held when the tick began, stale entries included, is swept
+    /// urgent ring first. Each ring gives a tick at most its share, its capacity: as many as it
+    /// can hold, so whatever it held when the tick began, stale entries included, is swept
     /// every tick, whatever the rings above it hold. That is what the rings' sizing asks (see
-    /// [`queue`](crate::queue)): a share any smaller lets stale entries pile up in a lower
+    /// [`queue`](crate::queue)): a share any smaller lets stale entries build up in a lower
     /// ring, behind live ones that keep using the share above it, until a push finds it full.
     /// Past a share there can only be entries pushed during this tick, a flood refilling the
-    /// ring as fast as the tick empties it. Those wait for the next tick, and the bell makes
-    /// sure there is one: their producers ring after this tick looked, and so does this.
+    /// ring as fast as the tick empties it. Those wait for the next tick, and the park state
+    /// makes sure there is one: their producers notify the scheduler after this tick looked,
+    /// and so does this.
     fn attach_queued(&mut self, now: &mut Now<'_>) {
         let mut left = self.shares;
-        // An entry popped to see whether a lease was all there was to attach, which waits its
-        // turn behind that lease.
+        // An entry popped to see whether an acquire was all there was to attach, which waits
+        // its turn behind that acquire.
         let mut behind = None;
-        // Whether the lease that waits alone has been looked for: once a tick, when the rings
-        // have no more to give it.
+        // Whether the acquire that waits as the sole waiter has been looked for: once a tick,
+        // when the rings have no more to give it.
         let mut looked = false;
         loop {
             let mut from_sole_waiter = false;
@@ -1044,8 +1057,9 @@ impl<Req, Res> Scheduler<Req, Res> {
             if self.sole(priority, entry)
                 && self.settle_sole(priority, entry, &mut left, &mut behind)
             {
-                // It has its slot, or waits alone where this tick would only find it again;
-                // and there was nothing else to attach. What is pushed from here rings.
+                // It has its slot, or waits as the sole waiter where this tick would only find
+                // it again; and there was nothing else to attach. What is pushed from here
+                // notifies the scheduler.
                 break;
             }
             self.attach_entry(priority, entry, now);
@@ -1063,14 +1077,14 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
-    /// The lease at `index` waited alone, and has just been attached at `priority`: its group
-    /// goes to the front of that rank. A waiter writes itself in only while the scheduler
-    /// sleeps with nothing rung, no rank marked and no fence up (see
-    /// [`acquire`](crate::acquire)), so nothing the rings have held since, and nothing left
-    /// waiting at any rank, came before it: whatever stands in its rank's queue was pushed
-    /// as it came or after, or is a batch held back to grow, which anything may pass. And
-    /// every tick takes the waiter, so nothing is attached in a tick before the one that
-    /// attaches it.
+    /// The acquire at `index` waited as the sole waiter, and has just been attached at
+    /// `priority`: its group goes to the front of that rank. A waiter writes itself in only
+    /// while the scheduler sleeps with no notification, no rank marked and the exclusive state
+    /// open (see [`acquire`](crate::acquire)), so nothing the rings have held since, and
+    /// nothing left waiting at any rank, came before it: whatever stands in its rank's queue
+    /// was pushed as it came or after, or is a batch that lingers to grow, which anything may
+    /// pass. And every tick takes the waiter, so nothing is attached in a tick before the one
+    /// that attaches it.
     fn put_first(&mut self, priority: Priority, index: u16) {
         let queue = &mut self.waiting[priority.index()];
         if let Some(&group) = queue.back()
@@ -1083,20 +1097,20 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
-    /// Does nothing wait for a slot, no exclusive job hold the fence, and no rank stand marked
-    /// queued for leases? Then a tick has nothing to send, nothing timed, and no mark to clear.
+    /// Does nothing wait for a slot, no exclusive job hold exclusive, and no rank stand marked
+    /// queued for acquires? Then a tick has nothing to send, nothing timed, and no mark to
+    /// clear.
     #[inline]
     fn quiet(&self) -> bool {
         self.exclusive.is_none() && self.queued == 0 && self.waiting.iter().all(VecDeque::is_empty)
     }
 
-    /// Is the request `entry` names, popped or adopted at `priority`, a lease or the leader of
-    /// a flight that would be the only thing waiting, and one the scheduler would simply
-    /// hold until a slot came:
-    /// interactive or critical, under a driver? Then it is not attached out of hand; see
-    /// `settle_sole`. One load says no for anything that is not a lease, which is nearly
-    /// everything a tick pops. The entry may be stale, and the rest is asked of the request
-    /// itself there.
+    /// Is the request `entry` names, popped or adopted at `priority`, an acquire or the leader
+    /// of a flight that would be the only thing waiting, and one the scheduler would simply
+    /// hold until a slot came: interactive or critical, under a driver? Then it is not attached
+    /// out of hand; see `settle_sole`. One load says no for anything that is not an acquire,
+    /// which is nearly everything a tick pops. The entry may be stale, and the rest is asked of
+    /// the request itself there.
     #[inline]
     fn sole(&self, priority: Priority, entry: Entry) -> bool {
         self.shared.requests.get(entry.index).grant().sole()
@@ -1105,37 +1119,36 @@ impl<Req, Res> Scheduler<Req, Res> {
             && self.shared.clock.get().is_some()
     }
 
-    /// A lease that is the only thing waiting is not attached: it leads no group anybody joins,
-    /// and with nothing to order it against, a group would only be something to retire. It is
-    /// handed a slot now, bare, if the pool admits it, as the fast path would have taken one;
-    /// and if there is none, it is left in the place for a waiter of one
-    /// ([`acquire`](crate::acquire)), where whoever gives a slot back hands it that slot with no
-    /// tick. Either way its lease, when it comes, is as one the fast path took, and gives
-    /// its slot back, or on, without the scheduler. So a pool with one waiter at a time
-    /// comes to rest there whatever went before, and the scheduler sleeps.
+    /// An acquire that is the only thing waiting is not attached: it leads no group anybody
+    /// joins, and with nothing to order it against, a group would only be something to retire.
+    /// It is handed a slot now, bare, if the pool admits it, as the fast path would have taken
+    /// one; and if there is none, it is left in the sole waiter's place
+    /// ([`acquire`](crate::acquire)), where whoever gives a slot back hands it that slot with
+    /// no tick. Either way its permit, when it comes, is as one the fast path took, and gives
+    /// its slot back, or on, without the scheduler. So a pool with one waiter at a time comes
+    /// to rest there whatever went before, and the scheduler sleeps.
     ///
     /// Only if nothing else is to be attached in this tick: one more entry is popped to see,
-    /// and waits in `behind` while the lease is attached first, in the order they came; and
-    /// nobody may be waiting alone, who came before a lease that was pushed.
+    /// and waits in `behind` while the acquire is attached first, in the order they came; and
+    /// nobody may be waiting as the sole waiter, who came before an acquire that was pushed.
     ///
-    /// `true` if the lease has its slot or waits alone. `false` if it is the scheduler's to
-    /// seat after all: one of two; stale, cancelled, exclusive, or work the policy will not
-    /// take; the leader of a flight that was moved up past its own priority, which waits on
-    /// a group at the priority its word says, as the scheduler orders it;
-    /// or not something a slot given back would serve, with the floor over it or more
-    /// weight in flight than one holder leaving would clear, which the scheduler waits out as
-    /// it always has; or a request that found the place taken, or a rank marked as it was
-    /// left there.
+    /// `true` if the acquire has its slot or waits as the sole waiter. `false` if it is the
+    /// scheduler's to attach after all: one of two; stale, cancelled, exclusive, or work the
+    /// policy will not take; the leader of a flight that was moved up past its own priority,
+    /// which waits on a group at the priority its word says, as the scheduler orders it; or not
+    /// something a slot given back would serve, with the floor over it or more weight in flight
+    /// than one holder leaving would clear, which the scheduler waits out as it always has; or
+    /// a request that found the place taken, or a rank marked as it was left there.
     ///
     /// A slot may go back while this looks, and be gone again by the next look: whoever gave
-    /// it back takes it again, since nothing is marked as waiting. A lease attached for that
-    /// would wait in a group with its rank marked, and the lease that came next would find
+    /// it back takes it again, since nothing is marked as waiting. An acquire attached for that
+    /// would wait in a group with its rank marked, and the acquire that came next would find
     /// the mark and be attached behind it. With two tasks for one slot that is every handover
     /// through the scheduler for as long as they both keep asking, and it was seen: three
     /// times in 1,340 runs of two tasks on two processors, each from one such look. So it
     /// judges by the word that rejected its take, not by a later one, and when a slot goes
-    /// back as the lease is left in the place, it tries again, [`LOOKS`] times before it
-    /// seats the lease.
+    /// back as the acquire is left in the place, it tries again, [`LOOKS`] times before it
+    /// attaches the acquire.
     #[inline(never)]
     fn settle_sole(
         &mut self,
@@ -1199,7 +1212,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                 entry.generation,
             ) {
                 Settled::SoleWaiter => return true,
-                // A slot went back in between, and the lease is out of the place again.
+                // A slot went back in between, and the acquire is out of the place again.
                 Settled::Room => {}
                 Settled::Queue => return false,
             }
@@ -1209,7 +1222,7 @@ impl<Req, Res> Scheduler<Req, Res> {
 
     /// Does the request at `index`, whose own priority is `priority`, lead a flight that waits
     /// at a higher one: moved up, for a more urgent request joined to it? One look at its
-    /// key's word, for the leader of a flight, and nothing for a lease.
+    /// key's word, for the leader of a flight, and nothing for an acquire.
     #[cold]
     #[inline(never)]
     fn moved_up(&self, index: u16, priority: Priority) -> bool {
@@ -1218,7 +1231,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             && acquire::moved_up(&self.shared.flights, node.key(), priority)
     }
 
-    /// Seat one popped entry, act on its promotion, or skip it as stale.
+    /// Attach one popped entry, act on its promotion, or skip it as stale.
     #[inline]
     fn attach_entry(&mut self, priority: Priority, entry: Entry, now: &mut Now<'_>) {
         probe!(Attached);
@@ -1250,24 +1263,24 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
-    /// Seat a waiting request: an explicit ride in `attach_follower`, anything else in
+    /// Attach a waiting request: an explicit follower in `attach_follower`, anything else in
     /// `join_or_lead`.
     ///
-    /// A ride can come round before what it rides, which then still waits. That request's own
-    /// entry is still to come: the ride was promoted past it into a higher ring, or it was
-    /// promoted itself, so the entry in its first ring is left to the ring above, and that
-    /// promotion's push has not landed. Then the ride is put off, in `first`, and what it
-    /// rides is attached now, as its entry would have attached it; and if that is a ride of
-    /// something that waits too, it is put off in turn, and so on down. Each ride put off is
-    /// attached on the way back up, the deepest first. So every ride finds what it rides attached
-    /// or finished, as it does when the rings hand them over in the order they were taken, and
-    /// none is rejected for coming round early. The entries left behind find their requests
-    /// attached or finished, and do what entries of such requests do: move a group up, or
-    /// nothing.
+    /// A follower can come round before what it follows, which then still waits. That request's
+    /// own entry is still to come: the follower was promoted past it into a higher ring, or it
+    /// was promoted itself, so the entry in its first ring is left to the ring above, and that
+    /// promotion's push has not landed. Then the follower is put off, in `first`, and what it
+    /// follows is attached now, as its entry would have attached it; and if that is a follower
+    /// of something that waits too, it is put off in turn, and so on down. Each follower put
+    /// off is attached on the way back up, the deepest first. So every follower finds what it
+    /// follows attached or finished, as it does when the rings hand them over in the order they
+    /// were taken, and none is rejected for coming round early. The entries left behind find
+    /// their requests attached or finished, and do what entries of such requests do: move a
+    /// group up, or nothing.
     ///
     /// Down and back in this one loop, so a chain costs no stack however long it is, and a
     /// caller can make one as long as the slab. Each request on it is held by the claim of
-    /// the ride above it, so none is released meanwhile, and only the scheduler attaches or
+    /// the follower above it, so none is released meanwhile, and only the scheduler attaches or
     /// rejects, so each still waits when its turn comes. How many are put off is counted
     /// here, so a request that puts nothing off, as nearly all do, looks at nothing more.
     fn attach(&mut self, mut index: u16, mut word: Request, now: &mut Now<'_>) {
@@ -1277,7 +1290,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             if target == 0 {
                 self.join_or_lead(index, word, now);
             } else if !self.attach_follower(index, word, target, now) {
-                // What it rides still waits: that first, then back to this.
+                // What it follows still waits: that first, then back to this.
                 self.first.push(index);
                 put_off += 1;
                 index = target;
@@ -1293,11 +1306,11 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
-    /// Seat a waiting request that rides nothing: join an open group for its key, or lead a
+    /// Attach a waiting request that follows nothing: join an open group for its key, or lead a
     /// new one. A cancelled request, or one the policy will not take, is rejected. A new group
-    /// is stamped with the tick's time if anything will count from it: its starvation timeout, if it is
-    /// background, or its hold, if it is a batch and the policy holds batches. Nothing else
-    /// reads the clock here.
+    /// is stamped with the tick's time if anything will count from it: its starvation timeout,
+    /// if it is background, or its linger, if it is a batch and the policy lets batches linger.
+    /// Nothing else reads the clock here.
     fn join_or_lead(&mut self, index: u16, word: Request, now: &mut Now<'_>) {
         let profile = word.profile();
         let (key, weight, max_batch_size, max_batch_weight, caller_runs) = {
@@ -1335,7 +1348,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         } else {
             Sharing::Unshared
         };
-        // Does this call hold the key's slot, for an entry in `open` it has yet to make?
+        // Does this call have the key's slot reserved, for an entry in `open` it has yet to make?
         let mut reserved = false;
         if open != Sharing::Unshared {
             if let Some(group) = self.open.get(key) {
@@ -1343,7 +1356,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                     return;
                 }
             } else {
-                // No group of the scheduler's is open for the key. Hold its slot: no caller
+                // No group of the scheduler's is open for the key. Reserve its slot: no caller
                 // leads or joins a flight there from here, and the word that comes back
                 // shows the one in the air, if any, for this request to join.
                 reserved = true;
@@ -1362,9 +1375,9 @@ impl<Req, Res> Scheduler<Req, Res> {
                         .flights
                         .yield_to(key, index, profile.priority().index() as u8)
                 {
-                    // Nothing in the slot but this hold: the key goes back to its callers.
-                    // This request leads the flight kept there, and waits for its slot of
-                    // the pool as that flight's leader, so whoever comes for the key
+                    // Nothing in the slot but this reservation: the key goes back to its
+                    // callers. This request leads the flight kept there, and waits for its slot
+                    // of the pool as that flight's leader, so whoever comes for the key
                     // meanwhile joins it with no tick.
                     self.lead_flight(index, word);
                     return;
@@ -1409,8 +1422,8 @@ impl<Req, Res> Scheduler<Req, Res> {
             late: 0,
         });
         if open != Sharing::Unshared {
-            // Keyed, or it would be singular; and the table has room for every group's key.
-            // One hold on the key's slot for each key named here: this call's, which is
+            // Keyed, or it would be unshared; and the table has room for every group's key.
+            // One reservation of the key's slot for each key named here: this call's, which is
             // only taken while the key names no group.
             debug_assert!(!reserved || self.open.get(key).is_none());
             let named = self.open.insert(key, group);
@@ -1419,13 +1432,13 @@ impl<Req, Res> Scheduler<Req, Res> {
         self.waiting[profile.priority().index()].push_back(group);
     }
 
-    /// May a request with this profile lead the flight in its key's slot while it waits
-    /// for a slot of the pool? Work that rides and does not batch, that the scheduler would
-    /// simply hold until a slot came: interactive or critical, not exclusive. Under a
-    /// driver, whose clock the callers that join a flight read, and a policy that lets a
-    /// follower of every priority join a group in flight. What `acquire::enter_flight` asks of a caller.
+    /// May a request with this profile lead the flight in its key's slot while it waits for a
+    /// slot of the pool? Work that coalesces and does not batch, that the scheduler would
+    /// simply hold until a slot came: interactive or critical, not exclusive. Under a driver,
+    /// whose clock the callers that join a flight read, and a policy that lets a follower of
+    /// every priority join a group in flight. What `acquire::enter_flight` asks of a caller.
     fn leads_flights(&self, profile: crate::profile::Profile) -> bool {
-        // The clock first: a scheduler passed by hand has none, and asks nothing more.
+        // The clock first: a scheduler ticked by hand has none, and asks nothing more.
         self.shared.clock.get().is_some()
             && profile.sharing() == Sharing::Coalesce
             && profile.priority() >= Priority::Interactive
@@ -1433,18 +1446,18 @@ impl<Req, Res> Scheduler<Req, Res> {
             && self.policy.coalesces_in_flight()
     }
 
-    /// Seat the request at `index`, which leads the flight in its key's slot and found no
+    /// Attach the request at `index`, which leads the flight in its key's slot and found no
     /// slot of the pool: in a group of its own, which is only its place in the queue. The
     /// group names no key and nothing joins it: whoever comes for the key joins the flight,
     /// in its slot, with no tick, or is joined to it by the scheduler ([`follow_flight`]).
-    /// When the group departs the slot it took is handed to the leader, whose dispatch is
+    /// When the group is dispatched the slot it took is handed to the leader, whose dispatch is
     /// then as one it formed itself, and the group is forgotten ([`hand_flight`]).
     ///
     /// Queued at the priority the flight's word says it waits at: the leader's, or that of
     /// the most urgent request the scheduler joined to the flight before the leader came
     /// round ([`raise_flight`](Scheduler::raise_flight)).
     ///
-    /// [`follow_flight`]: Scheduler::ride_flight
+    /// [`follow_flight`]: Scheduler::follow_flight
     /// [`hand_flight`]: Scheduler::hand_flight
     #[inline(never)]
     fn lead_flight(&mut self, index: u16, word: Request) {
@@ -1502,23 +1515,24 @@ impl<Req, Res> Scheduler<Req, Res> {
         acquire::send_on(&self.shared, self.shared.flights.end(key));
     }
 
-    /// The request at `index`, which the scheduler is attaching under the hold whose word is
-    /// `seen`, finds a flight in its key's slot. If the flight is one it may ride, it is
-    /// joined to it as its own caller would have joined it: attached as a follower of no group,
-    /// linked, and swapped onto the flight's list, to be answered and woken by whoever ends
-    /// the flight. `true` if the request is decided, joined or rejected. `false` if the
-    /// flight is not its to ride, or ended first, and the request leads a group instead.
+    /// The request at `index`, which the scheduler is attaching under the reservation whose
+    /// word is `seen`, finds a flight in its key's slot. If the flight is one it may follow, it
+    /// is joined to it as its own caller would have joined it: attached as a follower of no
+    /// group, linked, and swapped onto the flight's list, to be responded to and woken by
+    /// whoever ends the flight. `true` if the request is decided, joined or rejected. `false`
+    /// if the flight is not its to follow, or ended first, and the request leads a group
+    /// instead.
     ///
-    /// What `join` asks of a group in flight: the same key, whole; work that rides; nothing
-    /// capped; and the ride window of the request's own priority, from the moment the flight
-    /// left. A flight whose leader still waits for a slot is joined whatever the window, as
-    /// a group that waits is, and moves up to the request's priority if that is higher
+    /// What `join` asks of a group in flight: the same key, whole; work that coalesces; nothing
+    /// capped; and the coalesce window of the request's own priority, from the moment the
+    /// flight left. A flight whose leader still waits for a slot is joined whatever the window,
+    /// as a group that waits is, and moves up to the request's priority if that is higher
     /// ([`raise_flight`](Scheduler::raise_flight)).
     ///
-    /// The swap is from a word read under the hold, and no caller joins a held slot, so it
-    /// fails only if the flight moved on: its leader came to wait, which is looked for
-    /// first; it ended; or it left on a slot somebody gave back, with no tick. A flight
-    /// that left is still the flight the hold showed, since nothing leads in a held slot,
+    /// The swap is from a word read under the reservation, and no caller joins a reserved slot,
+    /// so it fails only if the flight moved on: its leader came to wait, which is looked for
+    /// first; it ended; or it left on a slot somebody gave back, with no tick. A flight that
+    /// left is still the flight the reservation showed, since nothing leads in a reserved slot,
     /// and the request is judged again by the moment it left.
     #[inline(never)]
     fn follow_flight(
@@ -1590,7 +1604,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                         return false;
                     }
                     // It left at that instant, on a slot somebody gave back: the same
-                    // flight, since nothing leads here under a hold, to be judged by its
+                    // flight, since nothing leads here under a reservation, to be judged by its
                     // moment.
                     seen = moved;
                 }
@@ -1598,10 +1612,10 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
-    /// For tests: [`follow_flight`](Scheduler::ride_flight) for the request at `index`, by
-    /// `seen`, the word a hold the test took returned. A hold's word goes stale when
-    /// whoever gives a slot back sends the flight off between the hold and the join, which
-    /// no tick by hand can stage.
+    /// For tests: [`follow_flight`](Scheduler::follow_flight) for the request at `index`, by
+    /// `seen`, the word a reservation the test took returned. A reservation's word goes stale
+    /// when whoever gives a slot back sends the flight off between the reservation and the
+    /// join, which no tick by hand can stage.
     #[cfg(test)]
     pub(crate) fn follow_under(
         &mut self,
@@ -1615,14 +1629,14 @@ impl<Req, Res> Scheduler<Req, Res> {
         self.follow_flight(seen, key, index, word, &mut now)
     }
 
-    /// The group a flight's leader waited on has departed: the slot it took is handed to the
+    /// The group a flight's leader waited on has started: the slot it took is handed to the
     /// leader, as the grant of a dispatch with no group, which the leader ends itself as it
-    /// ends one it formed, answering whoever joined the flight; and the group is forgotten.
-    /// The moment the flight left is stamped in its key's slot first, for the ride window
+    /// ends one it formed, responding to whoever joined the flight; and the group is forgotten.
+    /// The moment the flight left is stamped in its key's slot first, for the coalesce window
     /// of whoever comes from here.
     ///
     /// A leader that gave up while it waited left word, and nobody will run the flight: it
-    /// is ended here, its slot given back, and whoever joined reads unanswered, as the
+    /// is ended here, its slot given back, and whoever joined reads no response, as the
     /// members of a group whose leader went before its grant do.
     #[inline(never)]
     fn hand_flight(&mut self, dispatch: Dispatch, now: &mut Now<'_>) {
@@ -1672,7 +1686,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         let weight_cap = info.weight_cap.min(node.max_batch_weight());
         for kind in [Sharing::Coalesce, Sharing::Batch] {
             // A follower adds no weight: no work is done for it. So a group weighs what its
-            // leader and its batch do, which is settled when it departs, and the weight its
+            // leader and its batch do, which is settled when it starts, and the weight its
             // completion gives back is the weight its dispatch took.
             let (weight, most) = if kind == Sharing::Batch {
                 (node.weight(), weight_cap)
@@ -1691,7 +1705,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             }
             // One load rejects what the group would reject anyway, a kind it is not open
             // to, no room left or too much weight, so only a runner closing it this instant
-            // costs a seat and a detach.
+            // costs an attach and a detach.
             let seen = self.shared.groups.get(group).load();
             if !(seen.admits(kind, cap) && seen.fits_weight(weight, most)) {
                 continue;
@@ -1701,8 +1715,8 @@ impl<Req, Res> Scheduler<Req, Res> {
             } else {
                 Role::Member
             };
-            // The seat comes before the ticket, so a cancel that lands here touches nothing
-            // in the group: every ticket in a group word belongs to a member in its list.
+            // The attach comes before the join, so a cancel that lands here touches nothing
+            // in the group: every member a group word counts is a member in its list.
             if !attach_word(&self.shared, index, word, role, group) {
                 reject(&self.shared, index);
                 return true;
@@ -1715,8 +1729,8 @@ impl<Req, Res> Scheduler<Req, Res> {
                 .is_err()
             {
                 // Rejected: the group is full, closed by the member that filled it, or a
-                // runner finished it this instant. The scheduler is the one actor on tickets,
-                // so nothing else can. One `fetch_and` takes the seat back, and the next
+                // runner finished it this instant. The scheduler is the one actor on members,
+                // so nothing else can. One `fetch_and` takes the attachment back, and the next
                 // kind, or a new group, takes the request.
                 node.word().detach();
                 continue;
@@ -1750,19 +1764,20 @@ impl<Req, Res> Scheduler<Req, Res> {
         false
     }
 
-    /// Seat an explicit ride of `target`, whose cell it already reads. First the ride is
-    /// followed to the cell `target` reads, if that is another's; see `resolve_target`. Then it goes by
-    /// the request whose cell it reads now. If that request is attached, its group stands: the
-    /// ride joins it as a follower, with no ticket in the group word, no weight and no window, to
-    /// be finished with it, and moves it up to its own priority if that is higher, as a follower
-    /// by key does. If it is done, its response is in the cell already: the ride is attached to
-    /// the group it took, long since retired, and finished at once, so it reads done. If it
-    /// was rejected, it has no response to read, and the ride is rejected, as it is for a cancel
-    /// and by the policy. A rejection for anything but a cancel is marked in `rejected`, for a
-    /// ride of this one: one plain store per ride, and no atomic.
+    /// Attach an explicit follower of `target`, whose cell it already reads. First the follower
+    /// is resolved to the cell `target` reads, if that is another's; see `resolve_target`. Then
+    /// it goes by the request whose cell it reads now. If that request is attached, its group
+    /// stands: the follower joins it, with no member counted in the group word, no weight and
+    /// no window, to be finished with it, and moves it up to its own priority if that is
+    /// higher, as a follower by key does. If it is done, its response is in the cell already:
+    /// the follower is attached to the group it took, long since retired, and finished at once,
+    /// so it reads done. If it was rejected, it has no response to read, and the follower is
+    /// rejected, as it is for a cancel and by the policy. A rejection for anything but a cancel
+    /// is marked in `rejected`, for a follower of this one: one plain store per follower, and
+    /// no atomic.
     ///
     /// And if `target` still waits, nothing is decided and nothing moves: `false`, for `attach`
-    /// to attach `target` first and come back. `true` once the ride is decided.
+    /// to attach `target` first and come back. `true` once the follower is decided.
     fn attach_follower(
         &mut self,
         index: u16,
@@ -1780,7 +1795,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             && target_word.group() == 0
             && target_word.role() == Role::Follower
         {
-            // What it rides is aboard a flight, and has yet to be told whose cell it reads.
+            // What it follows has joined a flight, and has yet to be told whose cell it reads.
             self.follow_beside(index, word, target, now);
             return true;
         }
@@ -1789,8 +1804,8 @@ impl<Req, Res> Scheduler<Req, Res> {
         let rejected = !cancelled
             && (!self.policy.accepts(word.profile()) || !target_word.role().own_response());
         self.rejected[usize::from(index)] = rejected;
-        // A waiting ride's word is the scheduler's to attach, so the seat fails for a cancel
-        // only, which marks nothing.
+        // A waiting follower's word is the scheduler's to attach, so the attach fails for a
+        // cancel only, which marks nothing.
         if cancelled
             || rejected
             || !attach_word(shared, index, word, Role::Follower, target_word.group())
@@ -1800,9 +1815,9 @@ impl<Req, Res> Scheduler<Req, Res> {
             finish(shared, index);
         } else {
             // Attached to group zero is a direct dispatch, which has no group until something
-            // comes to ride it: this does. If its end came first, its response is in its cell
-            // already, put before the completion that ended it, and the ride reads it as the
-            // ride of a finished request does.
+            // comes to follow it: this does. If its end came first, its response is in its cell
+            // already, put before the completion that ended it, and the follower reads it as
+            // the follower of a finished request does.
             let group = match target_word.group() {
                 0 => {
                     let owner = shared.requests.get(index).leader();
@@ -1820,21 +1835,22 @@ impl<Req, Res> Scheduler<Req, Res> {
             let info = self.groups[group as usize]
                 .as_mut()
                 .expect("an attached request's group stands");
-            // The first to board late says so in the group's word, and reads there whether
-            // the runner has ended the group; whoever boards after it joins a list the
-            // runner rings for already.
+            // The first to join late says so in the group's word, and reads there whether
+            // the runner has ended the group; whoever joins after it joins a list the
+            // runner notifies the scheduler for already.
             if info.runs && info.late == 0 && shared.groups.get(group).join_late().progress().over()
             {
-                // Its runner ended the group with no word of this ride, and rings for
-                // nobody: but what the ride reads was answered before that, or never will
-                // be, so it is finished here, as the ride of a finished request is.
+                // Its runner ended the group with no word of this follower, and notifies the
+                // scheduler for nobody: but what the follower reads had its response before
+                // that, or never will, so it is finished here, as the follower of a finished
+                // request is.
                 finish(shared, index);
                 return true;
             }
             link(shared, info, index);
-            // A ride queues at the priority of what it rides, so it is above its group only if
-            // it was promoted since, and that promotion's entry found it waiting and did
-            // nothing.
+            // A follower queues at the priority of what it follows, so it is above its group
+            // only if it was promoted since, and that promotion's entry found it waiting and
+            // did nothing.
             let priority = word.profile().priority();
             if info.started_at.is_none() && priority > info.priority {
                 info.move_up(priority, now, shared);
@@ -1856,18 +1872,18 @@ impl<Req, Res> Scheduler<Req, Res> {
     }
 
     /// Give waiting groups slots, most urgent first, background first when it has waited long
-    /// enough. Each queue is scanned in order: stale entries go as they are met, a batch held
-    /// back to grow is passed over, and the scan stops at the first group that cannot take a
+    /// enough. Each queue is scanned in order: stale entries go as they are met, a batch that
+    /// lingers to grow is passed over, and the scan stops at the first group that cannot take a
     /// slot. The scan pops the front and puts back what it keeps, so nothing is removed from
-    /// the middle and a warm scheduler allocates nothing. Returns how many departed, and when
-    /// to look again if nothing rings.
+    /// the middle and a warm scheduler allocates nothing. Returns how many were dispatched, and
+    /// when to look again if nothing notifies the scheduler.
     fn dispatch_waiting(
         &mut self,
         now: &mut Now<'_>,
         dispatch: &mut dyn FnMut(Dispatch),
     ) -> (usize, Option<Instant>) {
         // A rank a submission marked for itself, having found no room
-        // (`Shared::waits_quietly`), is this scheduler's to clear from here, as one it
+        // (`Shared::waits_unseen`), is this scheduler's to clear from here, as one it
         // marked: when nothing waits at it.
         self.queued |= self.shared.status.load().queued();
         if self.quiet() {
@@ -1904,7 +1920,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             let queue = priority.index();
             // An overdue background group goes before interactive work; see `ranks`.
             let overdue_here = overdue && priority == Priority::Background;
-            // What stays, a batch held back or the first group that cannot go, is parked in
+            // What stays, a lingering batch or the first group that cannot go, is parked in
             // the scratch and put back in front of the rest at the end, in order.
             while let Some(group) = self.waiting[queue].pop_front() {
                 let Some(info) = self.live(group, priority) else {
@@ -1927,7 +1943,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                     continue;
                 }
                 if let Some(expiry) = self.lingers_until(group, room, since, linger, now) {
-                    // Held back to let the batch grow; the queue behind it is not.
+                    // Lingering to let the batch grow; the queue behind it is not.
                     sooner(&mut next, self.shared.at(expiry));
                     self.scratch.push_back(group);
                     self.open_batch(group);
@@ -1936,18 +1952,18 @@ impl<Req, Res> Scheduler<Req, Res> {
                 let mut attempt = self.attempt(group, priority, exclusive_active, now);
                 let mut ranks = queued_bit(priority);
                 let again = match attempt {
-                    // Marked just now. A release before the mark is in the pool status already, and
-                    // one after it rings if the slot could serve this group; look once more, for
-                    // the first kind.
+                    // Marked just now. A release before the mark is in the pool status already,
+                    // and one after it notifies the scheduler if the slot could serve this
+                    // group; look once more, for the first kind.
                     Attempt::Blocked => {
                         ranks = self.ranks(priority, overdue_here);
                         self.mark(ranks)
                     }
-                    // Best-effort work found no room. A lease taken without the scheduler adds
-                    // before it looks and undoes what it should not have taken, so the count may
-                    // have been one over for that moment: look once more before turning the
-                    // work away. A lessee stopped between its add and its undo for longer still
-                    // rejects it.
+                    // Best-effort work found no room. An acquire made without the scheduler
+                    // adds before it looks and undoes what it should not have taken, so the
+                    // count may have been one over for that moment: look once more before
+                    // rejecting the work. An acquirer stopped between its add and its undo for
+                    // longer still rejects it.
                     Attempt::Reject => true,
                     Attempt::Dispatched(..) => false,
                 };
@@ -1976,20 +1992,21 @@ impl<Req, Res> Scheduler<Req, Res> {
                 self.waiting[queue].push_front(group);
             }
         }
-        // Ranks marked before and with nothing waiting at them now: clear them, so leases at
-        // those ranks may go again, and releases stop ringing for them.
+        // Ranks marked before and with nothing waiting at them now: clear them, so acquires at
+        // those ranks may go again, and releases stop notifying the scheduler for them.
         let stale = self.queued & !blocked;
         if stale != 0 {
             self.queued &= !stale;
-            // A submission that marked one of those ranks for itself, and did not ring,
-            // may be in the rank's ring unseen: then tick again for it.
+            // A submission that marked one of those ranks for itself, and did not notify the
+            // scheduler, may be in the rank's ring unseen: then tick again for it.
             if acquire::unmark(&self.shared.status, stale, |priority| {
                 self.consumer.peek_from(priority).is_some()
             }) {
                 self.shared.park_state.notify();
             }
         }
-        // Background work still waiting after all that: when its starvation timeout runs out is timed.
+        // Background work still waiting after all that: when its starvation timeout runs out is
+        // timed.
         if let Some(since) = self.oldest_background() {
             let deadline = since.saturating_add(starvation_timeout);
             if now.nanos(&self.shared) < deadline {
@@ -1999,22 +2016,23 @@ impl<Req, Res> Scheduler<Req, Res> {
         (dispatched, next)
     }
 
-    /// The group, if it still waits in `priority`'s queue. An entry is stale, and `None`, once its
-    /// group is gone, has departed, or has moved up to a higher queue.
+    /// The group, if it still waits in `priority`'s queue. An entry is stale, and `None`, once
+    /// its group is gone, has started, or has moved up to a higher queue.
     fn live(&self, group: u16, priority: Priority) -> Option<&GroupInfo> {
         self.groups[group as usize]
             .as_ref()
             .filter(|info| info.started_at.is_none() && info.priority == priority)
     }
 
-    /// `group` is a batch left held back to grow: say so in its key's word, with the seats
-    /// it has left, so that a request that would only be attached to it takes a seat there
-    /// and rings nobody (`Shared::joined_open_batch`). The last seat rings, and the tick it brings
-    /// finds the batch full; the hold's end brings a tick of its own.
+    /// `group` is a batch left lingering to grow: say so in its key's word, with the places it
+    /// has left, so that a request that would only be attached to it takes a place there and
+    /// does not notify the scheduler (`Shared::joined_open_batch`). Whoever takes the last
+    /// place notifies it, and the tick that brings finds the batch full; the linger's end
+    /// brings a tick of its own.
     ///
     /// Only a batch whose weight is not capped, which the word has no room to say. A batch
     /// the word cannot say, or a slot with another key's flight in it, is left as it was,
-    /// and whoever comes for it rings.
+    /// and whoever comes for it notifies the scheduler.
     fn open_batch(&mut self, group: u16) {
         let Some(info) = self.groups[usize::from(group)].as_ref() else {
             return;
@@ -2025,7 +2043,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         let joined = self.shared.groups.get(group).load().members_up_to(info.cap);
         let room = info.cap.saturating_sub(joined);
         if room < 2 {
-            // Whoever takes the last seat rings, as it would with nothing said.
+            // Whoever takes the last place notifies the scheduler, as it would with nothing said.
             return;
         }
         let rank = info.priority.index() as u8;
@@ -2038,20 +2056,20 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
-    /// Take back every word that says a batch boards, at the start of a tick, before the
-    /// rings are looked at and before any group is retired: whoever took a seat is in a ring
-    /// by now, and is attached by this tick; whoever comes from here rings, until the tick
-    /// says again which batches board.
+    /// Take back every word that says a batch is open, at the start of a tick, before the rings
+    /// are looked at and before any group is retired: whoever took a place is in a ring by now,
+    /// and is attached by this tick; whoever comes from here notifies the scheduler, until the
+    /// tick says again which batches are open.
     fn close_batches(&mut self) {
         for key in self.open_batches.drain(..) {
             self.shared.flights.close_batch(key);
         }
     }
 
-    /// When the hold on `group` is up, if it is a batch still held back to grow: one with room,
-    /// for another member under its cap and for more weight under its weight cap, stamped as it
-    /// was attached, whose hold has not run out. A batch attached while the policy held none was
-    /// not stamped, and is not held.
+    /// When the linger of `group` is up, if it is a batch still lingering to grow: one with
+    /// room, for another member under its cap and for more weight under its weight cap, stamped
+    /// as it was attached, whose linger has not run out. A batch attached while the policy let
+    /// none linger was not stamped, and does not linger.
     fn lingers_until(
         &self,
         group: u16,
@@ -2072,10 +2090,10 @@ impl<Req, Res> Scheduler<Req, Res> {
             .then_some(expiry)
     }
 
-    /// Send the exclusive group that holds the fence, if it has not departed, once the
-    /// ordinary count has drained or the policy's starvation timeout for the drain has run out, in
-    /// which case it goes beside the stragglers. Returns how many departed, and notes the
-    /// starvation deadline in `next` while it waits.
+    /// Send the exclusive group that began the drain, if it has not started, once the ordinary
+    /// count has drained or the policy's drain timeout has run out, in which case it goes
+    /// beside the stragglers. Returns how many were dispatched, and notes the drain deadline in
+    /// `next` while it waits.
     fn drive_exclusive(
         &mut self,
         now: &mut Now<'_>,
@@ -2099,7 +2117,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             sooner(next, draining_since.checked_add(self.policy.drain_timeout));
             return 0;
         }
-        // Drained, out of starvation timeout, or held already and short of a slot index last time.
+        // Drained, out of drain timeout, or held already and short of a slot index last time.
         self.shared.status.hold_exclusive();
         match self.start_group(group, now, true, false) {
             Some((work, runs)) => {
@@ -2111,16 +2129,17 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
-    /// The ranks a group waiting at `priority` marks queued: its own, which a give-back that could
-    /// let its take through rings for, and holds back leases at that rank and below. An
-    /// `overdue` background group goes before interactive work, so it marks the interactive rank
-    /// too, holding back interactive leases as well, but only while it is next in line: while one
-    /// slot given back would let its take through, at the weight in flight as it stands, since
-    /// what a give-back will weigh is not known ahead. Otherwise the slot an interactive lease
-    /// takes is one it could not use, as when background work's share is full of background work,
-    /// and sending interactive leases through the scheduler would cost them two hops each for
-    /// no change in order: the scheduler admits interactive groups past a background group it
-    /// cannot send. One load, for an overdue background group only.
+    /// The ranks a group waiting at `priority` marks queued: its own, which a give-back that
+    /// could let its take through notifies the scheduler for, and holds back acquires at that
+    /// rank and below. An `overdue` background group goes before interactive work, so it marks
+    /// the interactive rank too, holding back interactive acquires as well, but only while it
+    /// is next in line: while one slot given back would let its take through, at the weight in
+    /// flight as it stands, since what a give-back will weigh is not known ahead. Otherwise the
+    /// slot an interactive acquire takes is one it could not use, as when background work's
+    /// share is full of background work, and sending interactive acquires through the scheduler
+    /// would cost them two hops each for no change in order: the scheduler admits interactive
+    /// groups past a background group it cannot send. One load, for an overdue background group
+    /// only.
     fn ranks(&self, priority: Priority, overdue: bool) -> u8 {
         let own = queued_bit(priority);
         if !overdue {
@@ -2138,15 +2157,16 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
-    /// A group at `priority` is left waiting: if the pool status has room for it after all, ring the
-    /// bell, so the driver passes again rather than sleeping. One load.
+    /// A group at `priority` is left waiting: if the pool status has room for it after all,
+    /// notify the scheduler, so the driver ticks again rather than sleeping. One load.
     ///
-    /// The take adds before it looks closely and undoes what it should not have taken, as a
-    /// lease does. A give-back that lands between the add and the undo counts the add, may find
-    /// no room this rank could use, and not ring. The undo is then the release that leaves the
-    /// room, and whoever undoes acts on it as a releaser would: a lessee rings, or queues and
-    /// rings; the scheduler rings itself here. A give-back after the undo sees the mark and the
-    /// room, and rings.
+    /// The take adds before it looks closely and undoes what it should not have taken, as an
+    /// acquire does. A give-back that lands between the add and the undo counts the add, may
+    /// find no room this rank could use, and not notify the scheduler. The undo is then the
+    /// release that leaves the room, and whoever undoes acts on it as a releaser would: an
+    /// acquirer notifies the scheduler, or queues and notifies it; the scheduler notifies
+    /// itself here. A give-back after the undo sees the mark and the room, and notifies the
+    /// scheduler.
     fn notify_if_room(&self, priority: Priority, exclusive_active: bool) {
         if !exclusive_active
             && self
@@ -2173,8 +2193,8 @@ impl<Req, Res> Scheduler<Req, Res> {
     }
 
     /// Try to send `group`, waiting at `priority`: take an ordinary slot, with the weight the
-    /// group has gathered, or a bypass one past a raised fence if the policy lets the leader's
-    /// profile past, then a slot index.
+    /// group has gathered, or a bypass one past the exclusive state if the policy lets the
+    /// leader's profile past, then a slot index.
     fn attempt(
         &mut self,
         group: u16,
@@ -2187,7 +2207,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             .expect("a waiting group stands")
             .leader;
         let profile = self.shared.requests.get(leader).word().load().profile();
-        // Settled: only this thread adds weight to a group, and none once it departs.
+        // Settled: only this thread adds weight to a group, and none once it starts.
         let weight = self.shared.groups.get(group).load().weight();
         let taken: Result<bool, ()> = if exclusive_active {
             if self.policy.bypasses_exclusive(profile) {
@@ -2224,9 +2244,10 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
-    /// When the background group at the front of its queue began to count its starvation timeout, in
-    /// nanoseconds since the pool began, dropping stale entries ahead of it. Every background group
-    /// is stamped, as it is attached or as it becomes background, so `None` is an empty queue.
+    /// When the background group at the front of its queue began to count its starvation
+    /// timeout, in nanoseconds since the pool began, dropping stale entries ahead of it. Every
+    /// background group is stamped, as it is attached or as it becomes background, so `None` is
+    /// an empty queue.
     fn oldest_background(&mut self) -> Option<u64> {
         let priority = Priority::Background;
         let queue = priority.index();
@@ -2240,7 +2261,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         None
     }
 
-    /// Claim a slot index, depart the group on it, and describe it for the runner.
+    /// Claim a slot index, start the group on it, and describe it for the runner.
     fn start_group(
         &mut self,
         group: u16,
@@ -2248,10 +2269,10 @@ impl<Req, Res> Scheduler<Req, Res> {
         exclusive: bool,
         bypass: bool,
     ) -> Option<(Dispatch, RunBy)> {
-        // When it went is read only for the ride window, which only a request joining by key
-        // asks after: an unkeyed group stamps the pool's epoch rather than read the clock. Read
-        // before anything moves, so the group word and the standing never disagree on whether
-        // it departed, should the clock panic.
+        // When it went is read only for the coalesce window, which only a request joining by
+        // key asks after: an unkeyed group stamps the pool's epoch rather than read the clock.
+        // Read before anything moves, so the group word and the group info never disagree on
+        // whether it started, should the clock panic.
         let keyed = self.groups[group as usize]
             .as_ref()
             .is_some_and(|info| info.key != 0);
@@ -2278,7 +2299,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                 .open()
                 .without(Sharing::Batch)
                 .covers(Sharing::Coalesce);
-        // Before the word says it departed: whoever completes a group reads this once the
+        // Before the word says it started: whoever completes a group reads this once the
         // word has told it so.
         self.shared.heads[usize::from(group)].store(
             sent_with(info.leader, info.last, info.runs),
@@ -2300,7 +2321,7 @@ impl<Req, Res> Scheduler<Req, Res> {
 
     /// Best-effort work that found no room: the group is abandoned and each member taken
     /// off it and rejected, so it reads as rejected, not done; the group's progress says it
-    /// never went. Unseating is the scheduler's alone, and comes first, so the finish that
+    /// never went. Detaching is the scheduler's alone, and comes first, so the finish that
     /// follows reads rejected.
     fn reject_group(&mut self, group: u16) {
         let Some(gone) = self.groups[group as usize].take() else {
@@ -2322,7 +2343,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     }
 }
 
-/// Hand a departed group to its runner: the dispatch closure, or the leader's caller, whose
+/// Hand a started group to its runner: the dispatch closure, or the leader's caller, whose
 /// grant word takes the grant and who is woken to run it. A caller that gave up before the
 /// grant left `GONE` there, and nobody will run the group, so the scheduler completes it here,
 /// as a runner with nothing to do: the slot goes straight back.
@@ -2360,14 +2381,14 @@ fn nanos(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// The attached request at `node` sits on `group` from here, in the role it has: for a request
-/// whose dispatch the scheduler gives a group, or takes one from. A promotion or a cancel
-/// may move the word meanwhile, each once. Returns its profile as the swap found it.
+/// The attached request at `node` belongs to `group` from here, in the role it has: for a
+/// request whose dispatch the scheduler gives a group, or takes one from. A promotion or a
+/// cancel may move the word meanwhile, each once. Returns its profile as the swap found it.
 fn reattach(node: &crate::node::Node, group: u16) -> crate::profile::Profile {
     let mut word = node.word().load();
     loop {
         let attached = Request::try_new(word.profile(), word.history(), word.role(), group)
-            .expect("a seat in a group");
+            .expect("an attachment to a group");
         match node.word().compare_exchange(word, attached) {
             Ok(_) => return word.profile(),
             Err(now) => word = now,
@@ -2375,8 +2396,8 @@ fn reattach(node: &crate::node::Node, group: u16) -> crate::profile::Profile {
     }
 }
 
-/// Seat `index` as `role` on `group`, retrying past promotions. `false` if the
-/// request was cancelled or is no longer waiting.
+/// Attach `index` as `role` to `group`, retrying past promotions. `false` if the request was
+/// cancelled or is no longer waiting.
 fn attach_word<Req, Res>(
     shared: &Shared<Req, Res>,
     index: u16,
@@ -2396,30 +2417,32 @@ fn attach_word<Req, Res>(
     }
 }
 
-/// `index`, an explicit ride the scheduler has come to, reads `target`'s cell. If `target` has
-/// no response of its own, a follower or a request off a group, and reads another's cell, move the
-/// ride's claim there: one add, one store, one leave, and no loop. Returns the word and state
-/// of the request whose cell the ride reads now. Done before the ride is attached or finished,
-/// so a caller that reads the ride in a group, or finished, reads the new leader.
+/// `index`, an explicit follower the scheduler has come to, reads `target`'s cell. If `target`
+/// has no response of its own, a follower or a request off a group, and reads another's cell,
+/// move the follower's claim there: one add, one store, one leave, and no loop. Returns the
+/// word and state of the request whose cell the follower reads now. Done before the follower is
+/// attached or finished, so a caller that reads the follower in a group, or finished, reads the
+/// new leader.
 ///
-/// A `target` that still waits is not followed, and nothing moves: its word and state come
-/// back as they are, waiting, and the ride is followed again once `target` is decided; see
+/// A `target` that still waits is not resolved, and nothing moves: its word and state come
+/// back as they are, waiting, and the follower is resolved again once `target` is decided; see
 /// `attach`.
 ///
-/// So one step is enough: a target is decided before any ride of it is followed past it. A
-/// target attached as a follower was followed in turn, or joined by key, so its leader owns its
-/// answer and reads its own cell; a target rejected was followed before it was. A ride of a
-/// ride is one link from a cell however it was taken. `release` walks any chain in a loop.
+/// So one step is enough: a target is decided before any follower of it is resolved past it. A
+/// target attached as a follower was resolved in turn, or joined by key, so its leader owns its
+/// response and reads its own cell; a target rejected was resolved before it was. A follower of
+/// a follower is one link from a cell however it was taken. `release` walks any chain in a
+/// loop.
 ///
-/// A target that reads rejected on its own account, `rejected`, is not followed: the ride reads
-/// what the target reads, rejected, and keeps its claim on the target, given back as it was
-/// taken, once. Only a ride is marked, as it is rejected, and a ride is decided before it can
-/// read rejected, so the mark is that claim's. A mark left by an index's claim before is read
-/// only of a keyed follower its group rejected, whose leader was rejected with it, so
-/// following it reads rejected all the same. A target rejected for a cancel only, dropped
-/// before it was popped, is followed, as it would have been attached.
+/// A target that reads rejected on its own account, `rejected`, is not resolved: the follower
+/// reads what the target reads, rejected, and keeps its claim on the target, given back as it
+/// was taken, once. Only a follower is marked, as it is rejected, and a follower is decided
+/// before it can read rejected, so the mark is that claim's. A mark left by an index's claim
+/// before is read only of a keyed follower its group rejected, whose leader was rejected with
+/// it, so resolving it reads rejected all the same. A target rejected for a cancel only,
+/// dropped before it was popped, is resolved, as it would have been attached.
 ///
-/// The add comes first: the ride holds a claim on `target`, so `target` is not released and
+/// The add comes first: the follower holds a claim on `target`, so `target` is not released and
 /// holds its claim on the leader, so the leader is not released under the add, finished or
 /// not. The leave comes last, and may be the last out of a finished `target`, which this then
 /// releases. The leader's word and state are the scheduler's to move, so they stay as read;
@@ -2433,8 +2456,8 @@ fn resolve_target<Req, Res>(
 ) -> (Request, State) {
     let node = shared.requests.get(target);
     let (word, state) = node.word_and_state();
-    // Only the scheduler moves a request's claim, or a claimer once it is released, which
-    // the ride's claim keeps it from: so this is what `target` reads, for as long as this runs.
+    // Only the scheduler moves a request's claim, or a claimer once it is released, which the
+    // follower's claim keeps it from: so this is what `target` reads, for as long as this runs.
     let leader = node.leader();
     if word.role().own_response()
         || leader == 0
@@ -2444,9 +2467,9 @@ fn resolve_target<Req, Res>(
         return (word, state);
     }
     let node = shared.requests.get(leader);
-    // SAFETY: for the ride's one claim through its leader, made under the claim `target` holds
-    // on `leader`, which the ride's claim on `target` keeps; the ride's claim on `target` goes
-    // just after.
+    // SAFETY: for the follower's one claim through its leader, made under the claim `target`
+    // holds on `leader`, which the follower's claim on `target` keeps; the follower's claim on
+    // `target` goes just after.
     unsafe { node.readers().add_unchecked() };
     shared.requests.get(index).set_leader(leader);
     leave(shared, target);
@@ -2469,12 +2492,12 @@ fn pop(consumer: &mut Consumer, left: &mut [usize; 4]) -> Option<(Priority, Entr
     None
 }
 
-/// The lease that waits alone, if one does, as an entry of its rank's ring: taken out of the
-/// place it wrote itself into and the scheduler's from here; see [`adopt`]. Every tick asks,
-/// once, when its rings have no more to give it, so such a waiter stands only while the
-/// scheduler sleeps with nothing else to order, and whatever wakes the scheduler puts it in
-/// the scheduler's hands: a second waiter's push, a release it could not be handed, a floor
-/// lowered.
+/// The acquire that waits as the sole waiter, if one does, as an entry of its rank's ring:
+/// taken out of the place it wrote itself into and the scheduler's from here; see [`adopt`].
+/// Every tick asks, once, when its rings have no more to give it, so such a waiter stands only
+/// while the scheduler sleeps with nothing else to order, and whatever wakes the scheduler puts
+/// it in the scheduler's hands: a second waiter's push, a release it could not be handed, a
+/// floor lowered.
 #[inline]
 fn adopt_sole_waiter<Req, Res>(shared: &Shared<Req, Res>) -> Option<(Priority, Entry)> {
     let (index, priority, generation) = adopt(&shared.sole_waiter)?;
@@ -2482,9 +2505,9 @@ fn adopt_sole_waiter<Req, Res>(shared: &Shared<Req, Res>) -> Option<(Priority, E
 }
 
 /// Is `request` on the list `top` heads, the latest to join first? For the scheduler, of the
-/// list a hold's word shows. The links are read as they stand, and the flight may end
-/// meanwhile, its list turned round and its requests claimed again: the response is good
-/// only if a swap from that word then takes, and the walk is no longer than the slab.
+/// list a reservation's word shows. The links are read as they stand, and the flight may end
+/// meanwhile, its list turned round and its requests claimed again: the answer is good only if
+/// a swap from that word then takes, and the walk is no longer than the slab.
 fn listed<Req, Res>(shared: &Shared<Req, Res>, top: u16, request: u16) -> bool {
     let mut at = top;
     for _ in 0..shared.requests.capacity() {
@@ -2499,8 +2522,8 @@ fn listed<Req, Res>(shared: &Shared<Req, Res>, top: u16, request: u16) -> bool {
     false
 }
 
-/// Link `index` on as the latest aboard `info`'s group. After the one before it, by that
-/// one's link: but the first to board a group that has left for a runner that finishes whom it
+/// Link `index` on as the latest to join `info`'s group. After the one before it, by that
+/// one's link: but the first to join a group that has left for a runner that finishes whom it
 /// was sent with heads a list of its own, since the one before it is that runner's to finish,
 /// and its index may be another request's by now.
 fn link<Req, Res>(shared: &Shared<Req, Res>, info: &mut GroupInfo, index: u16) {
@@ -2532,13 +2555,13 @@ fn each_member<Req, Res>(
     }
 }
 
-/// Reject a request before any group: a finish with no seat, which reads rejected. The
-/// scheduler is the one party that attaches or rejects, so nothing can attach it meanwhile, and no
-/// loop is needed to make sure.
+/// Reject a request before any group: a finish with no attachment, which reads rejected. The
+/// scheduler is the one party that attaches or rejects, so nothing can attach it meanwhile, and
+/// no loop is needed to make sure.
 fn reject<Req, Res>(shared: &Shared<Req, Res>, index: u16) {
     debug_assert!(
         !shared.requests.get(index).word().load().role().in_group(),
-        "a rejection is a finish with no seat"
+        "a rejection is a finish with no attachment"
     );
     finish(shared, index);
 }

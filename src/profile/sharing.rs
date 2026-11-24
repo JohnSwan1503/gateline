@@ -10,9 +10,9 @@ use crate::bitfield::bitfield;
 /// discriminants.
 ///
 /// A [`Profile`] carries the sharing its request asks for, and each [`Access`] and [`Hold`]
-/// variant allows one. A profile exists only when what its effect and hold allow covers what
+/// variant allows one. A profile exists only when what its access and hold allow covers what
 /// it asks for. The three enums carry these same two bits in the same two positions of their
-/// discriminants, effect and hold as what they *withhold* and sharing as what it asks for, so
+/// discriminants, access and hold as what they *withhold* and sharing as what it asks for, so
 /// the check is one mask on the packed word, not a table. `Unshared` asks for nothing, so it
 /// is zero, and giving up a way of sharing is clearing its bit.
 ///
@@ -26,24 +26,24 @@ pub enum Sharing {
     Unshared = 0b00,
     /// Identical requests (same key, same kind of work) share one group *and one response*.
     /// Callers who join while it waits share a group that starts after all of them arrived. A
-    /// later caller may ride a group already under way if the policy lets its priority
-    /// ([`Policy::coalesce_window`](crate::Policy::coalesce_window)); its response can then predate its
-    /// arrival by up to that window, and for a read, miss a write acknowledged just before it
-    /// asked.
+    /// later caller may follow a group already under way if the policy lets its priority
+    /// ([`Policy::coalesce_window`](crate::Policy::coalesce_window)); its response can then
+    /// predate its arrival by up to that window, and for a read, miss a write acknowledged just
+    /// before it asked.
     ///
-    /// For a write this is a claim of idempotency: a commit that rides an identical commit
-    /// already in flight is applied once and answered twice, which is how a retried commit is
-    /// absorbed rather than repeated.
+    /// For a write this is a claim of idempotency: a commit that follows an identical commit
+    /// already in flight is applied once and responded to twice, which is how a retried commit
+    /// is absorbed rather than repeated.
     Coalesce = 0b01,
     /// Distinct requests (same key, same kind of work) share one group, and each gets its own
-    /// answer. A batch forms while waiting for a slot, never joins one in flight, may be held
-    /// back briefly to let it grow ([`Policy::batch_linger`](crate::Policy::batch_linger)), and
-    /// never holds more members, or more weight, than any member asked for
+    /// response. A batch forms while waiting for a slot, never joins one in flight, may linger
+    /// briefly to grow ([`Policy::batch_linger`](crate::Policy::batch_linger)), and never holds
+    /// more members, or more weight, than any member asked for
     /// ([`Submission::with_max_batch_size`](crate::Submission::with_max_batch_size),
-    /// [`Submission::with_max_batch_weight`](crate::Submission::with_max_batch_weight)). A batchable
+    /// [`Submission::with_max_batch_weight`](crate::Submission::with_max_batch_weight)). A batch
     /// request submitted without a key shares nothing: it goes as a group of its own.
     Batch = 0b10,
-    /// Whichever of the two the pool can arrange: ride an identical request already in flight
+    /// Whichever of the two the pool can arrange: follow an identical request already in flight
     /// or waiting, else batch with distinct ones waiting. What a keyed idempotent write wants.
     Any = 0b11,
 }

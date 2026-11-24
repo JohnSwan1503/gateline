@@ -8,28 +8,28 @@ use crate::{
 
 /// What the work does to the resource behind the pool.
 ///
-/// A stronger effect ranks after a weaker one, so `>=` reads "at least".
+/// A stronger access ranks after a weaker one, so `>=` reads "at least".
 ///
-/// The low two bits of the discriminant are what the effect *withholds* from sharers, in
+/// The low two bits of the discriminant are what the access *withholds* from sharers, in
 /// [`Sharing`] bits, and [`Access::WRITES`] is set when state changes. Each variant keeps the bits
 /// of the one before it, so like [`Priority`](crate::profile::Priority) this is a thermometer
-/// code: the OR of two effects is the stronger one, and [`Access::allows`] is the complement of
+/// code: the OR of two accesses is the stronger one, and [`Access::allows`] is the complement of
 /// the low bits, not a table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Access {
-    /// Nothing changes. Callers may ride it or batch it.
+    /// Nothing changes. Callers may follow it or batch it.
     Read = 0b000,
-    /// State changes. Callers may batch it, and may ride it too: an identical write riding one
-    /// already in flight is applied once and answered twice, which is what an idempotent commit
-    /// wants, and a caller that marks a write rideable vouches for exactly that.
+    /// State changes. Callers may batch it, and may follow it too: an identical write following
+    /// one already in flight is applied once and responded to twice, which is what an idempotent
+    /// commit wants, and a caller that marks a write as coalescing vouches for exactly that.
     Write = 0b100,
     /// Needs the pool to itself: a schema change, a migration. Nothing shares it.
     ///
-    /// It waits its turn like any other request. When its turn comes the scheduler raises the
-    /// fence: nothing new is admitted but what the policy lets past, the work in flight drains,
-    /// the job runs, and the fence comes down. The policy says what may pass, how much of it
-    /// may run beside the job, and how long the job waits for the drain; see
+    /// It waits its turn like any other request. When its turn comes the scheduler starts the
+    /// drain: nothing new is admitted but what the policy lets bypass, the work in flight drains,
+    /// the job runs, and the exclusive state ends. The policy says what may bypass, how much of
+    /// it may run in bypass slots, and how long the job waits for the drain; see
     /// [`Policy::bypasses_exclusive`](crate::Policy::bypasses_exclusive),
     /// [`Policy::bypass_slots`](crate::Policy::bypass_slots) and
     /// [`Policy::drain_timeout`](crate::Policy::drain_timeout).
@@ -69,7 +69,7 @@ impl Access {
     }
 }
 
-// The OR of any two effects is the stronger one, and the bits grant what the docs say.
+// The OR of any two accesses is the stronger one, and the bits allow what the docs say.
 thermometer!(Access);
 
 const _: () = {

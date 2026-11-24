@@ -166,17 +166,17 @@ struct AdmitGuard<Req, Res> {
 
 enum Held {
     Nothing,
-    /// A lease asked for, and not yet polled out.
+    /// An acquire asked for, and not yet polled out.
     Asking(RawAcquire),
     /// A slot.
     Slot(RawPermit),
 }
 
 impl<Req, Res> AdmitGuard<Req, Res> {
-    /// Poll the lease asked for: `Ok` with a slot now held, or why the pool gave none.
+    /// Poll the acquire asked for: `Ok` with a slot now held, or why the pool gave none.
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), crate::Error>> {
         let Held::Asking(asking) = mem::replace(&mut self.held, Held::Nothing) else {
-            panic!("polled with no lease asked for");
+            panic!("polled with no acquire asked for");
         };
         // SAFETY: `asking` came from an `Acquire` of this pool, in `call` or below, and is
         // put back on here once: `held` was emptied of it above.
@@ -303,7 +303,7 @@ where
 }
 
 /// A layer, a service and a response cross threads when what they are made of does: a pool's
-/// handle, and plain data in place of the lease.
+/// handle, and plain data in place of the permit.
 const _: () = {
     const fn crosses<T: Send + Sync>() {}
     struct Echo;

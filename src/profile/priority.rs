@@ -7,7 +7,7 @@ use crate::bitfield::{
 ///
 /// A more urgent variant ranks after a less urgent one, so `>=` reads "at least as urgent". The
 /// scheduler sends the most urgent work first, each priority has its own share of the slots and
-/// its own weight mark in the [`Policy`](crate::Policy), and a request's priority only ever
+/// its own weight limit in the [`Policy`](crate::Policy), and a request's priority only ever
 /// rises, by [`Ticket::promote`](crate::Ticket::promote).
 ///
 /// The discriminants are a thermometer code: each level keeps the bits of the one below and
@@ -33,8 +33,8 @@ pub enum Priority {
     /// The pool's own housekeeping: health probes, lease renewals, cache coherence.
     ///
     /// It never queues behind user work, or a busy pool would look like a dead one. Brief
-    /// critical work also goes past a fence while the pool drains for an exclusive job, as far
-    /// as the policy makes room beside that job; see
+    /// critical work also bypasses the exclusive state while the pool drains for an exclusive
+    /// job, as far as the policy makes room for it in bypass slots; see
     /// [`Policy::bypasses_exclusive`](crate::Policy::bypasses_exclusive).
     Critical = 0b111,
 }

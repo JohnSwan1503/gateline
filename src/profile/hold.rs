@@ -15,17 +15,17 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Hold {
-    /// One round group, cheap to perform: a single statement, an insert, an update, a delete.
-    /// Callers may ride it or batch it.
+    /// One call, cheap to perform: a single statement, an insert, an update, a delete.
+    /// Callers may follow it or batch it.
     Brief = 0b000,
-    /// One round group that takes seconds to minutes: a table scan, a bulk load. Callers may
-    /// ride it, but nothing is batched into it.
+    /// One call that takes seconds to minutes: a table scan, a bulk load. Callers may follow
+    /// it, but nothing is batched into it.
     Long = 0b010,
     /// Held by the caller across several calls, which says when it is done: a multi-statement
     /// transaction, a multi-part upload. Nothing shares it.
     Pinned = 0b111,
     /// Ends only when the client goes away: LISTEN/NOTIFY, a change feed, a subscription.
-    /// Callers may ride it or batch it.
+    /// Callers may follow it or batch it.
     ///
     /// Keep these out of the general slots, as the default
     /// [`Policy::accepts`](crate::Policy::accepts) does; a policy that replaces it must do
@@ -69,7 +69,7 @@ impl Hold {
     }
 }
 
-/// The bits grant and require what the docs say.
+/// The bits allow and require what the docs say.
 const _: () = {
     assert!(matches!(Hold::Brief.allows(), Sharing::Any));
     assert!(!Hold::Brief.needs_release());

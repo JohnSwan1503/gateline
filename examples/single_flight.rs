@@ -53,7 +53,7 @@ struct Pages {
     /// afterwards, so finished responses live here. A real cache (moka, quick_cache) goes in
     /// this field.
     cache: RwLock<HashMap<String, String>>,
-    /// A slot for each fetch that may run at once. It carries nothing, and answers a page.
+    /// A slot for each fetch that may run at once. It carries nothing, and responds with a page.
     pool: Pool<(), String>,
     upstream: Upstream,
 }
@@ -99,7 +99,7 @@ fn main() {
             // Room for every caller to wait.
             .max_requests(1_000)
             // A caller may join a fetch that started up to a second ago. The default is a
-            // millisecond, which suits answers that go stale quickly.
+            // millisecond, which suits responses that go stale quickly.
             .coalesce_window(Duration::from_secs(1))
             .spawn_tokio();
         let pages = Arc::new(Pages {

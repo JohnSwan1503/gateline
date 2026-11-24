@@ -1,7 +1,8 @@
-//! Every payload and response the pool is handed is dropped exactly once: across unshared requests,
-//! unanswered ones, keyed followers, an explicit ride, a cancellation, and a ticket that is
-//! forgotten (its cells must go with the pool), for a plain response, an over-aligned response, and
-//! ZSTs. Meant for Miri, which also checks alignment of the in-place references and leaks.
+//! Every payload and response the pool is handed is dropped exactly once: across unshared
+//! requests, ones left with no response, keyed followers, an explicit follow, a cancellation, and
+//! a ticket that is forgotten (its cells must go with the pool), for a plain response, an
+//! over-aligned response, and ZSTs. Meant for Miri, which also checks alignment of the in-place
+//! references and leaks.
 use std::{
     mem,
     sync::{
@@ -148,25 +149,25 @@ fn scenario<Res: MakeAns>() {
             }
             if ran >= 4 && pool.status().busy() == 0 && scheduler.waiting() == 0 {
                 // one more tick to retire and finish
-                scheduler.tick(now, &mut |_| panic!("nothing left to depart"));
+                scheduler.tick(now, &mut |_| panic!("nothing left to dispatch"));
                 break;
             }
         }
         assert_eq!(ran, 4, "a, b, the keyed pair, and the forgotten one");
         let Outcome::Done(ans_a) = poll_now(&mut a) else {
-            panic!("a answered")
+            panic!("a has its response")
         };
         assert_eq!(ans_a.value(), 101);
         let Outcome::Done(ans_x) = poll_now(&mut explicit) else {
-            panic!("the ride reads a")
+            panic!("the follower reads a")
         };
         assert!(std::ptr::eq(&*ans_a, &*ans_x), "read in place");
         assert!(matches!(poll_now(&mut b), Outcome::NoResponse));
         let Outcome::Done(ans_l) = poll_now(&mut leader) else {
-            panic!("lead answered")
+            panic!("leader has its response")
         };
         let Outcome::Done(ans_r) = poll_now(&mut follower) else {
-            panic!("follower answered")
+            panic!("follower has its response")
         };
         assert!(std::ptr::eq(&*ans_l, &*ans_r));
         assert_eq!(ans_r.value(), 103);
@@ -200,7 +201,7 @@ fn scenario<Res: MakeAns>() {
     assert_eq!(
         c.ans_dropped.load(SeqCst),
         c.ans_made.load(SeqCst),
-        "answers"
+        "responses"
     );
     assert_eq!(Arc::strong_count(&c), 1);
 }

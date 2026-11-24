@@ -36,8 +36,8 @@ use crate::{
 
 type Pooled = Pool<(), u32>;
 
-/// A request rides a group for its key however long ago it left, so no test leans on how fast
-/// it runs.
+/// A request follows a group for its key however long ago it started, so no test leans on how
+/// fast it runs.
 fn policy(slots: u16) -> Policy {
     Policy {
         coalesce_window: [Duration::from_secs(3_600); 4],
@@ -120,7 +120,7 @@ fn a_request_that_comes_while_the_leader_is_under_way_reads_its_response() {
     let mut late = call(&mut service, 44);
     tick(&mut scheduler);
     assert!(late.as_mut().poll(&mut cx()).is_pending());
-    assert_eq!(pool.status().busy(), 1, "aboard the group in flight");
+    assert_eq!(pool.status().busy(), 1, "joined the group in flight");
 
     seen.held.store(false, Ordering::SeqCst);
     assert_eq!(first.as_mut().poll(&mut cx()), Poll::Ready(Ok(84)));
@@ -210,7 +210,7 @@ fn a_response_dropped_while_it_waits_leaves_the_queue() {
     let mut holder = call(&mut service, 42);
     tick(&mut scheduler);
     assert!(holder.as_mut().poll(&mut cx()).is_pending());
-    // Another key, so it waits for the slot and rides nothing.
+    // Another key, so it waits for the slot and follows nothing.
     let mut waiting = call(&mut service, 52);
     tick(&mut scheduler);
     assert!(waiting.as_mut().poll(&mut cx()).is_pending());
@@ -242,8 +242,8 @@ fn a_response_never_polled_gives_up_what_it_was_given() {
     let (pool, mut scheduler) = pool(1, 8);
     let (mut service, seen) = share(&pool);
 
-    // Granted the lead of its group, and dropped unpolled: the group is lost, and nobody else
-    // is aboard to lead it.
+    // Made the leader of its group, and dropped unpolled: the group is lost, and nobody else
+    // has joined to lead it.
     let unpolled = call(&mut service, 42);
     tick(&mut scheduler);
     assert_eq!(pool.status().busy(), 1);

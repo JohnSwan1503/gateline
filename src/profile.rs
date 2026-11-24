@@ -14,23 +14,23 @@
 //! their own, so the pool decides by masking the word rather than decoding it:
 //!
 //! ```text
-//! byte      bit     set when
-//! effect    0b001   the pool is needed whole, so the response cannot be shared  (withholds RIDE)
-//!           0b010   the pool is needed whole, so nor can the group             (withholds BATCH)
-//!           0b100   state changes
-//! hold      0b001   the slot cannot be ridden                                 (withholds RIDE)
-//!           0b010   the slot cannot be batched                                (withholds BATCH)
-//!           0b100   the caller, not the resource, ends the hold
-//! sharing   0b001   the request wants to ride                                 (needs RIDE)
-//!           0b010   the request wants to batch                                (needs BATCH)
-//! priority   0b001   it must run
-//!           0b010   someone is waiting
-//!           0b100   it is the pool's own
+//! byte      bit    set when
+//! access    0b001  the pool is needed whole, so the response cannot be shared (withholds COALESCE)
+//!           0b010  the pool is needed whole, so nor can the group             (withholds BATCH)
+//!           0b100  state changes
+//! hold      0b001  the slot cannot be followed                                (withholds COALESCE)
+//!           0b010  the slot cannot be batched                                 (withholds BATCH)
+//!           0b100  the caller, not the resource, ends the hold
+//! sharing   0b001  the request wants to coalesce                              (needs COALESCE)
+//!           0b010  the request wants to batch                                 (needs BATCH)
+//! priority  0b001  it must run
+//!           0b010  someone is waiting
+//!           0b100  it is the pool's own
 //! ```
 //!
-//! The low two bits of effect, hold and sharing are one field: effect and hold say what they
+//! The low two bits of access, hold and sharing are one field: access and hold say what they
 //! withhold there and sharing says what it needs, so a profile holds together exactly when
-//! nothing it needs is withheld, `sharing & (effect | hold) == 0`. [`Profile::try_new`] and
+//! nothing it needs is withheld, `sharing & (access | hold) == 0`. [`Profile::try_new`] and
 //! [`Profile::from_bits`] are that one mask. Bit 2 is each knob's own property. Access and
 //! priority are thermometer codes: each level keeps the bits of the one below, so the OR of two
 //! is the higher and `>=` is "at least". Hold is not a chain, so its bits are plain properties.
@@ -53,13 +53,13 @@ pub use hold::Hold;
 pub use priority::Priority;
 pub use sharing::Sharing;
 
-/// What a request does with a slot, and how urgently it wants one. Four bytes: effect, hold,
+/// What a request does with a slot, and how urgently it wants one. Four bytes: access, hold,
 /// sharing, priority, in that order in memory, so [`Profile::to_bits`] is free and a request
 /// word can hold one and move it in place.
 ///
-/// A profile exists only if what its effect and hold grant covers what its sharing needs, so
-/// a batchable table scan or a shared exclusive cannot be built. A rideable write can: it is
-/// the caller's word that identical writes may share one response.
+/// A profile exists only if what its access and hold allow covers what its sharing needs, so
+/// a table scan that batches or a shared exclusive cannot be built. A write that coalesces can:
+/// it is the caller's word that identical writes may share one response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(C)]
 pub struct Profile {
@@ -75,7 +75,7 @@ pub struct Profile {
 
 // Constructors
 impl Profile {
-    /// `None` if `sharing` asks for more than `effect` and `hold` grant.
+    /// `None` if `sharing` asks for more than `access` and `hold` allow.
     #[inline(always)]
     pub const fn try_new(
         access: Access,
@@ -100,7 +100,7 @@ impl Profile {
     ///
     /// ## Panics
     ///
-    /// Panics if `sharing` asks for more than `effect` and `hold` grant. In a `const` that panic
+    /// Panics if `sharing` asks for more than `access` and `hold` allow. In a `const` that panic
     /// is a build error:
     ///
     /// ```compile_fail
@@ -121,8 +121,8 @@ impl Profile {
     /// };
     /// ```
     ///
-    /// A rideable write builds; it is the caller's claim that identical writes may share an
-    /// answer:
+    /// A write that coalesces builds; it is the caller's claim that identical writes may share a
+    /// response:
     ///
     /// ```
     /// use gateline::profile::{
@@ -144,13 +144,13 @@ impl Profile {
     #[inline]
     pub const fn new(access: Access, hold: Hold, sharing: Sharing, priority: Priority) -> Profile {
         let Some(profile) = Profile::try_new(access, hold, sharing, priority) else {
-            panic!("inconsistent profile: sharing needs more than effect and hold grant")
+            panic!("inconsistent profile: sharing needs more than access and hold allow")
         };
         profile
     }
 
-    /// A point read someone is waiting on: read-only, brief, rideable, interactive. Callers
-    /// waiting together share one group; riding a group already under way is the policy's call.
+    /// A point read someone is waiting on: read, brief, coalesce, interactive. Callers waiting
+    /// together share one group; following a group already under way is the policy's call.
     #[inline]
     pub const fn read() -> Profile {
         Profile::new(
@@ -161,7 +161,7 @@ impl Profile {
         )
     }
 
-    /// A single write someone is waiting on: write, brief, singular, interactive.
+    /// A single write someone is waiting on: write, brief, unshared, interactive.
     #[inline]
     pub const fn write() -> Profile {
         Profile::new(
@@ -230,7 +230,7 @@ impl Profile {
 
 // Bits
 impl Profile {
-    /// The profile's bytes as one 32bit word. memory order: effect, hold, sharing, priority.
+    /// The profile's bytes as one 32bit word. memory order: access, hold, sharing, priority.
     #[inline(always)]
     pub const fn to_bits(self) -> u32 {
         u32::from_ne_bytes([
@@ -298,7 +298,7 @@ impl Profile {
         self.priority
     }
 
-    /// What the effect and hold together let callers share.
+    /// What the access and hold together let callers share.
     #[inline]
     pub const fn allows(&self) -> Sharing {
         self.access.allows().and(self.hold.allows())

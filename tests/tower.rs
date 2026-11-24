@@ -1,7 +1,7 @@
 //! The tower layers on a multi-thread tokio runtime, under both tokio drivers: never more
-//! requests under way than the pool has slots, everything given back when responses are
-//! dropped wherever they happen to be, and under `Share` every request answered for its own
-//! key, by fewer calls than there were requests.
+//! requests under way than the pool has slots, everything given back when responses are dropped
+//! wherever they happen to be, and under `Share` every request responded to for its own key, by
+//! fewer calls than there were requests.
 
 use std::{
     convert::Infallible,
@@ -94,7 +94,7 @@ impl Drop for Under {
     }
 }
 
-/// A service behind `pool` that yields `yields` times under its slot and answers a request
+/// A service behind `pool` that yields `yields` times under its slot and responds to a request
 /// with the next number. Every third request is critical and every seventh weighs two.
 fn service(
     pool: &Pool<(), ()>,
@@ -144,7 +144,7 @@ where
 
 /// Nothing is held of the pool: no slot, no weight, and no place in its table of requests.
 ///
-/// Looked for, not read once. A slot given back rings the scheduler, which retires what it
+/// Looked for, not read once. A slot given back notifies the scheduler, which retires what it
 /// granted on its next tick; a request given up is released a tick after the scheduler comes
 /// to it, and one it had granted just as its caller went takes a slot for a moment and gives
 /// it back. So the pool is drained once it is seen with nothing busy and, with every slot
@@ -157,7 +157,7 @@ async fn assert_drained<Res>(pool: &Pool<(), Res>) {
             let mut asked: Vec<_> = (0..REQUESTS)
                 .map(|_| pool.acquire(Profile::write()))
                 .collect();
-            // A lease the pool had no room for says so the first time it is polled.
+            // An acquire the pool had no room for says so the first time it is polled.
             let cx = &mut Context::from_waker(Waker::noop());
             let whole = asked.iter_mut().all(|acquire| {
                 !matches!(acquire.poll(cx), Poll::Ready(Err(gateline::Error::Full)))
@@ -266,7 +266,7 @@ fn aborted_requests_give_everything_back_combining() {
 const KEYS: u32 = 8;
 
 /// A service behind `pool` that shares by key: it yields `yields` times under its slot and
-/// answers a request with its key, so whoever leads a group responds for everyone aboard.
+/// responds to a request with its key, so whoever leads a group responds for everyone in it.
 fn sharing(
     pool: &Pool<(), u32>,
     in_flight: &Arc<InFlight>,
@@ -362,8 +362,8 @@ fn aborted_sharing_gives_back(combining: bool) {
                     })
                 })
                 .collect();
-            // Long enough for some to lead, some to ride and some to wait, then gone: leaders
-            // with followers aboard among them, whose groups the rest must lead or leave.
+            // Long enough for some to lead, some to follow and some to wait, then gone: leaders
+            // that have followers among them, whose groups the rest must lead or leave.
             tokio::time::sleep(Duration::from_micros(200 + 150 * u64::from(round))).await;
             for task in &tasks {
                 task.abort();

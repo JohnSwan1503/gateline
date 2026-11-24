@@ -9,6 +9,6 @@ pub enum State {
     Scheduled,
     /// Rejected before any group.
     Rejected,
-    /// The group is over. Whether it was answered is the [`Outcome`](crate::Outcome)'s to say.
+    /// The group is over. Whether it got a response is the [`Outcome`](crate::Outcome)'s to say.
     Done,
 }

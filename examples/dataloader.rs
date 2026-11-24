@@ -28,7 +28,7 @@ use gateline::{
     profile::Profile,
 };
 
-/// The database. It counts its round groups.
+/// The database. It counts its queries.
 #[derive(Default)]
 struct Database {
     queries: AtomicUsize,
@@ -51,14 +51,14 @@ impl Database {
 /// user.
 type Users = Pool<u64, Option<String>>;
 
-/// No query answered the lookup: the pool had no room for it or rejected it, or the
+/// No query responded to the lookup: the pool had no room for it or rejected it, or the
 /// query's task ended before it had a response.
 #[derive(Debug, PartialEq)]
 struct Unavailable;
 
 /// The name of user `id`, or `None` if there is no such user.
 async fn load(users: &Users, id: u64) -> Result<Option<String>, Unavailable> {
-    // A read that may share a round group with other reads, each with a response of its own.
+    // A read that may share a query with other reads, each with a response of its own.
     let asked = Submission::new(Profile::read_batched(), id)
         // Everything with this key may go in one batch.
         .with_hashed_key("users")
@@ -91,7 +91,7 @@ fn main() {
                 let (users, database) = (users.clone(), queried.clone());
                 tokio::spawn(async move {
                     let batch = users.job(dispatch);
-                    // Each lookup aboard, with the id it asked for.
+                    // Each lookup that joined, with the id it asked for.
                     let lookups: Vec<_> = batch
                         .members()
                         .filter_map(|lookup| Some((lookup.payload()?, lookup)))
@@ -101,7 +101,7 @@ fn main() {
                     ids.sort_unstable();
                     ids.dedup();
                     let names = database.users_by_id(&ids).await;
-                    // Every lookup is answered: with its row, or with none.
+                    // Every lookup is responded to: with its row, or with none.
                     for (id, lookup) in &lookups {
                         let _ = lookup.respond(names.get(id).cloned());
                     }

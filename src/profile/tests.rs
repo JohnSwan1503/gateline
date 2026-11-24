@@ -5,7 +5,7 @@ use std::{
 
 use super::*;
 
-/// How many of the 48 effect/hold/sharing triples hold together.
+/// How many of the 48 access/hold/sharing triples hold together.
 const CONSISTENT: usize = 26;
 
 fn triples() -> impl Iterator<Item = (Access, Hold, Sharing)> {
@@ -61,7 +61,7 @@ fn priority_is_a_thermometer_code() {
 }
 
 #[test]
-fn effect_is_a_thermometer_code() {
+fn access_is_a_thermometer_code() {
     for a in Access::ALL {
         for b in Access::ALL {
             assert_eq!(
@@ -77,7 +77,7 @@ fn effect_is_a_thermometer_code() {
         assert_eq!(
             Access::try_from_discriminant(junk),
             None,
-            "{junk:#05b} names no effect"
+            "{junk:#05b} names no access"
         );
     }
     assert!(!Access::Read.writes());
@@ -86,12 +86,12 @@ fn effect_is_a_thermometer_code() {
 }
 
 #[test]
-fn what_each_effect_and_hold_allows_is_the_documented_table() {
+fn what_each_access_and_hold_allows_is_the_documented_table() {
     assert_eq!(Access::Read.allows(), Sharing::Any);
     assert_eq!(
         Access::Write.allows(),
         Sharing::Any,
-        "an idempotent write rides"
+        "an idempotent write coalesces"
     );
     assert_eq!(Access::Exclusive.allows(), Sharing::Unshared);
 
@@ -175,7 +175,7 @@ fn only_exclusive_and_pinned_work_share_nothing() {
             assert!(profile.is_none(), "a scan is not batched");
         }
         if sharing == Sharing::Unshared {
-            assert!(profile.is_some(), "singular work needs nothing");
+            assert!(profile.is_some(), "unshared work needs nothing");
         }
         if access != Access::Exclusive && matches!(hold, Hold::Brief | Hold::OpenEnded) {
             assert!(
@@ -194,7 +194,7 @@ fn only_exclusive_and_pinned_work_share_nothing() {
             Priority::Interactive
         )
         .is_some(),
-        "an idempotent commit rides"
+        "an idempotent commit coalesces"
     );
     assert!(
         Profile::try_new(
@@ -230,7 +230,7 @@ fn new_panics_exactly_where_try_new_is_none() {
 }
 
 #[test]
-fn bits_round_group_every_profile() {
+fn bits_round_trip_every_profile() {
     let mut seen = HashSet::new();
     for profile in profiles() {
         let bits = profile.to_bits();
@@ -248,7 +248,7 @@ fn from_bits_rejects_junk() {
         assert_eq!(
             Profile::from_bits(word([access, 0, 0, 0])),
             None,
-            "effect {access:#05b} names no variant"
+            "access {access:#05b} names no variant"
         );
     }
     for hold in [0b001, 0b011, 0b101, 0b110, 0b1000] {
@@ -271,22 +271,22 @@ fn from_bits_rejects_junk() {
     assert_eq!(
         Profile::from_bits(word([0b100, 0b010, 0b10, 0b001])),
         None,
-        "batchable scan"
+        "a scan that batches"
     );
     assert_eq!(
         Profile::from_bits(word([0b000, 0b010, 0b11, 0b001])),
         None,
-        "a scan that batches as well as rides"
+        "a scan that batches as well as coalesces"
     );
     assert_eq!(
         Profile::from_bits(word([0b000, 0b111, 0b01, 0b011])),
         None,
-        "rideable pinned read"
+        "a pinned read that coalesces"
     );
     assert_eq!(
         Profile::from_bits(word([0b111, 0b000, 0b01, 0b111])),
         None,
-        "rideable exclusive"
+        "an exclusive that coalesces"
     );
     assert_eq!(
         Profile::from_bits(word([0b100, 0b000, 0b01, 0b011])),
@@ -296,7 +296,7 @@ fn from_bits_rejects_junk() {
             Sharing::Coalesce,
             Priority::Interactive
         )),
-        "an idempotent write rides"
+        "an idempotent write coalesces"
     );
     assert_eq!(
         Profile::from_bits(word([0b100, 0b000, 0b11, 0b011])),

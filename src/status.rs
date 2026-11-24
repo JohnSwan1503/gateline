@@ -1,5 +1,5 @@
 //! The pool word: how many slots are busy, which priorities are admitted, which have groups
-//! waiting for a slot, and whether an exclusive job has fenced the pool. One word for the whole
+//! waiting for a slot, and whether an exclusive job has the pool. One word for the whole
 //! pool, so taking a slot is a `fetch_add`, releasing one is a `fetch_sub`, and the word either
 //! returns tells the caller what it needs: whether the take stuck, or whether the scheduler is
 //! waiting for this release.
@@ -7,14 +7,14 @@
 //! ## The word
 //!
 //! ```text
-//! bits    field      moves
+//! bits    field     moves
 //!  0..3   floor     the least Priority admitted; raising is fetch_or, lowering is fetch_and
 //!  3..7   queued    one bit per priority, by Priority::index: the scheduler has groups at that
 //!                   rank it could not send; set by fetch_or, cleared by fetch_and, by the
 //!                   scheduler alone
-//!  7..9   fence     Open 0b00, Raised 0b01, Held 0b11; thermometer within one fence
+//!  7..9   exclusive Open 0b00, Draining 0b01, Held 0b11; thermometer within one exclusive job
 //!  9..25  busy      slots held by work admitted the ordinary way; fetch_add, fetch_sub
-//! 25..33  passing   slots held by work admitted past a fence; fetch_add, fetch_sub
+//! 25..33  bypass    slots held by work that bypasses the exclusive state; fetch_add, fetch_sub
 //! 33..64  weight    the weight of the work that holds the busy slots; added and subtracted
 //!                   with them, in the same instruction
 //! ```
@@ -23,38 +23,38 @@
 //!
 //! The three counts sit on top. A carry or a borrow only runs up the word and off the end, so a
 //! count moved too far, by a release of a slot nobody holds, say, is a wrong count and nothing
-//! else: never a floor or a fence that was not set. Every word is a pool: the floor is as many
-//! priorities up as it has bits set, and the fence is held if its high bit is.
+//! else: never a floor or an exclusive state that was not set. Every word is a pool: the floor is
+//! as many priorities up as it has bits set, and the exclusive state is held if its high bit is.
 //!
 //! ## Weight
 //!
 //! A slot is one of a fixed number of places to run. Weight is how much the work that runs
 //! there costs, in whatever unit the caller counts in, and a [`Limit`] bounds both: work at a
 //! rank is admitted while the busy slots are below the rank's slot limit and the weight in
-//! flight is below its weight mark. The mark is a high-water mark. What is admitted is not
-//! weighed against it, so one rule serves a light group and a heavy one, a heavy group is never
-//! starved by light ones that still fit, and a release can tell exactly whether it lets a
-//! waiting rank through without knowing what waits. The price is that the weight in flight may
-//! pass a mark, by less than the weight of one group.
+//! flight is below its weight limit. The weight limit is a high-water mark. What is admitted is
+//! not weighed against it, so one rule serves a light group and a heavy one, a heavy group is
+//! never starved by light ones that still fit, and a release can tell exactly whether it lets a
+//! waiting rank through without knowing what waits. The price is that the weight in flight may go
+//! over a weight limit, by less than the weight of one group.
 //!
-//! The field holds 31 bits. No mark is above [`Limit::WEIGHT_MAX`], half of that, so the weight
-//! admitted never reaches the top of the field, whatever the policy asks, and the rest is room
-//! for consumers between their add and their undo. The bypass field holds eight, which is why the
-//! policy's room beside an exclusive job is a `u8`.
+//! The field holds 31 bits. No weight limit is above [`Limit::WEIGHT_MAX`], half of that, so the
+//! weight admitted never reaches the top of the field, whatever the policy asks, and the rest is
+//! room for takes between their add and their undo. The bypass field holds eight, which is why
+//! the policy's bypass slots are a `u8`.
 //!
 //! Taking a slot is optimistic: one `fetch_add`, and if the word it returns did not admit
-//! the consumer after all, one `fetch_sub` to put it back. Two instructions at worst and no
+//! the take after all, one `fetch_sub` to put it back. Two instructions at worst and no
 //! loop. The count may read one over the limit for the moment in between, which only ever
 //! rejects a rival early. The counts go both ways, so unlike the request and group words
 //! nothing bounds a compare-and-swap loop here; nothing needs one.
 //!
-//! ## The fence
+//! ## The exclusive state
 //!
-//! An exclusive job raises the fence. From then on no ordinary take succeeds, work the policy
-//! lets past takes a bypass slot instead, and the ordinary count drains. A release under a
-//! raised fence reads that in the word it returns, and rings the scheduler, which holds the
-//! fence and sends the job once the count is zero or the policy's starvation timeout for the drain runs
-//! out. The job holds the fence while it runs, and its completion lowers it.
+//! An exclusive job starts the drain. From then on no ordinary take succeeds, work the policy lets
+//! bypass it takes a bypass slot instead, and the ordinary count drains. A release during the
+//! drain reads that in the word it returns, and notifies the scheduler, which holds exclusive and
+//! sends the job once the count is zero or the policy's drain timeout runs out. The job holds
+//! exclusive while it runs, and its completion ends the exclusive state.
 //!
 //! ## The floor
 //!
@@ -65,14 +65,15 @@
 //! ## The queue field
 //!
 //! A caller that runs its own work takes its slot here, with no scheduler between: a
-//! [`take_fast`](AtomicPoolStatus::take_fast). It must not jump ahead of groups the scheduler is holding for
-//! want of a slot, so the scheduler marks each rank it leaves groups waiting at, and a lease is
-//! admitted only if nothing at its priority or above is marked. The mark is in the word the
-//! lease adds to, so the check and the take are one instruction, and a release that finds a
-//! mark, or a raised fence, knows the scheduler is waiting on it and rings.
+//! [`take_fast`](AtomicPoolStatus::take_fast). It must not jump ahead of groups the scheduler is
+//! holding for want of a slot, so the scheduler marks each rank it leaves groups waiting at, and
+//! an acquire is admitted only if nothing at its priority or above is marked. The mark is in the
+//! word the acquire adds to, so the check and the take are one instruction, and a release that
+//! finds a mark, or a drain, knows the scheduler is waiting on it and notifies the scheduler.
 //!
 //! The scheduler marks a rank before it gives up on a group and looks once more after, so a
-//! release either lands before the mark, and the second look sees it, or after, and rings.
+//! release either lands before the mark, and the second look sees it, or after, and notifies the
+//! scheduler.
 #![cfg_attr(feature = "internals", doc = "```")]
 #![cfg_attr(not(feature = "internals"), doc = "```ignore")]
 //! use gateline::{
@@ -93,9 +94,9 @@
 //!     "at the limit"
 //! );
 //!
-//! // An exclusive job raises the fence and waits for the ordinary work to drain.
+//! // An exclusive job starts the drain and waits for the ordinary work to drain.
 //! pool.begin_drain();
-//! assert!(pool.take(Priority::Interactive, 1, all).is_err(), "fenced");
+//! assert!(pool.take(Priority::Interactive, 1, all).is_err(), "draining");
 //! assert!(!pool.release(1).drained());
 //! assert!(
 //!     pool.release(1).drained(),
@@ -104,7 +105,7 @@
 //! pool.hold_exclusive();
 //! assert!(
 //!     pool.take_bypass(1).is_ok(),
-//!     "brief critical work may run beside it"
+//!     "brief critical work may bypass it"
 //! );
 //! assert!(
 //!     pool.take_bypass(1).is_err(),
@@ -119,13 +120,14 @@
 //! assert!(pool.take(Priority::BestEffort, 1, all).is_err());
 //! assert!(pool.take(Priority::Background, 1, all).is_ok());
 //!
-//! // Work is admitted while the weight in flight is below its rank's mark, however heavy it is.
-//! let marked = Limit::new(4, 10);
-//! assert!(pool.take(Priority::Background, 12, marked).is_ok());
+//! // Work is admitted while the weight in flight is below its rank's weight limit, however heavy
+//! // it is.
+//! let limited = Limit::new(4, 10);
+//! assert!(pool.take(Priority::Background, 12, limited).is_ok());
 //! assert_eq!(pool.load().weight(), 13);
-//! assert!(pool.take(Priority::Background, 1, marked).is_err(), "over the mark");
+//! assert!(pool.take(Priority::Background, 1, limited).is_err(), "over the weight limit");
 //! pool.release(12);
-//! assert!(pool.take(Priority::Background, 1, marked).is_ok());
+//! assert!(pool.take(Priority::Background, 1, limited).is_ok());
 //! ```
 
 pub mod exclusive;
@@ -168,10 +170,10 @@ pub struct Limit {
 }
 
 impl Limit {
-    /// The highest weight mark there is, and what no mark comes to: 2^30, half the weight field,
-    /// or sixteen thousand of the heaviest groups there are in flight at once. Work is admitted
-    /// below a mark, so the weight in flight stays under this and one group's weight more, which
-    /// the field holds nearly twice over.
+    /// The highest weight limit there is, and what no weight limit comes to: 2^30, half the weight
+    /// field, or sixteen thousand of the heaviest groups there are in flight at once. Work is
+    /// admitted below a weight limit, so the weight in flight stays under this and one group's
+    /// weight more, which the field holds nearly twice over.
     pub const WEIGHT_MAX: u32 = 1 << (WEIGHT_BITS - 1);
 
     /// At most `slots` ordinary slots busy, and work admitted while the weight in flight is
@@ -207,7 +209,7 @@ impl Limit {
 }
 
 /// The pool as it stood at one moment: how many slots are busy and what their work weighs, how
-/// many are taken past a fence, the floor, the fence, and which priorities the scheduler holds
+/// many are bypass slots, the floor, the exclusive state, and which priorities the scheduler holds
 /// groups at. [`Pool::status`](crate::Pool::status) reads one, with one load.
 ///
 /// Sixteen bytes: the pool word, every field of it, and the slot count beside it.
@@ -281,7 +283,7 @@ impl PoolStatus {
         }
     }
 
-    /// One more slot held past the fence.
+    /// One more bypass slot held.
     #[cfg(any(test, feature = "internals"))]
     pub const fn bypass_taken(self) -> PoolStatus {
         PoolStatus {
@@ -317,7 +319,7 @@ impl PoolStatus {
         }
     }
 
-    /// The fence raised, if it was open.
+    /// The exclusive state draining, if it was open.
     #[cfg(any(test, feature = "internals"))]
     pub const fn draining(self) -> PoolStatus {
         PoolStatus {
@@ -326,7 +328,7 @@ impl PoolStatus {
         }
     }
 
-    /// The fence held.
+    /// The exclusive state held.
     #[cfg(any(test, feature = "internals"))]
     pub const fn exclusive_held(self) -> PoolStatus {
         PoolStatus {
@@ -335,7 +337,7 @@ impl PoolStatus {
         }
     }
 
-    /// The fence lowered.
+    /// The exclusive state ended.
     #[cfg(any(test, feature = "internals"))]
     pub const fn opened(self) -> PoolStatus {
         PoolStatus {
@@ -358,8 +360,8 @@ pub const fn queued_bit(priority: Priority) -> u8 {
     1 << priority.index()
 }
 
-/// The queue field's bits for `priority` and every rank above it: the ranks a lease at `priority`
-/// must not jump.
+/// The queue field's bits for `priority` and every rank above it: the ranks an acquire at
+/// `priority` must not jump.
 #[inline(always)]
 pub const fn queued_at_or_above(priority: Priority) -> u8 {
     (QUEUED << priority.index()) & QUEUED
@@ -373,7 +375,7 @@ impl PoolStatus {
         (self.bits >> BUSY_SHIFT) as u16
     }
 
-    /// Slots held by work admitted past a fence.
+    /// Slots held by work that bypasses the exclusive state.
     #[inline(always)]
     pub const fn bypass(&self) -> u8 {
         (self.bits >> BYPASS_SHIFT) as u8
@@ -391,14 +393,14 @@ impl PoolStatus {
     }
 
     /// Which priorities the scheduler holds groups at, for want of a slot: one bit each, at
-    /// [`Priority::index`]. A [lease](crate::Pool::acquire) at a marked priority, or a lower one,
-    /// goes through the scheduler and not past them.
+    /// [`Priority::index`]. An [acquire](crate::Pool::acquire) at a marked priority, or a lower
+    /// one, goes through the scheduler and not past them.
     #[inline(always)]
     pub const fn queued(&self) -> u8 {
         (self.bits >> QUEUE_SHIFT) as u8 & QUEUED
     }
 
-    /// Whether an exclusive job has the pool: held if the field's high bit is set, and raised if
+    /// Whether an exclusive job has the pool: held if the field's high bit is set, and draining if
     /// only its low one is.
     #[inline(always)]
     pub const fn exclusive(&self) -> ExclusiveState {
@@ -438,9 +440,9 @@ impl PoolStatus {
     }
 
     /// Would work at `priority` be admitted now, under `limit`, its priority's in the policy
-    /// ([`Policy::limit`](crate::Policy::limit))? No fence, at or above the floor, fewer busy
-    /// slots than the limit's, less weight in flight than its mark, and a slot free. What the
-    /// work itself weighs is no part of it.
+    /// ([`Policy::limit`](crate::Policy::limit))? No exclusive job, at or above the floor, fewer
+    /// busy slots than the limit's, less weight in flight than its weight limit, and a slot free.
+    /// What the work itself weighs is no part of it.
     #[inline(always)]
     pub const fn admits(&self, priority: Priority, limit: Limit) -> bool {
         // Thermometer: at or above the floor means every bit of the floor is set.
@@ -452,31 +454,32 @@ impl PoolStatus {
             && self.free() > 0
     }
 
-    /// Would a [`take_fast`](AtomicPoolStatus::take_fast) for `priority` stick? What an ordinary take asks,
-    /// and nothing queued at `priority` or above: a lease does not jump groups the scheduler
-    /// holds at its rank or a higher one.
+    /// Would a [`take_fast`](AtomicPoolStatus::take_fast) for `priority` stick? What an ordinary
+    /// take asks, and nothing queued at `priority` or above: an acquire does not jump groups the
+    /// scheduler holds at its rank or a higher one.
     #[inline(always)]
     pub(crate) const fn admits_fast(&self, priority: Priority, limit: Limit) -> bool {
         self.queued() & queued_at_or_above(priority) == 0 && self.admits(priority, limit)
     }
 
-    /// For the word a release returns: may the scheduler be waiting on releases? Groups queued
-    /// for a slot, or a fence waiting for the drain. If not, nobody needs to hear of this one;
-    /// if so, [`acquire::wanted`](crate::acquire) says whether this one is worth a ring.
+    /// For the word a release returns: may the scheduler be waiting on releases? Groups queued for
+    /// a slot, or an exclusive job waiting for the drain. If not, nobody needs to hear of this
+    /// one; if so, [`acquire::wanted`](crate::acquire) says whether this one is worth a
+    /// notification.
     #[inline(always)]
     pub(crate) const fn awaited(&self) -> bool {
         self.queued() != 0 || self.exclusive_active()
     }
 
-    /// Would a take past the fence stick, with the policy allowing `limit` slots beside the
-    /// exclusive job? Fenced, under the limit, and a slot free.
+    /// Would a take of a bypass slot stick, with the policy allowing `limit` of them? Draining or
+    /// held, under the limit, and a slot free.
     #[inline(always)]
     pub(crate) const fn admits_bypass(&self, limit: u8) -> bool {
         self.exclusive_active() && self.bypass() < limit && self.free() > 0
     }
 
-    /// For the word a release returns: was that the last ordinary slot out from under a
-    /// fence? The drain is over.
+    /// For the word a release returns: was that the last ordinary slot out from under an exclusive
+    /// job? The drain is over.
     #[cfg(any(test, feature = "internals"))]
     #[inline(always)]
     pub const fn drained(&self) -> bool {
@@ -528,7 +531,7 @@ const fn queue_field(queued: u8) -> u64 {
     ((queued & QUEUED) as u64) << QUEUE_SHIFT
 }
 
-/// The word with only this fence in the fence field.
+/// The word with only this exclusive state in the exclusive field.
 const fn exclusive_field(exclusive: ExclusiveState) -> u64 {
     (exclusive.discriminant() as u64) << EXCLUSIVE_SHIFT
 }
@@ -552,8 +555,9 @@ const _: () = {
     assert!(queued_at_or_above(Priority::Critical) == queued_bit(Priority::Critical));
 };
 
-/// The weight admitted stays in its field: admitted below a mark, so never past the highest mark
-/// and one group's weight, with as much again to spare for consumers between an add and its undo.
+/// The weight admitted stays in its field: admitted below a weight limit, so never past the
+/// highest weight limit and one group's weight, with as much again to spare for takes between
+/// an add and its undo.
 const _: () = assert!(
     (Limit::WEIGHT_MAX as u64 + u16::MAX as u64) < (1 << WEIGHT_BITS),
     "a full pool's weight fits the field"
@@ -563,12 +567,12 @@ const _: () = assert!(
 /// instruction, and every word is a pool. It pads itself: the word has a cache line to itself,
 /// so the callers' takes and releases take no other field's line from whoever reads it next.
 ///
-/// [`take`], [`take_fast`] and [`take_bypass`] are one `fetch_add`, and one `fetch_sub` if the word that
-/// came back rejected the consumer after all. [`release`] and [`release_bypass`] are one
-/// `fetch_sub`. [`begin_drain`], [`hold_exclusive`], [`raise_floor`] and [`queue`] are one `fetch_or`;
-/// [`end_exclusive`], [`lower_floor`] and [`dequeue`] one `fetch_and`. Each returns the pool as it was.
-/// The fence has one actor, the scheduler, and so does the queue field; the counts and the floor
-/// may be moved from anywhere.
+/// [`take`], [`take_fast`] and [`take_bypass`] are one `fetch_add`, and one `fetch_sub` if the
+/// word that came back rejected the take after all. [`release`] and [`release_bypass`] are one
+/// `fetch_sub`. [`begin_drain`], [`hold_exclusive`], [`raise_floor`] and [`queue`] are one
+/// `fetch_or`; [`end_exclusive`], [`lower_floor`] and [`dequeue`] one `fetch_and`. Each returns
+/// the pool as it was. The exclusive state has one actor, the scheduler, and so does the queue
+/// field; the counts and the floor may be moved from anywhere.
 ///
 /// [`take`]: AtomicPoolStatus::take
 /// [`take_fast`]: AtomicPoolStatus::take_fast
@@ -583,9 +587,9 @@ const _: () = assert!(
 /// [`raise_floor`]: AtomicPoolStatus::raise_floor
 /// [`lower_floor`]: AtomicPoolStatus::lower_floor
 pub struct AtomicPoolStatus {
-    /// On a line of its own: every consumer and every releaser writes it.
+    /// On a line of its own: every take and every release writes it.
     word: CachePadded<AtomicU64>,
-    /// How many slots there are. Never written again, and off the word's line: a consumer reads
+    /// How many slots there are. Never written again, and off the word's line: a take reads
     /// it after its add, by when the word's line may be another thread's again, and a read of
     /// that line would wait for it.
     slots: u16,
@@ -629,9 +633,9 @@ impl AtomicPoolStatus {
     /// see [`PoolStatus::admits`].
     ///
     /// One load to reject what cannot take, then one `fetch_add` of the slot and the weight
-    /// together, and one `fetch_sub` to give them back if the word that came back turned the
-    /// consumer away after all. `Ok` carries the pool as it was, with the slot not yet counted;
-    /// `Err` carries the word that rejected the consumer.
+    /// together, and one `fetch_sub` to give them back if the word that came back rejected the
+    /// take after all. `Ok` carries the pool as it was, with the slot not yet counted;
+    /// `Err` carries the word that rejected the take.
     #[inline]
     pub fn take(
         &self,
@@ -657,13 +661,14 @@ impl AtomicPoolStatus {
     /// see [`PoolStatus::admits_fast`].
     ///
     /// No load first: one `fetch_add`, and one `fetch_sub` to undo it if the word that came
-    /// back rejected the consumer. On a word many threads move, a load costs more than it
+    /// back rejected the take. On a word many threads move, a load costs more than it
     /// saves: it pulls the line in only for the add to take it away again, while an add alone
     /// may be done where the line lives. The price is an add and an undo where a load would
-    /// have rejected the consumer, which is the contended case, where the consumer queues anyway.
+    /// have rejected the take, which is the contended case, where whoever takes queues anyway.
     ///
     /// `Ok` carries the pool as it was. `Err` carries the word the undo returned: an undo is a
-    /// release, and is rung for as one; see [`acquire::wanted`](crate::acquire).
+    /// release, and the scheduler is notified for it as for one; see
+    /// [`acquire::wanted`](crate::acquire).
     #[inline]
     pub fn take_fast(
         &self,
@@ -693,9 +698,9 @@ impl AtomicPoolStatus {
         prior
     }
 
-    /// Take a slot past the fence, if the pool admits one; see [`PoolStatus::admits_bypass`]. Same
+    /// Take a bypass slot, if the pool admits one; see [`PoolStatus::admits_bypass`]. Same
     /// shape as [`take`](AtomicPoolStatus::take), in the bypass field, and with no weight: what
-    /// runs beside an exclusive job is counted by the slot.
+    /// bypasses the exclusive state is counted by the slot.
     #[inline]
     pub fn take_bypass(&self, limit: u8) -> Result<PoolStatus, PoolStatus> {
         let seen = self.load();
@@ -755,7 +760,7 @@ impl AtomicPoolStatus {
 
     /// Mark these ranks queued: the scheduler is leaving groups at them waiting for a slot. One
     /// `fetch_or`. Returns the pool as it was, which counts every release before the mark:
-    /// one after it finds the mark, and rings.
+    /// one after it finds the mark, and notifies the scheduler.
     #[inline]
     pub fn queue(&self, queued: u8) -> PoolStatus {
         self.pool(self.word.fetch_or(queue_field(queued), Ordering::AcqRel))
@@ -769,13 +774,13 @@ impl AtomicPoolStatus {
     }
 }
 
-// Fence
+// Exclusive state
 impl AtomicPoolStatus {
-    /// Raise the fence: ordinary takes stop and the ordinary count drains. One `fetch_or`.
+    /// Start the drain: ordinary takes stop and the ordinary count drains. One `fetch_or`.
     ///
     /// Returns the pool as it was. If `prior.busy()` is zero there is nothing to drain and the
-    /// raiser may hold at once; otherwise every release from then on rings, and the scheduler
-    /// holds once the count is zero.
+    /// caller may hold exclusive at once; otherwise every release from then on notifies the
+    /// scheduler, which holds exclusive once the count is zero.
     #[inline]
     pub fn begin_drain(&self) -> PoolStatus {
         self.pool(
@@ -784,7 +789,7 @@ impl AtomicPoolStatus {
         )
     }
 
-    /// Hold the fence: the exclusive job runs. One `fetch_or`. Returns the pool as it was.
+    /// Hold exclusive: the exclusive job runs. One `fetch_or`. Returns the pool as it was.
     #[inline]
     pub fn hold_exclusive(&self) -> PoolStatus {
         self.pool(
@@ -793,8 +798,8 @@ impl AtomicPoolStatus {
         )
     }
 
-    /// Lower the fence: the exclusive job is done. One `fetch_and`. Returns the pool as it
-    /// was.
+    /// End the exclusive state: the exclusive job is done. One `fetch_and`. Returns the pool as
+    /// it was.
     #[inline]
     pub fn end_exclusive(&self) -> PoolStatus {
         self.pool(
@@ -829,8 +834,9 @@ mod loom_tests {
     const I: Priority = Priority::Interactive;
     const B: Priority = Priority::Background;
 
-    /// A give-back, as a lease's: the release, then a ring only if the scheduler wants it,
-    /// by the limits the terms hold when it looks. `true` if its ring woke the scheduler.
+    /// A give-back, as a permit's: the release, then a notification only if the scheduler wants
+    /// it, by the limits the published policy holds when it looks. `true` if its notification woke
+    /// the scheduler.
     fn give_back(
         status: &AtomicPoolStatus,
         park_state: &AtomicParkState,
@@ -850,10 +856,10 @@ mod loom_tests {
         prior.awaited() && wanted_under(prior, weight, published) && park_state.notify()
     }
 
-    /// The scheduler, one pass at `priority` under `limit`: look, try to take a slot, and if it
-    /// cannot, mark the rank and look once more; if that fails too, ring itself if the pool status
-    /// has room after all (its own add may have hidden a release's room), then park. `true` if
-    /// it took the slot, and whether it parked.
+    /// The scheduler, one tick at `priority` under `limit`: look, try to take a slot, and if it
+    /// cannot, mark the rank and look once more; if that fails too, notify itself if the pool
+    /// status has room after all (its own add may have hidden a release's room), then park. `true`
+    /// if it took the slot, and whether it parked.
     fn scheduler(
         status: &AtomicPoolStatus,
         park_state: &AtomicParkState,
@@ -878,12 +884,12 @@ mod loom_tests {
         Arc::new(PublishedPolicy::new(limits.map(Limit::slots), |_| true))
     }
 
-    /// A lessee gives the one slot back while the scheduler is rejected for want of it:
-    /// either the scheduler's second look takes it, or the release finds the mark, sees the slot
-    /// would let the rank through, and its ring wakes the parked scheduler. Never a parked
-    /// scheduler beside a free slot and no ring.
+    /// A holder gives the one slot back while the scheduler is rejected for want of it: either the
+    /// scheduler's second look takes it, or the release finds the mark, sees the slot would let
+    /// the rank through, and its notification wakes the parked scheduler. Never a parked scheduler
+    /// beside a free slot and no notification.
     #[test]
-    fn loom_a_release_the_scheduler_waits_for_is_taken_or_rung() {
+    fn loom_a_release_the_scheduler_waits_for_is_taken_or_notifies_it() {
         loom::model(|| {
             let status = Arc::new(AtomicPoolStatus::new(PoolStatus::new(1).taken(1)));
             let park_state = Arc::new(AtomicParkState::new());
@@ -905,11 +911,11 @@ mod loom_tests {
         });
     }
 
-    /// The same, with a second lessee racing for the slot the first gives back, at the
-    /// scheduler's rank: its take is rejected by the mark or lands before it, and its undo
-    /// or its own release rings if the scheduler waits on it.
+    /// The same, with an acquire racing for the slot the holder gives back, at the scheduler's
+    /// rank: its take is rejected by the mark or lands before it, and its undo or its own release
+    /// notifies the scheduler if the scheduler waits on it.
     #[test]
-    fn loom_a_lessee_racing_the_scheduler_neither_jumps_the_mark_nor_strands_it() {
+    fn loom_an_acquire_racing_the_scheduler_neither_jumps_the_mark_nor_strands_it() {
         loom::model(|| {
             let status = Arc::new(AtomicPoolStatus::new(PoolStatus::new(1).taken(1)));
             let park_state = Arc::new(AtomicParkState::new());
@@ -930,7 +936,7 @@ mod loom_tests {
                 );
                 thread::spawn(move || match status.take_fast(I, 1, Limit::slots(1)) {
                     Ok(prior) => {
-                        assert_eq!(prior.queued(), 0, "a lease never jumps the mark");
+                        assert_eq!(prior.queued(), 0, "an acquire never jumps the mark");
                         give_back(&status, &park_state, &published)
                     }
                     Err(undone) => {
@@ -950,11 +956,11 @@ mod loom_tests {
     }
 
     /// Background work may hold one of two slots, and both are held. Two holders give theirs back
-    /// while the scheduler is rejected: the first release leaves background work at its limit,
-    /// so it need not ring; the one that brings the count under the limit must, or the
-    /// scheduler's second look must see it.
+    /// while the scheduler is rejected: the first release leaves background work at its limit, so
+    /// it need not notify the scheduler; the one that brings the count under the limit must, or
+    /// the scheduler's second look must see it.
     #[test]
-    fn loom_the_release_that_lets_the_waiting_rank_through_rings() {
+    fn loom_the_release_that_lets_the_waiting_rank_through_notifies_the_scheduler() {
         loom::model(|| {
             let status = Arc::new(AtomicPoolStatus::new(PoolStatus::new(2).taken(1).taken(1)));
             let park_state = Arc::new(AtomicParkState::new());
@@ -982,10 +988,10 @@ mod loom_tests {
 
     /// Background work goes while the weight in flight is below three, and two holders have five
     /// in flight between them, with slots to spare. They give theirs back while the scheduler is
-    /// rejected: the release that leaves the weight at the mark need not ring; the one that
-    /// brings it under must, or the scheduler's second look must see it.
+    /// rejected: the release that leaves the weight at its limit need not notify the scheduler;
+    /// the one that brings it under must, or the scheduler's second look must see it.
     #[test]
-    fn loom_the_release_that_brings_the_weight_under_the_mark_rings() {
+    fn loom_the_release_that_brings_the_weight_under_its_limit_notifies_the_scheduler() {
         loom::model(|| {
             let status = Arc::new(AtomicPoolStatus::new(PoolStatus::new(4).taken(2).taken(3)));
             let park_state = Arc::new(AtomicParkState::new());
@@ -1010,7 +1016,7 @@ mod loom_tests {
                 .fold(false, |woke, holder| holder.join().unwrap() | woke);
             assert!(
                 took || !parked || woke,
-                "parked under its mark, with nobody to wake it"
+                "parked under its weight limit, with nobody to wake it"
             );
         });
     }

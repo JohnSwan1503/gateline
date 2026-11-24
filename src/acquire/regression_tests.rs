@@ -1,4 +1,4 @@
-//! Regression tests for leases: each pins a bug found by adversarial review, with the fix it
+//! Regression tests for acquires: each pins a bug found by adversarial review, with the fix it
 //! led to, or a behaviour at an edge that review found surprising and that is kept on purpose.
 //! Stress tests on real threads among them; `GATELINE_ROUNDS` raises the ignored ones' rounds.
 
@@ -110,13 +110,13 @@ impl Occupancy {
             assert_eq!(
                 self.ordinary.load(SeqCst),
                 0,
-                "an exclusive holder beside ordinary work (starvation timeout is for ever)"
+                "an exclusive holder beside ordinary work (drain timeout is for ever)"
             );
         } else if bypass {
             let now = self.bypass.fetch_add(1, SeqCst) + 1;
             assert!(
                 now <= self.bypass_slots,
-                "{now} bypass holders, beside {}",
+                "{now} bypass holders of {} bypass slots",
                 self.bypass_slots
             );
         } else {
@@ -180,7 +180,7 @@ fn wait<T>(
         }
         assert!(
             Instant::now() < deadline,
-            "nothing ready for {HANG:?}: a lost ring or a hang"
+            "nothing ready for {HANG:?}: a lost notification or a hang"
         );
     }
 }
@@ -201,11 +201,12 @@ impl Rng {
     }
 }
 
-/// Fast and granted leases at every priority, exclusive leases, brief critical leases that may
-/// pass the fence, dispatched submits (exclusive ones too), and leasings dropped before their
-/// first poll and while waiting, from many threads against the std driver. Checks: no slot
-/// index held twice; never more ordinary holders than slots; an exclusive holder alone but for
-/// passing work; no caller wake lost; no hang; and everything back, marks cleared, at the end.
+/// Fast and granted permits at every priority, exclusive permits, brief critical permits that may
+/// bypass the exclusive state, dispatched submits (exclusive ones too), and acquires dropped
+/// before their first poll and while waiting, from many threads against the std driver. Checks: no
+/// slot index held twice; never more ordinary holders than slots; an exclusive holder alone but
+/// for work in bypass slots; no caller wake lost; no hang; and everything back, marks cleared, at
+/// the end.
 fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
     let requests = 64;
     let policy = Policy::for_slots(slots);
@@ -268,7 +269,7 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
                             Outcome::Rejected => {
                                 stats.rejected.fetch_add(1, SeqCst);
                             }
-                            Outcome::NoResponse => panic!("every dispatched member is answered"),
+                            Outcome::NoResponse => panic!("each dispatched member has a response"),
                             Outcome::Full => panic!("the pool had room"),
                         }
                         continue;
@@ -351,7 +352,7 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
     assert_eq!(
         pool.status(),
         PoolStatus::new(slots),
-        "counts, fence and marks all back"
+        "counts, exclusive state and marks all back"
     );
     assert_eq!(
         stats.lost_caller_wakes.load(SeqCst),
@@ -360,7 +361,7 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
     );
     eprintln!(
         "slots {slots} threads {threads}: fast {} granted {} rejected {} dropped {} exclusive {} \
-         passing {} dispatched {} full {} lost {} peak {}",
+         bypass {} dispatched {} full {} lost {} peak {}",
         stats.fast.load(SeqCst),
         stats.granted.load(SeqCst),
         stats.rejected.load(SeqCst),
@@ -427,11 +428,11 @@ fn fast<'a>(pool: &'a Pool<Req, Res>, profile: Profile) -> Permit<'a, Req, Res> 
     }
 }
 
-/// An exclusive lease given up while its fence drains: the scheduler raises the fence, waits
-/// for the drain, departs it to nobody and completes it, lowering the fence; ordinary leases
-/// then take the fast path again.
+/// An exclusive acquire given up while the pool drains for it: the scheduler starts the drain,
+/// waits for the drain, dispatches it to nobody and completes it, ending the exclusive state;
+/// ordinary acquires then take the fast path again.
 #[test]
-fn an_exclusive_leasing_dropped_while_draining_lowers_the_fence() {
+fn an_exclusive_acquire_dropped_while_draining_ends_the_exclusive_state() {
     let (pool, mut scheduler) = Pool::<Req, Res>::new(2, 8, Policy::for_slots(2));
     let held = fast(&pool, Profile::write());
     let mut job = pool.acquire(exclusive_profile(Priority::Interactive));
@@ -444,7 +445,7 @@ fn an_exclusive_leasing_dropped_while_draining_lowers_the_fence() {
         tick(&mut scheduler).is_empty(),
         "granted to nobody: completed by the scheduler"
     );
-    assert_eq!(pool.status().exclusive(), ExclusiveState::Open, "lowered");
+    assert_eq!(pool.status().exclusive(), ExclusiveState::Open, "ended");
     tick(&mut scheduler);
     assert_eq!(pool.status(), PoolStatus::new(2));
     let again = fast(&pool, Profile::write());
@@ -452,11 +453,11 @@ fn an_exclusive_leasing_dropped_while_draining_lowers_the_fence() {
     assert!((1..=8).all(|index| !pool.shared().requests.is_claimed(index)));
 }
 
-/// A queued exclusive leasing that is forgotten: once granted, nobody completes it, and the
-/// fence stays held for ever. Every ordinary lease after it waits for ever. (A forgotten
-/// ticket for a dispatched exclusive job does not do this: its runner completes it.)
+/// A queued exclusive acquire that is forgotten: once granted, nobody completes it, and exclusive
+/// stays held for ever. Every ordinary acquire after it waits for ever. (A forgotten ticket for a
+/// dispatched exclusive job does not do this: its runner completes it.)
 #[test]
-fn a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
+fn a_forgotten_exclusive_acquire_holds_exclusive_for_ever() {
     let (pool, mut scheduler) = Pool::<Req, Res>::new(2, 8, Policy::for_slots(2));
     let mut job = pool.acquire(exclusive_profile(Priority::Interactive));
     assert!(job.poll(&mut cx()).is_pending());
@@ -473,7 +474,7 @@ fn a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
     }
     assert!(
         next.poll(&mut cx()).is_pending(),
-        "never granted: the fence is held"
+        "never granted: exclusive is held"
     );
     assert_eq!(pool.status().exclusive(), ExclusiveState::Held);
     // Compare: a forgotten ticket for a dispatched exclusive job.
@@ -487,20 +488,20 @@ fn a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
     assert_eq!(
         pool2.status().exclusive(),
         ExclusiveState::Open,
-        "the runner lowered it"
+        "the runner ended it"
     );
     drop(next);
 }
 
 /// The onset window, as documented: a request pushed and not yet popped is passed by a fast
-/// lease at the same priority, and by any number of them until the scheduler's next tick.
+/// acquire at the same priority, and by any number of them until the scheduler's next tick.
 #[test]
-fn the_onset_window_lets_fast_leases_tick_a_pushed_request() {
+fn the_onset_window_lets_fast_acquires_pass_a_pushed_request() {
     let (pool, mut scheduler) = Pool::<Req, Res>::new(1, 8, Policy::for_slots(1));
     let held = fast(&pool, Profile::write());
     let mut ticket = pool.submit(Submission::new(Profile::write(), 1));
     drop(held);
-    // The scheduler has not popped the ticket: a caller cycling fast leases keeps passing it.
+    // The scheduler has not popped the ticket: a caller cycling fast permits keeps passing it.
     for _ in 0..100 {
         drop(fast(&pool, Profile::write()));
     }
@@ -526,12 +527,12 @@ fn the_onset_window_lets_fast_leases_tick_a_pushed_request() {
     ));
 }
 
-/// A lessee caught between its `fetch_add` and its undo (emulated by holding the count it
-/// added) is a slot nobody holds, as far as anyone else can tell. The scheduler now looks twice
-/// before it rejects best-effort work, which covers a lessee's add and undo in flight for a
-/// moment; one stopped between them for the whole tick, as here, still rejects it.
+/// An acquire caught between its `fetch_add` and its undo (emulated by holding the count it added)
+/// is a slot nobody holds, as far as anyone else can tell. The scheduler now looks twice before it
+/// rejects best-effort work, which covers an acquire's add and undo in flight for a moment; one
+/// stopped between them for the whole tick, as here, still rejects it.
 #[test]
-fn best_effort_work_is_rejected_while_a_lessees_add_is_in_flight() {
+fn best_effort_work_is_rejected_while_an_acquires_add_is_in_flight() {
     let (pool, mut scheduler) = Pool::<Req, Res>::new(4, 8, Policy::for_slots(4));
     // Best-effort may hold two of the four.
     let held = fast(&pool, Profile::write());
@@ -539,7 +540,7 @@ fn best_effort_work_is_rejected_while_a_lessees_add_is_in_flight() {
         Profile::write().with_priority(Priority::BestEffort),
         1,
     ));
-    // The lessee's add, not yet undone (emulated by an add that stays, for this one tick).
+    // The acquire's add, not yet undone (emulated by an add that stays, for this one tick).
     let in_flight =
         pool.shared()
             .status
@@ -556,8 +557,8 @@ fn best_effort_work_is_rejected_while_a_lessees_add_is_in_flight() {
     drop(held);
 }
 
-/// Callers taking and dropping leases against a driver that is then stopped, with a diagnosis
-/// of any request index left claimed after `stop` and `join`: a granted lease completed by its
+/// Callers taking and dropping permits against a driver that is then stopped, with a diagnosis
+/// of any request index left claimed after `stop` and `join`: a granted permit completed by its
 /// caller after the driver's last retire, so never finished and never freed.
 #[test]
 fn stress_leaves_no_index_claimed_but_by_a_late_complete() {
@@ -621,14 +622,14 @@ fn stress_leaves_no_index_claimed_but_by_a_late_complete() {
         );
         assert!(
             granted,
-            "a granted lease, completed by its caller after the last retire"
+            "a granted permit, completed by its caller after the last retire"
         );
     }
     eprintln!("left claimed after stop: {}", left.len());
 }
 
 /// The driver's `stop` returns after a tick that sent nothing, and that tick may have retired
-/// before a caller's last `complete` landed: the granted lease's request index is then left
+/// before a caller's last `complete` landed: the granted permit's request index is then left
 /// claimed for good. Repeats a small contended run and counts the indices stranded.
 #[test]
 #[ignore]
@@ -692,26 +693,26 @@ fn driver_stop_strands_a_caller_completed_group() {
     assert_eq!(stranded_runs, 0, "stop stranded caller-completed groups");
 }
 
-/// A fast-path give-back must not ring, and wake a parked scheduler, just because some rank is
-/// marked: only if the slot could serve what waits. Here a background lease waits
-/// at its limit (six of eight) while one thread cycles interactive fast leases between six and
-/// seven busy, which can never admit it. Prints the cost per fast lease and the scheduler ticks
-/// per lease, without and with the background lease waiting; run explicitly, for timing. The
-/// assertion is `a_give_back_that_cannot_serve_a_waiting_rank_wakes_nobody`.
+/// A fast-path give-back must not notify, and wake, a parked scheduler just because some rank is
+/// marked: only if the slot could serve what waits. Here a background acquire waits at its limit
+/// (six of eight) while one thread cycles interactive fast permits between six and seven busy,
+/// which can never admit it. Prints the cost per fast permit and the scheduler ticks per permit,
+/// without and with the background acquire waiting; run explicitly, for timing. The assertion is
+/// `a_give_back_that_cannot_serve_a_waiting_rank_wakes_nobody`.
 #[test]
 #[ignore]
 fn fast_path_cost_while_a_lower_rank_waits() {
     for waiting in [false, true, false, true] {
         let (per, woke, n) = cost_while_a_lower_rank_waits(waiting, 200_000);
         eprintln!(
-            "background waiting: {waiting:5}  {per:?} per fast lease, {woke} scheduler ticks \
-             for {n} leases"
+            "background waiting: {waiting:5}  {per:?} per fast permit, {woke} scheduler ticks \
+             for {n} permits"
         );
     }
 }
 
-/// While a background lease waits at its share, interactive give-backs that leave the count at
-/// or over that share cannot serve it, so they ring nobody and the scheduler stays parked.
+/// While a background acquire waits at its share, interactive give-backs that leave the count at
+/// or over that share cannot serve it, so they notify nobody and the scheduler stays parked.
 #[test]
 fn a_give_back_that_cannot_serve_a_waiting_rank_wakes_nobody() {
     let n = if cfg!(miri) { 50 } else { 20_000 };
@@ -722,9 +723,9 @@ fn a_give_back_that_cannot_serve_a_waiting_rank_wakes_nobody() {
     );
 }
 
-/// One run of the above: `n` interactive fast leases taken and given back, six of eight slots
-/// held, and a background lease waiting at its limit of six if `waiting`. Returns the time per
-/// lease, how many scheduler passes they caused, and `n`.
+/// One run of the above: `n` interactive fast permits taken and given back, six of eight slots
+/// held, and a background acquire waiting at its limit of six if `waiting`. Returns the time per
+/// permit, how many scheduler ticks they caused, and `n`.
 fn cost_while_a_lower_rank_waits(waiting: bool, n: u32) -> (Duration, usize, u32) {
     {
         let mut policy = Policy::for_slots(8);

@@ -145,6 +145,7 @@ macro_rules! probe {
 mod arena;
 mod bitfield;
 mod builder;
+mod cache_padded;
 pub mod driver;
 mod enter;
 mod flights;
@@ -152,7 +153,6 @@ mod handoff;
 mod job;
 mod lease;
 mod ledger;
-mod line;
 mod node;
 mod policy;
 mod pool;

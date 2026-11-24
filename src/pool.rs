@@ -125,6 +125,7 @@ use std::{
 
 use crate::{
     arena::Slab,
+    cache_padded::CachePadded,
     enter::Enter,
     flights::Flights,
     lease::{
@@ -137,7 +138,6 @@ use crate::{
         ExclusiveState,
         PoolStatus,
     },
-    line::CachePadded,
     node::Submission,
     policy::Policy,
     profile::{

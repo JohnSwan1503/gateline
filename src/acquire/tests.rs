@@ -361,7 +361,7 @@ fn a_fence_stops_leases_and_waits_for_the_ones_out_to_drain() {
     let [first, second] = held;
     drop(first);
     assert!(pool.park_state().is_notified(), "the drain is awaited");
-    // Interactive work does not pass a fence; brief critical work would, in a passing slot.
+    // Interactive work does not pass a fence; brief critical work would, in a bypass slot.
     let mut blocked = queued(&pool, Profile::write());
     tick(&mut scheduler);
     assert!(job.poll(&mut cx()).is_pending(), "one still out");

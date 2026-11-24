@@ -447,7 +447,7 @@ impl AtomicGrant {
     }
 
     /// For the scheduler, of a flight lost with somebody aboard, which stands until the
-    /// scheduler ends it: the slot it holds, and whether that slot was a passing one. One
+    /// scheduler ends it: the slot it holds, and whether that slot was a bypass one. One
     /// load.
     #[inline]
     pub(crate) fn flight_lost(&self) -> (u16, bool) {

@@ -39,7 +39,7 @@
 //!
 //! The field holds 31 bits. No mark is above [`Limit::WEIGHT_MAX`], half of that, so the weight
 //! admitted never reaches the top of the field, whatever the policy asks, and the rest is room
-//! for consumers between their add and their undo. The passing field holds eight, which is why the
+//! for consumers between their add and their undo. The bypass field holds eight, which is why the
 //! policy's room beside an exclusive job is a `u8`.
 //!
 //! Taking a slot is optimistic: one `fetch_add`, and if the word it returns did not admit
@@ -51,7 +51,7 @@
 //! ## The fence
 //!
 //! An exclusive job raises the fence. From then on no ordinary take succeeds, work the policy
-//! lets past takes a passing slot instead, and the ordinary count drains. A release under a
+//! lets past takes a bypass slot instead, and the ordinary count drains. A release under a
 //! raised fence reads that in the word it returns, and rings the scheduler, which holds the
 //! fence and sends the job once the count is zero or the policy's starvation timeout for the drain runs
 //! out. The job holds the fence while it runs, and its completion lowers it.
@@ -290,7 +290,7 @@ impl PoolStatus {
         }
     }
 
-    /// One passing slot given back.
+    /// One bypass slot given back.
     #[cfg(any(test, feature = "internals"))]
     pub const fn bypass_released(self) -> PoolStatus {
         PoolStatus {
@@ -503,7 +503,7 @@ const fn busy_field(n: u16) -> u64 {
     (n as u64) << BUSY_SHIFT
 }
 
-/// The word with `n` in the passing field, to add to or subtract from a packed pool.
+/// The word with `n` in the bypass field, to add to or subtract from a packed pool.
 const fn bypass_field(n: u8) -> u64 {
     (n as u64) << BYPASS_SHIFT
 }
@@ -694,7 +694,7 @@ impl AtomicPoolStatus {
     }
 
     /// Take a slot past the fence, if the pool admits one; see [`PoolStatus::admits_bypass`]. Same
-    /// shape as [`take`](AtomicPoolStatus::take), in the passing field, and with no weight: what
+    /// shape as [`take`](AtomicPoolStatus::take), in the bypass field, and with no weight: what
     /// runs beside an exclusive job is counted by the slot.
     #[inline]
     pub fn take_bypass(&self, limit: u8) -> Result<PoolStatus, PoolStatus> {
@@ -711,12 +711,12 @@ impl AtomicPoolStatus {
         }
     }
 
-    /// Give a passing slot back. One `fetch_sub`. Returns the pool as it was. A bug if nobody
+    /// Give a bypass slot back. One `fetch_sub`. Returns the pool as it was. A bug if nobody
     /// holds one, as with [`release`](AtomicPoolStatus::release).
     #[inline]
     pub fn release_bypass(&self) -> PoolStatus {
         let prior = self.pool(self.word.fetch_sub(bypass_field(1), Ordering::AcqRel));
-        debug_assert!(prior.bypass() > 0, "released a passing slot nobody held");
+        debug_assert!(prior.bypass() > 0, "released a bypass slot nobody held");
         prior
     }
 }

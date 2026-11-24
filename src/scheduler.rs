@@ -26,15 +26,15 @@
 //! after what it rides: if that still waits when the ride comes round, it is attached first;
 //! see `attach`.
 //!
-//! Sending a group means taking a slot from the ledger, which is optimistic and never loops,
+//! Sending a group means taking a slot from the pool status, which is optimistic and never loops,
 //! then claiming a slot index, departing the group, and handing a [`Dispatch`] to the runner:
 //! the dispatch closure, or, for a request whose caller runs it, that caller, through its lease
 //! word (see [`acquire`](crate::acquire)). A group that cannot take a slot marks its rank queued in
-//! the ledger before it is left waiting, so a lease taken without the scheduler does not pass
+//! the pool status before it is left waiting, so a lease taken without the scheduler does not pass
 //! it, and a release from then on rings if it would let that rank's take through; the mark is
 //! cleared once nothing at that rank waits.
 //! An exclusive group instead raises the fence and goes when the ordinary count has drained,
-//! which the ledger tells the scheduler on its next pass, or when the policy's patience for
+//! which the pool status tells the scheduler on its next pass, or when the policy's patience for
 //! the drain runs out, beside whatever is still busy; brief critical work may pass the fence
 //! meanwhile. A batch with room is held back for the policy's hold to let it grow, and the
 //! queue behind it is not. Opportunistic work that finds no room is turned away rather than queued:
@@ -382,7 +382,7 @@ pub struct Scheduler<Req, Res> {
     first: Vec<u16>,
     /// By priority: the most a pass takes from that ring, its capacity. See `attach_queued`.
     shares: [usize; 4],
-    /// The ranks this scheduler has marked queued in the ledger, which it alone moves.
+    /// The ranks this scheduler has marked queued in the pool status, which it alone moves.
     queued: u8,
     /// Does the pool keep a group to spare for every slot (`pool::groups_for`)? Then a runner
     /// finishes the members it was sent with.
@@ -525,7 +525,7 @@ impl<Req, Res> Scheduler<Req, Res> {
 
     /// Say whether this pass leaves the pool with no room for interactive work, if that
     /// has changed: what a submission goes by before it looks for itself. One load of the
-    /// ledger, and a store when the pool has filled or emptied since the last pass.
+    /// pool status, and a store when the pool has filled or emptied since the last pass.
     #[inline]
     fn publish_tight(&mut self) {
         let limit = self.published.0[Priority::Interactive.index()];
@@ -593,8 +593,8 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// Leases taken without the scheduler go by its limits and `accepts`: store them again if
     /// the policy has changed since. Two compares when it has not.
     ///
-    /// A give-back decides whether to ring by the limits, read after the ledger word it moved;
-    /// see `acquire::wanted`. So once new limits are stored, the marks already in the ledger are
+    /// A give-back decides whether to ring by the limits, read after the pool status word it moved;
+    /// see `acquire::wanted`. So once new limits are stored, the marks already in the pool status are
     /// marked again, one `fetch_or` that changes no bit: a give-back whose word comes after it
     /// reads the new limits, and one whose word came before is in the word this pass takes by.
     fn publish_policy(&mut self) {
@@ -1898,7 +1898,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             ]
         };
         let linger = nanos(self.policy.batch_linger);
-        // The ranks left with a group waiting for a slot, to mark queued in the ledger.
+        // The ranks left with a group waiting for a slot, to mark queued in the pool status.
         let mut blocked = 0;
         for priority in order {
             let queue = priority.index();
@@ -1936,7 +1936,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                 let mut attempt = self.attempt(group, priority, exclusive_active, now);
                 let mut ranks = queued_bit(priority);
                 let again = match attempt {
-                    // Marked just now. A release before the mark is in the ledger already, and
+                    // Marked just now. A release before the mark is in the pool status already, and
                     // one after it rings if the slot could serve this group; look once more, for
                     // the first kind.
                     Attempt::Blocked => {
@@ -2138,7 +2138,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
-    /// A group at `priority` is left waiting: if the ledger has room for it after all, ring the
+    /// A group at `priority` is left waiting: if the pool status has room for it after all, ring the
     /// bell, so the driver passes again rather than sleeping. One load.
     ///
     /// The take adds before it looks closely and undoes what it should not have taken, as a
@@ -2159,7 +2159,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
-    /// Mark `ranks`, a mask of [`queued_bit`]s, queued in the ledger, those this scheduler has
+    /// Mark `ranks`, a mask of [`queued_bit`]s, queued in the pool status, those this scheduler has
     /// not marked already. `true` if this call marked any, and the caller looks once more for a
     /// release that came before.
     fn mark(&mut self, ranks: u8) -> bool {

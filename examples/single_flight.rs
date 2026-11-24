@@ -100,7 +100,7 @@ fn main() {
             .room_for(1_000)
             // A caller may join a fetch that started up to a second ago. The default is a
             // millisecond, which suits answers that go stale quickly.
-            .ride_window(Duration::from_secs(1))
+            .coalesce_window(Duration::from_secs(1))
             .spawn_tokio();
         let pages = Arc::new(Pages {
             cache: RwLock::default(),

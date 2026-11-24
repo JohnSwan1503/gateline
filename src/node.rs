@@ -172,7 +172,7 @@ pub struct Node {
     readers: AtomicReaders,
     /// For a rider, the request whose cell holds its answer; zero for anyone else. Set by the
     /// scheduler as it seats a rider or follows a ride, or by
-    /// [`Pool::ride`](crate::pool::Pool::ride) before the index is published, which is how the
+    /// [`Pool::follow`](crate::pool::Pool::follow) before the index is published, which is how the
     /// scheduler tells a ride from a keyed request. Through `sync`, so loom checks it against
     /// the reader word.
     leader: sync::AtomicU16,

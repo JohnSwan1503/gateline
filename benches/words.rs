@@ -601,7 +601,7 @@ fn rides_in_flight<'p>(
 ) {
     let target = pool.submit(Submission::new(Profile::read(), ()));
     scheduler.tick(Instant::now, &mut |departure| done.push(departure));
-    tickets.extend((0..RIDES).map(|_| pool.ride(&target)));
+    tickets.extend((0..RIDES).map(|_| pool.follow(&target)));
     settle(pool, scheduler, done);
     tickets.clear();
 }
@@ -616,7 +616,7 @@ fn rides_waiting<'p>(
 ) {
     for _ in 0..RIDES {
         let target = pool.submit(Submission::new(Profile::read(), ()));
-        let ride = pool.ride(&target);
+        let ride = pool.follow(&target);
         tickets.extend([target, ride]);
     }
     settle(pool, scheduler, done);
@@ -633,7 +633,7 @@ fn rides_promoted<'p>(
 ) {
     for _ in 0..RIDES {
         let target = pool.submit(Submission::new(Profile::read(), ()));
-        let ride = pool.ride(&target);
+        let ride = pool.follow(&target);
         ride.promote(Priority::Critical);
         tickets.extend([target, ride]);
     }
@@ -651,7 +651,7 @@ fn rides_chained_in_order<'p>(
 ) {
     tickets.push(pool.submit(Submission::new(Profile::read(), ())));
     for _ in 0..RIDES {
-        let ride = pool.ride(tickets.last().expect("the target"));
+        let ride = pool.follow(tickets.last().expect("the target"));
         tickets.push(ride);
     }
     settle(pool, scheduler, done);
@@ -668,7 +668,7 @@ fn rides_chained<'p>(
 ) {
     tickets.push(pool.submit(Submission::new(Profile::read(), ())));
     for _ in 0..RIDES {
-        let ride = pool.ride(tickets.last().expect("the target"));
+        let ride = pool.follow(tickets.last().expect("the target"));
         tickets.push(ride);
     }
     tickets
@@ -1075,7 +1075,7 @@ fn main() {
         |request, _| loop {
             let seen = request.load();
             let next = if !seen.role().on_trip() {
-                seen.seated(Role::Rider, 1)
+                seen.seated(Role::Follower, 1)
             } else {
                 Request::new(seen.profile())
             };

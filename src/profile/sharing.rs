@@ -27,7 +27,7 @@ pub enum Sharing {
     /// Identical requests (same key, same kind of work) share one trip *and one answer*.
     /// Callers who join while it waits share a trip that starts after all of them arrived. A
     /// later caller may ride a trip already under way if the policy lets its urgency
-    /// ([`Policy::ride_window`](crate::Policy::ride_window)); its answer can then predate its
+    /// ([`Policy::coalesce_window`](crate::Policy::coalesce_window)); its answer can then predate its
     /// arrival by up to that window, and for a read, miss a write acknowledged just before it
     /// asked.
     ///

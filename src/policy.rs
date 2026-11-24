@@ -46,7 +46,7 @@ pub struct Policy {
     pub patience: Duration,
     /// How long after a trip departs a rider may still join it, by the rider's urgency. Its
     /// answer may then predate its arrival by this much.
-    pub ride_window: [Duration; 4],
+    pub coalesce_window: [Duration; 4],
     /// How long a batch that still has room is held back to let it grow. It counts from the
     /// scheduler's pass that admits the batch's first request, as `patience` does; a batch
     /// admitted while the hold was zero is not held.
@@ -83,7 +83,7 @@ impl Policy {
             ],
             weights: [u32::MAX; 4],
             patience: Duration::from_millis(100),
-            ride_window: [Duration::from_millis(1); 4],
+            coalesce_window: [Duration::from_millis(1); 4],
             batch_hold: Duration::ZERO,
             beside: 1,
             fence_patience: Duration::MAX,
@@ -112,14 +112,14 @@ impl Policy {
     }
 
     /// May a rider of every urgency join a trip in flight, for some while?
-    pub(crate) fn rides_in_flight(&self) -> bool {
-        self.ride_window.iter().all(|window| !window.is_zero())
+    pub(crate) fn coalesces_in_flight(&self) -> bool {
+        self.coalesce_window.iter().all(|window| !window.is_zero())
     }
 
     /// Each urgency's ride window in whole nanoseconds, by its index, for callers that join
     /// a flight without the scheduler: saturating, and never zero for a window that is not.
-    pub(crate) fn ride_windows(&self) -> [u64; 4] {
-        self.ride_window.map(|window| {
+    pub(crate) fn coalesce_windows(&self) -> [u64; 4] {
+        self.coalesce_window.map(|window| {
             let nanos = u64::try_from(window.as_nanos()).unwrap_or(u64::MAX);
             if window.is_zero() { 0 } else { nanos.max(1) }
         })
@@ -127,8 +127,8 @@ impl Policy {
 
     /// How long after a trip departs a rider at `urgency` may still join it.
     #[inline]
-    pub const fn ride_window(&self, urgency: Priority) -> Duration {
-        self.ride_window[urgency.index()]
+    pub const fn coalesce_window(&self, urgency: Priority) -> Duration {
+        self.coalesce_window[urgency.index()]
     }
 
     /// May `profile` take a general slot at all? Calls the [`may_take`](Policy::may_take)
@@ -207,7 +207,7 @@ mod tests {
         );
         assert!(!policy.passes_fence(migration), "nor another exclusive job");
         assert_eq!(
-            policy.ride_window(Priority::Background),
+            policy.coalesce_window(Priority::Background),
             Duration::from_millis(1)
         );
         assert_eq!(policy.fence_patience, Duration::MAX, "waits for the drain");

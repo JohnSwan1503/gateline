@@ -61,7 +61,7 @@ fn main() {
   ones.
 - **Sharing.** Identical requests, by key, ride one trip and read one answer, in place and
   uncopied. Distinct requests to the same key batch into one trip with an answer each, capped
-  by count and by weight. `Pool::ride` takes another ticket for an answer already asked for.
+  by count and by weight. `Pool::follow` takes another ticket for an answer already asked for.
 - **Exclusion.** An exclusive job fences the pool: admission stops for all but what the policy
   lets past, the work in flight drains, the job runs, and the fence comes down. By default
   brief critical work may pass, in one slot beside the job.

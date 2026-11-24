@@ -65,19 +65,19 @@
 //!     && !seen.history().cancelled()
 //!     && seen.profile().sharing().coalesces()
 //! {
-//!     match request.seat(seen, Role::Rider, trip) {
+//!     match request.seat(seen, Role::Follower, trip) {
 //!         Ok(_) => { /* it rides */ }
 //!         Err(now) => { /* something moved it; decide again from `now` */ }
 //!     }
 //! }
 //! assert_eq!(node.state(), State::Scheduled);
-//! assert_eq!(request.load().role(), Role::Rider);
+//! assert_eq!(request.load().role(), Role::Follower);
 //!
 //! // The scheduler, when the trip is over, finishes everyone on it: one `fetch_or` each, on
 //! // the reader word. The request word does not move.
 //! node.readers().finish();
 //! assert_eq!(node.state(), State::Done);
-//! assert_eq!(request.load(), seen.seated(Role::Rider, trip));
+//! assert_eq!(request.load(), seen.seated(Role::Follower, trip));
 //! ```
 
 pub mod atomic;
@@ -181,7 +181,7 @@ impl Request {
     #[cfg_attr(feature = "internals", doc = "```compile_fail")]
     #[cfg_attr(not(feature = "internals"), doc = "```ignore")]
     /// use gateline::{profile::Profile, internals::{Request, Role}};
-    /// let _ = const { Request::new(Profile::read()).seated(Role::Rider, 1).seated(Role::Leader, 2) };
+    /// let _ = const { Request::new(Profile::read()).seated(Role::Follower, 1).seated(Role::Leader, 2) };
     /// ```
     #[inline]
     pub const fn seated(self, role: Role, trip: u16) -> Request {

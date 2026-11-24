@@ -613,7 +613,7 @@ pub(crate) struct Terms {
     /// Only then may work that is ridden depart without the scheduler: whoever asks for the
     /// same while it flies can still join it.
     rides: AtomicBool,
-    /// `Policy::ride_window` for each urgency, by its index, in nanoseconds: how long after a
+    /// `Policy::coalesce_window` for each urgency, by its index, in nanoseconds: how long after a
     /// flight left a caller at that urgency may still join it.
     windows: [core::sync::atomic::AtomicU64; 4],
     /// Does the policy hold a batch back to grow? Then a batch's hold counts from the pass
@@ -1046,7 +1046,7 @@ pub(crate) fn shares(profile: Profile, key: u64) -> bool {
 /// passed by hand decides everything itself, pass by pass, by whatever clock it is given.
 ///
 /// The request is seated as it stands, the leader of trip zero: no trip. The scheduler gives
-/// it one only for an explicit [ride](Pool::ride) of it, by its lease word; see
+/// it one only for an explicit [ride](Pool::follow) of it, by its lease word; see
 /// [`end_direct`]. Work that may share a trip by its key departs by [`fly`] instead.
 #[inline]
 pub(crate) fn depart_direct<P, A>(
@@ -1225,7 +1225,7 @@ fn fly_by<P, A>(
         // Seated, and linked to whoever joined last, before the swap that publishes both.
         if !seated {
             node.word()
-                .reset(Request::new(profile).seated(Role::Rider, 0));
+                .reset(Request::new(profile).seated(Role::Follower, 0));
             seated = true;
         }
         node.set_next(seen.top());

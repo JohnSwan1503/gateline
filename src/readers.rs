@@ -17,7 +17,7 @@
 //! The lane is thirty-one bits because a limit a real fan-out can reach is no use: 32,768 riders
 //! each holding an answer is 65,536 readers, with nothing forgotten.
 //!
-//! Only a clone, a poll or a [`Pool::ride`] looks for the limit. The scheduler's adds do not:
+//! Only a clone, a poll or a [`Pool::follow`] looks for the limit. The scheduler's adds do not:
 //! a panic there would take the pool down. Each of them is for a request index that takes a
 //! claim through its leader, and an index holds one such claim at a time, so they sit at most
 //! 65,535 above what the looking adds let in, in the margin beside the adds about to take
@@ -26,7 +26,7 @@
 //! [`add`]: AtomicReaders::add
 //! [`leave`]: AtomicReaders::leave
 //! [`finish`]: AtomicReaders::finish
-//! [`Pool::ride`]: crate::pool::Pool::ride
+//! [`Pool::follow`]: crate::pool::Pool::follow
 
 use crate::sync::{
     AtomicU32,

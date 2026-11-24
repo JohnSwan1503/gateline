@@ -1,11 +1,11 @@
 //! Leases: the caller runs its own work under a slot, with no runner between.
 //!
-//! [`Pool::lease`](crate::Pool::lease) asks for a slot at a [`Profile`]. If the ledger admits
+//! [`Pool::acquire`](crate::Pool::acquire) asks for a slot at a [`Profile`]. If the ledger admits
 //! the profile's urgency and nothing at that urgency or above is queued, the caller takes the
 //! slot there and then: one `fetch_add` on the ledger and one `fetch_or` on the slot arena, at
 //! the caller's home, on a line other threads seldom touch, with no load before either, no
 //! request index, no queue, no scheduler pass and no wake. That is the fast path. The
-//! [`Lease`] it gets gives the slot back when it drops: one `fetch_and` and one `fetch_sub`,
+//! [`Permit`] it gets gives the slot back when it drops: one `fetch_and` and one `fetch_sub`,
 //! and a ring only if the scheduler waits for a slot this one could fill: a fence draining, or
 //! a rank it has marked whose take the slot would let through.
 //!
@@ -13,7 +13,7 @@
 //! urgency, is seated on a trip of its own, and departs when the scheduler finds it a slot, in
 //! urgency order with everything else that waits. The departure is handed to the caller rather
 //! than to the dispatch closure: the scheduler writes it into the request's lease word and
-//! wakes the caller, whose [`Leasing`] future resolves to a [`Lease`] that completes the trip
+//! wakes the caller, whose [`Acquire`] future resolves to a [`Permit`] that completes the trip
 //! when it drops.
 //!
 //! ## A waiter of one
@@ -1525,7 +1525,7 @@ pub(crate) fn end_concluded<P, A>(
                 // Whoever joined, for the scheduler to seat on the trip it gives the flight.
                 node.set_next(riders);
             }
-            // Out of the request first, as a lease is; see `Lease`'s drop.
+            // Out of the request first, as a lease is; see `Permit`'s drop.
             leave(shared, leader);
             entry |= LED;
         }
@@ -1777,7 +1777,7 @@ fn withdraw<P, A>(shared: &Shared<P, A>, index: u16) -> bool {
 /// one keeps the fence held for ever, so nothing ordinary is admitted again, as forgetting a
 /// `MutexGuard` keeps its mutex locked: nothing can tell a forgotten guard from a long job.
 #[must_use = "dropping a lease gives its slot back at once"]
-pub struct Lease<'a, P = (), A = ()> {
+pub struct Permit<'a, P = (), A = ()> {
     shared: &'a Shared<P, A>,
     slot: u16,
     /// What the fast path took the slot with, to give back with it. A granted trip's weight is
@@ -1788,9 +1788,9 @@ pub struct Lease<'a, P = (), A = ()> {
     granted: Option<Departure>,
 }
 
-impl<'a, P, A> Lease<'a, P, A> {
-    fn fast(shared: &'a Shared<P, A>, slot: u16, weight: u16) -> Lease<'a, P, A> {
-        Lease {
+impl<'a, P, A> Permit<'a, P, A> {
+    fn fast(shared: &'a Shared<P, A>, slot: u16, weight: u16) -> Permit<'a, P, A> {
+        Permit {
             shared,
             slot,
             weight,
@@ -1798,8 +1798,8 @@ impl<'a, P, A> Lease<'a, P, A> {
         }
     }
 
-    fn granted(shared: &'a Shared<P, A>, departure: Departure) -> Lease<'a, P, A> {
-        Lease {
+    fn granted(shared: &'a Shared<P, A>, departure: Departure) -> Permit<'a, P, A> {
+        Permit {
             shared,
             slot: departure.slot,
             weight: 0,
@@ -1830,7 +1830,7 @@ impl<'a, P, A> Lease<'a, P, A> {
     }
 }
 
-impl<P, A> Drop for Lease<'_, P, A> {
+impl<P, A> Drop for Permit<'_, P, A> {
     fn drop(&mut self) {
         let shared = self.shared;
         match self.granted {
@@ -1846,7 +1846,7 @@ impl<P, A> Drop for Lease<'_, P, A> {
     }
 }
 
-impl<P, A> fmt::Debug for Lease<'_, P, A> {
+impl<P, A> fmt::Debug for Permit<'_, P, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Lease")
             .field("slot", &self.slot)
@@ -1855,22 +1855,22 @@ impl<P, A> fmt::Debug for Lease<'_, P, A> {
     }
 }
 
-/// A [`Lease`] with its borrow of the pool taken off: what it holds, as plain data, for a
+/// A [`Permit`] with its borrow of the pool taken off: what it holds, as plain data, for a
 /// holder that owns its pool handle and so cannot also borrow it, as the response of a
 /// [tower service](crate::tower) does. The slot stays held until the lease is put back
-/// together, by [`Lease::from_raw`], and dropped.
+/// together, by [`Permit::from_raw`], and dropped.
 #[cfg(feature = "tower")]
-pub(crate) struct RawLease {
+pub(crate) struct RawPermit {
     slot: u16,
     weight: u16,
     granted: Option<Departure>,
 }
 
 #[cfg(feature = "tower")]
-impl<'a, P, A> Lease<'a, P, A> {
+impl<'a, P, A> Permit<'a, P, A> {
     /// Take the borrow off. Nothing is given back: whoever has the raw lease owes it.
-    pub(crate) fn into_raw(self) -> RawLease {
-        let raw = RawLease {
+    pub(crate) fn into_raw(self) -> RawPermit {
+        let raw = RawPermit {
             slot: self.slot,
             weight: self.weight,
             granted: self.granted,
@@ -1883,11 +1883,11 @@ impl<'a, P, A> Lease<'a, P, A> {
     ///
     /// ## Safety
     ///
-    /// `raw` came from [`into_raw`](Lease::into_raw) on a lease of `pool`, and is put back
+    /// `raw` came from [`into_raw`](Permit::into_raw) on a lease of `pool`, and is put back
     /// together once: a lease made twice gives its slot back twice, and one of another pool
     /// gives back a slot nobody took.
-    pub(crate) unsafe fn from_raw(pool: &'a Pool<P, A>, raw: RawLease) -> Lease<'a, P, A> {
-        Lease {
+    pub(crate) unsafe fn from_raw(pool: &'a Pool<P, A>, raw: RawPermit) -> Permit<'a, P, A> {
+        Permit {
             shared: pool.shared(),
             slot: raw.slot,
             weight: raw.weight,
@@ -1896,21 +1896,21 @@ impl<'a, P, A> Lease<'a, P, A> {
     }
 }
 
-/// A [`Leasing`] with its borrow of the pool taken off, as a [`RawLease`] is a lease's.
+/// An [`Acquire`] with its borrow of the pool taken off, as a [`RawPermit`] is a lease's.
 #[cfg(feature = "tower")]
-pub(crate) struct RawLeasing {
-    ready: Option<RawLease>,
+pub(crate) struct RawAcquire {
+    ready: Option<RawPermit>,
     index: u16,
     full: bool,
 }
 
 #[cfg(feature = "tower")]
-impl<'a, P, A> Leasing<'a, P, A> {
+impl<'a, P, A> Acquire<'a, P, A> {
     /// Take the borrow off. Nothing is given up: the request keeps its place, and whoever has
     /// the raw leasing owes its poll or its drop.
-    pub(crate) fn into_raw(mut self) -> RawLeasing {
-        let raw = RawLeasing {
-            ready: self.ready.take().map(Lease::into_raw),
+    pub(crate) fn into_raw(mut self) -> RawAcquire {
+        let raw = RawAcquire {
+            ready: self.ready.take().map(Permit::into_raw),
             index: self.index,
             full: self.full,
         };
@@ -1922,15 +1922,15 @@ impl<'a, P, A> Leasing<'a, P, A> {
     ///
     /// ## Safety
     ///
-    /// `raw` came from [`into_raw`](Leasing::into_raw) on a leasing of `pool`, and is put back
+    /// `raw` came from [`into_raw`](Acquire::into_raw) on a leasing of `pool`, and is put back
     /// together once: the request it names has one poller, and is given up once.
-    pub(crate) unsafe fn from_raw(pool: &'a Pool<P, A>, raw: RawLeasing) -> Leasing<'a, P, A> {
-        Leasing {
+    pub(crate) unsafe fn from_raw(pool: &'a Pool<P, A>, raw: RawAcquire) -> Acquire<'a, P, A> {
+        Acquire {
             pool,
             // SAFETY: a raw lease inside a raw leasing came from that leasing's own, of `pool`.
             ready: raw
                 .ready
-                .map(|lease| unsafe { Lease::from_raw(pool, lease) }),
+                .map(|lease| unsafe { Permit::from_raw(pool, lease) }),
             index: raw.index,
             full: raw.full,
         }
@@ -1938,7 +1938,7 @@ impl<'a, P, A> Leasing<'a, P, A> {
 }
 
 /// A lease on its way: ready at once if the fast path took a slot, otherwise a request the
-/// scheduler will grant a departure or refuse. Poll it, or await it, for the [`Lease`], or
+/// scheduler will grant a departure or refuse. Poll it, or await it, for the [`Permit`], or
 /// for why there is none: the pool had no room for the request to wait, which the first poll
 /// says, or the scheduler refused it; see [`Error`].
 ///
@@ -1946,7 +1946,7 @@ impl<'a, P, A> Leasing<'a, P, A> {
 /// cancelled, and a departure granted meanwhile is completed, by whichever of the caller and
 /// the scheduler comes second.
 ///
-/// Forgetting one that waits is forgetting the [`Lease`] it would have become: the scheduler
+/// Forgetting one that waits is forgetting the [`Permit`] it would have become: the scheduler
 /// grants it in turn, and nobody gives the grant back. For an exclusive one that holds the fence
 /// for ever.
 ///
@@ -1955,28 +1955,28 @@ impl<'a, P, A> Leasing<'a, P, A> {
 /// scheduler's among them; give such a loop an await that yields, or wrap the lease in
 /// something that spends the budget, as `tokio::sync::Semaphore::acquire` does.
 #[must_use = "a lease does nothing unless polled; dropping it gives up"]
-pub struct Leasing<'a, P = (), A = ()> {
+pub struct Acquire<'a, P = (), A = ()> {
     pool: &'a Pool<P, A>,
     /// What the fast path took, until it is polled out.
-    ready: Option<Lease<'a, P, A>>,
+    ready: Option<Permit<'a, P, A>>,
     /// The request that waits, with the scheduler or alone, or zero.
     index: u16,
     /// The pool had no room for a request to wait, and the caller has not been told yet.
     full: bool,
 }
 
-impl<'a, P, A> Leasing<'a, P, A> {
-    pub(crate) fn ready(pool: &'a Pool<P, A>, slot: u16, weight: u16) -> Leasing<'a, P, A> {
-        Leasing {
+impl<'a, P, A> Acquire<'a, P, A> {
+    pub(crate) fn ready(pool: &'a Pool<P, A>, slot: u16, weight: u16) -> Acquire<'a, P, A> {
+        Acquire {
             pool,
-            ready: Some(Lease::fast(pool.shared(), slot, weight)),
+            ready: Some(Permit::fast(pool.shared(), slot, weight)),
             index: 0,
             full: false,
         }
     }
 
-    pub(crate) fn queued(pool: &'a Pool<P, A>, index: u16) -> Leasing<'a, P, A> {
-        Leasing {
+    pub(crate) fn queued(pool: &'a Pool<P, A>, index: u16) -> Acquire<'a, P, A> {
+        Acquire {
             pool,
             ready: None,
             index,
@@ -1986,8 +1986,8 @@ impl<'a, P, A> Leasing<'a, P, A> {
 
     /// A lease that will not come: the pool had no room for its request to wait. Its first
     /// poll says so.
-    pub(crate) fn full(pool: &'a Pool<P, A>) -> Leasing<'a, P, A> {
-        Leasing {
+    pub(crate) fn full(pool: &'a Pool<P, A>) -> Acquire<'a, P, A> {
+        Acquire {
             pool,
             ready: None,
             index: 0,
@@ -2014,7 +2014,7 @@ impl<'a, P, A> Leasing<'a, P, A> {
     /// ## Panics
     ///
     /// Panics if polled again after it resolved.
-    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Lease<'a, P, A>, Error>> {
+    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Permit<'a, P, A>, Error>> {
         if let Some(lease) = self.ready.take() {
             return Poll::Ready(Ok(lease));
         }
@@ -2024,12 +2024,12 @@ impl<'a, P, A> Leasing<'a, P, A> {
         }
         let shared = self.pool.shared();
         let node = shared.requests.get(index);
-        // SAFETY: the one poller of this index: the `Leasing` that claimed it, by `&mut self`.
+        // SAFETY: the one poller of this index: the `Acquire` that claimed it, by `&mut self`.
         unsafe { node.register(cx.waker()) };
         match node.lease().taken(index) {
             Some(Granted::Trip(departure)) => {
                 self.index = 0;
-                return Poll::Ready(Ok(Lease::granted(shared, departure)));
+                return Poll::Ready(Ok(Permit::granted(shared, departure)));
             }
             Some(Granted::Slot(slot)) => {
                 // Handed on by whoever gave it back, or over by the scheduler. No trip
@@ -2040,7 +2040,7 @@ impl<'a, P, A> Leasing<'a, P, A> {
                 let weight = node.weight();
                 node.readers().finish();
                 leave(shared, index);
-                return Poll::Ready(Ok(Lease::fast(shared, slot, weight)));
+                return Poll::Ready(Ok(Permit::fast(shared, slot, weight)));
             }
             None => {}
         }
@@ -2064,21 +2064,21 @@ impl<'a, P, A> Leasing<'a, P, A> {
     ///
     /// Panics if it has said so already, or the lease resolved any other way.
     #[cold]
-    fn unqueued(&mut self) -> Poll<Result<Lease<'a, P, A>, Error>> {
+    fn unqueued(&mut self) -> Poll<Result<Permit<'a, P, A>, Error>> {
         assert!(core::mem::take(&mut self.full), "polled after it resolved");
         Poll::Ready(Err(Error::Full))
     }
 }
 
-impl<'a, P, A> Future for Leasing<'a, P, A> {
-    type Output = Result<Lease<'a, P, A>, Error>;
+impl<'a, P, A> Future for Acquire<'a, P, A> {
+    type Output = Result<Permit<'a, P, A>, Error>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<Lease<'a, P, A>, Error>> {
-        Leasing::poll(self.get_mut(), cx)
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<Permit<'a, P, A>, Error>> {
+        Acquire::poll(self.get_mut(), cx)
     }
 }
 
-impl<P, A> Drop for Leasing<'_, P, A> {
+impl<P, A> Drop for Acquire<'_, P, A> {
     /// A slot still held in `ready` goes back with it. A request that waits alone, with
     /// nobody come for it, is taken back out and is over. Any other is given up as `give_up`
     /// says, and what was granted already is given back here, since nobody else will: a trip
@@ -2120,7 +2120,7 @@ impl<P, A> Drop for Leasing<'_, P, A> {
     }
 }
 
-impl<P, A> fmt::Debug for Leasing<'_, P, A> {
+impl<P, A> fmt::Debug for Acquire<'_, P, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Leasing")
             .field("ready", &self.ready)
@@ -2130,12 +2130,12 @@ impl<P, A> fmt::Debug for Leasing<'_, P, A> {
     }
 }
 
-/// A `Leasing` and a `Lease` cross threads as a ticket does: they hold a shared pool, and what
+/// An `Acquire` and a `Permit` cross threads as a ticket does: they hold a shared pool, and what
 /// they touch is atomic.
 const _: () = {
     const fn crosses<T: Send + Sync>() {}
-    crosses::<Lease<'static, core::cell::Cell<u8>, u64>>();
-    crosses::<Leasing<'static, core::cell::Cell<u8>, u64>>();
+    crosses::<Permit<'static, core::cell::Cell<u8>, u64>>();
+    crosses::<Acquire<'static, core::cell::Cell<u8>, u64>>();
 };
 
 #[cfg(all(test, loom))]
@@ -2926,7 +2926,7 @@ mod loom_tests {
                 let words = Arc::clone(&words);
                 thread::spawn(move || words.give_back())
             };
-            // As a `Leasing` dropped does.
+            // As an `Acquire` dropped does.
             if words.alone.claim(WAITER) {
                 words.finished.fetch_add(1, Ordering::AcqRel);
             } else if let Some(granted) = words.lease.leave_as(5) {

@@ -1,4 +1,4 @@
-//! [`Admit`]: a slot for each request, through [`Pool::lease`].
+//! [`Admit`]: a slot for each request, through [`Pool::acquire`].
 
 use core::{
     fmt,
@@ -21,10 +21,10 @@ use crate::{
     Pool,
     Submission,
     lease::{
-        Lease,
-        Leasing,
-        RawLease,
-        RawLeasing,
+        Acquire,
+        Permit,
+        RawAcquire,
+        RawPermit,
     },
     profile::Profile,
 };
@@ -143,7 +143,9 @@ where
         let service = mem::replace(&mut self.inner, clone);
         let pool = self.pool.clone();
         // Asked for here, not at the first poll, so requests wait in the order they were made.
-        let asking = pool.lease_weighing(asked.profile, asked.weight).into_raw();
+        let asking = pool
+            .acquire_weighted(asked.profile, asked.weight)
+            .into_raw();
         AdmitFuture {
             state: State::Waiting { service, request },
             hold: AdmitGuard {
@@ -155,7 +157,7 @@ where
 }
 
 /// What a response's future holds of the pool, as plain data beside the handle it came from:
-/// a future that owns its pool cannot also borrow it, as a [`Leasing`] and a [`Lease`] do.
+/// a future that owns its pool cannot also borrow it, as an [`Acquire`] and a [`Permit`] do.
 /// Whatever is held when it drops goes back.
 struct AdmitGuard<P, A> {
     pool: Pool<P, A>,
@@ -165,9 +167,9 @@ struct AdmitGuard<P, A> {
 enum Held {
     Nothing,
     /// A lease asked for, and not yet polled out.
-    Asking(RawLeasing),
+    Asking(RawAcquire),
     /// A slot.
-    Slot(RawLease),
+    Slot(RawPermit),
 }
 
 impl<P, A> AdmitGuard<P, A> {
@@ -176,9 +178,9 @@ impl<P, A> AdmitGuard<P, A> {
         let Held::Asking(asking) = mem::replace(&mut self.held, Held::Nothing) else {
             panic!("polled with no lease asked for");
         };
-        // SAFETY: `asking` came from a `Leasing` of this pool, in `call` or below, and is
+        // SAFETY: `asking` came from an `Acquire` of this pool, in `call` or below, and is
         // put back on here once: `held` was emptied of it above.
-        let mut leasing = unsafe { Leasing::from_raw(&self.pool, asking) };
+        let mut leasing = unsafe { Acquire::from_raw(&self.pool, asking) };
         match leasing.poll(cx) {
             Poll::Pending => {
                 self.held = Held::Asking(leasing.into_raw());
@@ -196,10 +198,10 @@ impl<P, A> AdmitGuard<P, A> {
     fn release(&mut self) {
         match mem::replace(&mut self.held, Held::Nothing) {
             Held::Nothing => {}
-            // SAFETY: as in `poll`: from a `Leasing` of this pool, and put back on once.
-            Held::Asking(asking) => drop(unsafe { Leasing::from_raw(&self.pool, asking) }),
-            // SAFETY: from a `Lease` of this pool, in `poll`, and put back on once.
-            Held::Slot(slot) => drop(unsafe { Lease::from_raw(&self.pool, slot) }),
+            // SAFETY: as in `poll`: from an `Acquire` of this pool, and put back on once.
+            Held::Asking(asking) => drop(unsafe { Acquire::from_raw(&self.pool, asking) }),
+            // SAFETY: from a `Permit` of this pool, in `poll`, and put back on once.
+            Held::Slot(slot) => drop(unsafe { Permit::from_raw(&self.pool, slot) }),
         }
     }
 }

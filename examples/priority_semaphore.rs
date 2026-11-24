@@ -32,7 +32,7 @@ async fn work(
     ran: Arc<Mutex<Vec<Priority>>>,
 ) {
     // Asking takes the place in line. Awaiting waits for the turn.
-    let asking = pool.lease(Profile::write().with_priority(urgency));
+    let asking = pool.acquire(Profile::write().with_priority(urgency));
     in_line.wait().await;
     let lease = asking.await.expect("not turned away");
     ran.lock().unwrap().push(urgency);
@@ -51,14 +51,14 @@ fn main() {
 
         // Take the slot, so that everyone after has to wait.
         let held = pool
-            .lease(Profile::write())
+            .acquire(Profile::write())
             .await
             .expect("the pool is empty");
 
         // Nice-to-have work does not wait for a busy pool: it is turned away at once. This
         // is `try_acquire`.
         let prefetch = Profile::read().with_priority(Priority::BestEffort);
-        assert_eq!(pool.lease(prefetch).await.err(), Some(Error::Refused));
+        assert_eq!(pool.acquire(prefetch).await.err(), Some(Error::Refused));
 
         // Five callers get in line, the least urgent first.
         let arrivals = [

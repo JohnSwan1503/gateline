@@ -457,7 +457,7 @@ impl<P, A> Scheduler<P, A> {
     }
 
     /// The policy, to change between passes. The next pass decides by it, and stores its limits
-    /// and `may_take` for [leases taken without the scheduler](crate::pool::Pool::lease), which
+    /// and `may_take` for [leases taken without the scheduler](crate::pool::Pool::acquire), which
     /// go by the old ones until then.
     pub fn policy_mut(&mut self) -> &mut Policy {
         &mut self.policy

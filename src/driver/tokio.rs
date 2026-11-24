@@ -171,7 +171,7 @@ where
 /// leaves the scheduler as it was, but the departure is not taken back: unless the closure
 /// passed it on first, its slot stays taken.
 ///
-/// With callers that run their own work, [`Pool::lease`] and [`Pool::enter`], it is never
+/// With callers that run their own work, [`Pool::acquire`] and [`Pool::enter`], it is never
 /// called at all, and this is the driver to use.
 ///
 /// The pool keeps `dispatch` for as long as the pool lives, since a caller may call it at any

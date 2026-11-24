@@ -46,7 +46,7 @@ use crate::{
 /// // Eight things at once. The scheduler runs on a thread of its own.
 /// let (pool, scheduler) = Pool::<(), ()>::builder(8).spawn();
 ///
-/// let lease = block_on(pool.lease(Profile::read())).expect("a slot");
+/// let lease = block_on(pool.acquire(Profile::read())).expect("a slot");
 /// assert!((1..=8).contains(&lease.slot()));
 /// drop(lease);
 ///
@@ -83,7 +83,7 @@ use crate::{
 ///
 /// - [`spawn`](Builder::spawn) and [`spawn_tokio`](Builder::spawn_tokio) start the scheduler,
 ///   on a thread or a tokio task, for a pool whose callers do their own work under
-///   [`Pool::lease`] and [`Pool::enter`].
+///   [`Pool::acquire`] and [`Pool::enter`].
 /// - [`spawn_with`](Builder::spawn_with) and [`spawn_tokio_with`](Builder::spawn_tokio_with)
 ///   do the same for a pool that work is [submitted](Pool::submit) to, and take the function
 ///   that hands each piece of work to whatever performs it.
@@ -148,7 +148,7 @@ impl<P, A> Builder<P, A> {
     /// Let work at `urgency` in only while the work that holds slots weighs less than
     /// `weight` in all, by the weights its callers gave it
     /// ([`Submission::weighing`](crate::Submission::weighing),
-    /// [`Pool::lease_weighing`]). The work let in is not itself counted against the limit, so
+    /// [`Pool::acquire_weighted`]). The work let in is not itself counted against the limit, so
     /// the total can pass it by one piece of work.
     ///
     /// By default weight limits nothing.
@@ -205,7 +205,7 @@ where
     A: Send + 'static,
 {
     /// The pool, with its scheduler running on a thread of its own, for callers that do their
-    /// own work under [`Pool::lease`] and [`Pool::enter`]. Nothing performs what is
+    /// own work under [`Pool::acquire`] and [`Pool::enter`]. Nothing performs what is
     /// [submitted](Pool::submit) to such a pool: it is answered with nothing,
     /// [`Outcome::Unanswered`](crate::Outcome::Unanswered).
     ///
@@ -419,14 +419,14 @@ mod tests {
     #[test]
     fn a_spawned_pool_leases_and_answers_a_submission_with_nothing() {
         let (pool, scheduler) = Pool::<u8, u8>::builder(1).spawn();
-        let lease = block_on(pool.lease(Profile::write())).expect("not refused");
+        let lease = block_on(pool.acquire(Profile::write())).expect("not refused");
         assert_eq!(lease.slot(), 1);
         // Behind the lease, so through the scheduler: nothing performs it, and it is ended.
         let ticket = pool.submit(Submission::new(Profile::write(), 7));
         drop(lease);
         assert_eq!(block_on(ticket), Outcome::Unanswered);
         // The slot came back.
-        assert!(block_on(pool.lease(Profile::write())).is_ok());
+        assert!(block_on(pool.acquire(Profile::write())).is_ok());
         scheduler.stop();
         scheduler.join().unwrap();
     }
@@ -468,7 +468,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let (pool, scheduler) = Pool::<(), ()>::builder(1).spawn_tokio();
-            let lease = pool.lease(Profile::write()).await.expect("not refused");
+            let lease = pool.acquire(Profile::write()).await.expect("not refused");
             let ticket = pool.submit(Submission::new(Profile::write(), ()));
             drop(lease);
             assert_eq!(ticket.await, Outcome::Unanswered);

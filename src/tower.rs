@@ -9,7 +9,7 @@
 //! [`Share`] does the same and shares the call: requests that carry the same key at once take
 //! one slot between them, the first calls the service, and the rest are handed its response.
 //!
-//! Neither is another way in. `Admit` is [`Pool::lease`](crate::Pool::lease) and `Share` is
+//! Neither is another way in. `Admit` is [`Pool::acquire`](crate::Pool::acquire) and `Share` is
 //! [`Pool::enter`](crate::Pool::enter), so a request waits in the one order every lease, entry
 //! and submission waits in, and a pool may stand behind a service and be used by hand at once.
 //!
@@ -125,7 +125,7 @@
 //! ## What it costs
 //!
 //! [`Admit`] costs a lease, and one count on the pool's handle: a response's future owns a
-//! clone of the handle, where a [`Lease`](crate::Lease) borrows it. With sixteen tasks on four
+//! clone of the handle, where a [`Permit`](crate::Permit) borrows it. With sixteen tasks on four
 //! workers sharing one pool that count is the whole difference: 67 ns a request to 85 with a
 //! slot for each task, where `tower::limit::ConcurrencyLimit` around the same service reads
 //! 212, and 324 to 358 against 585 with four slots for the sixteen. [`Share`] costs an entry,
@@ -205,7 +205,7 @@ impl<E> From<crate::Error> for Error<E> {
 }
 
 impl From<Profile> for Submission<()> {
-    /// `profile`, weighing one and keyed to nothing: what [`Pool::lease`](crate::Pool::lease) is told.
+    /// `profile`, weighing one and keyed to nothing: what [`Pool::acquire`](crate::Pool::acquire) is told.
     fn from(profile: Profile) -> Submission<()> {
         Submission::new(profile, ())
     }
@@ -213,7 +213,7 @@ impl From<Profile> for Submission<()> {
 
 impl From<(Profile, u16)> for Submission<()> {
     /// `profile`, weighing `weight`: what
-    /// [`Pool::lease_weighing`](crate::Pool::lease_weighing) is told.
+    /// [`Pool::acquire_weighted`](crate::Pool::acquire_weighted) is told.
     fn from((profile, weight): (Profile, u16)) -> Submission<()> {
         Submission::new(profile, ()).weighing(weight)
     }

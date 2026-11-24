@@ -63,16 +63,16 @@ fn cx() -> Context<'static> {
 }
 
 /// A lease the fast path took at once.
-fn fast<'a>(pool: &'a Pool<P, A>, profile: Profile) -> Lease<'a, P, A> {
-    match pool.lease(profile).poll(&mut cx()) {
+fn fast<'a>(pool: &'a Pool<P, A>, profile: Profile) -> Permit<'a, P, A> {
+    match pool.acquire(profile).poll(&mut cx()) {
         Poll::Ready(Ok(lease)) => lease,
         other => panic!("{other:?}"),
     }
 }
 
 /// A lease that found no room, polled once.
-fn waiting<'a>(pool: &'a Pool<P, A>, profile: Profile) -> Leasing<'a, P, A> {
-    let mut leasing = pool.lease(profile);
+fn waiting<'a>(pool: &'a Pool<P, A>, profile: Profile) -> Acquire<'a, P, A> {
+    let mut leasing = pool.acquire(profile);
     assert!(leasing.poll(&mut cx()).is_pending(), "no room");
     leasing
 }
@@ -103,7 +103,7 @@ fn a_lease_that_waits_alone_is_handed_the_slot_with_no_pass() {
     let waker = Waker::from(Arc::clone(&counter));
     let held = fast(&pool, Profile::write());
     let slot = held.slot();
-    let mut next = pool.lease(Profile::write());
+    let mut next = pool.acquire(Profile::write());
     let index = next.index();
     assert!(next.poll(&mut Context::from_waker(&waker)).is_pending());
     assert_eq!(alone(&pool), index, "it wrote itself in");
@@ -273,7 +273,7 @@ fn a_waiter_that_gives_up_as_it_is_claimed_is_finished_by_the_hander() {
 fn a_waiter_of_another_weight_is_handed_the_slot_by_the_pass_the_give_back_brings() {
     let (pool, mut scheduler) = pool(1);
     let held = fast(&pool, Profile::write());
-    let mut heavy = pool.lease_weighing(Profile::write(), 3);
+    let mut heavy = pool.acquire_weighted(Profile::write(), 3);
     assert!(heavy.poll(&mut cx()).is_pending());
     assert_eq!(alone(&pool), heavy.index());
     drop(held);
@@ -307,7 +307,7 @@ fn a_waiter_the_slot_would_not_let_through_is_not_handed_it() {
     pool.hand_clock(Instant::now);
     assert!(scheduler.park());
     let weighing = |weight| match pool
-        .lease_weighing(Profile::write(), weight)
+        .acquire_weighted(Profile::write(), weight)
         .poll(&mut cx())
     {
         Poll::Ready(Ok(lease)) => lease,
@@ -315,7 +315,7 @@ fn a_waiter_the_slot_would_not_let_through_is_not_handed_it() {
     };
     // Three in flight, under the mark; then eight, over it.
     let (first, second) = (weighing(3), weighing(5));
-    let mut third = pool.lease_weighing(Profile::write(), 3);
+    let mut third = pool.acquire_weighted(Profile::write(), 3);
     assert!(third.poll(&mut cx()).is_pending(), "over the mark");
     assert_eq!(alone(&pool), third.index());
     drop(first);
@@ -440,7 +440,7 @@ fn room_that_came_as_it_wrote_itself_in_is_taken_by_the_waiter() {
     shared.requests.get(index).readers().finish();
     leave(shared, index);
     assert!(nothing_claimed(&pool));
-    drop(Lease::fast(shared, slot, 1));
+    drop(Permit::fast(shared, slot, 1));
     assert_eq!(pool.ledger(), crate::ledger::Ledger::new(1));
     assert!(scheduler.park());
 }
@@ -547,7 +547,10 @@ fn a_caller_turned_away_by_a_full_table_rings_for_a_waiter_alone() {
     let mut leasing = waiting(&pool, Profile::write());
     assert_eq!(alone(&pool), leasing.index());
     assert!(!pool.bell().is_rung());
-    assert!(pool.lease(Profile::write()).is_full(), "the table is full");
+    assert!(
+        pool.acquire(Profile::write()).is_full(),
+        "the table is full"
+    );
     assert!(pool.bell().is_rung(), "the scheduler is told of the waiter");
     pass(&mut scheduler);
     assert_eq!(
@@ -574,7 +577,7 @@ fn a_lead_that_finishes_hands_its_slot_to_a_lease_that_waits_alone() {
     else {
         panic!("room: it leads at once")
     };
-    let mut leasing = pool.lease(Profile::write());
+    let mut leasing = pool.acquire(Profile::write());
     assert!(leasing.poll(&mut cx()).is_pending());
     assert_eq!(pool.shared().alone.waiter() as u16, leasing.index());
     lead.finish();
@@ -659,7 +662,7 @@ fn a_lease_pushed_behind_a_waiter_alone_does_not_pass_it() {
     let (pool, mut scheduler) = pool(1);
     let held = fast(&pool, Profile::write());
     // Of another weight than the slot's holder, so the slot is not handed on to it.
-    let mut heavy = pool.lease_weighing(Profile::write(), 3);
+    let mut heavy = pool.acquire_weighted(Profile::write(), 3);
     assert!(heavy.poll(&mut cx()).is_pending());
     assert_eq!(alone(&pool), heavy.index());
     let mut light = waiting(&pool, Profile::write());
@@ -980,7 +983,7 @@ fn callers_that_wait_alone_and_give_up(slots: u16, callers: usize, spin: Option<
                     if failed.load(Ordering::Relaxed) {
                         return;
                     }
-                    let mut leasing = pool.lease(profile);
+                    let mut leasing = pool.acquire(profile);
                     let waited = leasing.index() != 0;
                     match (round + caller) % 11 {
                         // Dropped before it was ever polled.

@@ -28,7 +28,7 @@ fn main() {
 
         // Wait for a slot, ahead of whatever is less urgent, and work while holding it.
         let health_check = Profile::read().with_priority(Priority::Critical);
-        let lease = pool.lease(health_check).await.expect("a slot");
+        let lease = pool.acquire(health_check).await.expect("a slot");
         drop(lease);
 
         scheduler.stop();
@@ -71,7 +71,7 @@ fn main() {
 
 | | Who runs the work | What the caller awaits | Closest familiar tool |
 |---|---|---|---|
-| `Pool::lease` | the caller, under the slot it is given | a `Lease`, which gives the slot back when dropped | a semaphore permit |
+| `Pool::acquire` | the caller, under the slot it is given | a `Permit`, which gives the slot back when dropped | a semaphore permit |
 | `Pool::share` | the first caller for a key, once, for everyone waiting on that key | the answer: its own, or a clone of the first caller's | single-flight |
 | `Pool::submit` | a runner you supply, handed each trip as a `Job` | an `Outcome`: the answer, read in place | a worker or connection pool with a queue in front |
 
@@ -143,7 +143,7 @@ fn main() {
 
         // lease: the caller does the work, under a slot. Critical work goes first.
         let urgent = Profile::write().with_priority(Priority::Critical);
-        let lease = users.lease(urgent).await.expect("a slot");
+        let lease = users.acquire(urgent).await.expect("a slot");
         assert!((1..=8).contains(&lease.slot()));
         drop(lease);
 
@@ -266,7 +266,7 @@ fn main() {
 }
 ```
 
-It is `Pool::lease` and no more, so it is not a fourth way in: a request waits in the one order
+It is `Pool::acquire` and no more, so it is not a fourth way in: a request waits in the one order
 everything leased, entered and submitted waits in, and the same pool can stand behind a
 service and be used by hand. A response is the service's own, or `Error::Full` if the pool
 had no room for the request to wait, `Error::Refused` if the pool turned it away, or
@@ -377,8 +377,8 @@ tokio's semaphore:
 | `async_lock::Semaphore` | 283 | 318 | 219 | 214 |
 | `asyncband::semaphore::Semaphore` | 292 | 328 | 190 | 626 |
 | `saa::Semaphore` | 314 | 40,233 | 97 | 8,526 |
-| `Pool::lease` | 298 | 349 | 67 | 348 |
-| `Pool::lease`, combining driver | 308 | 347 | 67 | 359 |
+| `Pool::acquire` | 298 | 349 | 67 | 348 |
+| `Pool::acquire`, combining driver | 308 | 347 | 67 | 359 |
 | **The same, as a tower layer round a service** | | | | |
 | `tower::limit::ConcurrencyLimit` | 292 | 355 | 212 | 585 |
 | `gateline::tower::Admit` | 327 | 368 | 85 | 375 |

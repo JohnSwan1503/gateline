@@ -266,8 +266,8 @@ fn a_task_that_ends_leaves_nothing_that_keeps_the_pool() {
                     spawn(pool.clone(), scheduler, dispatch)
                 };
                 // A lease that waits: something for the task, or a ringer, to have passed for.
-                let held = pool.lease(Profile::write()).await;
-                let waited = pool.lease(Profile::write());
+                let held = pool.acquire(Profile::write()).await;
+                let waited = pool.acquire(Profile::write());
                 drop(held);
                 drop(waited.await);
                 match ends {
@@ -673,7 +673,7 @@ fn tasks_that_share_slots(slots: u16, tasks: usize, combining: bool) -> (usize, 
                 tokio::spawn(async move {
                     start.wait().await;
                     for round in 0..ROUNDS {
-                        let mut leasing = pool.lease(Profile::write());
+                        let mut leasing = pool.acquire(Profile::write());
                         let waited = leasing.index() != 0;
                         if (round + task) % 13 == 5 {
                             // Polled once, and given up if that was not enough.

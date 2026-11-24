@@ -822,7 +822,7 @@ impl<Req, Res> Pool<Req, Res> {
         let node = &record.node;
         node.reset(&submission, 0);
         debug_assert!(
-            !record.answer.is_full(),
+            !record.response.is_full(),
             "a released index leaves its cells empty"
         );
         // SAFETY: the claimer of an index is its payload cell's one giver: only `submit` and
@@ -1012,7 +1012,7 @@ impl<Req, Res> Pool<Req, Res> {
         node.reset_as(&Submission::new(profile, ()).with_weight(weight), 0, true);
         node.lease().want_slot();
         debug_assert!(
-            !shared.requests.record(index).answer.is_full()
+            !shared.requests.record(index).response.is_full()
                 && !shared.requests.record(index).payload.is_full(),
             "a released index leaves its cells empty"
         );
@@ -1085,7 +1085,7 @@ impl<Req, Res> Pool<Req, Res> {
         let node = requests.get(index);
         node.reset(&Submission::new(profile, ()).with_weight(0), target);
         debug_assert!(
-            !requests.payload(index).is_full() && !requests.answer(index).is_full(),
+            !requests.payload(index).is_full() && !requests.response(index).is_full(),
             "a released index leaves its cells empty"
         );
         shared.push(index, profile.priority());
@@ -1116,7 +1116,7 @@ impl<Req, Res> Pool<Req, Res> {
     /// The runner's answer for the request at `index`, before [`complete`](Pool::complete).
     /// One compare-and-swap and one store; `Err` hands it back if one is there already.
     pub fn respond(&self, index: u16, answer: Res) -> Result<(), Res> {
-        self.shared.requests.answer(index).put(answer)
+        self.shared.requests.response(index).put(answer)
     }
 
     /// The runner is done with a trip. It finishes the members it was sent with and wakes
@@ -1557,7 +1557,7 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
                 // is released, and the answer handed out holds one of its own, so the cell
                 // stays full and untaken while the answer lives. The leader was written before
                 // the finish, which `state` acquired.
-                Poll::Ready(match unsafe { shared.requests.answer(at).peek() } {
+                Poll::Ready(match unsafe { shared.requests.response(at).peek() } {
                     Some(value) => {
                         shared.requests.get(at).readers().add();
                         Outcome::Done(Response {
@@ -1623,7 +1623,7 @@ impl<'a, Req, Res> Response<'a, Req, Res> {
     {
         // SAFETY: the caller's claim keeps the cell full and untaken, and the answer holds
         // that claim from here.
-        let value = unsafe { shared.requests.answer(index).peek() }?;
+        let value = unsafe { shared.requests.response(index).peek() }?;
         Some(Response {
             value: NonNull::from(value),
             shared,
@@ -1651,7 +1651,7 @@ impl<Req, Res> Response<'_, Req, Res> {
         // more goes in: the cell is ours to take.
         let value = shared
             .requests
-            .answer(index)
+            .response(index)
             .take()
             .expect("full: this answer read it");
         // Last out with no write, as `AtomicReaders::leave_frees` is.
@@ -1767,7 +1767,7 @@ pub(crate) fn release<Req, Res>(shared: &Shared<Req, Res>, mut index: u16) {
     loop {
         let record = shared.requests.record(index);
         record.payload.clear();
-        record.answer.clear();
+        record.response.clear();
         let leader = record.node.leader();
         let last_out = leader != 0 && shared.requests.get(leader).readers().leave_frees();
         // SAFETY: the last claim is out, so nobody polls the index, and the next claimer's

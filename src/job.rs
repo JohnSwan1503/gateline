@@ -180,7 +180,7 @@ mod tests {
     type Req = &'static str;
     type Res = usize;
 
-    /// One pass, and the dispatches it sent.
+    /// One tick, and the dispatches it sent.
     fn tick(scheduler: &mut Scheduler<Req, Res>) -> Vec<Dispatch> {
         let mut dispatches = Vec::new();
         scheduler.tick(Instant::now(), &mut |dispatch| dispatches.push(dispatch));

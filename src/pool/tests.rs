@@ -112,7 +112,7 @@ fn unshared_requests_each_take_a_slot_and_finish_as_their_runner_completes() {
     assert_eq!(
         (a.state(), b.state()),
         (State::Done, State::Done),
-        "finished by their runners, with no pass"
+        "finished by their runners, with no tick"
     );
 
     let dispatches = tick(&mut scheduler, now);
@@ -660,7 +660,7 @@ fn a_raised_floor_holds_work_below_it_until_it_is_lowered() {
 #[test]
 fn a_held_back_batch_lets_the_queue_behind_it_go_and_departs_when_the_hold_is_up() {
     let (pool, mut scheduler) = pool(1);
-    // The hold counts from the pass that admits the batch, whose instant is made up, so this
+    // The hold counts from the tick that admits the batch, whose instant is made up, so this
     // costs no time.
     let linger = Duration::from_secs(1);
     scheduler.policy_mut().batch_linger = linger;
@@ -684,7 +684,7 @@ fn a_held_back_batch_lets_the_queue_behind_it_go_and_departs_when_the_hold_is_up
     assert_eq!(
         ticked.wake_at,
         Some(now + linger),
-        "next is the hold expiry, from the pass that admitted it"
+        "next is the hold expiry, from the tick that admitted it"
     );
     pool.complete(&dispatches[0]);
     let (ticked, dispatches) = timed(&mut scheduler, now + linger / 2);
@@ -702,7 +702,7 @@ fn a_held_back_batch_lets_the_queue_behind_it_go_and_departs_when_the_hold_is_up
 fn the_waiting_queues_allocate_nothing_once_warm() {
     let (pool, mut scheduler) = pool(2);
     let cold = scheduler.waiting_capacity();
-    // Held for the whole test: every pass uses one made-up instant, before the hold is up.
+    // Held for the whole test: every tick uses one made-up instant, before the hold is up.
     scheduler.policy_mut().batch_linger = Duration::from_secs(1);
     let now = Instant::now();
     let batch = pool.submit(
@@ -712,7 +712,7 @@ fn the_waiting_queues_allocate_nothing_once_warm() {
     );
     let mut warm = 0;
     for round in 1..=20 {
-        // Three come on odd rounds and one on even, so one is left behind every other pass.
+        // Three come on odd rounds and one on even, so one is left behind every other tick.
         let fresh: Vec<Ticket<'_, Req, Res>> = (0..if round % 2 == 1 { 3 } else { 1 })
             .map(|_| pool.submit(Submission::new(Profile::write(), "unshared")))
             .collect();
@@ -739,8 +739,8 @@ fn the_waiting_queues_allocate_nothing_once_warm() {
     );
 }
 
-/// Holds and starvation timeout count from the pass that admits the request, not from its submission:
-/// each deadline here is the admitting pass's `now`, which is made up, plus the hold or the
+/// Holds and starvation timeout count from the tick that admits the request, not from its submission:
+/// each deadline here is the admitting tick's `now`, which is made up, plus the hold or the
 /// starvation timeout, whenever the request was submitted.
 #[test]
 fn next_is_the_earliest_of_the_hold_expiry_and_the_starvation_deadline() {
@@ -764,7 +764,7 @@ fn next_is_the_earliest_of_the_hold_expiry_and_the_starvation_deadline() {
     assert_eq!(
         ticked.wake_at,
         Some(attached_at + starvation_timeout),
-        "next is the starvation deadline, from the pass that admitted it"
+        "next is the starvation deadline, from the tick that admitted it"
     );
 
     let batch = pool.submit(
@@ -880,7 +880,7 @@ fn background_work_with_endless_starvation_timeout_reports_no_deadline() {
     );
 }
 
-/// A pass whose clock counts its reads: what departed, and how many reads.
+/// A tick whose clock counts its reads: what departed, and how many reads.
 fn counted<Req, Res>(scheduler: &mut Scheduler<Req, Res>, now: Instant) -> (Vec<Dispatch>, usize) {
     let mut reads = 0;
     let mut dispatches = Vec::new();
@@ -895,13 +895,13 @@ fn counted<Req, Res>(scheduler: &mut Scheduler<Req, Res>, now: Instant) -> (Vec<
 }
 
 #[test]
-fn a_pass_reads_the_clock_only_for_what_is_timed() {
+fn a_tick_reads_the_clock_only_for_what_is_timed() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     assert_eq!(
         counted(&mut scheduler, now).1,
         0,
-        "an idle pass reads nothing"
+        "an idle tick reads nothing"
     );
 
     // Unkeyed interactive writes: admitted, sent, retired and sent again, untimed.
@@ -918,7 +918,7 @@ fn a_pass_reads_the_clock_only_for_what_is_timed() {
     assert_eq!(b.state(), State::Done);
 
     // A keyed read is stamped as it departs, for the ride window; a follower joining in flight
-    // reads the same stamp's clock once more, in its own pass.
+    // reads the same stamp's clock once more, in its own tick.
     let leader = pool.submit(Submission::new(Profile::read(), "row").with_key(7));
     let (running, reads) = counted(&mut scheduler, now);
     assert_eq!((running.len(), reads), (1, 1), "stamped once");
@@ -927,7 +927,7 @@ fn a_pass_reads_the_clock_only_for_what_is_timed() {
     assert_eq!((dispatches.len(), reads), (0, 1), "the ride window");
     assert_eq!(follower.request().role(), Role::Follower);
 
-    // Background work waiting for a slot: its starvation timeout is timed, once a pass however many
+    // Background work waiting for a slot: its starvation timeout is timed, once a tick however many
     // decisions use it.
     let _background = pool.submit(Submission::new(
         Profile::write().with_priority(Priority::Background),
@@ -955,11 +955,11 @@ fn a_pass_reads_the_clock_only_for_what_is_timed() {
     counted(&mut scheduler, now);
 }
 
-/// Background work and held batches are timed from the pass that admits them, which reads its
+/// Background work and held batches are timed from the tick that admits them, which reads its
 /// clock once however many it admits; the work beside them that needs no time costs nothing
-/// more. The hold and the starvation timeout count from that pass's instant.
+/// more. The hold and the starvation timeout count from that tick's instant.
 #[test]
-fn timed_work_is_stamped_by_the_pass_that_admits_it_with_one_read() {
+fn timed_work_is_stamped_by_the_tick_that_admits_it_with_one_read() {
     let (pool, mut scheduler) = pool(1);
     let linger = Duration::from_millis(5);
     scheduler.policy_mut().batch_linger = linger;
@@ -996,10 +996,10 @@ fn timed_work_is_stamped_by_the_pass_that_admits_it_with_one_read() {
     assert_eq!(
         ticked.wake_at,
         Some(attached_at + linger),
-        "the hold is up first, counted from the admitting pass"
+        "the hold is up first, counted from the admitting tick"
     );
     // The hold runs out: the batch is no longer held, though it still has no slot, and the
-    // starvation timeout is what is timed now, from the same pass.
+    // starvation timeout is what is timed now, from the same tick.
     let (ticked, dispatches) = timed(&mut scheduler, attached_at + linger);
     assert!(dispatches.is_empty(), "no slot");
     assert_eq!(ticked.wake_at, Some(attached_at + starvation_timeout));
@@ -1007,9 +1007,9 @@ fn timed_work_is_stamped_by_the_pass_that_admits_it_with_one_read() {
 }
 
 /// Best-effort work needs no time, so it is admitted untimed. Promoted to background while it
-/// waits, here behind a raised fence, it counts its starvation timeout from the pass that moves it.
+/// waits, here behind a raised fence, it counts its starvation timeout from the tick that moves it.
 #[test]
-fn work_promoted_to_background_counts_its_starvation_timeout_from_the_pass_that_moves_it() {
+fn work_promoted_to_background_counts_its_starvation_timeout_from_the_tick_that_moves_it() {
     let (pool, mut scheduler) = pool(1);
     let starvation_timeout = scheduler.policy().starvation_timeout;
     let now = Instant::now();
@@ -1036,7 +1036,7 @@ fn work_promoted_to_background_counts_its_starvation_timeout_from_the_pass_that_
     assert_eq!(
         ticked.wake_at,
         Some(moved + starvation_timeout),
-        "background now, from the pass that moved it"
+        "background now, from the tick that moved it"
     );
     let (ticked, _) = counted_timed(&mut scheduler, moved + starvation_timeout / 2);
     assert_eq!(
@@ -1080,11 +1080,11 @@ fn counted_timed<Req, Res>(
     (ticked, dispatches)
 }
 
-/// A pass takes at most a ring's capacity from each ring: all it can hold, so every ring is
-/// swept every pass, but a ring refilled while the pass runs is not followed for ever. What
-/// is left waits for the next pass, which the bell makes sure of.
+/// A tick takes at most a ring's capacity from each ring: all it can hold, so every ring is
+/// swept every tick, but a ring refilled while the tick runs is not followed for ever. What
+/// is left waits for the next tick, which the bell makes sure of.
 #[test]
-fn a_pass_takes_at_most_a_ring_from_each_ring_and_rings_for_the_rest() {
+fn a_tick_takes_at_most_a_ring_from_each_ring_and_rings_for_the_rest() {
     const N: u16 = 4;
     let (pool, mut scheduler) = Pool::<Req, Res>::new(N, N, Policy::for_slots(N));
     let now = Instant::now();
@@ -1110,7 +1110,7 @@ fn a_pass_takes_at_most_a_ring_from_each_ring_and_rings_for_the_rest() {
             thread::yield_now();
         }
         assert!(tick(&mut scheduler, now).is_empty(), "nothing live in it");
-        // Each pushes once the pass has made room: while it runs, or as soon after as the
+        // Each pushes once the tick has made room: while it runs, or as soon after as the
         // system gives its thread a processor.
         let tickets: Vec<Ticket<'_, Req, Res>> = submitters
             .into_iter()
@@ -1119,11 +1119,11 @@ fn a_pass_takes_at_most_a_ring_from_each_ring_and_rings_for_the_rest() {
         assert_eq!(
             ring.len(),
             2,
-            "a ring's worth taken and no more: the two pushed as the pass made room are left"
+            "a ring's worth taken and no more: the two pushed as the tick made room are left"
         );
         assert!(!scheduler.try_park(), "rung: there is more to take");
         let dispatches = tick(&mut scheduler, now);
-        assert_eq!(dispatches.len(), 2, "the next pass takes them");
+        assert_eq!(dispatches.len(), 2, "the next tick takes them");
         assert!(queue.is_empty());
         for dispatch in &dispatches {
             pool.complete(dispatch);
@@ -1135,11 +1135,11 @@ fn a_pass_takes_at_most_a_ring_from_each_ring_and_rings_for_the_rest() {
 }
 
 /// A request promoted twice leaves a stale entry in each ring below the one that has it. The
-/// pass sweeps them all, every pass, however many live entries the rings above hold, so they
+/// tick sweeps them all, every tick, however many live entries the rings above hold, so they
 /// never pile up: a lower ring that filled with them would stall its next push, and for ever
 /// if the push came from a runner inline on the scheduler's own thread.
 #[test]
-fn stale_entries_of_requests_promoted_twice_are_swept_every_pass() {
+fn stale_entries_of_requests_promoted_twice_are_swept_every_tick() {
     const N: u16 = 4;
     let (pool, mut scheduler) = Pool::<Req, Res>::new(N, N, Policy::for_slots(N));
     let now = Instant::now();
@@ -1171,7 +1171,7 @@ fn stale_entries_of_requests_promoted_twice_are_swept_every_pass() {
 /// The same, with a runner inline in dispatch that submits a background follow-up on the
 /// scheduler's own thread, in rounds that overlap. Were the stale entries left to pile up, the
 /// follow-up would find the background ring full and wait for its one consumer, the thread it
-/// runs on, and the pass would never return.
+/// runs on, and the tick would never return.
 #[test]
 fn a_runner_inline_in_dispatch_that_submits_finds_room_in_its_ring() {
     let (done_tx, done_rx) = std::sync::mpsc::channel::<String>();
@@ -1184,7 +1184,7 @@ fn a_runner_inline_in_dispatch_that_submits_finds_room_in_its_ring() {
         let follow_up = core::cell::Cell::new(false);
         let mut previous: Vec<Ticket<'_, Req, Res>> = Vec::new();
         for round in 0..4 {
-            // Last round's tickets go now; this round's pass finishes their requests.
+            // Last round's tickets go now; this round's tick finishes their requests.
             previous.clear();
             let tickets: Vec<Ticket<'_, Req, Res>> =
                 (0..N / 2).map(|_| pool.submit(background)).collect();
@@ -1193,12 +1193,12 @@ fn a_runner_inline_in_dispatch_that_submits_finds_room_in_its_ring() {
                 ticket.promote(Priority::Critical);
             }
             // Only once the ring would have filled, had the stale entries been left: a
-            // follow-up holds its index until the next pass rejects it, and the pool has four.
+            // follow-up holds its index until the next tick rejects it, and the pool has four.
             follow_up.set(round == 3);
             let ring = pool.shared().queue.ring(Priority::Background);
             done_tx
                 .send(format!(
-                    "round {round}: background ring {} of {} before its pass",
+                    "round {round}: background ring {} of {} before its tick",
                     ring.len(),
                     ring.capacity()
                 ))
@@ -1238,7 +1238,7 @@ fn a_runner_inline_in_dispatch_that_submits_finds_room_in_its_ring() {
                 panic!("the scenario panicked:\n{}", log.join("\n"))
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
-                "the pass never returned: its runner waits on a full ring for the pass\n{}",
+                "the tick never returned: its runner waits on a full ring for the tick\n{}",
                 log.join("\n")
             ),
         }
@@ -1247,7 +1247,7 @@ fn a_runner_inline_in_dispatch_that_submits_finds_room_in_its_ring() {
 }
 
 #[test]
-fn a_pass_ends_under_a_flood_of_requests_submitted_and_dropped() {
+fn a_tick_ends_under_a_flood_of_requests_submitted_and_dropped() {
     let (pool, mut scheduler) = pool(2);
     let stop = AtomicBool::new(false);
     let (pool, stop) = (&pool, &stop);
@@ -1259,7 +1259,7 @@ fn a_pass_ends_under_a_flood_of_requests_submitted_and_dropped() {
                 }
             });
         }
-        // Each pass returns, however fast the flood refills what it frees.
+        // Each tick returns, however fast the flood refills what it frees.
         let deadline = Instant::now() + Duration::from_secs(if cfg!(miri) { 600 } else { 10 });
         for _ in 0..if cfg!(miri) { 3 } else { 200 } {
             for dispatch in tick(&mut scheduler, Instant::now()) {
@@ -2286,7 +2286,7 @@ fn a_ride_of_a_waiting_ride_of_a_finished_request_reads_the_answer() {
 }
 
 /// The same with both rides taken while the group is in flight, and the group retired in the
-/// pass that attaches them: retiring comes before admitting, so both find the leader done.
+/// tick that attaches them: retiring comes before admitting, so both find the leader done.
 #[test]
 fn a_ride_of_a_waiting_ride_of_a_group_that_retires_first_reads_the_answer() {
     let (pool, mut scheduler) = pool(1);
@@ -2384,7 +2384,7 @@ fn a_ride_promoted_past_its_target_is_attached_after_it() {
 }
 
 /// The window [`Ticket::promote`] leaves open, by hand: the priority is raised in the word, a
-/// ride is taken at it, and the scheduler passes before the promotion's push. The ride is
+/// ride is taken at it, and the scheduler ticks before the promotion's push. The ride is
 /// popped from a ring its target is not in yet, and attached after it all the same.
 #[test]
 fn a_ride_taken_mid_promotion_of_its_target_is_attached_after_it() {
@@ -2421,7 +2421,7 @@ fn a_ride_taken_mid_promotion_of_its_target_is_attached_after_it() {
 }
 
 /// The same window, with the ride taken before it opens: the ride sits behind its target in the
-/// ring they share, the target's priority is raised in the word, and the scheduler passes before
+/// ring they share, the target's priority is raised in the word, and the scheduler ticks before
 /// the promotion's push. The target's entry is left to the ring above, and the ride behind it is
 /// attached after the target all the same.
 #[test]
@@ -2782,7 +2782,7 @@ fn a_long_chain_of_rides_drops_on_a_small_stack() {
         .unwrap();
 }
 
-/// A chain of leaders sixty thousand long, made by hand, as no pass now leaves one: the last
+/// A chain of leaders sixty thousand long, made by hand, as no tick now leaves one: the last
 /// reader out of its far end releases the whole chain, in a loop, on a small stack.
 #[test]
 fn a_release_walks_a_chain_of_any_length_in_a_loop() {
@@ -2826,7 +2826,7 @@ fn a_release_walks_a_chain_of_any_length_in_a_loop() {
 }
 
 /// The scheduler's adds do not look for the limit: a ride it follows to a leader at 2^30 readers,
-/// attached or done, is attached or finished all the same, and no pass panics.
+/// attached or done, is attached or finished all the same, and no tick panics.
 #[test]
 fn a_ride_followed_to_a_leader_at_the_limit_does_not_panic_the_scheduler() {
     let (pool, mut scheduler) = pool(1);
@@ -3201,7 +3201,7 @@ fn driven(policy: Policy) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
 
 /// With no room the scheduler could only attach a submission and leave its group waiting. So
 /// the submission marks its rank, as the scheduler would have, and rings nobody: whoever
-/// gives the slot back rings, and one pass attaches the request and sends it off.
+/// gives the slot back rings, and one tick attaches the request and sends it off.
 #[test]
 fn a_submission_that_finds_no_room_marks_its_rank_and_rings_nobody() {
     let (pool, mut scheduler) = driven(Policy::for_slots(1));
@@ -3227,7 +3227,7 @@ fn a_submission_that_finds_no_room_marks_its_rank_and_rings_nobody() {
     pool.complete(&running[0]);
     assert!(scheduler.notified(), "by whoever gave the slot back");
     let next = tick(&mut scheduler, now);
-    assert_eq!(next.len(), 1, "attached and sent off by the one pass");
+    assert_eq!(next.len(), 1, "attached and sent off by the one tick");
     assert_eq!(next[0].leader, second.index());
     assert_eq!(pool.status().queued(), 0, "and nothing waits at its rank");
     pool.complete(&next[0]);
@@ -3244,7 +3244,7 @@ fn a_lease_given_back_rings_for_a_submission_that_marked_its_rank() {
     let Poll::Ready(Ok(permit)) = Pin::new(&mut acquire).poll(&mut cx) else {
         panic!("room")
     };
-    // A pass since the lease took the slot has said that the pool is full.
+    // A tick since the lease took the slot has said that the pool is full.
     assert!(tick(&mut scheduler, Instant::now()).is_empty());
     assert!(scheduler.try_park());
     let submitted = pool.submit(Submission::new(Profile::write(), "b"));
@@ -3273,11 +3273,11 @@ fn a_lease_given_back_rings_for_a_submission_that_marked_its_rank() {
     ));
 }
 
-/// A submission goes by what the last pass said of the pool before it looks for itself. A
-/// pool that has filled since, under leases no pass saw, is one it rings in, as it always
-/// did; the pass it rings for says the pool is full, and the next submission rings nobody.
+/// A submission goes by what the last tick said of the pool before it looks for itself. A
+/// pool that has filled since, under leases no tick saw, is one it rings in, as it always
+/// did; the tick it rings for says the pool is full, and the next submission rings nobody.
 #[test]
-fn a_submission_to_a_pool_that_filled_since_the_last_pass_rings_and_the_next_does_not() {
+fn a_submission_to_a_pool_that_filled_since_the_last_tick_rings_and_the_next_does_not() {
     let (pool, mut scheduler) = driven(Policy::for_slots(1));
     let mut cx = Context::from_waker(Waker::noop());
     let mut acquire = pool.acquire(Profile::write());
@@ -3285,11 +3285,11 @@ fn a_submission_to_a_pool_that_filled_since_the_last_pass_rings_and_the_next_doe
         panic!("room")
     };
     let first = pool.submit(Submission::new(Profile::write(), "a"));
-    assert!(scheduler.notified(), "no pass has seen the pool full");
+    assert!(scheduler.notified(), "no tick has seen the pool full");
     assert!(tick(&mut scheduler, Instant::now()).is_empty());
     assert!(scheduler.try_park());
     let _second = pool.submit(Submission::new(Profile::write(), "b"));
-    assert!(!scheduler.notified(), "the pass it rang for has");
+    assert!(!scheduler.notified(), "the tick it rang for has");
 
     drop(permit);
     assert!(scheduler.notified(), "the give-back finds the rank marked");
@@ -3321,10 +3321,10 @@ fn a_submission_that_owes_a_ring_rings_though_it_finds_no_room() {
     assert!(scheduler.notified());
 }
 
-/// A pass says whether it leaves the pool with no room for interactive work, which a
+/// A tick says whether it leaves the pool with no room for interactive work, which a
 /// submission goes by before it looks for itself; and says so again once there is room.
 #[test]
-fn a_pass_says_when_it_leaves_the_pool_full_and_when_it_leaves_room() {
+fn a_tick_says_when_it_leaves_the_pool_full_and_when_it_leaves_room() {
     let (pool, mut scheduler) = driven(Policy::for_slots(1));
     let now = Instant::now();
     let tight = || pool.shared().tight.load(Ordering::Relaxed);
@@ -3332,17 +3332,17 @@ fn a_pass_says_when_it_leaves_the_pool_full_and_when_it_leaves_room() {
     let _first = pool.submit(Submission::new(Profile::write(), "a"));
     let sent = tick(&mut scheduler, now);
     assert_eq!(sent.len(), 1);
-    assert!(tight(), "the pass took the one slot");
+    assert!(tight(), "the tick took the one slot");
     pool.complete(&sent[0]);
     tick(&mut scheduler, now);
-    assert!(!tight(), "and the pass after found it back");
+    assert!(!tight(), "and the tick after found it back");
 }
 
 /// A runner finishes every member it was sent with as it completes the group, and wakes
 /// them: with nothing waiting for the slot it rings nobody, and the group waits to be
-/// retired by whatever pass comes next.
+/// retired by whatever tick comes next.
 #[test]
-fn a_batch_is_finished_by_its_runner_with_no_pass_and_no_ring() {
+fn a_batch_is_finished_by_its_runner_with_no_tick_and_no_ring() {
     let (pool, mut scheduler) = driven(Policy::for_slots(1));
     let now = Instant::now();
     let mut cx = Context::from_waker(Waker::noop());
@@ -3380,7 +3380,7 @@ fn a_batch_is_finished_by_its_runner_with_no_pass_and_no_ring() {
 
 /// A group still open to followers as it leaves may take one by its key at any moment, as a
 /// reader of its leader's cell: its runner leaves its members to the scheduler, which
-/// finishes them on the pass the completion rings for, as it always did.
+/// finishes them on the tick the completion rings for, as it always did.
 #[test]
 fn a_group_open_to_followers_is_finished_by_the_scheduler() {
     let (pool, mut scheduler) = driven(Policy::for_slots(1));
@@ -3400,7 +3400,7 @@ fn a_group_open_to_followers_is_finished_by_the_scheduler() {
 
 /// A ride, by name, of a request whose group has left for a runner that finishes whom it was
 /// sent with boards after them, on a list of its own: the runner was not sent with it, and
-/// rings for it as it completes the group, and the pass that comes finishes it, reading the
+/// rings for it as it completes the group, and the tick that comes finishes it, reading the
 /// answer the runner put.
 #[test]
 fn a_ride_attached_after_its_group_left_is_rung_for_and_finished_by_the_scheduler() {
@@ -3434,7 +3434,7 @@ fn a_ride_attached_after_its_group_left_is_rung_for_and_finished_by_the_schedule
 /// A runner ends its group and then finishes whom it was sent with. A ride, by name, attached
 /// in the group between the two finds the group over in the word its boarding returns, and the
 /// scheduler finishes it there and then: the runner read no word of it, and rings for
-/// nobody. Here the runner's completion is taken in its two halves, with a pass between.
+/// nobody. Here the runner's completion is taken in its two halves, with a tick between.
 #[test]
 fn a_ride_that_boards_as_its_runner_ends_the_group_is_finished_by_the_scheduler() {
     let (pool, mut scheduler) = driven(Policy::for_slots(1));
@@ -3497,7 +3497,7 @@ fn a_runner_finishes_whom_its_group_was_sent_with_not_whom_its_dispatch_names() 
 }
 
 /// A pool keeps a group to spare for every slot, so that groups whose runners have finished
-/// their members can wait for a pass to retire them. One too large for that, whose group
+/// their members can wait for a tick to retire them. One too large for that, whose group
 /// indices would run out, keeps one for each request, and its scheduler finishes every
 /// member, as it always did.
 #[test]
@@ -3572,7 +3572,7 @@ fn a_submission_the_scheduler_has_something_to_decide_for_rings() {
     lingers.batch_linger = Duration::from_millis(1);
     assert!(
         !quiet(lingers, true, Submission::new(batch, "b").with_key(7)),
-        "a batch's hold counts from the pass that attaches it"
+        "a batch's hold counts from the tick that attaches it"
     );
     let mut picky = one();
     picky.accepts = |profile| profile.priority() != Priority::Critical;
@@ -3582,10 +3582,10 @@ fn a_submission_the_scheduler_has_something_to_decide_for_rings() {
     );
 }
 
-/// A mark with nothing behind it is cleared by the next pass: a submission's own, whose
-/// request a pass had popped before the mark landed.
+/// A mark with nothing behind it is cleared by the next tick: a submission's own, whose
+/// request a tick had popped before the mark landed.
 #[test]
-fn a_mark_with_nothing_waiting_behind_it_is_cleared_by_the_next_pass() {
+fn a_mark_with_nothing_waiting_behind_it_is_cleared_by_the_next_tick() {
     let (pool, mut scheduler) = driven(Policy::for_slots(1));
     pool.shared()
         .status
@@ -3609,10 +3609,10 @@ fn row() -> Submission<Req> {
         .with_max_batch_size(3)
 }
 
-/// A pass says whether it leaves a batch that boards, for a request that batches to go by
+/// A tick says whether it leaves a batch that boards, for a request that batches to go by
 /// before it looks at its key's word; and says so again once none does.
 #[test]
-fn a_pass_says_when_it_leaves_a_batch_that_boards_and_when_it_leaves_none() {
+fn a_tick_says_when_it_leaves_a_batch_that_boards_and_when_it_leaves_none() {
     let (pool, mut scheduler) = holding();
     let now = Instant::now();
     assert!(!pool.shared().published.open_batches());
@@ -3650,7 +3650,7 @@ fn a_batch_with_one_seat_left_does_not_board() {
 
 /// A batch the scheduler holds back to grow says so in its key's word. A request that
 /// would only be attached to it takes a seat there, and rings nobody; the last seat rings,
-/// and the pass that brings attaches everyone and sends the batch off.
+/// and the tick that brings attaches everyone and sends the batch off.
 #[test]
 fn a_request_for_a_batch_that_boards_takes_a_seat_and_rings_nobody() {
     let (pool, mut scheduler) = holding();
@@ -3688,7 +3688,7 @@ fn a_request_for_a_batch_that_boards_takes_a_seat_and_rings_nobody() {
 }
 
 /// With seats to spare the batch leaves when its hold is up, with whoever took one: the
-/// hold's end brings the pass, and the pass finds them in their rings.
+/// hold's end brings the tick, and the tick finds them in their rings.
 #[test]
 fn a_batch_that_boards_leaves_with_whoever_took_a_seat_when_its_hold_is_up() {
     let (pool, mut scheduler) = holding();
@@ -3703,7 +3703,7 @@ fn a_batch_that_boards_leaves_with_whoever_took_a_seat_when_its_hold_is_up() {
     assert!(scheduler.try_park());
     let rest: Vec<_> = (0..5).map(|_| pool.submit(asked())).collect();
     assert!(!scheduler.notified(), "none of them rings");
-    // A pass for something else attaches them, and says again that the batch boards.
+    // A tick for something else attaches them, and says again that the batch boards.
     let (ticked, dispatches) = timed(&mut scheduler, now + linger / 2);
     assert!(dispatches.is_empty(), "still held");
     assert_eq!(ticked.wake_at, Some(now + linger));

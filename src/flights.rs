@@ -2,7 +2,7 @@
 //!
 //! A caller that [enters](crate::Pool::enter) for a key leads that key's *flight* itself when
 //! it can: it writes its request into the key's slot here, takes a slot of the pool as a
-//! lease does, and runs the work, with no group, no pass and no wake. A caller that finds a
+//! lease does, and runs the work, with no group, no tick and no wake. A caller that finds a
 //! flight for its key in the slot joins it there, by one compare-and-swap, and the leader
 //! answers it and wakes it as the flight ends. The scheduler's own table of open groups is its
 //! alone, so what both sides need to know is kept here: two words for each of a fixed number
@@ -71,10 +71,10 @@
 //! left, in its low byte, with the batch's cap in its high byte; the field of the priority a
 //! flight waits at says the batch's; and the tag is its key's.
 //!
-//! A pass could do nothing for a request that joins such a batch but seat it. So the
+//! A tick could do nothing for a request that joins such a batch but seat it. So the
 //! request, pushed for the scheduler as ever, takes a seat by one compare-and-swap and does
 //! not ring; whoever takes the last seat rings, since a full batch leaves. The scheduler
-//! takes the word back at the start of every pass, by the one `fetch_and` that ends a
+//! takes the word back at the start of every tick, by the one `fetch_and` that ends a
 //! flight, before it looks at its rings, and says it again as it leaves the batch held. A
 //! request that took its seat before that pushed before it did, so it is in the ring by
 //! then; one that comes after finds no seat, and rings.
@@ -363,7 +363,7 @@ impl Flights {
     ///
     /// The word is where the flight's priority is kept because every party reads it there. A
     /// caller joins by it; the scheduler queues the leader's group by it, when the leader
-    /// comes for one; and a leader that waits where no pass finds it looks at it once it is
+    /// comes for one; and a leader that waits where no tick finds it looks at it once it is
     /// there ([`look_after`](Flights::look_after)), and rings if it was moved up meanwhile.
     #[inline]
     pub(crate) fn raise(&self, key: u64, seen: FlightView, rank: u8) -> bool {

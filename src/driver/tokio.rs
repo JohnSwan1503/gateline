@@ -1,6 +1,6 @@
 //! The tokio driver: the scheduler as one task on the runtime.
 //!
-//! The task does what the thread driver does, with the sleep swapped out. Between passes it
+//! The task does what the thread driver does, with the sleep swapped out. Between ticks it
 //! waits on the pool's own waker slot, a `SharedWaker`: it registers its waker, then parks
 //! the bell, so the producer whose ring finds the bell parked wakes it, a `fetch_or` and a
 //! `fetch_and` and the waker's wake, from any thread, so callers on plain threads and runners
@@ -9,22 +9,22 @@
 //! the dispatch closure runs inside it, and should hand the dispatch on (a channel send,
 //! `tokio::spawn`) and return.
 //!
-//! It is a good citizen of the runtime. Each pass spends a unit of the task's cooperative
+//! It is a good citizen of the runtime. Each tick spends a unit of the task's cooperative
 //! budget, and so does each group it sends, so a task that keeps finding work, as under a
 //! flood from other threads, yields to the runtime after its budget as tokio's own resources
-//! do, and a current-thread runtime's other tasks still run. A pass is bounded too; see
+//! do, and a current-thread runtime's other tasks still run. A tick is bounded too; see
 //! [`Scheduler::tick`].
 //!
 //! ## Combining
 //!
 //! [`spawn_combining`] lets the caller whose ring finds the scheduler asleep do the
-//! scheduler's work itself, there and then, rather than wake the task and wait for it: a pass
+//! scheduler's work itself, there and then, rather than wake the task and wait for it: a tick
 //! or a few on the caller's own thread, after which it puts the scheduler back to sleep and
 //! carries on. A request that would have cost a wake of the task and a wake back costs neither.
-//! Only that one ring does it. While the task is awake nobody else passes, so under load the
+//! Only that one ring does it. While the task is awake nobody else ticks, so under load the
 //! scheduler is one task, as it is without combining, and nobody queues for it.
 //!
-//! Under it a submission that leaves nothing to decide makes no pass at all: with room, and
+//! Under it a submission that leaves nothing to decide makes no tick at all: with room, and
 //! nothing waiting at its priority or above, its caller takes the slot and calls the dispatch
 //! closure itself, whoever else is calling it; see [`Pool::submit`]. So the closure is one any
 //! number of threads may call at once, `Fn` and `Sync`, and takes no lock of the driver's.
@@ -36,7 +36,7 @@
 //! And only a caller that would wait anyway: one that submits, rides, promotes, queues for a
 //! lease or enters, and a runner that completes a group and returns. A caller with work of its
 //! own to get on with, one giving a lease back or finishing a group it led, wakes the task and
-//! goes: dropping a lease never runs anybody else's pass.
+//! goes: dropping a lease never runs anybody else's tick.
 //!
 //! Tokio's timer ticks once a millisecond, and a deadline resolves to the tick after it. So a
 //! batch hold or a starvation timeout under a millisecond lands on the next tick, up to a millisecond
@@ -124,8 +124,8 @@ pub struct Handle {
 /// Spawn a task on the current runtime that drives `scheduler` until told to
 /// [`stop`](Handle::stop). Call it from inside the runtime, as `tokio::spawn` requires.
 ///
-/// The task passes, then waits if the scheduler says it may: for the next ring, or for the
-/// deadline the pass named, whichever comes first. The pool's ring is wired before the task
+/// The task ticks, then waits if the scheduler says it may: for the next ring, or for the
+/// deadline the tick named, whichever comes first. The pool's ring is wired before the task
 /// exists, so no ring is lost. Keep a clone of `pool` to submit with; this one is only used to
 /// wire the ring.
 ///
@@ -162,7 +162,7 @@ where
 ///
 /// So `dispatch` runs in the task, or on a thread that submits or completes a group, and on
 /// several of them at once: a caller whose submission leaves nothing to decide calls it with
-/// no pass and no lock, while others do the same and while a pass calls it too. That is why
+/// no tick and no lock, while others do the same and while a tick calls it too. That is why
 /// it is `Fn` and `Sync`, where [`spawn`] takes any `FnMut`: what it keeps between calls it
 /// keeps as anything shared between threads is kept. A [`Dispatch`] handed over by its own
 /// caller names no group. If the closure needs the runtime, to spawn a runner say, every
@@ -182,8 +182,8 @@ where
 /// each dispatch to a runner that owns the handle, over a channel say, and end the runner
 /// with the pool; or use [`spawn`], whose task owns its dispatch and drops it as it ends.
 ///
-/// A pass a caller runs spends none of the task's cooperative budget, and the task may wait
-/// for a caller to finish a pass, a few at most, before its own. When the task ends it takes
+/// A tick a caller runs spends none of the task's cooperative budget, and the task may wait
+/// for a caller to finish a tick, a few at most, before its own. When the task ends it takes
 /// the scheduler with it, and no caller passes after that.
 ///
 /// ## Panics
@@ -209,7 +209,7 @@ where
     pool.hand_clock(Instant::now);
     pool.on_notify_as(move |notifier| match notifier {
         Notifier::Waits => combine(&notifiers, &for_notify.waker),
-        // It has work of its own to get on with: the task's wake is cheaper to it than a pass.
+        // It has work of its own to get on with: the task's wake is cheaper to it than a tick.
         Notifier::RunsOn => wake_driver(&for_notify.waker),
     });
     // A caller that forms its own dispatch dispatches it too, with no lock: the scheduler
@@ -247,14 +247,14 @@ fn wake_driver(waker: &SharedWaker) {
 const COMBINE: usize = 4;
 
 /// A ring found the scheduler parked, so this thread owns its wake, and spends it here: it
-/// passes in the task's place. After a pass it parks the bell again, as the task would have,
+/// passes in the task's place. After a tick it parks the bell again, as the task would have,
 /// and if that holds, the task sleeps on and the next ring to find the bell parked does the
-/// same. If the park fails, something rang during the pass, and it passes again.
+/// same. If the park fails, something rang during the tick, and it passes again.
 ///
 /// It hands back to the task, by waking it, in three cases. The task holds the lock: it is on
 /// its way to sleep or already up, and either way this ring found the bell parked and owes
-/// the wake. A pass named a deadline: the task holds the timer. Or the passes are spent. In
-/// the last two the passes here have looked at the bell, so it is rung again first: a task
+/// the wake. A tick named a deadline: the task holds the timer. Or the ticks are spent. In
+/// the last two the ticks here have looked at the bell, so it is rung again first: a task
 /// woken to a quiet bell would park at once and pass nothing.
 ///
 /// Once the task has ended there is no scheduler to pass with, and nobody to wake.
@@ -288,7 +288,7 @@ where
     wake_driver(waker);
 }
 
-/// The scheduler and its dispatch: what a pass needs.
+/// The scheduler and its dispatch: what a tick needs.
 struct Own<Req, Res, D> {
     scheduler: Scheduler<Req, Res>,
     dispatch: D,
@@ -305,7 +305,7 @@ impl<Req, Res, D> Drop for Shared<Req, Res, D> {
     /// as it takes its waker out of the slot. A ringer that comes after finds nothing to pass
     /// with.
     fn drop(&mut self) {
-        // Whatever state a pass that panicked left it in: it is dropped, not passed with.
+        // Whatever state a tick that panicked left it in: it is dropped, not passed with.
         let own = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
         drop(own);
     }
@@ -331,15 +331,15 @@ impl<Req, Res, D: FnMut(Dispatch)> SchedulerAccess<Req, Res> for Own<Req, Res, D
 }
 
 impl<Req, Res, D: FnMut(Dispatch)> SchedulerAccess<Req, Res> for Shared<Req, Res, D> {
-    /// A pass that panicked under the lock left the scheduler half way through one, which no
-    /// later pass repairs; see [`Scheduler::tick`]. So the poison is passed on, and ends the
+    /// A tick that panicked under the lock left the scheduler half way through one, which no
+    /// later tick repairs; see [`Scheduler::tick`]. So the poison is passed on, and ends the
     /// task.
     #[inline]
     fn with<R>(
         &mut self,
         turn: impl FnOnce(&mut Scheduler<Req, Res>, &mut dyn FnMut(Dispatch)) -> R,
     ) -> R {
-        let mut held = self.0.lock().expect("a pass panicked on another thread");
+        let mut held = self.0.lock().expect("a tick panicked on another thread");
         let Own {
             scheduler,
             dispatch,
@@ -348,13 +348,13 @@ impl<Req, Res, D: FnMut(Dispatch)> SchedulerAccess<Req, Res> for Shared<Req, Res
     }
 }
 
-/// The loop. A pass, then a wait if nothing rang during it, until a pass after `stop` sends
-/// nothing. The pass reads the clock only if it has something timed to decide.
+/// The loop. A tick, then a wait if nothing rang during it, until a tick after `stop` sends
+/// nothing. The tick reads the clock only if it has something timed to decide.
 ///
 /// The wait registers the task's waker before it parks the bell, and looks at the stop flag
 /// between the two. A producer whose ring finds the bell parked parked it after the waker was
 /// in, so its wake finds the waker, or crosses the registration and has the registrar wake
-/// itself; a ring before the park makes the park fail and the task pass again. A stop stores
+/// itself; a ring before the park makes the park fail and the task tick again. A stop stores
 /// its flag, then wakes, so the wait either sees the flag or is woken.
 async fn serve<Req, Res>(
     mut access: impl SchedulerAccess<Req, Res>,
@@ -374,14 +374,14 @@ async fn serve<Req, Res>(
         if wake.stop.load(Ordering::Acquire) && tick.dispatched == 0 {
             return;
         }
-        // A unit of the task's budget for the pass and one for each group sent: a task that
-        // keeps finding work yields when its budget runs out. A pass is charged a budget's
-        // worth at most, so even a pass that sent thousands yields once, not once a hundred.
+        // A unit of the task's budget for the tick and one for each group sent: a task that
+        // keeps finding work yields when its budget runs out. A tick is charged a budget's
+        // worth at most, so even a tick that sent thousands yields once, not once a hundred.
         for _ in 0..=tick.dispatched.min(BUDGET) {
             consume_budget().await;
         }
         if notified {
-            // Rung during the pass, by a caller or by a runner's complete: pass again, with
+            // Rung during the tick, by a caller or by a runner's complete: tick again, with
             // no need to register or park first.
             continue;
         }
@@ -414,7 +414,7 @@ async fn serve<Req, Res>(
 }
 
 impl Handle {
-    /// Ask the task to stop. It returns at the end of the first pass after this that sends
+    /// Ask the task to stop. It returns at the end of the first tick after this that sends
     /// nothing. Requests still waiting stay waiting. One store and one wake; call it from
     /// anywhere.
     pub fn stop(&self) {

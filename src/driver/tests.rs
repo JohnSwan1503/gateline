@@ -238,7 +238,7 @@ fn a_driver_told_not_to_spin_parks_at_once() {
 }
 
 /// A spin can be long: up to a second, with the ceiling raised, after a ring that came long
-/// after the pass before it. A stop ends it at once, not when it runs out.
+/// after the tick before it. A stop ends it at once, not when it runs out.
 #[test]
 fn a_stop_ends_a_long_spin_at_once() {
     let (pool, handle) = serve(1);

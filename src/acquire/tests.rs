@@ -50,7 +50,7 @@ fn at(priority: Priority) -> Profile {
     Profile::write().with_priority(priority)
 }
 
-/// A pass, collecting what it dispatches. By a clock that stands still: background work is
+/// A tick, collecting what it dispatches. By a clock that stands still: background work is
 /// overdue when a test says so, not when the machine was slow.
 fn tick(scheduler: &mut Scheduler<Req, Res>) -> Vec<Dispatch> {
     let mut dispatches = Vec::new();
@@ -284,7 +284,7 @@ fn an_overdue_background_group_holds_back_interactive_leases_too() {
     let interactive = queued(&pool, Profile::write());
     assert!(
         fast_or_none(&pool, at(Priority::Critical)).is_some(),
-        "critical still passes"
+        "critical still ticks"
     );
     let [first, ..] = held;
     drop(first);
@@ -521,7 +521,7 @@ fn dispatched_requests_still_go_to_the_dispatch_closure() {
 fn leases_follow_the_policy_the_scheduler_has_now() {
     let (pool, mut scheduler) = pool(4);
     scheduler.policy_mut().slot_limits[INTERACTIVE.index()] = 1;
-    // Not yet published: the old limit stands until the next pass.
+    // Not yet published: the old limit stands until the next tick.
     let a = fast(&pool, Profile::write());
     let b = fast(&pool, Profile::write());
     drop((a, b));
@@ -632,7 +632,7 @@ fn leases_from_many_threads_never_hold_more_than_the_slots() {
     });
     let _ = stop;
     // Quiescent first: a caller completes a granted lease after its last poll, and the driver
-    // retires it on a pass after that. A stop asked before then ends the driver with the group
+    // retires it on a tick after that. A stop asked before then ends the driver with the group
     // unretired and its request claimed, which is the driver's missing drain, not a lease's.
     let deadline = Instant::now() + Duration::from_secs(if cfg!(miri) { 600 } else { 30 });
     while pool.status() != crate::status::PoolStatus::new(SLOTS)

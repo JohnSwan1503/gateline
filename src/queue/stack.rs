@@ -169,8 +169,8 @@ impl StackConsumer {
     #[inline]
     pub fn take_all(&mut self) {
         let stack = &*self.stack;
-        // A look before the swap: a pass with nothing to retire leaves the line as it is.
-        // Only a look: whoever puts rings the bell after, and the pass looked at the bell
+        // A look before the swap: a tick with nothing to retire leaves the line as it is.
+        // Only a look: whoever puts rings the bell after, and the tick looked at the bell
         // before, so what this misses is rung for.
         if self.rest == 0 && stack.top.load(Ordering::Relaxed) != 0 {
             self.rest = stack.top.swap(0, Ordering::Acquire);
@@ -422,7 +422,7 @@ mod loom_tests {
     /// A place is put at again as soon as its value is popped, while the consumer still holds
     /// what lay under it and another thread puts: nothing under it is lost, and nothing is
     /// popped twice. This is a group whose leader went away, popped and led on, and ended by
-    /// its next leader before the pass that popped it is over.
+    /// its next leader before the tick that popped it is over.
     #[test]
     fn loom_a_place_put_at_again_as_it_is_popped_loses_nothing_under_it() {
         loom::model(|| {

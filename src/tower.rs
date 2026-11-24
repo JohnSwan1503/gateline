@@ -164,7 +164,7 @@ use crate::{
 pub enum Error<E> {
     /// The pool has no room for another request in flight:
     /// [`Error::Full`](crate::Error::Full), as a lease that has to wait is told. A request's place in the pool's table is its own until
-    /// the scheduler has retired it, a pass after it is done, so a pool hard pressed can be
+    /// the scheduler has retired it, a tick after it is done, so a pool hard pressed can be
     /// full of requests that are over. Give it room for several times the requests expected
     /// at once, and take this as the moment to shed load, or to ask again.
     Full,

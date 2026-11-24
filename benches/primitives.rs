@@ -553,7 +553,7 @@ fn measure_pool_woken(threads: &[usize]) -> Vec<Row> {
     rows
 }
 
-/// What a ride row does once: take its tickets, and pass until they are all finished.
+/// What a ride row does once: take its tickets, and tick until they are all finished.
 type Follows = for<'p> fn(
     &'p Pool<(), ()>,
     &mut Scheduler<(), ()>,
@@ -564,7 +564,7 @@ type Follows = for<'p> fn(
 /// How many rides a ride row takes at a time.
 const FOLLOWS: usize = 64;
 
-/// Pass, complete what departed, and pass again, until a pass sends nothing.
+/// Tick, complete what departed, and tick again, until a tick sends nothing.
 fn settle(pool: &Pool<(), ()>, scheduler: &mut Scheduler<(), ()>, done: &mut Vec<Dispatch>) {
     loop {
         scheduler.tick(Instant::now, &mut |dispatch| done.push(dispatch));
@@ -679,28 +679,28 @@ fn follows_chained<'p>(
     tickets.clear();
 }
 
-/// The explicit rides, on one thread that takes the tickets and makes the passes itself, so
+/// The explicit rides, on one thread that takes the tickets and makes the ticks itself, so
 /// a row is what a ride costs end to end with nobody else on its lines: the claim, the push,
 /// the scheduler's seat and finish, and the drop. The request ridden is counted in, one to
 /// sixty-four rides, or one to one where each ride has a request of its own.
 fn measure_follows() -> Vec<Row> {
     const BATCHES: usize = 200;
     let rows: [(&'static str, Follows); 6] = [
-        ("Pool: submit, schedule, complete (passes inline)", submits),
+        ("Pool: submit, schedule, complete (ticks inline)", submits),
         (
-            "Pool: ride a request in flight (passes inline)",
+            "Pool: ride a request in flight (ticks inline)",
             follows_in_flight,
         ),
         (
-            "Pool: ride a waiting request (passes inline)",
+            "Pool: ride a waiting request (ticks inline)",
             follows_waiting,
         ),
         (
-            "Pool: ride a waiting request, promote the ride (passes inline)",
+            "Pool: ride a waiting request, promote the ride (ticks inline)",
             follows_promoted,
         ),
         (
-            "Pool: ride a chain of 64 waiting rides (passes inline)",
+            "Pool: ride a chain of 64 waiting rides (ticks inline)",
             follows_chained_in_order,
         ),
         (
@@ -773,7 +773,7 @@ fn acquires_with_room(
 
 /// One slot, held by one lease while the next waits for it, over and over: each give-back hands
 /// the slot to the lease that waits, and a new one queues behind. A handover is a lease that
-/// queues, the pass that admits it, a give-back, the pass that retires that and grants the
+/// queues, the tick that admits it, a give-back, the tick that retires that and grants the
 /// slot, and the poll that takes the grant.
 fn acquires_handed_over(
     pool: &Pool<u64, u64>,
@@ -799,8 +799,8 @@ fn acquires_handed_over(
     CALLS
 }
 
-/// A caller enters with a key of its own, leads, answers and finishes: the pass that attaches it
-/// and grants it the slot, and the pass that retires its group.
+/// A caller enters with a key of its own, leads, answers and finishes: the tick that attaches it
+/// and grants it the slot, and the tick that retires its group.
 fn enters(
     pool: &Pool<u64, u64>,
     scheduler: &mut Scheduler<u64, u64>,
@@ -839,20 +839,20 @@ fn enters_as(
     CALLS
 }
 
-/// The ways in where the caller runs its own work, on one thread that also makes the passes, so
+/// The ways in where the caller runs its own work, on one thread that also makes the ticks, so
 /// a row is what the path costs with nobody else on its lines and no task woken.
 fn measure_callers() -> Vec<Row> {
     const BATCHES: usize = 200;
     let rows: [(&'static str, u16, Calls); 4] = [
         ("Pool: lease with room, give back", 4, acquires_with_room),
         (
-            "Pool: lease handed over (passes inline)",
+            "Pool: lease handed over (ticks inline)",
             1,
             acquires_handed_over,
         ),
-        ("Pool: enter, lead, finish (passes inline)", 4, enters),
+        ("Pool: enter, lead, finish (ticks inline)", 4, enters),
         (
-            "Pool: enter with no key, lead, finish (passes inline)",
+            "Pool: enter with no key, lead, finish (ticks inline)",
             4,
             enters_unkeyed,
         ),
@@ -919,7 +919,7 @@ fn enters_directly(
         let _ = leader.respond(7);
         leader.finish();
         if let Some(second) = second.as_mut() {
-            // Under a scheduler that attaches it, its turn comes with a pass on that thread:
+            // Under a scheduler that attaches it, its turn comes with a tick on that thread:
             // the first caller's answer, or the lead, if the first had finished by then.
             loop {
                 match second.poll(cx) {
@@ -941,13 +941,13 @@ fn enters_directly(
 }
 
 /// The same ways in under a driver, whose thread sleeps while callers need nothing of it: a
-/// row is what a path that makes no pass costs, with nobody else on its lines.
+/// row is what a path that makes no tick costs, with nobody else on its lines.
 fn measure_direct() -> Vec<Row> {
     const BATCHES: usize = 200;
     let rows: [(&'static str, bool, bool); 3] = [
-        ("Pool: enter, lead, finish (a driver, no pass)", true, false),
+        ("Pool: enter, lead, finish (a driver, no tick)", true, false),
         (
-            "Pool: enter with no key, lead, finish (a driver, no pass)",
+            "Pool: enter with no key, lead, finish (a driver, no tick)",
             false,
             false,
         ),

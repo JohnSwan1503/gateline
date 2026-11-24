@@ -1,4 +1,4 @@
-//! A lease that waits alone, pass by pass: the pool's one place for a waiter the scheduler has
+//! A lease that waits alone, tick by tick: the pool's one place for a waiter the scheduler has
 //! not seen, who hands it a slot, and when it is the scheduler's after all. Every pool here
 //! has been handed a clock, as a driver hands one, and its scheduler has parked, as a driver
 //! parks one that finds nothing to do: without either nothing waits alone.
@@ -49,7 +49,7 @@ fn pool_of(slots: u16, requests: u16) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
     (pool, scheduler)
 }
 
-/// A pass, and the park a driver follows it with. If the pass rang for itself, the park
+/// A tick, and the park a driver follows it with. If the tick rang for itself, the park
 /// fails and the scheduler stays awake, as a driver's would, to pass again.
 fn tick(scheduler: &mut Scheduler<Req, Res>) {
     scheduler.tick(Instant::now(), &mut |dispatch| {
@@ -97,7 +97,7 @@ impl Wake for Counter {
 /// Two callers and one slot, the case this is for: the one that waits never meets the
 /// scheduler, and the slot goes from hand to hand with its count.
 #[test]
-fn a_lease_that_waits_alone_is_handed_the_slot_with_no_pass() {
+fn a_lease_that_waits_alone_is_handed_the_slot_with_no_tick() {
     let (pool, scheduler) = pool(1);
     let counter = Arc::new(Counter(AtomicUsize::new(0)));
     let waker = Waker::from(Arc::clone(&counter));
@@ -142,7 +142,7 @@ fn a_lease_that_waits_alone_is_handed_the_slot_with_no_pass() {
     assert!(scheduler.try_park(), "nothing ever rang");
 }
 
-/// A second waiter is the scheduler's to order, and so is the first from then on: the pass the
+/// A second waiter is the scheduler's to order, and so is the first from then on: the tick the
 /// second's push brings takes the first out of its place before it pops the second.
 #[test]
 fn a_second_waiter_puts_both_in_the_schedulers_hands_in_the_order_they_came() {
@@ -273,10 +273,10 @@ fn a_waiter_that_gives_up_as_it_is_claimed_is_finished_by_the_hander() {
 }
 
 /// A slot goes on with the weight it was taken with. A waiter that asks another weight is
-/// not handed it: the slot goes back, the give-back rings, and the pass it brings hands the
+/// not handed it: the slot goes back, the give-back rings, and the tick it brings hands the
 /// waiter the slot, with no group, since nothing else waits.
 #[test]
-fn a_waiter_of_another_weight_is_handed_the_slot_by_the_pass_the_give_back_brings() {
+fn a_waiter_of_another_weight_is_handed_the_slot_by_the_tick_the_give_back_brings() {
     let (pool, mut scheduler) = pool(1);
     let held = fast(&pool, Profile::write());
     let mut heavy = pool.acquire_weighted(Profile::write(), 3);
@@ -346,7 +346,7 @@ fn a_waiter_the_slot_would_not_let_through_is_not_handed_it() {
     let Poll::Ready(Ok(permit)) = third.poll(&mut cx()) else {
         panic!("under the mark again")
     };
-    assert!(!permit.queued(), "handed the slot by the pass");
+    assert!(!permit.queued(), "handed the slot by the tick");
     drop(permit);
     assert_eq!(pool.status(), crate::status::PoolStatus::new(3));
     assert!(nothing_claimed(&pool));
@@ -421,7 +421,7 @@ fn without_a_driver_every_waiter_is_the_schedulers() {
     assert_eq!(pool.shared().queue.len(), 1);
     tick(&mut scheduler);
     drop(held);
-    assert!(acquire.poll(&mut cx()).is_pending(), "not until a pass");
+    assert!(acquire.poll(&mut cx()).is_pending(), "not until a tick");
     tick(&mut scheduler);
     assert!(acquire.poll(&mut cx()).is_ready());
 }
@@ -574,7 +574,7 @@ fn a_caller_rejected_by_a_full_table_rings_for_a_waiter_alone() {
     drop(held);
     assert!(
         acquire.poll(&mut cx()).is_ready(),
-        "handed on, with no pass"
+        "handed on, with no tick"
     );
 }
 
@@ -605,7 +605,7 @@ fn a_lead_that_finishes_hands_its_slot_to_a_lease_that_waits_alone() {
 }
 
 /// A lease the scheduler pops with nothing else waiting is not attached. With a slot free it
-/// is handed that slot, with no group: nothing to retire, and its give-back needs no pass.
+/// is handed that slot, with no group: nothing to retire, and its give-back needs no tick.
 #[test]
 fn a_lease_that_is_all_that_waits_is_handed_a_slot_with_no_group() {
     let (pool, mut scheduler) = pool(1);
@@ -651,7 +651,7 @@ fn a_lease_that_is_all_that_waits_and_has_no_slot_is_left_in_the_place_for_one()
     assert_eq!(scheduler.waiting(), 0, "never attached");
     assert_eq!(pool.status().queued(), 0, "nothing marked");
     drop(held);
-    assert!(!pool.park_state().is_notified(), "handed on, with no pass");
+    assert!(!pool.park_state().is_notified(), "handed on, with no tick");
     let Poll::Ready(Ok(permit)) = acquire.poll(&mut cx()) else {
         panic!("handed the slot")
     };
@@ -802,12 +802,12 @@ fn one_waiter_at_a_time_comes_to_rest_on_slots_handed_on() {
 }
 
 /// A waiter comes to the place only while the scheduler sleeps with nothing rung. Then no
-/// pass is under way and nothing pushed before the waiter came waits unseen, which it would
+/// tick is under way and nothing pushed before the waiter came waits unseen, which it would
 /// be handed a slot ahead of. Awake, or rung for, the scheduler is given the waiter by a
 /// push, behind what came first.
 #[test]
 fn a_waiter_comes_to_the_place_only_while_the_scheduler_sleeps() {
-    // Awake: a pass is under way, or about to be.
+    // Awake: a tick is under way, or about to be.
     let (pool, mut scheduler) = pool(1);
     let held = fast(&pool, Profile::write());
     pool.park_state().begin_tick();
@@ -871,7 +871,7 @@ fn what_was_pushed_before_a_lease_came_stays_ahead_of_it() {
     assert!(nothing_claimed(&pool));
 }
 
-/// A waiter is taken by the scheduler ahead of what a pass pops, whatever its rank: the pass
+/// A waiter is taken by the scheduler ahead of what a tick pops, whatever its rank: the tick
 /// that a critical request's push brings attaches the waiter too, and the critical one goes
 /// first, as it would have from the rings.
 #[test]
@@ -969,7 +969,7 @@ fn the_waiters_word_keeps_each_field_whole() {
 
 /// A few threads and fewer slots against a driver thread, with interactive and critical
 /// leases, some given up while they wait and some dropped unpolled: a waiter alone, the
-/// give-backs that hand it a slot, the pass that adopts it when a second waiter comes, and
+/// give-backs that hand it a slot, the tick that adopts it when a second waiter comes, and
 /// the callers that go away under all three. Never more holders than slots, nobody left
 /// waiting, and nothing left anywhere at the end: no slot, no request, no waiter's word.
 fn callers_that_wait_alone_and_give_up(slots: u16, callers: usize, spin: Option<Duration>) {
@@ -981,7 +981,7 @@ fn callers_that_wait_alone_and_give_up(slots: u16, callers: usize, spin: Option<
     let (pool, scheduler) = Pool::<Req, Res>::new(slots, 64, Policy::for_slots(slots));
     let handle = crate::driver::spawn(pool.clone(), scheduler, |_| unreachable!());
     // A waiter comes to the place only while the driver's thread sleeps, and a thread that
-    // spins between passes seldom does under callers in a loop.
+    // spins between ticks seldom does under callers in a loop.
     if let Some(spin) = spin {
         handle.spin_up_to(spin);
     }
@@ -1055,7 +1055,7 @@ fn callers_that_wait_alone_and_give_up(slots: u16, callers: usize, spin: Option<
         }
     });
     // Quiet first, as the other stress test waits: a caller completes a granted lease after
-    // its last poll, and the driver retires it on a pass after that.
+    // its last poll, and the driver retires it on a tick after that.
     let deadline = Instant::now() + Duration::from_secs(if cfg!(miri) { 600 } else { 30 });
     while pool.status() != crate::status::PoolStatus::new(slots)
         || (1..=64).any(|index| pool.shared().requests.is_claimed(index))
@@ -1110,9 +1110,9 @@ fn two_callers_and_one_slot_wait_alone_and_give_up_beside_a_thread_that_spins() 
 }
 
 /// A flight is moved up, for a more urgent request the scheduler joined to it, before its
-/// leader has come to rest where it waits alone, so the pass that moved it up found nobody
+/// leader has come to rest where it waits alone, so the tick that moved it up found nobody
 /// there to attach. The leader finds its word moved up once it is there, and rings; and the
-/// pass that brings attaches it to a group at that priority.
+/// tick that brings attaches it to a group at that priority.
 #[test]
 fn a_leader_that_comes_to_rest_under_a_flight_moved_up_rings_to_be_attached() {
     let (pool, mut scheduler) = pool(1);

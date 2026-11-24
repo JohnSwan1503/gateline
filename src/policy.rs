@@ -39,16 +39,16 @@ pub struct Policy {
     /// and the exclusive job behind it, is not weighed.
     pub weight_limits: [u32; 4],
     /// How long steady foreground traffic may keep background work waiting before background work
-    /// goes first. It counts from the scheduler's pass that admits the work, not from its
+    /// goes first. It counts from the scheduler's tick that admits the work, not from its
     /// submission, which reads no clock: a wake of the scheduler later, at most, and up to a
-    /// pass earlier for work pushed while that pass runs. Work promoted to background counts from
-    /// the pass that moves it.
+    /// tick earlier for work pushed while that tick runs. Work promoted to background counts from
+    /// the tick that moves it.
     pub starvation_timeout: Duration,
     /// How long after a group departs a follower may still join it, by the follower's priority. Its
     /// answer may then predate its arrival by this much.
     pub coalesce_window: [Duration; 4],
     /// How long a batch that still has room is held back to let it grow. It counts from the
-    /// scheduler's pass that admits the batch's first request, as `starvation_timeout` does; a batch
+    /// scheduler's tick that admits the batch's first request, as `starvation_timeout` does; a batch
     /// admitted while the hold was zero is not held.
     pub batch_linger: Duration,
     /// Slots that work the fence lets past may hold beside an exclusive job.

@@ -166,7 +166,7 @@ fn when_the_leaders_call_fails_the_rest_ask_again() {
         "the error is the leader's own"
     );
     tick(&mut scheduler);
-    // Nothing to read, so it enters again, and leads at the next pass.
+    // Nothing to read, so it enters again, and leads at the next tick.
     assert!(second.as_mut().poll(&mut cx()).is_pending());
     tick(&mut scheduler);
     assert_eq!(second.as_mut().poll(&mut cx()), Poll::Ready(Ok(84)));

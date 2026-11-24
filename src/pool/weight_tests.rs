@@ -42,7 +42,7 @@ fn with_weight_limits(weights: [u32; 4]) -> (Pool<Req, Res>, Scheduler<Req, Res>
     Pool::new(4, 32, policy)
 }
 
-/// A pass by a clock that stands still: a follower is in its window however long the test took.
+/// A tick by a clock that stands still: a follower is in its window however long the test took.
 fn tick(scheduler: &mut Scheduler<Req, Res>) -> Vec<Dispatch> {
     let mut dispatches = Vec::new();
     scheduler.tick(still(), &mut |dispatch| dispatches.push(dispatch));
@@ -464,7 +464,7 @@ fn work_a_caller_leads_is_weighed_as_it_is_for_a_runner() {
 }
 
 #[test]
-fn new_marks_reach_leases_at_the_next_pass() {
+fn new_marks_reach_leases_at_the_next_tick() {
     let (pool, mut scheduler) = with_weight_limits([10; 4]);
     let held = fast(&pool, Profile::write(), 10);
     let mut waiting = queued(&pool, Profile::write(), 1);

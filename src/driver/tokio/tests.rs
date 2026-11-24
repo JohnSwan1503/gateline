@@ -80,14 +80,14 @@ fn serve_with(policy: Policy) -> (Pool<u64, u64>, Handle) {
 }
 
 thread_local! {
-    /// Whether `serve` on this thread starts the driver whose ringers pass in its place.
+    /// Whether `serve` on this thread starts the driver whose ringers tick in its place.
     static COMBINING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Every test here that `serve` drives, again with ringers that pass in the task's place:
+/// Every test here that `serve` drives, again with ringers that tick in the task's place:
 /// what holds of the one driver holds of the other.
 #[test]
-fn the_same_holds_when_ringers_pass_in_the_tasks_place() {
+fn the_same_holds_when_ringers_tick_in_the_tasks_place() {
     COMBINING.set(true);
     awaited_tickets_resolve_to_their_answers();
     tasks_submit_at_once_and_each_gets_its_answer();
@@ -238,7 +238,7 @@ fn a_task_that_ends_leaves_no_waker_behind() {
     });
 }
 
-/// The pool keeps its ring for as long as it lives, and under the driver whose ringers pass,
+/// The pool keeps its ring for as long as it lives, and under the driver whose ringers tick,
 /// the ring keeps the lock the scheduler sits behind. The scheduler keeps the pool. So a task
 /// that ends takes its scheduler with it, however it ends: stopped, aborted, or dropped with
 /// its runtime. A pool whose handles are gone is then freed, and what it kept is dropped,
@@ -317,7 +317,7 @@ fn within<T>(limit: Duration, what: &'static str, body: impl FnOnce() -> T) -> T
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "a budget of passes over a full ring for each turn: over six minutes of Miri"
+    ignore = "a budget of ticks over a full ring for each turn: over six minutes of Miri"
 )]
 fn a_flood_from_other_threads_leaves_a_current_thread_runtime_to_its_other_tasks() {
     within(TIMEOUT, "a starved runtime", || {
@@ -334,7 +334,7 @@ fn a_flood_from_other_threads_leaves_a_current_thread_runtime_to_its_other_tasks
                     })
                 })
                 .collect();
-            // The flood is under way, so every pass finds work and every park finds a ring.
+            // The flood is under way, so every tick finds work and every park finds a ring.
             thread::sleep(Duration::from_millis(20));
             let other = tokio::spawn(async {
                 for _ in 0..TURNS {
@@ -383,7 +383,7 @@ fn a_task_that_always_finds_work_still_leaves_the_runtime_to_its_other_tasks() {
                         }
                     }
                     pool.complete(&dispatch);
-                    // Every group brings another, so every pass sends one and every park
+                    // Every group brings another, so every tick sends one and every park
                     // finds the bell rung: the task never runs out of work.
                     if feeding.load(Ordering::Relaxed) {
                         fed.push_back(pool.submit(Submission::new(Profile::write(), 1)));
@@ -465,8 +465,8 @@ fn a_held_batch_departs_when_the_timer_says_its_hold_is_up() {
     });
 }
 
-/// Under the driver whose ringers pass in its place, a submission that leaves nothing to
-/// decide is dispatched on the thread that submits, with no pass: a dispatch that answers and
+/// Under the driver whose ringers tick in its place, a submission that leaves nothing to
+/// decide is dispatched on the thread that submits, with no tick: a dispatch that answers and
 /// completes has done both by the time `submit` returns, on a runtime whose one thread has
 /// not polled the task since it was spawned.
 #[test]
@@ -568,7 +568,7 @@ fn a_ride_of_a_submission_its_caller_dispatched_reads_its_answer() {
         runner.complete(&dispatch);
         assert_eq!(response(follower.await), 50);
         assert_eq!(response(ticket.await), 50);
-        // Ridden after it ended, with no pass between.
+        // Ridden after it ended, with no tick between.
         let ticket = pool.submit(Submission::new(Profile::write(), 6));
         let dispatch = dispatched.lock().unwrap().pop_front().expect("dispatched");
         let _ = runner.respond(dispatch.leader, 60);
@@ -704,7 +704,7 @@ fn tasks_that_share_slots(slots: u16, tasks: usize, combining: bool) -> (usize, 
                 .expect("every lease is granted in the end")
                 .unwrap();
         }
-        // A granted lease is completed by its caller and retired on a pass after that.
+        // A granted lease is completed by its caller and retired on a tick after that.
         let deadline = Instant::now() + Duration::from_secs(30);
         while pool.status() != crate::status::PoolStatus::new(slots) || !nothing_claimed(&pool, 64)
         {
@@ -734,7 +734,7 @@ fn tasks_that_share_slots(slots: u16, tasks: usize, combining: bool) -> (usize, 
 }
 
 /// Two tasks and one slot: the one that waits is alone, the driver sleeps, and whoever gives
-/// the slot back hands it on, with no pass. Under each driver.
+/// the slot back hands it on, with no tick. Under each driver.
 #[test]
 fn two_tasks_hand_one_slot_to_each_other() {
     for combining in [false, true] {
@@ -770,7 +770,7 @@ fn nothing_claimed(pool: &Pool<u64, u64>, requests: u16) -> bool {
 /// What a ticket, a ride of it and a promotion of it come to, in the order a caller made
 /// them, with the dispatch keeping each dispatch until the script completes it: under the
 /// driver whose callers dispatch for themselves, if `direct`, and under the task driver, which
-/// dispatches every dispatch from a pass, if not.
+/// dispatches every dispatch from a tick, if not.
 fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
     block_on(async move {
         let (pool, scheduler) = Pool::<u64, u64>::new(2, 8, Policy::for_slots(2));

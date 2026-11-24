@@ -22,7 +22,7 @@
 //! higher ring: when it comes round, its trip moves up. An explicit ride, from
 //! [`Pool::ride`](crate::pool::Pool::ride), names the request it rides instead of a key. It is
 //! followed to the cell that request reads, and seated on the trip of the request whose cell
-//! that is, or finished at once if that request already was; see `follow`. A ride is decided
+//! that is, or finished at once if that request already was; see `resolve_target`. A ride is decided
 //! after what it rides: if that still waits when the ride comes round, it is seated first;
 //! see `seat`.
 //!
@@ -371,7 +371,7 @@ pub struct Scheduler<P, A> {
     /// The exclusive trip that has raised the fence, and when it did, until it is retired.
     exclusive: Option<(u16, Instant)>,
     /// By request index: was the explicit ride there refused for anything but a cancel? A ride
-    /// of one that was is refused too; see `follow`. Written as `seat_ride` decides each ride.
+    /// of one that was is refused too; see `resolve_target`. Written as `seat_ride` decides each ride.
     refused: Vec<bool>,
     /// Rides put off while what they ride is seated first, the last put off the first seated;
     /// see `seat`. Empty between seats, with room for every request from the start.
@@ -1726,7 +1726,7 @@ impl<P, A> Scheduler<P, A> {
     }
 
     /// Seat an explicit ride of `target`, whose cell it already reads. First the ride is
-    /// followed to the cell `target` reads, if that is another's; see `follow`. Then it goes by
+    /// followed to the cell `target` reads, if that is another's; see `resolve_target`. Then it goes by
     /// the request whose cell it reads now. If that request is seated, its trip stands: the
     /// ride joins it as a rider, with no ticket on the trip word, no weight and no window, to
     /// be finished with it, and moves it up to its own urgency if that is higher, as a rider
@@ -1740,7 +1740,8 @@ impl<P, A> Scheduler<P, A> {
     /// to seat `target` first and come back. `true` once the ride is decided.
     fn seat_ride(&mut self, index: u16, word: Request, target: u16, now: &mut Now<'_>) -> bool {
         let shared = &self.shared;
-        let (seat, state) = follow(shared, index, target, self.refused[usize::from(target)]);
+        let (seat, state) =
+            resolve_target(shared, index, target, self.refused[usize::from(target)]);
         if state == State::Waiting {
             return false;
         }
@@ -2382,7 +2383,12 @@ fn seat_word<P, A>(
 /// releases. The leader's word and state are the scheduler's to move, so they stay as read;
 /// but for a leader whose caller dispatched it, which its runner may finish meanwhile, and
 /// `seat_ride` asks its lease word which came first.
-fn follow<P, A>(shared: &Shared<P, A>, index: u16, target: u16, refused: bool) -> (Request, State) {
+fn resolve_target<P, A>(
+    shared: &Shared<P, A>,
+    index: u16,
+    target: u16,
+    refused: bool,
+) -> (Request, State) {
     let node = shared.requests.get(target);
     let (seat, state) = node.seat_and_state();
     // Only the scheduler moves a request's claim, or a claimer once it is released, which

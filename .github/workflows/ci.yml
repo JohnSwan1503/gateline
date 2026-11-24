@@ -76,7 +76,7 @@ jobs:
         env:
           RUSTFLAGS: --cfg loom
 
-  # The unit tests under Miri, for the cells that hold payloads and responds and for the waker
+  # The unit tests under Miri, for the cells that hold payloads and responses and for the waker
   # slots, which are the crate's `unsafe`: two minutes for the first step and a minute and a
   # half for the second, where they were written. Tests too long for it are cut down or
   # skipped under `cfg(miri)`, each where it stands.

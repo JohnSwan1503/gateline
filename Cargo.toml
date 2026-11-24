@@ -71,8 +71,8 @@ required-features = ["tokio"]
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7"
 
-# What the pool is read against in `benches/workloads.rs`, in a build made with `--cfg gateline_baselines`.
-# No other build compiles them.
+# What the pool is read against in `benches/workloads.rs`, in a build made with
+# `--cfg gateline_baselines`. No other build compiles them.
 [target.'cfg(gateline_baselines)'.dev-dependencies]
 async-lock = "3.5.0"
 asyncband = { version = "0.7.4", features = ["semaphore", "singleflight"] }

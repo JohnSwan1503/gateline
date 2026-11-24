@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Run a bench of several trees alternately and compare medians.
 
-    benches/study/ab.py [--runs N] [--bench workloads|primitives] [--features F] label=dir ... [-- words]
+    benches/study/ab.py [--runs N] [--bench workloads|primitives] [--features F]
+                        label=dir ... [-- words]
 
     mkdir /tmp/base && git archive <commit> | tar -x -C /tmp/base   # the tree to compare against
-    benches/study/ab.py --runs 5 base=/tmp/base new=. -- "=lease" 16/16
+    benches/study/ab.py --runs 5 base=/tmp/base new=. -- "=acquire" 16/16
 
 Each run goes round the trees once, in order, so every tree sees the same drift. For each row
 the figure is the median over runs of that run's median ns/op, with the least and the most run

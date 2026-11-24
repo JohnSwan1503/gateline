@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Build one tree several ways, by `--cfg` switches, and run the workloads bench of each alternately.
+"""Build one tree several ways, by `--cfg` switches, and run the workloads bench of each
+alternately.
 
     benches/study/variants.py [--runs N] [--features F] name[=cfg,cfg] ... [-- words]
     benches/study/variants.py --runs 5 base@/tmp/base plain off=x_no_attempt -- "=enter" 16/4
-    benches/study/variants.py --runs 7 --features tokio,tower baselines=gateline_baselines -- crate lease
+    benches/study/variants.py --runs 7 --features tokio,tower baselines=gateline_baselines \
+        -- crate acquire
 
 For breaking a difference down by switching parts off: put the part behind `cfg!(not(x_...))`
 for the length of the measurement, name the switch in `Cargo.toml`'s `check-cfg`, and compare

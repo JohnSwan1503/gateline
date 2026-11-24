@@ -1,6 +1,6 @@
 //! Microbenchmarks for the words. No harness and no dependencies:
 //! `cargo bench --bench primitives --features internals`. Words after `--` pick rows: only those
-//! whose name contains one of them are run, so `-- ride` runs the ride rows alone.
+//! whose name contains one of them are run, so `-- follow` runs the follow rows alone.
 //!
 //! Each row is one operation on one shared word, hammered by N threads at once, so the
 //! contended rows are the worst case: every thread on the same cache line. Numbers are
@@ -362,7 +362,7 @@ fn measure_ring(threads: &[usize]) -> Vec<Row> {
 }
 
 /// `count` callers each submit an unshared write, wait for it to finish, and drop the ticket,
-/// against one scheduler thread whose runner completes every group the moment it departs. So
+/// against one scheduler thread whose runner completes every group the moment it starts. So
 /// a row is end-to-end requests per second through one scheduler, as callers see it.
 ///
 /// The main thread holds the barrier until the counters are read, and the dispatch list and
@@ -553,7 +553,7 @@ fn measure_pool_woken(threads: &[usize]) -> Vec<Row> {
     rows
 }
 
-/// What a ride row does once: take its tickets, and tick until they are all finished.
+/// What a follow row does once: take its tickets, and tick until they are all finished.
 type Follows = for<'p> fn(
     &'p Pool<(), ()>,
     &mut Scheduler<(), ()>,
@@ -561,10 +561,10 @@ type Follows = for<'p> fn(
     &mut Vec<Dispatch>,
 );
 
-/// How many rides a ride row takes at a time.
+/// How many followers a follow row takes at a time.
 const FOLLOWS: usize = 64;
 
-/// Tick, complete what departed, and tick again, until a tick sends nothing.
+/// Tick, complete what was dispatched, and tick again, until a tick sends nothing.
 fn settle(pool: &Pool<(), ()>, scheduler: &mut Scheduler<(), ()>, done: &mut Vec<Dispatch>) {
     loop {
         scheduler.tick(Instant::now, &mut |dispatch| done.push(dispatch));
@@ -578,7 +578,7 @@ fn settle(pool: &Pool<(), ()>, scheduler: &mut Scheduler<(), ()>, done: &mut Vec
 }
 
 /// Sixty-four requests that share nothing, submitted and then scheduled together: what the
-/// ride rows are read against, and the scheduler's own cost for a request with no other
+/// follow rows are read against, and the scheduler's own cost for a request with no other
 /// thread in it.
 fn submits<'p>(
     pool: &'p Pool<(), ()>,
@@ -591,7 +591,7 @@ fn submits<'p>(
     tickets.clear();
 }
 
-/// Sixty-four rides of one request while it is in flight: each is attached to its group, and
+/// Sixty-four followers of one request while it is in flight: each is attached to its group, and
 /// they are finished together.
 fn follows_in_flight<'p>(
     pool: &'p Pool<(), ()>,
@@ -606,8 +606,8 @@ fn follows_in_flight<'p>(
     tickets.clear();
 }
 
-/// Sixty-four requests, each ridden once before the scheduler has seen it: the scheduler
-/// comes to each request and then to its ride, in the order they were taken.
+/// Sixty-four requests, each followed once before the scheduler has seen it: the scheduler
+/// comes to each request and then to its follower, in the order they were taken.
 fn follows_waiting<'p>(
     pool: &'p Pool<(), ()>,
     scheduler: &mut Scheduler<(), ()>,
@@ -623,8 +623,8 @@ fn follows_waiting<'p>(
     tickets.clear();
 }
 
-/// The same, with each ride promoted past its request: the scheduler comes to every ride
-/// before what it rides.
+/// The same, with each follower promoted past its request: the scheduler comes to every follower
+/// before what it follows.
 fn follows_promoted<'p>(
     pool: &'p Pool<(), ()>,
     scheduler: &mut Scheduler<(), ()>,
@@ -641,7 +641,7 @@ fn follows_promoted<'p>(
     tickets.clear();
 }
 
-/// One request and sixty-four rides, each of the one before, none seen by the scheduler,
+/// One request and sixty-four followers, each of the one before, none seen by the scheduler,
 /// which comes to them in the order they were taken.
 fn follows_chained_in_order<'p>(
     pool: &'p Pool<(), ()>,
@@ -658,7 +658,7 @@ fn follows_chained_in_order<'p>(
     tickets.clear();
 }
 
-/// The same, with the last ride promoted: the scheduler comes to the far end of the chain
+/// The same, with the last follower promoted: the scheduler comes to the far end of the chain
 /// first.
 fn follows_chained<'p>(
     pool: &'p Pool<(), ()>,
@@ -673,38 +673,38 @@ fn follows_chained<'p>(
     }
     tickets
         .last()
-        .expect("the last ride")
+        .expect("the last follower")
         .promote(Priority::Critical);
     settle(pool, scheduler, done);
     tickets.clear();
 }
 
-/// The explicit rides, on one thread that takes the tickets and makes the ticks itself, so
-/// a row is what a ride costs end to end with nobody else on its lines: the claim, the push,
-/// the scheduler's seat and finish, and the drop. The request ridden is counted in, one to
-/// sixty-four rides, or one to one where each ride has a request of its own.
+/// The explicit followers, on one thread that takes the tickets and makes the ticks itself, so
+/// a row is what a follower costs end to end with nobody else on its lines: the claim, the push,
+/// the scheduler's attach and finish, and the drop. The request followed is counted in, one to
+/// sixty-four followers, or one to one where each follower has a request of its own.
 fn measure_follows() -> Vec<Row> {
     const BATCHES: usize = 200;
     let rows: [(&'static str, Follows); 6] = [
         ("Pool: submit, schedule, complete (ticks inline)", submits),
         (
-            "Pool: ride a request in flight (ticks inline)",
+            "Pool: follow a request in flight (ticks inline)",
             follows_in_flight,
         ),
         (
-            "Pool: ride a waiting request (ticks inline)",
+            "Pool: follow a waiting request (ticks inline)",
             follows_waiting,
         ),
         (
-            "Pool: ride a waiting request, promote the ride (ticks inline)",
+            "Pool: follow a waiting request, promote the follower",
             follows_promoted,
         ),
         (
-            "Pool: ride a chain of 64 waiting rides (ticks inline)",
+            "Pool: follow a chain of 64 waiting followers (ticks inline)",
             follows_chained_in_order,
         ),
         (
-            "Pool: ride a chain of 64 waiting rides, promote the last",
+            "Pool: follow a chain of 64 waiting followers, promote the last",
             follows_chained,
         ),
     ];
@@ -743,7 +743,7 @@ fn measure_follows() -> Vec<Row> {
         .collect()
 }
 
-/// What a caller-runs row does once, with the passes it needs made inline. It returns how many
+/// What a caller-runs row does once, with the ticks it needs made inline. It returns how many
 /// operations that was.
 type Calls = fn(&Pool<u64, u64>, &mut Scheduler<u64, u64>, &mut Context<'_>) -> usize;
 
@@ -756,7 +756,7 @@ fn tick(scheduler: &mut Scheduler<u64, u64>) {
     });
 }
 
-/// A lease taken with room and given back: the fast path, which meets no scheduler.
+/// A permit taken with room and given back: the fast path, which meets no scheduler.
 fn acquires_with_room(
     pool: &Pool<u64, u64>,
     _: &mut Scheduler<u64, u64>,
@@ -771,10 +771,10 @@ fn acquires_with_room(
     CALLS
 }
 
-/// One slot, held by one lease while the next waits for it, over and over: each give-back hands
-/// the slot to the lease that waits, and a new one queues behind. A handover is a lease that
-/// queues, the tick that admits it, a give-back, the tick that retires that and grants the
-/// slot, and the poll that takes the grant.
+/// One slot, held by one permit while the next acquire waits for it, over and over: each
+/// give-back hands the slot to the acquire that waits, and a new one queues behind. A handover is
+/// an acquire that queues, the tick that attaches it, a give-back, the tick that retires that and
+/// grants the slot, and the poll that takes the grant.
 fn acquires_handed_over(
     pool: &Pool<u64, u64>,
     scheduler: &mut Scheduler<u64, u64>,
@@ -844,9 +844,9 @@ fn enters_as(
 fn measure_callers() -> Vec<Row> {
     const BATCHES: usize = 200;
     let rows: [(&'static str, u16, Calls); 4] = [
-        ("Pool: lease with room, give back", 4, acquires_with_room),
+        ("Pool: acquire with room, give back", 4, acquires_with_room),
         (
-            "Pool: lease handed over (ticks inline)",
+            "Pool: acquire handed over (ticks inline)",
             1,
             acquires_handed_over,
         ),
@@ -895,8 +895,8 @@ fn measure_callers() -> Vec<Row> {
 
 /// A caller enters, leads, responds and finishes with a driver's clock handed to the pool and
 /// its scheduler asleep: the path that never meets the scheduler, alone on a thread. If
-/// `joined`, a second caller enters for the same key while the first flies, and reads its
-/// answer once the first has finished.
+/// `joined`, a second caller enters for the same key while the first is in flight, and reads its
+/// response once the first has finished.
 fn enters_directly(
     pool: &Pool<u64, u64>,
     cx: &mut Context<'_>,
@@ -911,7 +911,7 @@ fn enters_directly(
         let leader = loop {
             match enter.poll(cx) {
                 Poll::Ready(Entered::Leader(leader)) => break leader,
-                Poll::Ready(_) => panic!("a key nobody else flies for: it leads"),
+                Poll::Ready(_) => panic!("a key nobody else is in flight for: it leads"),
                 Poll::Pending => std::hint::spin_loop(),
             }
         };
@@ -920,7 +920,7 @@ fn enters_directly(
         leader.finish();
         if let Some(second) = second.as_mut() {
             // Under a scheduler that attaches it, its turn comes with a tick on that thread:
-            // the first caller's response, or the lead, if the first had finished by then.
+            // the first caller's response, or a `Leader`, if the first had finished by then.
             loop {
                 match second.poll(cx) {
                     Poll::Ready(Entered::Leader(leader)) => {
@@ -1007,7 +1007,7 @@ fn main() {
     threads.retain(|&t| t <= cpus);
     threads.sort_unstable();
     threads.dedup();
-    // Joins hand out tickets in a sixteen-bit field; keep a round under it.
+    // Joins count members in a sixteen-bit field; keep a round under it.
     let group_iters = (60_000 / cpus.max(8)).max(1);
 
     let mut rows = Vec::new();

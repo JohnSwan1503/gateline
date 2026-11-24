@@ -1,6 +1,6 @@
 //! The crates a user would reach for in place of a way in, each used as its own documentation
-//! shows, in the loop every other row runs. Only in a build made with `--cfg gateline_baselines`, the one
-//! build that compiles them: see `Cargo.toml`.
+//! shows, in the loop every other row runs. Only in a build made with `--cfg gateline_baselines`,
+//! the one build that compiles them: see `Cargo.toml`.
 //!
 //! In place of `Pool::acquire`, a permit: `async-lock`, `asyncband` and `saa`, each a semaphore
 //! that orders nothing by priority, and `tower`'s concurrency limit around a service. In place
@@ -208,7 +208,7 @@ impl dataloader::BatchFn<u64, u64> for Read {
 /// `dataloader::non_cached::Loader` as its documentation shows: a caller's `load` adds its key
 /// to what is pending behind an async mutex, yields ten times for others to add theirs, and
 /// then whoever comes back first runs the batch function for everything pending, under the
-/// mutex, so one batch flies at a time whatever the slots. Each task asks for an id of its
+/// mutex, so one batch is in flight at a time whatever the slots. Each task asks for an id of its
 /// own, as in the `batch` rows.
 pub fn dataloader(tasks: u64, _: u16, _: bool) -> Round {
     dataloader_with(tasks, false)

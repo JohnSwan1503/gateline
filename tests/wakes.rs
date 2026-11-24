@@ -103,7 +103,7 @@ fn park_caller(
         let payload = (id << 32) | i;
         let riding = keyed && i % 2 == 0;
         let submission = if riding {
-            Submission::new(Profile::read(), payload).keyed(1 + (i % 3))
+            Submission::new(Profile::read(), payload).with_key(1 + (i % 3))
         } else {
             Submission::new(Profile::write(), payload)
         };

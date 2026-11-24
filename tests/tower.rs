@@ -276,7 +276,7 @@ fn sharing(
 {
     let (flying, calls) = (Arc::clone(flying), Arc::clone(calls));
     let share = ShareLayer::new(pool.clone(), |request: &u32| {
-        Submission::from(Profile::read()).keyed(u64::from(request % KEYS) + 1)
+        Submission::from(Profile::read()).with_key(u64::from(request % KEYS) + 1)
     });
     ServiceBuilder::new()
         .layer(share)

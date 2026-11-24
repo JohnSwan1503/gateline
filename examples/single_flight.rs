@@ -71,7 +71,7 @@ impl Pages {
         }
         // The same key is the same work. The first caller to ask runs this, holding a slot,
         // and everyone who asks meanwhile is handed what it returns.
-        let asked = Submission::new(Profile::read(), ()).keyed_by(url);
+        let asked = Submission::new(Profile::read(), ()).with_hashed_key(url);
         let fetch = |_slot| async {
             // Someone may have finished the same fetch between the look at the cache above
             // and this caller's turn.

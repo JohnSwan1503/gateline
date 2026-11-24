@@ -227,7 +227,7 @@ mod tests {
         let first = tick(&mut scheduler);
         let mut tickets: Vec<_> = ["a", "bb", "ccc"]
             .into_iter()
-            .map(|text| pool.submit(Submission::new(BATCHED, text).keyed(7)))
+            .map(|text| pool.submit(Submission::new(BATCHED, text).with_key(7)))
             .collect();
         assert!(tick(&mut scheduler).is_empty());
         drop(pool.job(first[0]));

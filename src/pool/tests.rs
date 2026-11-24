@@ -137,7 +137,7 @@ fn solo_requests_each_take_a_slot_and_finish_as_their_runner_completes() {
 fn identical_reads_ride_one_trip() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
-    let read = Submission::new(Profile::read(), "work").keyed(7);
+    let read = Submission::new(Profile::read(), "work").with_key(7);
     let tickets: Vec<Ticket<'_, P, A>> = (0..3).map(|_| pool.submit(read)).collect();
     let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
@@ -162,7 +162,7 @@ fn identical_reads_ride_one_trip() {
 fn keys_made_by_hashing_agree_across_threads_and_share_a_trip() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
-    let read = |path: &str| Submission::new(Profile::read(), "work").keyed_by(path);
+    let read = |path: &str| Submission::new(Profile::read(), "work").with_hashed_key(path);
     // The same key from another thread, and from an owned string, is the same number.
     let elsewhere = std::thread::spawn(move || read(&String::from("rows/7")).key)
         .join()
@@ -196,11 +196,11 @@ fn keys_made_by_hashing_agree_across_threads_and_share_a_trip() {
 fn distinct_writes_batch_up_to_the_smallest_cap() {
     let (pool, mut scheduler) = pool(2);
     let now = Instant::now();
-    let write = Submission::new(Profile::write_batched(), "work").keyed(9);
+    let write = Submission::new(Profile::write_batched(), "work").with_key(9);
     let tickets: Vec<Ticket<'_, P, A>> = (0..5)
         .map(|i| {
             pool.submit(if i == 1 {
-                write.sharing_at_most(3)
+                write.with_max_batch_size(3)
             } else {
                 write
             })
@@ -235,7 +235,7 @@ fn a_key_of_zero_shares_nothing() {
 fn a_rider_may_join_in_flight_within_the_window() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
-    let read = Submission::new(Profile::read(), "work").keyed(7);
+    let read = Submission::new(Profile::read(), "work").with_key(7);
     let a = pool.submit(read);
     let departures = tick(&mut scheduler, now);
     assert_eq!(departures.len(), 1);
@@ -275,7 +275,7 @@ fn a_rider_may_join_in_flight_within_the_window() {
 fn a_rider_cancelled_before_it_is_seated_leaves_no_ticket_on_the_trip() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
-    let read = Submission::new(Profile::read(), "work").keyed(7);
+    let read = Submission::new(Profile::read(), "work").with_key(7);
     let leader = pool.submit(read);
     let rider = pool.submit(read);
     let index = rider.index();
@@ -303,7 +303,7 @@ fn a_rider_cancelled_before_it_is_seated_leaves_no_ticket_on_the_trip() {
 fn a_rider_whose_trip_closes_as_it_joins_leads_a_new_one() {
     let (pool, mut scheduler) = pool(2);
     let now = Instant::now();
-    let read = Submission::new(Profile::read(), "work").keyed(7);
+    let read = Submission::new(Profile::read(), "work").with_key(7);
     let leader = pool.submit(read);
     let first = tick(&mut scheduler, now);
     assert_eq!(first.len(), 1);
@@ -580,7 +580,7 @@ fn opportunistic_work_is_turned_away_when_there_is_no_room() {
     let busy = pool.submit(Submission::new(Profile::write(), "work"));
     let departures = tick(&mut scheduler, now);
     let opportunistic =
-        Submission::new(Profile::read().with_priority(Priority::BestEffort), "work").keyed(5);
+        Submission::new(Profile::read().with_priority(Priority::BestEffort), "work").with_key(5);
     let prefetch = pool.submit(opportunistic);
     let rider = pool.submit(opportunistic);
     assert!(tick(&mut scheduler, now).is_empty());
@@ -659,8 +659,8 @@ fn a_held_back_batch_lets_the_queue_behind_it_go_and_departs_when_the_hold_is_up
     let now = Instant::now();
     let batch = pool.submit(
         Submission::new(Profile::write_batched(), "batch")
-            .keyed(9)
-            .sharing_at_most(3),
+            .with_key(9)
+            .with_max_batch_size(3),
     );
     let solo = pool.submit(Submission::new(Profile::write(), "solo"));
 
@@ -699,8 +699,8 @@ fn the_waiting_queues_allocate_nothing_once_warm() {
     let now = Instant::now();
     let batch = pool.submit(
         Submission::new(Profile::write_batched(), "batch")
-            .keyed(9)
-            .sharing_at_most(3),
+            .with_key(9)
+            .with_max_batch_size(3),
     );
     let mut warm = 0;
     for round in 1..=20 {
@@ -761,8 +761,8 @@ fn next_is_the_earliest_of_the_hold_expiry_and_the_patience_deadline() {
 
     let batch = pool.submit(
         Submission::new(Profile::write_batched(), "batch")
-            .keyed(9)
-            .sharing_at_most(3),
+            .with_key(9)
+            .with_max_batch_size(3),
     );
     let batched = admitted + Duration::from_millis(1);
     let (passed, departures) = timed(&mut scheduler, batched);
@@ -907,10 +907,10 @@ fn a_pass_reads_the_clock_only_for_what_is_timed() {
 
     // A keyed read is stamped as it departs, for the ride window; a rider joining in flight
     // reads the same stamp's clock once more, in its own pass.
-    let leader = pool.submit(Submission::new(Profile::read(), "row").keyed(7));
+    let leader = pool.submit(Submission::new(Profile::read(), "row").with_key(7));
     let (running, reads) = counted(&mut scheduler, now);
     assert_eq!((running.len(), reads), (1, 1), "stamped once");
-    let rider = pool.submit(Submission::new(Profile::read(), "row").keyed(7));
+    let rider = pool.submit(Submission::new(Profile::read(), "row").with_key(7));
     let (departures, reads) = counted(&mut scheduler, now);
     assert_eq!((departures.len(), reads), (0, 1), "the ride window");
     assert_eq!(rider.request().role(), Role::Follower);
@@ -956,8 +956,8 @@ fn timed_work_is_stamped_by_the_pass_that_admits_it_with_one_read() {
     );
     let _later: Vec<Ticket<'_, P, A>> = (0..3).map(|_| pool.submit(deferred)).collect();
     let rows = Submission::new(Profile::write_batched(), "rows")
-        .keyed(9)
-        .sharing_at_most(4);
+        .with_key(9)
+        .with_max_batch_size(4);
     let _rows: Vec<Ticket<'_, P, A>> = (0..2).map(|_| pool.submit(rows)).collect();
     let _plain = pool.submit(Submission::new(Profile::write(), "plain"));
     let admitted = now + Duration::from_millis(1);
@@ -1030,8 +1030,8 @@ fn a_batch_admitted_while_the_policy_held_none_is_not_held_by_a_hold_set_since()
     let running = tick(&mut scheduler, now);
     let rows = pool.submit(
         Submission::new(Profile::write_batched(), "rows")
-            .keyed(9)
-            .sharing_at_most(4),
+            .with_key(9)
+            .with_max_batch_size(4),
     );
     let (departures, reads) = counted(&mut scheduler, now);
     assert_eq!((departures.len(), reads), (0, 0), "no hold, no stamp");
@@ -1591,7 +1591,7 @@ fn a_caller_sees_the_finish_as_one_step_and_one_wake() {
 #[test]
 fn the_runner_takes_each_members_payload_once() {
     let (pool, mut scheduler) = pool(1);
-    let write = Submission::new(Profile::write_batched(), "").keyed(9);
+    let write = Submission::new(Profile::write_batched(), "").with_key(9);
     let tickets: Vec<Ticket<'_, P, A>> = ["one", "two", "three"]
         .into_iter()
         .map(|name| {
@@ -1644,7 +1644,7 @@ fn riders_read_the_leaders_answer_in_place() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
-    let read = Submission::new(Profile::read(), "row").keyed(7);
+    let read = Submission::new(Profile::read(), "row").with_key(7);
     let mut leader = pool.submit(read);
     let mut rider = pool.submit(read);
     let index = leader.index();
@@ -1709,7 +1709,7 @@ fn try_unwrap_takes_the_answer_only_for_the_sole_reader() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
-    let read = Submission::new(Profile::read(), "row").keyed(7);
+    let read = Submission::new(Profile::read(), "row").with_key(7);
     let mut leader = pool.submit(read);
     let mut rider = pool.submit(read);
     let index = leader.index();
@@ -1784,7 +1784,7 @@ fn a_rider_dropped_in_flight_leaves_the_count_exact() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
-    let read = Submission::new(Profile::read(), "row").keyed(7);
+    let read = Submission::new(Profile::read(), "row").with_key(7);
     let mut leader = pool.submit(read);
     let rider = pool.submit(read);
     let (index, gone) = (leader.index(), rider.index());
@@ -1832,7 +1832,7 @@ fn a_leader_dropped_in_flight_leaves_its_answer_to_its_riders() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
-    let read = Submission::new(Profile::read(), "row").keyed(7);
+    let read = Submission::new(Profile::read(), "row").with_key(7);
     let leader = pool.submit(read);
     let mut rider = pool.submit(read);
     let index = leader.index();
@@ -2033,7 +2033,7 @@ fn a_complete_under_the_runner_finishes_early_and_frees_each_index_once() {
     let (pool, mut scheduler) = Pool::<Box<u64>, Box<u64>>::new(1, 2, Policy::for_slots(1));
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
-    let read = || Submission::new(Profile::read(), Box::new(1)).keyed(7);
+    let read = || Submission::new(Profile::read(), Box::new(1)).with_key(7);
     let mut leader = pool.submit(read());
     let mut rider = pool.submit(read());
     let (first, second) = (leader.index(), rider.index());
@@ -2130,7 +2130,7 @@ fn a_ride_of_a_rider_reads_the_leader() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
-    let read = Submission::new(Profile::read(), "row").keyed(7);
+    let read = Submission::new(Profile::read(), "row").with_key(7);
     let leader = pool.submit(read);
     let rider = pool.submit(read);
     let index = leader.index();
@@ -2177,7 +2177,7 @@ fn a_ride_of_a_waiting_ride_targets_the_ride() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
-    let read = Submission::new(Profile::read(), "row").keyed(7);
+    let read = Submission::new(Profile::read(), "row").with_key(7);
     let leader = pool.submit(read);
     let rider = pool.submit(read);
     let leader_of = |ticket: &Ticket<'_, P, A>| pool.shared().requests.get(ticket.index()).leader();
@@ -2572,7 +2572,7 @@ fn a_ride_promoted_past_a_waiting_keyed_rider_follows_it_to_the_leader() {
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let busy = pool.submit(Submission::new(Profile::write(), "work"));
     let running = tick(&mut scheduler, now);
-    let read = Submission::new(Profile::read(), "row").keyed(7);
+    let read = Submission::new(Profile::read(), "row").with_key(7);
     let leader = pool.submit(read);
     assert!(tick(&mut scheduler, now).is_empty(), "no slot");
     let late = pool.submit(read);
@@ -2677,7 +2677,7 @@ fn a_ride_of_a_waiting_ride_of_a_member_reads_the_members_answer() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
-    let write = Submission::new(Profile::write_batched(), "row").keyed(9);
+    let write = Submission::new(Profile::write_batched(), "row").with_key(9);
     let leader = pool.submit(write);
     let member = pool.submit(write);
     let mut first = pool.follow(&member);
@@ -2895,7 +2895,7 @@ fn a_batch_member_gets_its_own_answer() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
-    let write = Submission::new(Profile::write_batched(), "row").keyed(9);
+    let write = Submission::new(Profile::write_batched(), "row").with_key(9);
     let mut leader = pool.submit(write);
     let mut member = pool.submit(write);
     let mut unanswered = pool.submit(write);
@@ -2920,7 +2920,7 @@ fn a_trip_the_runner_does_not_answer_is_unanswered() {
     let (pool, mut scheduler) = pool(1);
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
-    let read = Submission::new(Profile::read(), "row").keyed(7);
+    let read = Submission::new(Profile::read(), "row").with_key(7);
     let mut leader = pool.submit(read);
     let mut rider = pool.submit(read);
     let (index, gone) = (leader.index(), rider.index());
@@ -3023,7 +3023,7 @@ fn a_leader_dropped_in_flight_has_its_payload_dropped_once_its_last_reader_is_ou
     let now = Instant::now();
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let payload = Arc::new(());
-    let read = Submission::new(Profile::read(), Arc::clone(&payload)).keyed(7);
+    let read = Submission::new(Profile::read(), Arc::clone(&payload)).with_key(7);
     let leader = pool.submit(read.clone());
     let mut rider = pool.submit(read);
     let index = leader.index();
@@ -3132,7 +3132,7 @@ fn a_scheduler_thread_serves_callers_until_told_to_stop() {
     let handle = thread.thread().clone();
     pool.on_ring(move || handle.unpark());
     let tickets: Vec<Ticket<'_, P, A>> = (0..20u64)
-        .map(|i| pool.submit(Submission::new(Profile::read(), "work").keyed(i % 4)))
+        .map(|i| pool.submit(Submission::new(Profile::read(), "work").with_key(i % 4)))
         .collect();
     for ticket in &tickets {
         while ticket.state() != State::Done {
@@ -3307,7 +3307,7 @@ fn a_batch_is_finished_by_its_runner_with_no_pass_and_no_ring() {
     );
     let mut tickets: Vec<_> = ["a", "b", "c"]
         .into_iter()
-        .map(|name| pool.submit(Submission::new(batched, name).keyed(9)))
+        .map(|name| pool.submit(Submission::new(batched, name).with_key(9)))
         .collect();
     let sent = tick(&mut scheduler, now);
     assert_eq!(sent.len(), 1);
@@ -3339,7 +3339,7 @@ fn a_trip_open_to_riders_is_finished_by_the_scheduler() {
     let (pool, mut scheduler) = driven(Policy::for_slots(1));
     let now = Instant::now();
     let mut cx = Context::from_waker(Waker::noop());
-    let mut ticket = pool.submit(Submission::new(Profile::read(), "a").keyed(5));
+    let mut ticket = pool.submit(Submission::new(Profile::read(), "a").with_key(5));
     let sent = tick(&mut scheduler, now);
     assert_eq!(sent.len(), 1);
     assert!(scheduler.park());
@@ -3492,8 +3492,8 @@ fn a_submission_the_scheduler_has_something_to_decide_for_rings() {
         Priority::Interactive,
     );
     assert!(quiet(one(), true, Submission::new(write, "b")));
-    assert!(quiet(one(), true, Submission::new(write, "b").keyed(7)));
-    assert!(quiet(one(), true, Submission::new(batch, "b").keyed(7)));
+    assert!(quiet(one(), true, Submission::new(write, "b").with_key(7)));
+    assert!(quiet(one(), true, Submission::new(batch, "b").with_key(7)));
     let urgent = write.with_priority(Priority::Critical);
     assert!(quiet(one(), true, Submission::new(urgent, "b")));
 
@@ -3514,13 +3514,13 @@ fn a_submission_the_scheduler_has_something_to_decide_for_rings() {
     );
     let read = Profile::read();
     assert!(
-        !quiet(one(), true, Submission::new(read, "b").keyed(7)),
+        !quiet(one(), true, Submission::new(read, "b").with_key(7)),
         "rides"
     );
     let mut holds = one();
     holds.batch_linger = Duration::from_millis(1);
     assert!(
-        !quiet(holds, true, Submission::new(batch, "b").keyed(7)),
+        !quiet(holds, true, Submission::new(batch, "b").with_key(7)),
         "a batch's hold counts from the pass that seats it"
     );
     let mut picky = one();
@@ -3551,8 +3551,8 @@ fn holding() -> (Pool<P, A>, Scheduler<P, A>) {
 /// A batched write for key nine, in a batch of three at most.
 fn row() -> Submission<P> {
     Submission::new(Profile::write_batched(), "row")
-        .keyed(9)
-        .sharing_at_most(3)
+        .with_key(9)
+        .with_max_batch_size(3)
 }
 
 /// A pass says whether it leaves a batch that boards, for a request that batches to go by
@@ -3579,8 +3579,8 @@ fn a_batch_with_one_seat_left_does_not_board() {
     let now = Instant::now();
     let pair = || {
         Submission::new(Profile::write_batched(), "row")
-            .keyed(9)
-            .sharing_at_most(2)
+            .with_key(9)
+            .with_max_batch_size(2)
     };
     let _first = pool.submit(pair());
     assert!(tick(&mut scheduler, now).is_empty(), "held back to grow");
@@ -3635,7 +3635,7 @@ fn a_batch_that_boards_leaves_with_whoever_took_a_seat_when_its_hold_is_up() {
     let now = Instant::now();
     let hold = Duration::from_secs(1);
     // No cap: it takes whoever comes.
-    let asked = || Submission::new(Profile::write_batched(), "row").keyed(9);
+    let asked = || Submission::new(Profile::write_batched(), "row").with_key(9);
     let first = pool.submit(asked());
     let (passed, departures) = timed(&mut scheduler, now);
     assert!(departures.is_empty());
@@ -3678,19 +3678,23 @@ fn a_request_a_boarding_batch_must_change_for_rings() {
     assert!(!rings(row()));
     assert!(rings(
         Submission::new(Profile::write_batched(), "row")
-            .keyed(8)
-            .sharing_at_most(3)
+            .with_key(8)
+            .with_max_batch_size(3)
     ));
     let urgent = Profile::write_batched().with_priority(Priority::Critical);
     assert!(rings(
-        Submission::new(urgent, "row").keyed(9).sharing_at_most(3)
+        Submission::new(urgent, "row")
+            .with_key(9)
+            .with_max_batch_size(3)
     ));
-    assert!(rings(row().sharing_at_most(2)));
-    assert!(rings(row().carrying_at_most(8)));
+    assert!(rings(row().with_max_batch_size(2)));
+    assert!(rings(row().with_max_batch_weight(8)));
     // And less urgent work boards it as it stands.
     let later = Profile::write_batched().with_priority(Priority::Background);
     assert!(!rings(
-        Submission::new(later, "row").keyed(9).sharing_at_most(3)
+        Submission::new(later, "row")
+            .with_key(9)
+            .with_max_batch_size(3)
     ));
 }
 
@@ -3699,7 +3703,7 @@ fn a_request_a_boarding_batch_must_change_for_rings() {
 #[test]
 fn a_batch_capped_by_weight_boards_through_the_scheduler() {
     let (pool, mut scheduler) = holding();
-    let _first = pool.submit(row().carrying_at_most(2));
+    let _first = pool.submit(row().with_max_batch_weight(2));
     assert!(tick(&mut scheduler, Instant::now()).is_empty(), "held");
     assert!(scheduler.park());
     assert!(!pool.shared().flights.look(9).boards());

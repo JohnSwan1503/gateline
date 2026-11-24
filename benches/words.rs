@@ -826,7 +826,7 @@ fn enters_as(
 ) -> usize {
     for _ in 0..CALLS {
         let asked = Submission::new(Profile::read(), 7);
-        let asked = if keyed { asked.keyed(7) } else { asked };
+        let asked = if keyed { asked.with_key(7) } else { asked };
         let mut entering = pool.enter(asked);
         tick(scheduler);
         let Poll::Ready(Entered::Leader(lead)) = entering.poll(cx) else {
@@ -905,7 +905,7 @@ fn enters_directly(
 ) -> usize {
     for _ in 0..CALLS {
         let asked = Submission::new(Profile::read(), 7);
-        let asked = if keyed { asked.keyed(7) } else { asked };
+        let asked = if keyed { asked.with_key(7) } else { asked };
         let mut entering = pool.enter(asked);
         // At once, unless its key is with the scheduler, whose thread then seats it.
         let lead = loop {

@@ -62,8 +62,8 @@
 //! let (pool, mut scheduler) = Pool::<&str, u32>::new(4, 64, Policy::for_slots(4));
 //!
 //! // Two callers submit identical reads; the second rides the first.
-//! let mut a = pool.submit(Submission::new(Profile::read(), "row 7").keyed(7));
-//! let mut b = pool.submit(Submission::new(Profile::read(), "row 7").keyed(7));
+//! let mut a = pool.submit(Submission::new(Profile::read(), "row 7").with_key(7));
+//! let mut b = pool.submit(Submission::new(Profile::read(), "row 7").with_key(7));
 //!
 //! // The scheduler's pass seats both on one trip and sends it.
 //! let mut departures = Vec::new();
@@ -691,7 +691,7 @@ impl<P, A> Pool<P, A> {
     /// let mut cx = Context::from_waker(Waker::noop());
     ///
     /// // Two callers want the same row. The first leads; the second rides.
-    /// let read = || Submission::new(Profile::read(), "row 7").keyed(7);
+    /// let read = || Submission::new(Profile::read(), "row 7").with_key(7);
     /// let mut first = pool.enter(read());
     /// let mut second = pool.enter(read());
     /// scheduler.tick(Instant::now(), &mut |_| {
@@ -858,8 +858,8 @@ impl<P, A> Pool<P, A> {
             &Asked {
                 profile,
                 key: submission.key,
-                batch_max: submission.batch_max,
-                weight_max: submission.weight_max,
+                batch_max: submission.max_batch_size,
+                weight_max: submission.max_batch_weight,
             },
             owed,
         );
@@ -1009,7 +1009,7 @@ impl<P, A> Pool<P, A> {
             return Acquire::full(self);
         };
         let node = shared.requests.get(index);
-        node.reset_as(&Submission::new(profile, ()).weighing(weight), 0, true);
+        node.reset_as(&Submission::new(profile, ()).with_weight(weight), 0, true);
         node.lease().want_slot();
         debug_assert!(
             !shared.requests.record(index).answer.is_full()
@@ -1083,7 +1083,7 @@ impl<P, A> Pool<P, A> {
         };
         let profile = word.profile();
         let node = requests.get(index);
-        node.reset(&Submission::new(profile, ()).weighing(0), target);
+        node.reset(&Submission::new(profile, ()).with_weight(0), target);
         debug_assert!(
             !requests.payload(index).is_full() && !requests.answer(index).is_full(),
             "a released index leaves its cells empty"

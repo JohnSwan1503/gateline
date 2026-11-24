@@ -59,8 +59,8 @@
 //! ## Sharing a call
 //!
 //! [`Share`] is for work that is the same whoever asks: a lookup, a page to render. The
-//! closure gives each request a key, with [`Submission::keyed`] or
-//! [`keyed_by`](Submission::keyed_by), and requests that carry the same key at once are one
+//! closure gives each request a key, with [`Submission::with_key`] or
+//! [`with_hashed_key`](Submission::with_hashed_key), and requests that carry the same key at once are one
 //! trip of the pool. The first to be admitted leads: it takes the slot and calls the service.
 //! The rest wait, and are handed clones of its response out of the one cell the leader put it
 //! in, so a response must be `Clone` and `Sync`. The pool's answers are those responses: a
@@ -85,7 +85,7 @@
 //!
 //! // The same path, asked for at the same moment, is looked up once.
 //! let share = ShareLayer::new(pool, |path: &&'static str| {
-//!     Submission::from(Profile::read()).keyed_by(path)
+//!     Submission::from(Profile::read()).with_hashed_key(path)
 //! });
 //! let service = ServiceBuilder::new()
 //!     .layer(share)
@@ -215,6 +215,6 @@ impl From<(Profile, u16)> for Submission<()> {
     /// `profile`, weighing `weight`: what
     /// [`Pool::acquire_weighted`](crate::Pool::acquire_weighted) is told.
     fn from((profile, weight): (Profile, u16)) -> Submission<()> {
-        Submission::new(profile, ()).weighing(weight)
+        Submission::new(profile, ()).with_weight(weight)
     }
 }

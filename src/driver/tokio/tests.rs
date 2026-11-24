@@ -126,7 +126,7 @@ fn awaited_tickets_resolve_to_their_answers() {
     block_on(async {
         let (pool, handle) = serve(2);
         for i in 0..20u64 {
-            let ticket = pool.submit(Submission::new(Profile::read(), i).keyed(i % 4));
+            let ticket = pool.submit(Submission::new(Profile::read(), i).with_key(i % 4));
             assert_eq!(answer(ticket.await), 2 * i);
         }
         handle.stop();
@@ -147,7 +147,7 @@ fn tasks_submit_at_once_and_each_gets_its_answer() {
                     let tickets: Vec<Ticket<'_, u64, u64>> = (0..5u64)
                         .map(|i| {
                             let key = task % 3 + i;
-                            pool.submit(Submission::new(Profile::read(), key).keyed(key))
+                            pool.submit(Submission::new(Profile::read(), key).with_key(key))
                         })
                         .collect();
                     for (i, ticket) in tickets.into_iter().enumerate() {
@@ -449,8 +449,8 @@ fn a_held_batch_departs_when_the_timer_says_its_hold_is_up() {
             let started = Instant::now();
             let ticket = pool.submit(
                 Submission::new(Profile::write_batched(), 21 + round)
-                    .keyed(9)
-                    .sharing_at_most(3),
+                    .with_key(9)
+                    .with_max_batch_size(3),
             );
             assert_eq!(answer(ticket.await), 2 * (21 + round));
             let waited = started.elapsed();

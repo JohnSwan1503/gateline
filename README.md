@@ -107,7 +107,7 @@ fn name_len(user: u64) -> usize {
 /// Callers asking for the same user at the same moment share one lookup.
 async fn lookup(users: &Users, user: u64) -> Result<usize, Error> {
     // The same key is the same work. A key of zero is no key.
-    let read = Submission::new(Profile::read(), user).keyed(user);
+    let read = Submission::new(Profile::read(), user).with_key(user);
     // The first caller in for a key runs this once, under a slot. The rest read its answer.
     users.share(read, |_slot| async move { name_len(user) }).await
 }
@@ -192,10 +192,10 @@ const REPORT: Profile = Profile::new(
 );
 
 let submission = Submission::new(batched, "row")
-    .keyed(42) // the same key is the same group
-    .weighing(3) // counts three against the weight marks
-    .sharing_at_most(16) // in a batch of at most sixteen
-    .carrying_at_most(64); // that weighs at most sixty-four
+    .with_key(42) // the same key is the same group
+    .with_weight(3) // counts three against the weight marks
+    .with_max_batch_size(16) // in a batch of at most sixteen
+    .with_max_batch_weight(64); // that weighs at most sixty-four
 
 assert_eq!(read.priority(), write.priority());
 assert_eq!(lookups.access(), read.access());
@@ -203,7 +203,7 @@ assert_eq!(REPORT.priority(), Priority::Background);
 assert_eq!(submission.weight, 3);
 
 // A key that is not a number already is hashed: equal keys agree anywhere in the process.
-let by_path = |path: &str| Submission::new(read, ()).keyed_by(path);
+let by_path = |path: &str| Submission::new(read, ()).with_hashed_key(path);
 assert_eq!(by_path("users/7").key, by_path("users/7").key);
 ```
 
@@ -294,7 +294,7 @@ fn main() {
 
         // The same path, asked for at the same moment, is looked up once.
         let share = ShareLayer::new(pool, |path: &&'static str| {
-            Submission::from(Profile::read()).keyed_by(path)
+            Submission::from(Profile::read()).with_hashed_key(path)
         });
         let service = ServiceBuilder::new()
             .layer(share)

@@ -61,9 +61,9 @@ async fn load(users: &Users, id: u64) -> Result<Option<String>, Unavailable> {
     // A read that may share a round trip with other reads, each with an answer of its own.
     let asked = Submission::new(Profile::read_batched(), id)
         // Everything with this key may go in one batch.
-        .keyed_by("users")
+        .with_hashed_key("users")
         // A hundred ids to a query at most.
-        .sharing_at_most(100);
+        .with_max_batch_size(100);
     match users.submit(asked).await {
         // The query ran, and this is what it had for this id: a name, or no row.
         Outcome::Done(name) => Ok(Option::clone(&name)),

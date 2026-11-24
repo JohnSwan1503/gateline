@@ -734,8 +734,8 @@ impl<P, A> Scheduler<P, A> {
         };
         self.trips[usize::from(trip)] = Some(Standing {
             key: 0,
-            cap: node.batch_max(),
-            weight_cap: node.weight_max(),
+            cap: node.max_batch_size(),
+            weight_cap: node.max_batch_weight(),
             leader,
             last: leader,
             urgency: profile.priority(),
@@ -812,7 +812,7 @@ impl<P, A> Scheduler<P, A> {
         self.trips[usize::from(trip)] = Some(Standing {
             key,
             cap: u16::MAX,
-            weight_cap: node.weight_max(),
+            weight_cap: node.max_batch_weight(),
             leader,
             last,
             urgency: profile.priority(),
@@ -1292,8 +1292,8 @@ impl<P, A> Scheduler<P, A> {
             (
                 node.key(),
                 node.weight(),
-                node.batch_max(),
-                node.weight_max(),
+                node.max_batch_size(),
+                node.max_batch_weight(),
                 node.lease().leased(),
             )
         };
@@ -1452,7 +1452,7 @@ impl<P, A> Scheduler<P, A> {
         self.trips[usize::from(trip)] = Some(Standing {
             key: 0,
             cap: u16::MAX,
-            weight_cap: node.weight_max(),
+            weight_cap: node.max_batch_weight(),
             leader: index,
             last: index,
             urgency,
@@ -1513,7 +1513,7 @@ impl<P, A> Scheduler<P, A> {
         let leader = seen.leader();
         if !seen.flies()
             || !profile.sharing().coalesces()
-            || node.batch_max() != u16::MAX
+            || node.max_batch_size() != u16::MAX
             || shared.requests.get(leader).key() != key
         {
             return false;
@@ -1646,8 +1646,8 @@ impl<P, A> Scheduler<P, A> {
         let node = self.shared.requests.get(index);
         let profile = word.profile();
         let wants = profile.sharing();
-        let cap = cap.min(node.batch_max());
-        let weight_cap = standing.weight_cap.min(node.weight_max());
+        let cap = cap.min(node.max_batch_size());
+        let weight_cap = standing.weight_cap.min(node.max_batch_weight());
         for kind in [Sharing::Coalesce, Sharing::Batch] {
             // A rider adds no weight: no work is done for it. So a trip weighs what its
             // leader and its batch do, which is settled when it departs, and the weight its

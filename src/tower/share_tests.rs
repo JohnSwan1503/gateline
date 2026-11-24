@@ -64,7 +64,7 @@ fn describe(request: &u32) -> Submission<()> {
     };
     match *request {
         1_000.. => Submission::from(profile),
-        _ => Submission::from(profile).keyed(u64::from(request / 10) + 1),
+        _ => Submission::from(profile).with_key(u64::from(request / 10) + 1),
     }
 }
 

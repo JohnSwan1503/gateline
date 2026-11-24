@@ -119,8 +119,8 @@ fn scenario<A: MakeAns>() {
         let now = Instant::now();
         let mut a = pool.submit(Submission::new(Profile::write(), Pay::new(&c, 1)));
         let mut b = pool.submit(Submission::new(Profile::write(), Pay::new(&c, 2)));
-        let mut lead = pool.submit(Submission::new(Profile::read(), Pay::new(&c, 3)).keyed(7));
-        let mut rider = pool.submit(Submission::new(Profile::read(), Pay::new(&c, 4)).keyed(7));
+        let mut lead = pool.submit(Submission::new(Profile::read(), Pay::new(&c, 3)).with_key(7));
+        let mut rider = pool.submit(Submission::new(Profile::read(), Pay::new(&c, 4)).with_key(7));
         let cancelled = pool.submit(Submission::new(Profile::write(), Pay::new(&c, 5)));
         let forgotten = pool.submit(Submission::new(Profile::write(), Pay::new(&c, 6)));
         let mut explicit = pool.follow(&a);

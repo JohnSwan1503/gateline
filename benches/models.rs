@@ -806,7 +806,7 @@ fn share_sharing(tasks: u64, slots: u16, combining: bool, per: u64) -> Round {
                 let mut led = 0;
                 for _ in 0..ops() {
                     loop {
-                        let asked = Submission::new(Profile::read(), key).keyed(key);
+                        let asked = Submission::new(Profile::read(), key).with_key(key);
                         let work = |_| {
                             led += 1;
                             async move {
@@ -1076,7 +1076,7 @@ fn enter_with(tasks: u64, slots: u16, combining: bool, keyed: bool) -> Round {
                 for _ in 0..ops() {
                     loop {
                         let asked = Submission::new(Profile::read(), key);
-                        let asked = if keyed { asked.keyed(key) } else { asked };
+                        let asked = if keyed { asked.with_key(key) } else { asked };
                         match pool.enter(asked).await {
                             Entered::Leader(lead) => {
                                 yield_now().await;
@@ -1133,7 +1133,7 @@ fn enter_sharing(tasks: u64, slots: u16, combining: bool, per: u64) -> Round {
                 for _ in 0..ops() {
                     loop {
                         match pool
-                            .enter(Submission::new(Profile::read(), key).keyed(key))
+                            .enter(Submission::new(Profile::read(), key).with_key(key))
                             .await
                         {
                             Entered::Leader(lead) => {
@@ -1188,7 +1188,8 @@ fn dispatch_pairs(tasks: u64, slots: u16, combining: bool) -> Round {
                 let key = shared_key(task, 2);
                 for _ in 0..ops() {
                     let ticket = loop {
-                        let ticket = pool.submit(Submission::new(Profile::read(), key).keyed(key));
+                        let ticket =
+                            pool.submit(Submission::new(Profile::read(), key).with_key(key));
                         if ticket.index() != 0 {
                             break ticket;
                         }
@@ -1264,9 +1265,9 @@ fn batch_with(tasks: u64, slots: u16, combining: bool, full: bool) -> Round {
         let round = timed(tasks, |task| {
             let pool = pool.clone();
             async move {
-                let asked = Submission::new(BATCHED, task).keyed(GROUP);
+                let asked = Submission::new(BATCHED, task).with_key(GROUP);
                 let asked = if full {
-                    asked.sharing_at_most(tasks as u16)
+                    asked.with_max_batch_size(tasks as u16)
                 } else {
                     asked
                 };
@@ -1433,7 +1434,7 @@ fn layered_share(tasks: u64, slots: u16, combining: bool) -> Round {
                 Ok::<u64, std::convert::Infallible>(key)
             }),
             pool.clone(),
-            |key: &u64| Submission::new(Profile::read(), ()).keyed(*key),
+            |key: &u64| Submission::new(Profile::read(), ()).with_key(*key),
         );
         let round = timed(tasks, |task| {
             let mut service = service.clone();

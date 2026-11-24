@@ -34,7 +34,7 @@ use gateline::{
 const CALLERS: u64 = 3;
 const ROUNDS: u64 = if cfg!(miri) { 4 } else { 2000 };
 
-/// Pass and run what departs, inline, until `stop`: each trip's leader is answered with its
+/// Pass and run what departs, inline, until `stop`: each group's leader is answered with its
 /// payload and one. Between passes the thread yields, or sleeps for `pause` if that is longer
 /// than nothing, so that a pass finds what several callers pushed meanwhile.
 fn serve(

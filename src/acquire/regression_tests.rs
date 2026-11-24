@@ -613,11 +613,11 @@ fn stress_leaves_no_index_claimed_but_by_a_late_complete() {
         .collect();
     for &(index, state, readers, granted) in &left {
         eprintln!("left claimed: {index} {state:?} {readers:?} granted {granted}");
-        assert_eq!(state, State::Scheduled, "on a trip");
+        assert_eq!(state, State::Scheduled, "in a group");
         assert_eq!(readers.count, 0, "its caller left");
         assert!(
             !readers.finished,
-            "never finished: the trip was never retired"
+            "never finished: the group was never retired"
         );
         assert!(
             granted,
@@ -632,7 +632,7 @@ fn stress_leaves_no_index_claimed_but_by_a_late_complete() {
 /// claimed for good. Repeats a small contended run and counts the indices stranded.
 #[test]
 #[ignore]
-fn driver_stop_strands_a_caller_completed_trip() {
+fn driver_stop_strands_a_caller_completed_group() {
     let rounds: usize = std::env::var("GATELINE_ROUNDS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -689,7 +689,7 @@ fn driver_stop_strands_a_caller_completed_trip() {
         }
     }
     eprintln!("runs with a request left claimed after stop: {stranded_runs} of {rounds}");
-    assert_eq!(stranded_runs, 0, "stop stranded caller-completed trips");
+    assert_eq!(stranded_runs, 0, "stop stranded caller-completed groups");
 }
 
 /// A fast-path give-back must not ring, and wake a parked scheduler, just because some rank is

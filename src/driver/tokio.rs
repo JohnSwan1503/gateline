@@ -5,12 +5,12 @@
 //! the bell, so the producer whose ring finds the bell parked wakes it, a `fetch_or` and a
 //! `fetch_and` and the waker's wake, from any thread, so callers on plain threads and runners
 //! on other runtimes wake it just the same. When the scheduler has something timed to do it
-//! waits on one reusable [`Sleep`] as well. The task never blocks and never performs a trip:
+//! waits on one reusable [`Sleep`] as well. The task never blocks and never performs a group:
 //! the dispatch closure runs inside it, and should hand the departure on (a channel send,
 //! `tokio::spawn`) and return.
 //!
 //! It is a good citizen of the runtime. Each pass spends a unit of the task's cooperative
-//! budget, and so does each trip it sends, so a task that keeps finding work, as under a
+//! budget, and so does each group it sends, so a task that keeps finding work, as under a
 //! flood from other threads, yields to the runtime after its budget as tokio's own resources
 //! do, and a current-thread runtime's other tasks still run. A pass is bounded too; see
 //! [`Scheduler::tick`].
@@ -34,8 +34,8 @@
 //! leaves word for that one to wake again, and goes; see `UniqueWaker`.
 //!
 //! And only a caller that would wait anyway: one that submits, rides, promotes, queues for a
-//! lease or enters, and a runner that completes a trip and returns. A caller with work of its
-//! own to get on with, one giving a lease back or finishing a trip it led, wakes the task and
+//! lease or enters, and a runner that completes a group and returns. A caller with work of its
+//! own to get on with, one giving a lease back or finishing a group it led, wakes the task and
 //! goes: dropping a lease never runs anybody else's pass.
 //!
 //! Tokio's timer ticks once a millisecond, and a deadline resolves to the tick after it. So a
@@ -160,12 +160,12 @@ where
 /// As [`spawn`], and the caller whose ring finds the scheduler asleep passes in its place; see
 /// [combining](self#combining).
 ///
-/// So `dispatch` runs in the task, or on a thread that submits or completes a trip, and on
+/// So `dispatch` runs in the task, or on a thread that submits or completes a group, and on
 /// several of them at once: a caller whose submission leaves nothing to decide calls it with
 /// no pass and no lock, while others do the same and while a pass calls it too. That is why
 /// it is `Fn` and `Sync`, where [`spawn`] takes any `FnMut`: what it keeps between calls it
 /// keeps as anything shared between threads is kept. A [`Dispatch`] handed over by its own
-/// caller names no trip. If the closure needs the runtime, to spawn a runner say, every
+/// caller names no group. If the closure needs the runtime, to spawn a runner say, every
 /// thread that submits must be inside it; and whatever it does, a caller waits for. If it
 /// panics on a caller's thread, the panic unwinds through that caller's [`Pool::submit`] and
 /// leaves the scheduler as it was, but the departure is not taken back: unless the closure
@@ -374,7 +374,7 @@ async fn serve<Req, Res>(
         if wake.stop.load(Ordering::Acquire) && tick.dispatched == 0 {
             return;
         }
-        // A unit of the task's budget for the pass and one for each trip sent: a task that
+        // A unit of the task's budget for the pass and one for each group sent: a task that
         // keeps finding work yields when its budget runs out. A pass is charged a budget's
         // worth at most, so even a pass that sent thousands yields once, not once a hundred.
         for _ in 0..=tick.dispatched.min(BUDGET) {

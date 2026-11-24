@@ -21,7 +21,7 @@ use crate::{
 };
 
 /// A pool of `slots` slots driven by a thread. Its runner answers each member with twice its
-/// payload and completes the trip the moment it departs.
+/// payload and completes the group the moment it departs.
 fn serve(slots: u16) -> (Pool<u64, u64>, Handle) {
     let (pool, scheduler) = Pool::new(slots, 64, Policy::for_slots(slots));
     let runner = pool.clone();

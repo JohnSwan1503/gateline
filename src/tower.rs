@@ -61,7 +61,7 @@
 //! [`Share`] is for work that is the same whoever asks: a lookup, a page to render. The
 //! closure gives each request a key, with [`Submission::with_key`] or
 //! [`with_hashed_key`](Submission::with_hashed_key), and requests that carry the same key at once are one
-//! trip of the pool. The first to be admitted leads: it takes the slot and calls the service.
+//! group of the pool. The first to be admitted leads: it takes the slot and calls the service.
 //! The rest wait, and are handed clones of its response out of the one cell the leader put it
 //! in, so a response must be `Clone` and `Sync`. The pool's answers are those responses: a
 //! `Pool<(), Res>` stands behind a service that responds with `Res`.
@@ -100,18 +100,18 @@
 //! # });
 //! ```
 //!
-//! - A request may join a trip that has left, for as long after as the policy's
+//! - A request may join a group that has left, for as long after as the policy's
 //!   [`coalesce_window`](crate::Policy::coalesce_window) says, a millisecond by default. Its response
 //!   may be that much older than its asking.
 //! - If the leader's call fails, the error is the leader's alone. The rest ask again, and one
 //!   of them leads.
 //! - If the leader's future is dropped under way, the policy's
-//!   [`on_leader_lost`](crate::Policy::on_leader_lost) says what becomes of the trip. By default the next
-//!   request aboard leads a read, on the slot the trip holds; a trip that changes state ends,
+//!   [`on_leader_lost`](crate::Policy::on_leader_lost) says what becomes of the group. By default the next
+//!   request aboard leads a read, on the slot the group holds; a group that changes state ends,
 //!   and its requests ask again.
 //! - A request with no key shares nothing. Neither does one whose profile does not
 //!   [ride](crate::profile::Sharing::Coalesce): a write runs once for each request, and work
-//!   that batches is called for one request a trip, since a layer has one request to call the
+//!   that batches is called for one request a group, since a layer has one request to call the
 //!   service with.
 //!
 //! ## Readiness

@@ -362,7 +362,7 @@ fn measure_ring(threads: &[usize]) -> Vec<Row> {
 }
 
 /// `count` callers each submit a solo write, wait for it to finish, and drop the ticket,
-/// against one scheduler thread whose runner completes every trip the moment it departs. So
+/// against one scheduler thread whose runner completes every group the moment it departs. So
 /// a row is end-to-end requests per second through one scheduler, as callers see it.
 ///
 /// The main thread holds the barrier until the counters are read, and the departure list and
@@ -591,7 +591,7 @@ fn submits<'p>(
     tickets.clear();
 }
 
-/// Sixty-four rides of one request while it is in flight: each is attached to its trip, and
+/// Sixty-four rides of one request while it is in flight: each is attached to its group, and
 /// they are finished together.
 fn follows_in_flight<'p>(
     pool: &'p Pool<(), ()>,
@@ -800,7 +800,7 @@ fn acquires_handed_over(
 }
 
 /// A caller enters with a key of its own, leads, answers and finishes: the pass that attaches it
-/// and grants it the slot, and the pass that retires its trip.
+/// and grants it the slot, and the pass that retires its group.
 fn enters(
     pool: &Pool<u64, u64>,
     scheduler: &mut Scheduler<u64, u64>,
@@ -1174,7 +1174,7 @@ fn main() {
     rows.extend(measure_direct());
 
     println!(
-        "cpus {cpus}, rounds {ROUNDS}, iterations per thread {ITERS} (trip joins {group_iters})"
+        "cpus {cpus}, rounds {ROUNDS}, iterations per thread {ITERS} (group joins {group_iters})"
     );
     println!();
     println!(

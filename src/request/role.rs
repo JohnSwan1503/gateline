@@ -3,19 +3,19 @@ use crate::bitfield::{
     thermometer,
 };
 
-/// How a request sits on its trip. The bits nest: a member is a rider with an answer of its
+/// How a request sits in its group. The bits nest: a member is a rider with an answer of its
 /// own, and a leader is a member who took the slot, so like [`Priority`](crate::profile::Priority) this is a thermometer
 /// code, and [`Role::in_group`], [`Role::own_response`] and [`Role::leads`] are each one bit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Role {
-    /// Not on a trip: waiting, or refused.
+    /// Not in a group: waiting, or refused.
     None = 0b000,
-    /// Shares the trip and its answer.
+    /// Shares the group and its answer.
     Follower = 0b001,
-    /// Shares the trip, gets its own answer.
+    /// Shares the group, gets its own answer.
     Member = 0b011,
-    /// Took the slot, runs the trip, finishes everyone on it.
+    /// Took the slot, runs the group, finishes everyone on it.
     Leader = 0b111,
 }
 

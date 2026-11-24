@@ -1,5 +1,5 @@
 //! A fixed table of words indexed by `u16`, with zero reserved to mean none, so an index can
-//! sit in a lane of another word: the trip lane of a request, the leader of a trip.
+//! sit in a lane of another word: the group lane of a request, the leader of a group.
 //!
 //! Claiming an index is one `fetch_or` on a bitmap word: the first to set a bit owns it, and
 //! a claimer whose `fetch_or` finds the bit already set moves to the next clear one, so a
@@ -10,8 +10,8 @@
 //! such as the index it last released.
 //!
 //! There is no generation counter. An index may be released only once nothing live refers to
-//! it, which for a trip means after every member's request has been finished: the scheduler
-//! does that as it retires the trip, before it releases the index.
+//! it, which for a group means after every member's request has been finished: the scheduler
+//! does that as it retires the group, before it releases the index.
 #![cfg_attr(feature = "internals", doc = "```")]
 #![cfg_attr(not(feature = "internals"), doc = "```ignore")]
 //! use gateline::{
@@ -27,7 +27,7 @@
 //! let index = groups.claim().expect("room");
 //! assert_ne!(index, 0, "zero means none");
 //! groups.get(index).reset(Group::new(Sharing::Any, 2));
-//! // ... publish `index` in a request word, run the trip, finish its members ...
+//! // ... publish `index` in a request word, run the group, finish its members ...
 //! groups.release(index);
 //! ```
 
@@ -67,7 +67,7 @@ static SLABS: AtomicUsize = AtomicUsize::new(1);
 thread_local! {
     /// The arenas this thread last claimed from, by the low two bits of their number, and its
     /// home in each. Four, so that the three arenas a pool makes one after the other, its
-    /// requests, its trips and its slots, keep a home each: the scheduler claims from the last
+    /// requests, its groups and its slots, keep a home each: the scheduler claims from the last
     /// two in turn, and a caller that takes its own slot from the first and the last.
     static HOMES: [Cell<(usize, u16)>; 4] = const {
         [

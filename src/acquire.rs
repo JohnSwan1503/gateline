@@ -10,10 +10,10 @@
 //! a rank it has marked whose take the slot would let through.
 //!
 //! Otherwise the request goes through the scheduler as whatever waits does: it queues at its
-//! urgency, is attached to a trip of its own, and departs when the scheduler finds it a slot, in
+//! urgency, is attached to a group of its own, and departs when the scheduler finds it a slot, in
 //! urgency order with everything else that waits. The departure is handed to the caller rather
 //! than to the dispatch closure: the scheduler writes it into the request's lease word and
-//! wakes the caller, whose [`Acquire`] future resolves to a [`Permit`] that completes the trip
+//! wakes the caller, whose [`Acquire`] future resolves to a [`Permit`] that completes the group
 //! when it drops.
 //!
 //! ## A waiter of one
@@ -32,7 +32,7 @@
 //!
 //! The leader of a key's flight that found no room waits the same way ([`enter_flight`]), and is
 //! handed its slot the same way: the flight leaves there and then, on the hander's thread,
-//! and its leader is granted a departure with no trip, to end as one it formed itself
+//! and its leader is granted a departure with no group, to end as one it formed itself
 //! ([`hand_flight`]). Whoever came for the key while it waited joined the flight in its
 //! key's slot, and is answered by the leader. So two callers that take turns on one slot
 //! under `enter` never meet the scheduler either.
@@ -75,13 +75,13 @@
 //!
 //! The scheduler keeps the same rule from its side. A lease it pops, or takes from that
 //! place, with nothing else waiting and nothing more to attach, it does not attach: a lease
-//! leads no trip anybody joins, and with nothing to order it against a trip would only be
+//! leads no group anybody joins, and with nothing to order it against a group would only be
 //! something to retire. It hands the lease a slot there and then if the pool admits one,
-//! with no trip; and if there is none, it leaves the lease in the place for a waiter of
+//! with no group; and if there is none, it leaves the lease in the place for a waiter of
 //! one, by the same writing in and the same look. So a slot the scheduler gives a lone
 //! lease is one the lease gives back without it, and a pool with one waiter at a time comes
 //! to rest on slots handed from hand to hand, whatever went before: two callers at once,
-//! say, whom the scheduler had to attach and grant to trips. What a slot given back would not
+//! say, whom the scheduler had to attach and grant to groups. What a slot given back would not
 //! serve is still the scheduler's to wait out: a lease under a raised floor, or behind more
 //! weight in flight than one holder leaving would clear.
 //!
@@ -101,10 +101,10 @@
 //! bits    lane      meaning
 //!  0..11  tag       0 dispatch, 1 wanted, 2 gone, 3 wanted and a slot alone will do; or
 //!                   0b100 granted with 0b1000 exclusive and 0b10000 passing; and, of a
-//!                   grant with no trip, 0b100000 a departure its caller formed, with its
+//!                   grant with no group, 0b100000 a departure its caller formed, with its
 //!                   own three bits above, or bit 9, a slot handed over; and bit 10, the
 //!                   request leads the flight in its key's slot, wanted or granted
-//! 16..32  trip      the trip that departed
+//! 16..32  group      the group that departed
 //! 32..48  slot      the slot it holds
 //! 48..64  last      the last member aboard when it departed
 //! ```
@@ -181,14 +181,14 @@ const WANTED: u64 = 1;
 /// A request whose caller gave up before taking its grant.
 const GONE: u64 = 2;
 /// A request whose caller runs it under a slot and nothing more, waiting for its grant: a
-/// lease, which leads no trip anybody joins. Wanted as [`WANTED`] is, and a slot with no
-/// trip will do.
+/// lease, which leads no group anybody joins. Wanted as [`WANTED`] is, and a slot with no
+/// group will do.
 const BARE: u64 = 3;
 /// A grant is in the word.
 const GRANTED: u64 = 0b100;
 const EXCLUSIVE: u64 = 0b1000;
 const BYPASS: u64 = 0b1_0000;
-/// The grant is of a departure the request's own caller formed, with no trip; see
+/// The grant is of a departure the request's own caller formed, with no group; see
 /// [`dispatch_direct`].
 const DIRECT: u64 = 0b10_0000;
 /// That departure is over: whoever ran it has ended it. The rest of the word stays, for a
@@ -196,10 +196,10 @@ const DIRECT: u64 = 0b10_0000;
 const ENDED: u64 = 0b100_0000;
 /// That departure is a runner's to perform, not its caller's.
 const RUNNER: u64 = 0b1000_0000;
-/// The scheduler has given that departure a trip, for a ride of it, and ends it. Only for work
+/// The scheduler has given that departure a group, for a ride of it, and ends it. Only for work
 /// that shares nothing, which has no key's slot to say so.
 const ADOPTED: u64 = 0b1_0000_0000;
-/// The grant is of a slot alone, with no trip: whoever gave the slot back handed it on to a
+/// The grant is of a slot alone, with no group: whoever gave the slot back handed it on to a
 /// lease that waited alone, or the scheduler handed it to a lease that was all that waited;
 /// see [`hand_slot`].
 const HANDED: u64 = 0b10_0000_0000;
@@ -211,9 +211,9 @@ const FLIGHT: u64 = 0b100_0000_0000;
 /// What a lease's caller finds granted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Granted {
-    /// A trip the scheduler formed and sent, which the caller completes.
+    /// A group the scheduler formed and sent, which the caller completes.
     Group(Dispatch),
-    /// A slot handed over with no trip: the caller's as one the fast path took is.
+    /// A slot handed over with no group: the caller's as one the fast path took is.
     Slot(u16),
 }
 
@@ -226,7 +226,7 @@ fn granted_as(word: u64, leader: u16) -> Option<Granted> {
     }
 }
 
-/// What the scheduler hands a caller that runs its own trip: a departure, less the leader,
+/// What the scheduler hands a caller that runs its own group: a departure, less the leader,
 /// which is the caller's own request.
 fn encode(dispatch: &Dispatch) -> u64 {
     GRANTED
@@ -274,14 +274,14 @@ impl AtomicGrant {
         self.0.load(Ordering::Relaxed) != DISPATCH
     }
 
-    /// The caller wants a slot and no trip: a lease. For the arena's claimer only, after the
+    /// The caller wants a slot and no group: a lease. For the arena's claimer only, after the
     /// reset and before the request is published. One store.
     #[inline]
     pub(crate) fn want_slot(&self) {
         self.0.store(BARE, Ordering::Relaxed);
     }
 
-    /// Does the caller wait for a slot that may come with no trip of the scheduler's: a
+    /// Does the caller wait for a slot that may come with no group of the scheduler's: a
     /// lease, or the leader of its key's flight? For the scheduler, of a request it has
     /// popped or adopted and not attached, which orders the claimer's stores before this as
     /// the pop does. One load. `false` once anything is granted, or its caller has gone.
@@ -292,7 +292,7 @@ impl AtomicGrant {
     }
 
     /// Hand `departure` to the caller. One swap. `true` if the caller is still there, and the
-    /// scheduler wakes it; `false` if it gave up first, and the scheduler completes the trip
+    /// scheduler wakes it; `false` if it gave up first, and the scheduler completes the group
     /// itself, since nobody else will.
     #[inline]
     pub(crate) fn grant(&self, dispatch: &Dispatch) -> bool {
@@ -322,8 +322,8 @@ impl AtomicGrant {
     }
 
     /// Hand `slot` to the caller that leads its key's flight and waited for it: a departure
-    /// with no trip, the caller's to end as one it formed itself. For the scheduler, as the
-    /// trip that kept the request's place departs. One swap. `true` if the caller is still
+    /// with no group, the caller's to end as one it formed itself. For the scheduler, as the
+    /// group that kept the request's place departs. One swap. `true` if the caller is still
     /// there, to be woken; `false` if it gave up first, and the flight is the scheduler's
     /// to end.
     #[inline]
@@ -364,7 +364,7 @@ impl AtomicGrant {
         decode(self.0.swap(gone, Ordering::AcqRel), leader)
     }
 
-    /// Hand `slot` to the caller with no trip. For whoever has the request to itself, so
+    /// Hand `slot` to the caller with no group. For whoever has the request to itself, so
     /// nobody else grants it anything: a give-back that claimed it from the place it waited
     /// alone in, or the scheduler, of a lease it has not attached. One swap. `true` if the
     /// caller is still there, to be woken; `false` if it gave up first, and the request is
@@ -379,7 +379,7 @@ impl AtomicGrant {
     }
 
     /// [`granted`](AtomicGrant::granted), for a lease, which may be handed a slot with no
-    /// trip. One load.
+    /// group. One load.
     #[inline]
     pub(crate) fn taken(&self, leader: u16) -> Option<Granted> {
         granted_as(self.0.load(Ordering::Acquire), leader)
@@ -392,7 +392,7 @@ impl AtomicGrant {
         granted_as(self.0.swap(GONE, Ordering::AcqRel), leader)
     }
 
-    /// The request at `leader` departs on `slot` with no trip, formed by its own caller: the
+    /// The request at `leader` departs on `slot` with no group, formed by its own caller: the
     /// grant is in the word from the start. For the arena's claimer only, before the request is
     /// published. One store.
     #[inline]
@@ -512,7 +512,7 @@ impl Default for AtomicGrant {
 /// [`AtomicGrant::conclude`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Concluded {
-    /// The scheduler gave it a trip, for a ride of work that shares nothing, and ends it.
+    /// The scheduler gave it a group, for a ride of work that shares nothing, and ends it.
     pub(crate) adopted: bool,
     /// It led the flight in its key's slot, which ends with it.
     pub(crate) flight: bool,
@@ -611,7 +611,7 @@ pub(crate) struct PublishedPolicy {
     limits: [AtomicU64; 4],
     /// `Policy::accepts`, as a pointer.
     accepts: AtomicPtr<()>,
-    /// Does the policy let a rider of every urgency join a trip in flight, for some while?
+    /// Does the policy let a rider of every urgency join a group in flight, for some while?
     /// Only then may work that is ridden depart without the scheduler: whoever asks for the
     /// same while it flies can still join it.
     coalesces_in_flight: AtomicBool,
@@ -624,7 +624,7 @@ pub(crate) struct PublishedPolicy {
     lingers: AtomicBool,
     /// Does some batch say in its key's word that it boards? A hint, for a request that
     /// batches to go by before it looks at that word, which the scheduler moves for every
-    /// trip of the key: the scheduler stores it as a pass ends, when it has changed.
+    /// group of the key: the scheduler stores it as a pass ends, when it has changed.
     open_batches: AtomicBool,
 }
 
@@ -781,7 +781,7 @@ fn hand_back<Req, Res>(shared: &Shared<Req, Res>, slot: u16, weight: u16) -> Opt
 /// What the scheduler would grant, with one waiter and nothing else to order: the pool admits
 /// the waiter's urgency once this slot is counted back, under the limit the scheduler last
 /// published, with no fence up and no rank marked. A marked rank means the scheduler holds
-/// trips of its own, and which goes first is its to say. The slot goes on with the weight it
+/// groups of its own, and which goes first is its to say. The slot goes on with the weight it
 /// was taken with, so only to work that weighs the same. The pool is read once, with a load:
 /// if the answer is yes then, the handover is a release and a take at that instant, which no
 /// taker in between can tell from the two, since the count never moved. And the waiter it is
@@ -808,7 +808,7 @@ fn hand_on<Req, Res>(shared: &Shared<Req, Res>, slot: u16, weight: u16, waiter: 
     hand_slot(shared, index, slot)
 }
 
-/// Hand `slot`, taken and counted, to the lease whose request is `index`, with no trip. By
+/// Hand `slot`, taken and counted, to the lease whose request is `index`, with no group. By
 /// whoever has that request to itself: a give-back that claimed it from the place it waited
 /// alone in, or the scheduler, of one it has popped or adopted and not attached. One swap on
 /// its lease word. `true` if its caller is there, and is woken: the slot is the caller's, as
@@ -833,13 +833,13 @@ pub(crate) fn hand_slot<Req, Res>(shared: &Shared<Req, Res>, index: u16, slot: u
 
 /// [`hand_slot`], for a request that leads its key's flight and waited for a slot of the
 /// pool: the flight leaves now, on `slot`, and its leader is granted a departure with no
-/// trip, which it ends as one it formed itself. What the scheduler does as the trip that
+/// group, which it ends as one it formed itself. What the scheduler does as the group that
 /// kept such a leader's place departs, and by the same moves: the leader attached as the
-/// leader of no trip, the moment the flight left in its key's slot and the wait out of its
+/// leader of no group, the moment the flight left in its key's slot and the wait out of its
 /// word, then the grant. The clock is the driver's, read once.
 ///
 /// `false` if its caller gave up while it waited. Nobody will run the flight: it is ended
-/// here, whoever joined it reads unanswered, as the members of a trip whose leader went
+/// here, whoever joined it reads unanswered, as the members of a group whose leader went
 /// before its grant do, and the slot is still the hander's.
 #[cold]
 #[inline(never)]
@@ -1052,7 +1052,7 @@ pub(crate) fn adopt(sole_waiter: &SoleWaiter) -> Option<(u16, Priority, u16)> {
     Some((index, priority, (waiter >> 48) as u16))
 }
 
-/// May a request with this key and profile share a trip: join one open for its key, or be
+/// May a request with this key and profile share a group: join one open for its key, or be
 /// joined on its own?
 #[inline]
 pub(crate) fn shares(profile: Profile, key: u64) -> bool {
@@ -1061,7 +1061,7 @@ pub(crate) fn shares(profile: Profile, key: u64) -> bool {
 
 /// A direct departure of work that shares nothing: the request at `index`, which its caller
 /// has claimed and reset and not yet published, takes its slot as a lease's fast path does,
-/// [`take`], and departs at once with no trip, no pass and no wake. Its caller leads it, or
+/// [`take`], and departs at once with no group, no pass and no wake. Its caller leads it, or
 /// its `runner` performs it. `Ok` is the slot. `Err` sends the request to the scheduler, with
 /// nothing changed, and says whether a ring is owed for a take that was undone ([`take`]):
 /// a push that rings settles it, and one that would not must ring for it.
@@ -1072,9 +1072,9 @@ pub(crate) fn shares(profile: Profile, key: u64) -> bool {
 /// Only once a driver has handed the pool its clock; see [`Pool::hand_clock`]. A scheduler
 /// passed by hand decides everything itself, pass by pass, by whatever clock it is given.
 ///
-/// The request is attached as it stands, the leader of trip zero: no trip. The scheduler gives
+/// The request is attached as it stands, the leader of group zero: no group. The scheduler gives
 /// it one only for an explicit [ride](Pool::follow) of it, by its lease word; see
-/// [`end_direct`]. Work that may share a trip by its key departs by [`enter_flight`] instead.
+/// [`end_direct`]. Work that may share a group by its key departs by [`enter_flight`] instead.
 #[inline]
 pub(crate) fn dispatch_direct<Req, Res>(
     shared: &Shared<Req, Res>,
@@ -1146,14 +1146,14 @@ const TRIES: usize = 16;
 ///   at an urgency no higher than its leader's: a more urgent one moves the flight up the
 ///   scheduler's queue, which is the scheduler's to do;
 /// - work the policy will not take, and a request capped in how many it will share with,
-///   are the scheduler's to decide, and so is any key the scheduler holds a trip of its
+///   are the scheduler's to decide, and so is any key the scheduler holds a group of its
 ///   own for.
 ///
 /// Only work that rides takes a place here, and of that only what does not batch leads: a
-/// batch forms before its trip departs, among requests the scheduler attaches together, and
+/// batch forms before its group departs, among requests the scheduler attaches together, and
 /// work that batches and does not ride is the scheduler's whatever flies for its key, as
 /// the scheduler itself joins no such request to a flight. Only once a driver has handed the
-/// pool its clock, and only while the policy lets a rider of every urgency join a trip in
+/// pool its clock, and only while the policy lets a rider of every urgency join a group in
 /// flight for some while.
 #[inline]
 pub(crate) fn enter_flight<Req, Res>(
@@ -1211,7 +1211,7 @@ fn enter_flight_by<Req, Res>(
     // The clock is read once, for the first flight that asks it: a later look in this call
     // goes by the same moment, as every request a pass attaches goes by the pass's one read.
     let mut now = None;
-    // Attached as a rider of no trip while it tries to join, and as it was before it leaves
+    // Attached as a rider of no group while it tries to join, and as it was before it leaves
     // here any other way: nobody reads the word of a request that is on no list.
     let mut attached = false;
     let detach = |attached: bool| {
@@ -1321,7 +1321,7 @@ fn wait_or_finish<Req, Res>(
 ) -> Result<(), ()> {
     if profile.priority() < Priority::Interactive {
         // Deferred work is timed and opportunistic work with no room is turned away, each
-        // with its trip and everyone on it: the scheduler's to do, on a trip of its own.
+        // with its group and everyone on it: the scheduler's to do, in a group of its own.
         send_on(shared, shared.flights.end(key));
         return Err(());
     }
@@ -1500,10 +1500,10 @@ pub(crate) fn share_response(cell: &Node, follower: &Node, leader: u16) -> crate
 ///
 /// A flight that is lost with somebody aboard is the scheduler's to lead again or to end,
 /// by the policy: it is handed over whole, under a hold on its key taken before the slot is
-/// freed, so that no flight for the key begins meanwhile, and the scheduler gives it a trip
+/// freed, so that no flight for the key begins meanwhile, and the scheduler gives it a group
 /// as it retires it.
 ///
-/// Work that shares nothing has no flight. The scheduler gives its departure a trip only
+/// Work that shares nothing has no flight. The scheduler gives its departure a group only
 /// for an explicit ride of it, by its lease word, and then ends it, on a word put here.
 pub(crate) fn end_direct<Req, Res>(
     shared: &Shared<Req, Res>,
@@ -1551,7 +1551,7 @@ pub(crate) fn end_concluded<Req, Res>(
         let mut entry = u32::from(leader) | RETIRED_DIRECT;
         if !runner {
             if followers != 0 {
-                // Whoever joined, for the scheduler to attach to the trip it gives the flight.
+                // Whoever joined, for the scheduler to attach to the group it gives the flight.
                 node.set_next(followers);
             }
             // Out of the request first, as a lease is; see `Permit`'s drop.
@@ -1604,7 +1604,7 @@ pub(crate) fn end_concluded<Req, Res>(
 ///
 /// Anything else cannot use the slot, and a ring would wake the scheduler for nothing: an
 /// interactive lease given back beside deferred work that waits at its share, say. The scheduler
-/// marks a rank before it leaves a trip waiting at it, then looks once more, so a give-back that
+/// marks a rank before it leaves a group waiting at it, then looks once more, so a give-back that
 /// finds no mark landed before that second look, which sees the slot. A give-back may also count
 /// another taker's add that is about to be undone, a lessee's or the scheduler's own, and find
 /// no room where the undo leaves some: whoever undoes acts on that as a releaser would, a lessee
@@ -1732,14 +1732,14 @@ pub(crate) fn unmark(
         .any(|priority| stale & queued_bit(priority) != 0 && pushed(priority))
 }
 
-/// Offer `departure`, a trip whose leader went away, to the member at `node`: if its caller
-/// runs its own work and has not gone, the trip is its to lead, by one swap on its lease word.
+/// Offer `departure`, a group whose leader went away, to the member at `node`: if its caller
+/// runs its own work and has not gone, the group is its to lead, by one swap on its lease word.
 /// `true` if it has it, and the scheduler wakes it; `false` for a member no caller will run
-/// the trip for, and the scheduler offers it to the next.
+/// the group for, and the scheduler offers it to the next.
 ///
 /// A caller that gives up cancels before it swaps `GONE` in ([`give_up`]), so one that goes at
-/// this instant is either passed over here, or finds the grant in its swap and reports the trip
-/// lost again, or left `GONE` first and the grant's swap finds it: the trip is some one
+/// this instant is either passed over here, or finds the grant in its swap and reports the group
+/// lost again, or left `GONE` first and the grant's swap finds it: the group is some one
 /// caller's to lead, or nobody's, and never two's.
 pub(crate) fn offer(node: &Node, dispatch: &Dispatch) -> bool {
     node.grant().caller_runs()
@@ -1750,7 +1750,7 @@ pub(crate) fn offer(node: &Node, dispatch: &Dispatch) -> bool {
 /// The caller of the leased request at `index` gives it up before taking a grant: cancel it, so
 /// the scheduler refuses it if it still waits; swap `GONE` into its lease word; then leave, as a
 /// ticket does. Returns the departure the scheduler granted meanwhile, if it had: nobody else
-/// will run that trip, so it is the caller's to complete, or to report lost.
+/// will run that group, so it is the caller's to complete, or to report lost.
 pub(crate) fn give_up<Req, Res>(shared: &Shared<Req, Res>, index: u16) -> Option<Dispatch> {
     let node = shared.requests.get(index);
     if node.grant().leads_waiting_flight() && withdraw(shared, index) {
@@ -1781,7 +1781,7 @@ pub(crate) fn give_up<Req, Res>(shared: &Shared<Req, Res>, index: u16) -> Option
 /// come for it, it takes itself back out of the place, and `true`. The request is its
 /// caller's alone again, and the flight is over before it left: whoever joined it is sent
 /// to the scheduler, to be attached as if it had found no flight, as the scheduler does for a
-/// leader it finds given up before any trip; and the request is finished and left.
+/// leader it finds given up before any group; and the request is finished and left.
 /// `false` if it is not in the place: the scheduler has it, or whoever is handing it a slot.
 #[cold]
 #[inline(never)]
@@ -1805,7 +1805,7 @@ fn withdraw<Req, Res>(shared: &Shared<Req, Res>, index: u16) -> bool {
 }
 
 /// A slot the caller holds and runs its own work under. Dropping it gives the slot back: as a
-/// semaphore permit does, if the fast path took it, or by completing the trip the scheduler
+/// semaphore permit does, if the fast path took it, or by completing the group the scheduler
 /// granted, which also lowers the fence if it was an exclusive job's. Every drop gives it back,
 /// a panic's unwinding included.
 ///
@@ -1816,8 +1816,8 @@ fn withdraw<Req, Res>(shared: &Shared<Req, Res>, index: u16) -> bool {
 pub struct Permit<'a, Req = (), Res = ()> {
     shared: &'a Shared<Req, Res>,
     slot: u16,
-    /// What the fast path took the slot with, to give back with it. A granted trip's weight is
-    /// in its trip word.
+    /// What the fast path took the slot with, to give back with it. A granted group's weight is
+    /// in its group word.
     weight: u16,
     /// The departure the scheduler granted, led by the caller's own request; `None` if the
     /// fast path took the slot.
@@ -1872,7 +1872,7 @@ impl<Req, Res> Drop for Permit<'_, Req, Res> {
         match self.granted {
             None => give_back(shared, self.slot, self.weight),
             Some(dispatch) => {
-                // Out of the request first: the trip stands until the scheduler retires it, so
+                // Out of the request first: the group stands until the scheduler retires it, so
                 // the index is not freed under the complete, and the finish then finds nobody
                 // reading and frees it without waking a caller that has moved on.
                 leave(shared, dispatch.leader);
@@ -2074,7 +2074,7 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
                 return Poll::Ready(Ok(Permit::granted(shared, dispatch)));
             }
             Some(Granted::Slot(slot)) => {
-                // Handed on by whoever gave it back, or over by the scheduler. No trip
+                // Handed on by whoever gave it back, or over by the scheduler. No group
                 // stands and the scheduler never attached the request, so it is over here and
                 // now, and the lease is as one the fast path took: its slot goes back, or
                 // on, when it drops.
@@ -2126,7 +2126,7 @@ impl<'a, Req, Res> Future for Acquire<'a, Req, Res> {
 impl<Req, Res> Drop for Acquire<'_, Req, Res> {
     /// A slot still held in `ready` goes back with it. A request that waits alone, with
     /// nobody come for it, is taken back out and is over. Any other is given up as `give_up`
-    /// says, and what was granted already is given back here, since nobody else will: a trip
+    /// says, and what was granted already is given back here, since nobody else will: a group
     /// is completed, and a slot handed on goes back, or on again.
     fn drop(&mut self) {
         let index = self.index;
@@ -2459,17 +2459,17 @@ mod loom_tests {
         });
     }
 
-    /// A trip's leader went away, and the scheduler offers the trip to the two members still
+    /// A group's leader went away, and the scheduler offers the group to the two members still
     /// aboard, in order, while the first gives up, as a caller dropping its request does:
-    /// cancel, then leave. If the first found the grant in its leave, the trip is lost again,
-    /// and the scheduler offers it once more. Then exactly one thing has become of the trip:
+    /// cancel, then leave. If the first found the grant in its leave, the group is lost again,
+    /// and the scheduler offers it once more. Then exactly one thing has become of the group:
     /// the second member leads it, and holds the whole departure, and the first never runs it.
     ///
     /// A grant swapped in over a caller's `GONE` stays in its word. Nobody reads it: the
     /// caller's one look at the word after it cancels is the swap of its leave, which came
     /// before, and the scheduler was told by its own swap that the caller had gone.
     #[test]
-    fn loom_a_lost_trip_is_led_by_one_member_that_stays() {
+    fn loom_a_lost_group_is_led_by_one_member_that_stays() {
         use crate::{
             node::Submission,
             profile::Profile,
@@ -2495,7 +2495,7 @@ mod loom_tests {
             let took = offered(&members);
             let found = first.join().unwrap();
             let leads = match (took, found) {
-                // The first was offered the trip and found it as it left: lost again, and its
+                // The first was offered the group and found it as it left: lost again, and its
                 // to report. It is cancelled now, so the next offer passes it over.
                 (Some(0), Some(granted)) => {
                     assert_eq!(granted, dispatch(), "the whole departure");
@@ -2516,10 +2516,10 @@ mod loom_tests {
     }
 
     /// The same, with nobody else aboard: the member that gives up either leaves before the
-    /// offer, which then finds nobody and the scheduler ends the trip, or finds the grant and
-    /// reports the trip lost, and the offer after that finds nobody. Ended once either way.
+    /// offer, which then finds nobody and the scheduler ends the group, or finds the grant and
+    /// reports the group lost, and the offer after that finds nobody. Ended once either way.
     #[test]
-    fn loom_a_lost_trip_nobody_stays_for_is_ended_once() {
+    fn loom_a_lost_group_nobody_stays_for_is_ended_once() {
         use crate::{
             node::Submission,
             profile::Profile,
@@ -2541,7 +2541,7 @@ mod loom_tests {
                 took, leader_lost_again,
                 "a grant taken is a grant found, and reported"
             );
-            // The scheduler ends the trip when an offer finds nobody: the first, or the one
+            // The scheduler ends the group when an offer finds nobody: the first, or the one
             // the report asks for.
             assert!(!offer(&node, &dispatch()), "cancelled: passed over");
         });
@@ -2831,7 +2831,7 @@ mod loom_tests {
                     if popped {
                         sent = words.status.take(I, 1, limit).is_ok();
                         if !sent {
-                            // A trip left waiting: its rank marked, and one more look.
+                            // A group left waiting: its rank marked, and one more look.
                             words.status.queue(queued_bit(I));
                             queued |= queued_bit(I);
                             sent = words.status.take(I, 1, limit).is_ok();

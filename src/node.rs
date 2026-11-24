@@ -41,18 +41,18 @@ use crate::{
 pub struct Submission<Req> {
     /// How the work behaves.
     pub profile: Profile,
-    /// What it may share a trip with. For riding, the same key is the same work; for
+    /// What it may share a group with. For riding, the same key is the same work; for
     /// batching, the same key is the same group. Zero means nothing, and shares nothing.
     pub key: u64,
     /// How heavy it is, in whatever unit the caller counts in: what it adds to the weight in
-    /// flight while its trip holds a slot, which the policy's weight marks are read against,
+    /// flight while its group holds a slot, which the policy's weight marks are read against,
     /// and to the weight of a batch it joins. A rider adds nothing: it reads its leader's
     /// answer and no work is done for it.
     pub weight: u16,
-    /// The most members this caller will share a trip with, itself included. A trip's cap is
+    /// The most members this caller will share a group with, itself included. A group's cap is
     /// the least any member asked for.
     pub max_batch_size: u16,
-    /// The most a trip this caller is batched into may weigh, itself included. A trip's cap is
+    /// The most a group this caller is batched into may weigh, itself included. A group's cap is
     /// the least any member asked for.
     pub max_batch_weight: u16,
     /// What the runner takes, by the request's index, to perform the work.
@@ -73,11 +73,11 @@ impl<Req> Submission<Req> {
         }
     }
 
-    /// Keyed to `key`: it may share a trip with whatever else carries the key, as its
+    /// Keyed to `key`: it may share a group with whatever else carries the key, as its
     /// profile's [`Sharing`](crate::profile::Sharing) allows. Zero is no key.
     ///
     /// The key is all the pool knows of what the work is. Two requests whose keys are equal
-    /// are the same work to it, whatever they carry: one may ride the other's trip and read
+    /// are the same work to it, whatever they carry: one may ride the other's group and read
     /// its answer. Keys are compared whole, so two that differ never share. A key that is a
     /// number already, a row's id, is exact. One made by hashing something longer is as
     /// distinct as the hash, and a hash that someone outside can predict lets them aim two
@@ -120,7 +120,7 @@ impl<Req> Submission<Req> {
         Submission { weight, ..self }
     }
 
-    /// Batched only into a trip of at most `max_batch_size` members, this request among them.
+    /// Batched only into a group of at most `max_batch_size` members, this request among them.
     pub fn with_max_batch_size(self, max_batch_size: u16) -> Submission<Req> {
         Submission {
             max_batch_size,
@@ -128,10 +128,10 @@ impl<Req> Submission<Req> {
         }
     }
 
-    /// Batched only into a trip that weighs at most `max_batch_weight` with this request aboard: a
+    /// Batched only into a group that weighs at most `max_batch_weight` with this request aboard: a
     /// cap on a batch by what it carries, as [`with_max_batch_size`](Submission::with_max_batch_size)
     /// is by how many. The request's own weight is not held to it: heavier than the cap, it
-    /// leads a trip nothing else is batched into.
+    /// leads a group nothing else is batched into.
     pub fn with_max_batch_weight(self, max_batch_weight: u16) -> Submission<Req> {
         Submission {
             max_batch_weight,
@@ -152,7 +152,7 @@ fn hashed<K: Hash + ?Sized>(key: &K) -> u64 {
 }
 
 /// A request's place in the arena: the word, the submission, whom to wake, who reads its
-/// answer, whose answer it reads, which member follows it on its trip, and which claim of the
+/// answer, whose answer it reads, which member follows it in its group, and which claim of the
 /// index it is. It heads the request's record, the line it shares with the request's answer
 /// and payload cells; see `record`.
 ///
@@ -182,7 +182,7 @@ pub struct Node {
     /// scheduler tells a ride from a keyed request. Through `sync`, so loom checks it against
     /// the reader word.
     leader: sync::AtomicU16,
-    /// The member that joined the request's trip after it, or zero if none has, so a trip's
+    /// The member that joined the request's group after it, or zero if none has, so a group's
     /// members are a list from its leader with no allocation. Set by the scheduler as the next
     /// member joins, cleared by the claimer. Through `sync`, as the leader is.
     next: sync::AtomicU16,
@@ -290,12 +290,12 @@ impl Node {
     /// serial. A state read from the request's own reader word stays the request's: if it says
     /// finished, the scheduler leaves the request be, and if not, nothing can free the index
     /// while the scheduler acts on it, since only the scheduler finishes a request that was
-    /// pushed to it. But for a lease it does not attach, which it hands a slot with no trip or
+    /// pushed to it. But for a lease it does not attach, which it hands a slot with no group or
     /// leaves to wait alone: that one is its caller's to finish from that moment, and the
     /// scheduler has done with it by then, its one entry popped; see `acquire::hand_slot`.
     /// One whose caller formed its departure itself was never pushed; see
-    /// `acquire::dispatch_direct`. A promotion of it is, and that entry finds it on trip zero,
-    /// which is no trip, or on the trip the scheduler gave it, already departed, or finished:
+    /// `acquire::dispatch_direct`. A promotion of it is, and that entry finds it in group zero,
+    /// which is no group, or in the group the scheduler gave it, already departed, or finished:
     /// the scheduler does nothing to it in any of them.
     ///
     /// The serial is sixteen bits, so an entry that outlives 65,536 claims of its index passes
@@ -308,8 +308,8 @@ impl Node {
     /// attached or refused. From the wrong word it can skip the seat, if the word's urgency is
     /// above the entry's ring, which leaves it to the request's own entry; refuse it spuriously,
     /// if the word is cancelled or its profile is one the policy will not take; fail
-    /// `attach_word`, if the word is on a trip, which refuses it too; or attach it, the swap
-    /// retrying from the claimer's word, on a trip shaped by the wrong profile. Logic only:
+    /// `attach_word`, if the word is in a group, which refuses it too; or attach it, the swap
+    /// retrying from the claimer's word, in a group shaped by the wrong profile. Logic only:
     /// the reader count moves only by a claim the request then holds, as for any seat, and
     /// is given back once.
     #[inline]
@@ -387,7 +387,7 @@ impl Node {
     /// Where the request is in its life: the reader word's finished bit, then the word's role.
     /// Two loads, in that order. The scheduler attaches and detaches before it finishes, never
     /// after, so a first load that reads finished makes the second read the role the request
-    /// finished with: done on a trip, refused off one. A finish that lands between the two
+    /// finished with: done in a group, refused off one. A finish that lands between the two
     /// reads as the state before it, waiting or attached, which is safe: nothing acts on a
     /// request before it reads finished, and the finish wakes whoever registered.
     #[inline]
@@ -433,13 +433,13 @@ impl Node {
         self.leader.store(leader, Ordering::Relaxed);
     }
 
-    /// The member that joined the trip after this one, or zero if none has. One load.
+    /// The member that joined the group after this one, or zero if none has. One load.
     #[inline]
     pub fn next(&self) -> u16 {
         self.next.load(Ordering::Acquire)
     }
 
-    /// `next` joined the trip after this one. By the scheduler, which alone links members. One
+    /// `next` joined the group after this one. By the scheduler, which alone links members. One
     /// store.
     #[inline]
     pub fn set_next(&self, next: u16) {
@@ -495,7 +495,7 @@ mod loom_tests {
 
     /// The same, 65,535 claims later, so the claimer's serial is the late entry's again: a
     /// waiting request read through it is the claimer's, leader and link too, never the old
-    /// claim's ride and trip.
+    /// claim's ride and group.
     #[test]
     fn loom_a_serial_come_round_reads_the_claimer_whole() {
         loom::model(|| {

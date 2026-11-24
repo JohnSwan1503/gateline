@@ -28,7 +28,7 @@ fn groups() -> impl Iterator<Item = Group> {
 }
 
 #[test]
-fn trip_is_one_word() {
+fn group_is_one_word() {
     assert_eq!(size_of::<Group>(), 8);
     assert_eq!(align_of::<Group>(), 2);
     assert_eq!(size_of::<AtomicGroup>(), 8);
@@ -69,7 +69,7 @@ fn progress_only_accumulates() {
 }
 
 #[test]
-fn new_is_a_trip_of_one() {
+fn new_is_a_group_of_one() {
     let group = Group::new(Sharing::Any, 5);
     assert_eq!(group.member_count(), 1, "the leader's ticket");
     assert_eq!(group.weight(), 5);
@@ -122,14 +122,14 @@ fn value_moves_match_the_atomic_ones() {
 }
 
 #[test]
-fn bits_round_trip_every_trip() {
+fn bits_round_group_every_group() {
     let mut seen = HashSet::new();
     let mut count = 0;
     for group in groups() {
         let bits = group.to_bits();
         assert_eq!(Group::from_bits(bits), Some(group));
         assert_eq!(unsafe { Group::from_bits_unchecked(bits) }, group);
-        assert!(seen.insert(bits), "two trips share a word");
+        assert!(seen.insert(bits), "two groups share a word");
         count += 1;
     }
     // 4 opens x 2 pending-or-abandoned x 2 unslotted samples, plus departed: slotted samples
@@ -233,8 +233,8 @@ fn join_checks_the_kind() {
 }
 
 #[test]
-fn a_void_ticket_costs_nothing_but_closes_a_full_trip() {
-    // A joiner that loaded before the trip filled, and added after.
+fn a_void_ticket_costs_nothing_but_closes_a_full_group() {
+    // A joiner that loaded before the group filled, and added after.
     let group =
         AtomicGroup::new(Group::try_new(Sharing::Any, Progress::Pending, CAP, 0, 0).unwrap());
     let seen = Group::new(Sharing::Any, 0);
@@ -250,7 +250,7 @@ fn a_void_ticket_costs_nothing_but_closes_a_full_trip() {
         CAP,
         "but counts for nothing"
     );
-    // Through the API the same late joiner closes the trip.
+    // Through the API the same late joiner closes the group.
     let group =
         AtomicGroup::new(Group::try_new(Sharing::Any, Progress::Pending, CAP, 0, 0).unwrap());
     assert!(group.join(Sharing::Coalesce, CAP, 1, u16::MAX).is_err());
@@ -334,7 +334,7 @@ fn a_reset_starts_the_word_over_whatever_it_held() {
 }
 
 #[test]
-fn debug_shows_the_trip_not_the_word() {
+fn debug_shows_the_group_not_the_word() {
     let group = AtomicGroup::new(Group::new(Sharing::Any, 1));
     assert_eq!(
         format!("{group:?}"),

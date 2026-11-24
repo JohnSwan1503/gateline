@@ -627,7 +627,7 @@ fn a_lease_is_admitted_only_with_nothing_queued_at_or_above_it() {
 }
 
 #[test]
-fn a_release_is_awaited_while_trips_are_queued_or_a_fence_drains() {
+fn a_release_is_awaited_while_groups_are_queued_or_a_fence_drains() {
     let pool = PoolStatus::new(4).taken(1);
     assert!(!pool.awaited(), "nobody waits on it");
     assert!(pool.with_queued(queued_bit(Priority::BestEffort)).awaited());
@@ -671,7 +671,7 @@ fn no_mark_is_above_the_highest() {
             "packs and reads back"
         );
     }
-    // Admitted below the highest mark, the heaviest trip there is leaves the lane half empty.
+    // Admitted below the highest mark, the heaviest group there is leaves the lane half empty.
     let most = Limit::WEIGHT_MAX - 1 + u32::from(u16::MAX);
     assert!(most < WEIGHT_ALL / 2 + u32::from(u16::MAX) + 1);
     let pool = PoolStatus::new(u16::MAX).with_weight(Limit::WEIGHT_MAX - 1);
@@ -738,7 +738,7 @@ fn work_is_admitted_while_the_weight_in_flight_is_below_its_mark() {
 /// A take that stuck saw the weight below the mark, so it never passes the mark by a whole
 /// taker's weight; and every weight taken is given back.
 #[test]
-fn concurrent_weighted_takes_stay_within_a_trip_of_the_mark() {
+fn concurrent_weighted_takes_stay_within_a_group_of_the_mark() {
     const WEIGHT_LIMIT: u32 = 12;
     const HEAVIEST: u16 = 7;
     let (rounds, takes) = if cfg!(miri) { (2, 50) } else { (20, 500) };
@@ -773,7 +773,7 @@ fn concurrent_weighted_takes_stay_within_a_trip_of_the_mark() {
         assert!(taken > 0);
         assert!(
             peak.load(Ordering::Acquire) < WEIGHT_LIMIT as usize + usize::from(HEAVIEST),
-            "never a whole trip over the mark"
+            "never a whole group over the mark"
         );
         assert_eq!(pool.load(), PoolStatus::new(8), "everything given back");
     }

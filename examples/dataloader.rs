@@ -28,7 +28,7 @@ use gateline::{
     profile::Profile,
 };
 
-/// The database. It counts its round trips.
+/// The database. It counts its round groups.
 #[derive(Default)]
 struct Database {
     queries: AtomicUsize,
@@ -58,7 +58,7 @@ struct Unavailable;
 
 /// The name of user `id`, or `None` if there is no such user.
 async fn load(users: &Users, id: u64) -> Result<Option<String>, Unavailable> {
-    // A read that may share a round trip with other reads, each with an answer of its own.
+    // A read that may share a round group with other reads, each with an answer of its own.
     let asked = Submission::new(Profile::read_batched(), id)
         // Everything with this key may go in one batch.
         .with_hashed_key("users")

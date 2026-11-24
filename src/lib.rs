@@ -9,8 +9,8 @@
 //!   deferred work is not starved: past the policy's patience it goes ahead of interactive work.
 //! - **Weight.** Work may weigh more than one, and each urgency stops being admitted at its
 //!   weight mark, so a few heavy jobs do not count the same as a few light ones.
-//! - **Sharing.** Identical requests, by key, ride one trip and read one answer, in place and
-//!   uncopied. Distinct requests to the same key batch into one trip with an answer each.
+//! - **Sharing.** Identical requests, by key, ride one group and read one answer, in place and
+//!   uncopied. Distinct requests to the same key batch into one group with an answer each.
 //! - **Exclusion.** An exclusive job fences the pool: admission stops for all but what the
 //!   policy lets past, the work in flight drains, the job runs, and the fence comes down.
 //! - **Shedding.** A floor holds back everything below an urgency while it is raised.
@@ -18,14 +18,14 @@
 //! ## Three ways to run work
 //!
 //! - [`Pool::submit`] hands the pool a payload and returns a [`Ticket`]. The scheduler forms
-//!   trips and hands each to a dispatch closure, whose runner performs it and answers, through
+//!   groups and hands each to a dispatch closure, whose runner performs it and answers, through
 //!   a [`Job`]. For work that workers or connections perform.
 //! - [`Pool::acquire`] takes a slot for the caller to work under, as a semaphore permit is held,
 //!   but in urgency order with everything else, and behind a fence. With room and nothing
 //!   waiting it is two atomic instructions and never reaches the scheduler.
 //! - [`Pool::enter`] is keyed work the callers run themselves: the first caller for a key leads
 //!   and runs it once for everyone waiting on that key, and the rest read its answer. With
-//!   room, nothing waiting and no trip open for its key, the caller leads at once, as a lease
+//!   room, nothing waiting and no group open for its key, the caller leads at once, as a lease
 //!   would, and never reaches the scheduler either. [`Pool::share`] takes those turns for
 //!   the caller: it is handed a key and the work, and returns the answer.
 //!
@@ -99,7 +99,7 @@
 //! ## The parts
 //!
 //! - [`Pool`] is what callers and runners hold, and [`Scheduler`] is the one thread that forms
-//!   trips and finds a slot for whatever has to wait. [`Pool::builder`] makes both, with a
+//!   groups and finds a slot for whatever has to wait. [`Pool::builder`] makes both, with a
 //!   default for every setting, and can start the scheduler too; [`Pool::new`] takes each
 //!   setting as given.
 //! - [`driver`] runs the scheduler: on a thread, or, with the `tokio` feature, on a task. The
@@ -117,7 +117,7 @@
 //! push and one ring, or no ring if it finds no room while the scheduler sleeps, and the
 //! scheduler moves what it shares by single atomic instructions. An
 //! answer is read where the runner put it, so `Res` need not be `Clone`. The benchmarks in
-//! `benches/` measure each word and the whole round trip.
+//! `benches/` measure each word and the whole round group.
 //!
 //! ## Features
 //!

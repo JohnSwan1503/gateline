@@ -17,7 +17,7 @@ const UNDER: u64 = 1 << 63;
 /// is one swap, and each value off it that has another under it one load.
 ///
 /// Every value is put at a place, a number that is its putter's alone until the taker has
-/// handed the value over: a trip's index, say, for whoever completes the trip. The top is
+/// handed the value over: a group's index, say, for whoever completes the group. The top is
 /// one word, the value last put with its place, and a place holds the word that was on top
 /// when its value went on, if one was. Nothing else is written, so a pile has no capacity to
 /// run out of: it holds each place once at most.
@@ -245,8 +245,8 @@ mod tests {
         assert!(stack.is_empty());
     }
 
-    /// The scheduler pops a trip whose leader went away, hands the lead on, and the next
-    /// leader ends the trip before the scheduler has popped what lay under it.
+    /// The scheduler pops a group whose leader went away, hands the lead on, and the next
+    /// leader ends the group before the scheduler has popped what lay under it.
     #[test]
     fn a_place_is_free_again_once_its_value_is_popped() {
         let (stack, mut consumer) = Stack::new(3);
@@ -421,7 +421,7 @@ mod loom_tests {
 
     /// A place is put at again as soon as its value is popped, while the taker still holds
     /// what lay under it and another thread puts: nothing under it is lost, and nothing is
-    /// popped twice. This is a trip whose leader went away, popped and led on, and ended by
+    /// popped twice. This is a group whose leader went away, popped and led on, and ended by
     /// its next leader before the pass that popped it is over.
     #[test]
     fn loom_a_place_put_at_again_as_it_is_popped_loses_nothing_under_it() {

@@ -13,13 +13,13 @@ use crate::{
     status::Limit,
 };
 
-/// What becomes of a trip whose leader, a caller running it under
+/// What becomes of a group whose leader, a caller running it under
 /// [`Pool::enter`](crate::Pool::enter), went away before finishing it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeaderLost {
     /// The next member still waiting leads it, on the slot it holds.
     Retry,
-    /// The trip ends, and members the leader had not answered read unanswered: the work may or
+    /// The group ends, and members the leader had not answered read unanswered: the work may or
     /// may not have applied.
     Abort,
 }
@@ -34,7 +34,7 @@ pub struct Policy {
     /// work at an urgency goes while the weight of the work that holds ordinary slots, a
     /// [`Submission`](crate::Submission)'s `weight` each, is below its mark. A high-water mark:
     /// what is admitted is not weighed against it, so the weight in flight passes a mark by
-    /// less than one trip's weight, and a hard bound is a mark that much lower. `u32::MAX` is
+    /// less than one group's weight, and a hard bound is a mark that much lower. `u32::MAX` is
     /// no mark, and no mark is above [`Limit::WEIGHT_MAX`], 2^30. Work that passes a fence,
     /// and the exclusive job behind it, is not weighed.
     pub weight_limits: [u32; 4],
@@ -44,7 +44,7 @@ pub struct Policy {
     /// pass earlier for work pushed while that pass runs. Work promoted to deferred counts from
     /// the pass that moves it.
     pub starvation_timeout: Duration,
-    /// How long after a trip departs a rider may still join it, by the rider's urgency. Its
+    /// How long after a group departs a rider may still join it, by the rider's urgency. Its
     /// answer may then predate its arrival by this much.
     pub coalesce_window: [Duration; 4],
     /// How long a batch that still has room is held back to let it grow. It counts from the
@@ -62,7 +62,7 @@ pub struct Policy {
     pub accepts: fn(Profile) -> bool,
     /// May this profile go past a raised fence? The default lets brief critical work past.
     pub bypasses_exclusive: fn(Profile) -> bool,
-    /// What becomes of a trip of this profile, the leader's, when a caller leading it goes away
+    /// What becomes of a group of this profile, the leader's, when a caller leading it goes away
     /// mid-flight. The default re-leads reads, and ends anything that changes state, since
     /// running a write again may apply it twice.
     pub on_leader_lost: fn(Profile) -> LeaderLost,
@@ -114,7 +114,7 @@ impl Policy {
         Priority::ALL.map(|priority| self.limit(priority))
     }
 
-    /// May a rider of every urgency join a trip in flight, for some while?
+    /// May a rider of every urgency join a group in flight, for some while?
     pub(crate) fn coalesces_in_flight(&self) -> bool {
         self.coalesce_window.iter().all(|window| !window.is_zero())
     }
@@ -128,7 +128,7 @@ impl Policy {
         })
     }
 
-    /// How long after a trip departs a rider at `urgency` may still join it.
+    /// How long after a group departs a rider at `urgency` may still join it.
     #[inline]
     pub const fn coalesce_window(&self, priority: Priority) -> Duration {
         self.coalesce_window[priority.index()]

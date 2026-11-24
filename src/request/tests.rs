@@ -184,7 +184,7 @@ fn attaching_is_off_the_queue_only() {
 }
 
 #[test]
-fn bits_round_trip_every_request() {
+fn bits_round_group_every_request() {
     let mut seen = HashSet::new();
     let mut count = 0;
     for request in requests() {
@@ -241,7 +241,7 @@ fn from_bits_rejects_junk() {
     assert_eq!(
         Request::from_bits(word([0, 0, 0, 0, 0, 0, 1, 0])),
         None,
-        "sits nowhere but at a trip"
+        "sits nowhere but at a group"
     );
     assert_eq!(
         Request::from_bits(0),

@@ -74,7 +74,7 @@ impl AtomicRequest {
     /// Nobody wants the answer any more. One `fetch_or`.
     ///
     /// Returns the request as it was: with no seat, the scheduler will refuse it, if it has
-    /// not already; with one, the trip runs regardless.
+    /// not already; with one, the group runs regardless.
     #[inline]
     pub fn cancel(&self) -> Request {
         Self::decode(
@@ -86,7 +86,7 @@ impl AtomicRequest {
 
 // Seat lane
 impl AtomicRequest {
-    /// Seat the request on `trip` as `role`, if it is still exactly `waiting`. One
+    /// Seat the request on `group` as `role`, if it is still exactly `waiting`. One
     /// compare-and-swap.
     ///
     /// `waiting` is the word the decision was made from. `Ok` carries it; `Err` carries what
@@ -95,16 +95,16 @@ impl AtomicRequest {
     ///
     /// ## Panics
     ///
-    /// Panics unless `waiting` is waiting and `role` is on a trip; see [`Request::attached`].
+    /// Panics unless `waiting` is waiting and `role` is in a group; see [`Request::attached`].
     #[inline]
     pub fn attach(&self, waiting: Request, role: Role, group: u16) -> Result<Request, Request> {
         self.compare_exchange(waiting, waiting.attached(role, group))
     }
 
-    /// Take the request off its trip. One `fetch_and` that clears the role and the trip
+    /// Take the request off its group. One `fetch_and` that clears the role and the group
     /// together. Returns the request as it was.
     ///
-    /// For the scheduler, when a trip is abandoned before it departs: the request sits
+    /// For the scheduler, when a group is abandoned before it departs: the request sits
     /// nowhere again, and the finish that follows reads as a refusal rather than as done.
     /// Nothing else moves the seat lane, so this commutes with every other operation.
     #[inline]
@@ -131,10 +131,10 @@ impl AtomicRequest {
 
     fn decode(bits: u64) -> Request {
         // SAFETY: the word was written by `new` or `reset` from a `Request`, then only ever had
-        // urgency bits or the cancelled bit OR'd in, the role and trip cleared together, or a
+        // urgency bits or the cancelled bit OR'd in, the role and group cleared together, or a
         // whole `Request` swapped in. The profile lane stays a profile, since urgency is a
         // thermometer code and no sharing needs it; the history lane is closed under OR, and the
-        // seat is only ever swapped in whole or cleared whole, and no role with trip zero is a
+        // seat is only ever swapped in whole or cleared whole, and no role with group zero is a
         // request.
         unsafe { Request::from_bits_unchecked(bits) }
     }

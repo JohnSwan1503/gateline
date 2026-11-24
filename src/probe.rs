@@ -48,7 +48,7 @@ pub enum Event {
     CombineBusy,
     /// A request decided on its caller's own thread, with no pass.
     Direct,
-    /// A departure its caller formed, given a trip by the scheduler: for an explicit ride of
+    /// A departure its caller formed, given a group by the scheduler: for an explicit ride of
     /// it, or as a flight lost with somebody aboard.
     Adopted,
     /// A request that joined its key's flight on its caller's own thread, with no pass.

@@ -1,6 +1,6 @@
 //! Keyed work the callers run; see [`Pool::enter`](crate::Pool::enter).
 //!
-//! The first caller to enter for a key leads its trip: the scheduler grants it the departure,
+//! The first caller to enter for a key leads its group: the scheduler grants it the departure,
 //! slot and all, as it grants a [`Permit`](crate::Permit), and its [`Enter`] resolves to a
 //! [`Leader`]. It runs the work for everyone aboard, with their payloads lent to it where they
 //! lie, puts their answers, and finishes. The rest resolve to their answers, read in place.
@@ -18,32 +18,32 @@
 //! has no flight; see `acquire::dispatch_direct`.
 //!
 //! Whoever joins a flight reads its leader's answer and is no [`Member`] of the lead: the
-//! leader is handed nobody's payload but its own. The scheduler attaches a request to a trip
+//! leader is handed nobody's payload but its own. The scheduler attaches a request to a group
 //! of its own, with its members for the leader to walk, when the request must be decided
-//! there: work that batches, work that caps what it shares a trip with, a pool with no
+//! there: work that batches, work that caps what it shares a group with, a pool with no
 //! driver, a policy with a ride window of zero.
 //!
 //! A leader that goes away mid-flight, its future dropped or its task unwinding, loses the
-//! trip, and the policy's [`on_leader_lost`](crate::Policy::on_leader_lost) says what becomes of it: the next
+//! group, and the policy's [`on_leader_lost`](crate::Policy::on_leader_lost) says what becomes of it: the next
 //! member whose caller still waits leads it, on the slot it holds, or it ends and its members
 //! read unanswered.
 //!
 //! ## What a leader may touch
 //!
-//! A leader reads payloads by reference, since a trip that is led again needs them still. A
+//! A leader reads payloads by reference, since a group that is led again needs them still. A
 //! reference into a cell is good only while nothing empties the cell, and two things could:
 //!
 //! - a take, which any holder of the pool may ask for by index
 //!   ([`Pool::payload`](crate::Pool::payload)). So lending marks the cell lent, and a take
 //!   of a lent cell finds nothing; see [`Handoff::lend`](crate::handoff::Handoff::lend).
 //! - the release of the member's request, which comes after it is finished: by the scheduler,
-//!   only as it retires the trip, or by the leader of a departure with no trip, of its own
-//!   request, as it ends it. A trip a caller leads is retired on its leader's word alone,
+//!   only as it retires the group, or by the leader of a departure with no group, of its own
+//!   request, as it ends it. A group a caller leads is retired on its leader's word alone,
 //!   [`Leader::finish`] or the loss of the lead, never on a runner's
 //!   [`Pool::complete`](crate::Pool::complete), which a leader does not control; see
 //!   [`LED`](crate::pool::LED). And both end the borrow the references were lent under.
 //!
-//! So a [`Leader`] lends only the payloads of its own trip's members, through the [`Member`]s it
+//! So a [`Leader`] lends only the payloads of its own group's members, through the [`Member`]s it
 //! hands out, and never by a bare index.
 
 use core::{
@@ -85,7 +85,7 @@ pub enum Entered<'a, Req, Res> {
     Done(Response<'a, Req, Res>),
     /// A leader ran it and answered nothing for this request, or every leader went away.
     NoResponse,
-    /// Turned away before any trip.
+    /// Turned away before any group.
     Rejected,
     /// The pool had no room for another request in flight, and never took this one: its
     /// payload was dropped as it was entered. Said by the first poll.
@@ -105,29 +105,29 @@ impl<Req, Res: fmt::Debug> fmt::Debug for Entered<'_, Req, Res> {
     }
 }
 
-/// The leader's hold on its trip: the slot, and the members aboard. The leader runs the work,
-/// puts a [`respond`](Leader::respond) for the trip's riders or one for each
+/// The leader's hold on its group: the slot, and the members aboard. The leader runs the work,
+/// puts a [`respond`](Leader::respond) for the group's riders or one for each
 /// [`member`](Leader::members) of a batch, and calls [`finish`](Leader::finish), which completes
-/// the trip.
+/// the group.
 ///
-/// Dropping it without finishing, as a cancelled or panicking leader does, loses the trip: the
+/// Dropping it without finishing, as a cancelled or panicking leader does, loses the group: the
 /// scheduler leads it again or ends it, by the policy's [`on_leader_lost`](crate::Policy::on_leader_lost).
 /// Forgetting it keeps the slot for ever, and its members waiting, as forgetting a
 /// [`Permit`](crate::Permit) keeps its slot.
-#[must_use = "dropping a lead without `finish` loses the trip"]
+#[must_use = "dropping a lead without `finish` loses the group"]
 pub struct Leader<'a, Req, Res> {
     pool: &'a Pool<Req, Res>,
-    /// The trip as granted. Its `leader` is this caller's own request.
+    /// The group as granted. Its `leader` is this caller's own request.
     dispatch: Dispatch,
-    /// The trip's first member, whose cell its riders read. This caller's own request unless
-    /// the trip was led before.
+    /// The group's first member, whose cell its riders read. This caller's own request unless
+    /// the group was led before.
     head: u16,
     finished: bool,
 }
 
 impl<Req, Res> Leader<'_, Req, Res> {
     /// The slot held, `1..=slots`: which connection, say, the work goes through. Nothing else
-    /// holds it until the trip is finished, however many times it is led.
+    /// holds it until the group is finished, however many times it is led.
     pub fn slot(&self) -> u16 {
         self.dispatch.slot
     }
@@ -156,18 +156,18 @@ impl<Req, Res> Leader<'_, Req, Res> {
         Req: Sync,
     {
         // SAFETY: as for a member's, in `Member::payload`: the leader's own request is aboard
-        // the trip it leads.
+        // the group it leads.
         unsafe { self.pool.shared().requests.payload(self.index()).lend() }
     }
 
-    /// The answer the trip's riders read, in the first member's cell: for a ride, every member's
+    /// The answer the group's riders read, in the first member's cell: for a ride, every member's
     /// answer. `Err` hands it back if one is there already, as when a leader before this one
     /// answered and then went away.
     pub fn respond(&self, response: Res) -> Result<(), Res> {
         self.pool.respond(self.head, response)
     }
 
-    /// The trip is done: its members read their answers, and the slot goes back. A member
+    /// The group is done: its members read their answers, and the slot goes back. A member
     /// nothing was put for reads unanswered.
     pub fn finish(mut self) {
         self.finished = true;
@@ -183,7 +183,7 @@ impl<Req, Res> Leader<'_, Req, Res> {
 }
 
 /// A [`Leader`] with its borrow of the pool taken off, as a
-/// [`RawPermit`](crate::acquire::RawPermit) is a lease's: the trip stays led until the lead is put
+/// [`RawPermit`](crate::acquire::RawPermit) is a lease's: the group stays led until the lead is put
 /// back together, by [`Leader::from_raw`], and finished or dropped.
 #[cfg(feature = "tower")]
 pub(crate) struct RawLeader {
@@ -193,7 +193,7 @@ pub(crate) struct RawLeader {
 
 #[cfg(feature = "tower")]
 impl<'a, Req, Res> Leader<'a, Req, Res> {
-    /// Take the borrow off. The trip is neither finished nor lost: whoever has the raw lead
+    /// Take the borrow off. The group is neither finished nor lost: whoever has the raw lead
     /// owes one or the other.
     pub(crate) fn into_raw(self) -> RawLeader {
         let raw = RawLeader {
@@ -209,7 +209,7 @@ impl<'a, Req, Res> Leader<'a, Req, Res> {
     /// ## Safety
     ///
     /// `raw` came from [`into_raw`](Leader::into_raw) on a lead of `pool`, and is put back
-    /// together once: a trip is finished or lost once.
+    /// together once: a group is finished or lost once.
     pub(crate) unsafe fn from_raw(
         pool: &'a Pool<Req, Res>,
         raw: RawLeader,
@@ -250,8 +250,8 @@ impl<Req, Res> fmt::Debug for Leader<'_, Req, Res> {
     }
 }
 
-/// One request aboard a trip, as its [`Leader`] sees it: what it asked for, and where its answer
-/// goes. It borrows the lead, so nothing of a trip is touched once it is finished or lost.
+/// One request aboard a group, as its [`Leader`] sees it: what it asked for, and where its answer
+/// goes. It borrows the lead, so nothing of a group is touched once it is finished or lost.
 pub struct Member<'l, Req, Res> {
     pool: &'l Pool<Req, Res>,
     index: u16,
@@ -263,7 +263,7 @@ impl<'l, Req, Res> Member<'l, Req, Res> {
         self.index
     }
 
-    /// What the member asked for, lent: it stays in its cell, so a trip led again still has
+    /// What the member asked for, lent: it stays in its cell, so a group led again still has
     /// it, and the reference lasts as long as the lead is borrowed. `None` if the cell is
     /// empty: a ride taken with [`Pool::follow`], which carries nothing, or a payload someone
     /// took by index with [`Pool::payload`] before it was lent. One compare-and-swap.
@@ -277,15 +277,15 @@ impl<'l, Req, Res> Member<'l, Req, Res> {
     {
         // SAFETY: nothing clears the cell while the reference lives. A cell is cleared only as
         // its request is released, after the scheduler finishes it. This request is aboard a
-        // departed trip that a caller leads: the lead's own walk found it there. The scheduler
-        // finishes such a request only as it retires the trip, on its leader's word: the
+        // departed group that a caller leads: the lead's own walk found it there. The scheduler
+        // finishes such a request only as it retires the group, on its leader's word: the
         // lead's `finish`, which takes the lead by value, or its loss, which is its drop. Both
         // end the borrow `'l`, and the pool, borrowed for longer, outlives it.
         unsafe { self.pool.shared().requests.payload(self.index).lend() }
     }
 
     /// The answer for this member alone: for a batch, where each member reads its own. `Err`
-    /// hands it back if one is there already. A rider reads the trip's
+    /// hands it back if one is there already. A rider reads the group's
     /// [`respond`](Leader::respond) instead, and one put here for it is never read.
     pub fn respond(&self, response: Res) -> Result<(), Res> {
         self.pool.respond(self.index, response)
@@ -419,7 +419,7 @@ impl<Req, Res> Pool<Req, Res> {
 }
 
 /// An entered request, until it resolves: poll it, or await it, for its [`Entered`]. Dropping it
-/// gives up: a request still waiting is cancelled, and a trip granted to it meanwhile is lost,
+/// gives up: a request still waiting is cancelled, and a group granted to it meanwhile is lost,
 /// to be led by the next member or ended, by the policy.
 #[must_use = "an entered request does nothing unless polled; dropping it gives up"]
 pub struct Enter<'a, Req, Res> {
@@ -471,7 +471,7 @@ impl<'a, Req, Res> Enter<'a, Req, Res> {
         if let Some(dispatch) = granted {
             // The lead holds the request's claim from here.
             mem::forget(self.ticket.take());
-            // A departure the caller formed itself has no trip, and nobody led it before.
+            // A departure the caller formed itself has no group, and nobody led it before.
             let head = match dispatch.group {
                 0 => index,
                 group => pool.shared().heads[usize::from(group)]
@@ -520,7 +520,7 @@ impl<'a, Req, Res> Enter<'a, Req, Res> {
         Poll::Ready(entered)
     }
 
-    /// Give the request up. A grant this finds was never run: the trip is lost, and the
+    /// Give the request up. A grant this finds was never run: the group is lost, and the
     /// scheduler leads it again or ends it.
     fn release(&mut self) {
         let Some(ticket) = self.ticket.take() else {
@@ -847,7 +847,7 @@ mod tests {
         drop(a);
         tick(&mut scheduler);
         let second = lead(&mut b);
-        assert_eq!(second.slot(), slot, "the trip keeps its slot");
+        assert_eq!(second.slot(), slot, "the group keeps its slot");
         assert_eq!(pool.status().busy(), 1, "and holds it throughout");
         assert_eq!(second.payload(), Some(&7));
         assert_eq!(second.respond(9), Ok(()));
@@ -864,7 +864,7 @@ mod tests {
     }
 
     #[test]
-    fn a_member_that_gives_up_as_it_is_made_leader_passes_the_trip_on() {
+    fn a_member_that_gives_up_as_it_is_made_leader_passes_the_group_on() {
         let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
         let mut a = pool.enter(read());
         let b = pool.enter(read());
@@ -872,7 +872,7 @@ mod tests {
         tick(&mut scheduler);
         drop(lead(&mut a));
         tick(&mut scheduler);
-        // `b` was granted the trip, and goes away without ever polling.
+        // `b` was granted the group, and goes away without ever polling.
         drop(b);
         tick(&mut scheduler);
         let third = lead(&mut c);
@@ -883,7 +883,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_trip_with_nobody_left_gives_its_slot_back() {
+    fn a_lost_group_with_nobody_left_gives_its_slot_back() {
         let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
         let mut a = pool.enter(read());
         let b = pool.enter(read());
@@ -977,7 +977,7 @@ mod tests {
         let lent = first.payload().expect("its own");
         assert_eq!(pool.payload(first.index()), None, "lent: not to be taken");
         assert_eq!(*lent, 7);
-        // And it is still there for whoever leads the trip next.
+        // And it is still there for whoever leads the group next.
         let index = first.index();
         drop(first);
         drop(a);
@@ -993,12 +993,12 @@ mod tests {
         assert_eq!(pool.status(), crate::PoolStatus::new(1));
     }
 
-    /// A runner's `complete`, made up for a trip a caller leads: safe code, and a bug. If the
-    /// scheduler acted on it, it would finish the trip's members under their leader, and free
+    /// A runner's `complete`, made up for a group a caller leads: safe code, and a bug. If the
+    /// scheduler acted on it, it would finish the group's members under their leader, and free
     /// the one whose caller has gone, payload and all, with the payload lent. It does not: the
-    /// trip is retired on its leader's word alone.
+    /// group is retired on its leader's word alone.
     #[test]
-    fn a_runners_complete_of_a_trip_a_caller_leads_is_not_acted_on() {
+    fn a_runners_complete_of_a_group_a_caller_leads_is_not_acted_on() {
         use std::sync::Arc;
 
         use crate::scheduler::Dispatch;
@@ -1060,7 +1060,7 @@ mod tests {
     }
 
     #[test]
-    fn a_submitted_request_shares_a_trip_a_caller_leads_and_is_never_asked_to_lead() {
+    fn a_submitted_request_shares_a_group_a_caller_leads_and_is_never_asked_to_lead() {
         let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
         let cx = &mut Context::from_waker(Waker::noop());
         let mut a = pool.enter(read());
@@ -1077,7 +1077,7 @@ mod tests {
         assert_eq!(*response, 8);
         drop((response, submitted, a));
 
-        // A lost trip is offered to members whose callers run their own work, and to no
+        // A lost group is offered to members whose callers run their own work, and to no
         // other: with only a submitted member left, it ends, and the member reads unanswered.
         let mut a = pool.enter(read());
         let mut submitted = pool.submit(read());
@@ -1094,7 +1094,7 @@ mod tests {
     }
 
     #[test]
-    fn an_entered_request_shares_a_trip_a_runner_runs() {
+    fn an_entered_request_shares_a_group_a_runner_runs() {
         let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
         let cx = &mut Context::from_waker(Waker::noop());
         let mut submitted = pool.submit(read());
@@ -1227,7 +1227,7 @@ mod tests {
                                     assert_eq!(*response, key * 10, "the key's answer");
                                     followed.fetch_add(1, Ordering::Relaxed);
                                 }
-                                // Every leader of its trip went away.
+                                // Every leader of its group went away.
                                 Entered::NoResponse => {}
                                 Entered::Rejected => panic!("nothing refuses a read with room"),
                                 Entered::Full => panic!("the pool had room"),
@@ -1327,7 +1327,7 @@ mod tests {
                     ..Policy::for_slots(slots)
                 },
             );
-            // A runner for what is submitted and leads a trip of its own: the key's answer.
+            // A runner for what is submitted and leads a group of its own: the key's answer.
             let run = pool.clone();
             let dispatch = move |work: crate::Dispatch| {
                 let pool = run.clone();
@@ -1500,7 +1500,7 @@ mod tests {
             }
             // The last ends may still be on their way to the scheduler. And a batch whose runner
             // finished it with nothing waiting for its slot rang for nobody, so its key is
-            // the scheduler's until a pass retires the trip: ring for one.
+            // the scheduler's until a pass retires the group: ring for one.
             pool.lower_floor(Priority::BestEffort);
             let at_rest = || {
                 pool.status().busy() == 0 && keys.iter().all(|&key| flights.load(key) == (0, 0, 0))
@@ -1811,7 +1811,7 @@ mod direct_tests {
         // Other work under the same key: a lookup that batches, with an answer of its own.
         let mut b = pool.enter(Submission::new(Profile::read_batched(), 9).with_key(7));
         assert_eq!(slot(&pool, 7), (true, false, 0), "not on the flight's list");
-        // The scheduler's to attach: a trip of its own, beside the flight.
+        // The scheduler's to attach: a group of its own, beside the flight.
         tick(&mut scheduler);
         let batch = lead(&mut b);
         assert_eq!(batch.payload(), Some(&9));
@@ -1909,7 +1909,7 @@ mod direct_tests {
         assert_eq!(pool.status().busy(), 1, "and still on its slot");
         tick(&mut scheduler);
         let second = lead(&mut b);
-        assert_eq!(second.slot(), reserved, "the trip keeps its slot");
+        assert_eq!(second.slot(), reserved, "the group keeps its slot");
         assert_eq!(pool.status().busy(), 1, "and holds it throughout");
         assert_eq!(second.respond(9), Ok(()));
         second.finish();
@@ -1982,11 +1982,11 @@ mod direct_tests {
         assert_ne!(
             second.slot(),
             first.slot(),
-            "a trip of its own, by the moment the flight left"
+            "a group of its own, by the moment the flight left"
         );
         assert_eq!(pool.status().busy(), 2);
         assert_eq!(slot(&pool, 7), (true, false, 1), "beside the flight");
-        // A caller that comes now finds the key held, and is attached to the trip.
+        // A caller that comes now finds the key held, and is attached to the group.
         let mut c = pool.enter(read());
         tick_at(&mut scheduler, moved());
         assert!(poll(&mut c).is_pending());
@@ -1997,7 +1997,7 @@ mod direct_tests {
         assert_eq!(responded(&mut c), 5);
         drop(c);
         at_rest(&pool);
-        // The trip retired, the key is its callers' again: the next leads at once.
+        // The group retired, the key is its callers' again: the next leads at once.
         let mut d = pool.enter(read());
         let third = lead(&mut d);
         let mut e = pool.enter(read());
@@ -2023,7 +2023,7 @@ mod direct_tests {
         lead(&mut a).finish();
         tick(&mut scheduler);
         at_rest(&pool);
-        // A policy that lets nobody ride a trip in flight: identical requests share only if
+        // A policy that lets nobody ride a group in flight: identical requests share only if
         // the scheduler attaches them together.
         let mut policy = Policy::for_slots(2);
         policy.coalesce_window = [Duration::ZERO; 4];
@@ -2071,7 +2071,11 @@ mod direct_tests {
         tick(&mut scheduler);
         let second = lead(&mut b);
         assert_eq!(pool.status().busy(), 1);
-        assert_eq!(slot(&pool, 7), (true, true, 0), "no trip, and nothing held");
+        assert_eq!(
+            slot(&pool, 7),
+            (true, true, 0),
+            "no group, and nothing held"
+        );
         // And one that comes once it flies, in its window.
         let mut e = pool.enter(read());
         assert_eq!(second.respond(2), Ok(()));
@@ -2284,7 +2288,7 @@ mod direct_tests {
         let mut a = pool.enter(Submission::new(Profile::read(), 1).with_key(1));
         let first = lead(&mut a);
         // The scheduler is awake, so the leader is pushed: and the pass that pops it attaches
-        // it on no trip, with nothing to order it against.
+        // it in no group, with nothing to order it against.
         let mut b = pool.enter(read());
         assert!(!has_sole_waiter(&pool));
         tick(&mut scheduler);
@@ -2311,7 +2315,7 @@ mod direct_tests {
     /// A more urgent request for the key of a flight whose leader waits alone goes to the
     /// scheduler, which joins it and moves the flight up, and the leader is taken from where
     /// it waited and attached at that urgency. So the flight goes as soon as the pool admits
-    /// work that urgent, as a trip moved up does, with no slot given back.
+    /// work that urgent, as a group moved up does, with no slot given back.
     #[test]
     fn a_flight_moved_up_as_its_leader_waits_alone_goes_when_its_new_urgency_may() {
         let mut policy = Policy::for_slots(2);
@@ -2346,7 +2350,7 @@ mod direct_tests {
         at_rest(&pool);
     }
 
-    /// The same with no slot to spare: the leader waits on a trip at the urgency its flight
+    /// The same with no slot to spare: the leader waits in a group at the urgency its flight
     /// was moved up to, and a caller that urgent joins the flight by its word from here.
     #[test]
     fn a_flight_moved_up_as_its_leader_waits_alone_is_joined_at_its_new_urgency() {
@@ -2377,7 +2381,7 @@ mod direct_tests {
     }
 
     /// A flight moved up while its leader waited alone takes its place at its new urgency
-    /// behind what already waits there, as a trip that is moved up does.
+    /// behind what already waits there, as a group that is moved up does.
     #[test]
     fn a_flight_moved_up_as_its_leader_waits_alone_goes_behind_what_waits_at_its_new_priority() {
         let (pool, mut scheduler) = asleep(1);
@@ -2449,7 +2453,7 @@ mod direct_tests {
 
     /// The scheduler finds a flight that waits, and whoever gives a slot back sends the
     /// flight off before the scheduler has joined its request to it. It is the same flight:
-    /// the request is joined to it by the moment it left, and leads no trip beside it.
+    /// the request is joined to it by the moment it left, and leads no group beside it.
     #[test]
     fn a_request_the_scheduler_joins_as_its_flight_is_sent_off_rides_it_all_the_same() {
         let (pool, mut scheduler) = asleep(1);
@@ -2508,7 +2512,7 @@ mod direct_tests {
         let (pool, mut scheduler) = pool(1, Policy::for_slots(1));
         let mut a = pool.enter(Submission::new(Profile::read(), 1).with_key(1));
         let first = lead(&mut a);
-        // Two leaders wait, so each is attached to a trip, for its place in the queue.
+        // Two leaders wait, so each is attached to a group, for its place in the queue.
         let mut ahead = pool.enter(Submission::new(Profile::read(), 2).with_key(2));
         let b = pool.enter(read());
         let mut c = pool.enter(read());
@@ -2519,7 +2523,7 @@ mod direct_tests {
         let second = lead(&mut ahead);
         assert!(poll(&mut c).is_pending());
         second.finish();
-        // Its trip departs with nobody to run it, as a trip whose leader went before its
+        // Its group departs with nobody to run it, as a group whose leader went before its
         // grant does: the slot goes back, and whoever joined reads unanswered.
         tick(&mut scheduler);
         assert!(matches!(poll(&mut c), Poll::Ready(Entered::NoResponse)));
@@ -2638,7 +2642,7 @@ mod direct_tests {
         let first = lead(&mut a);
         let mut ahead = pool.enter(Submission::new(Profile::read(), 1).with_key(9));
         let mut b = pool.enter(read());
-        // The critical ring is popped first: the leader has no trip yet when this joins.
+        // The critical ring is popped first: the leader has no group yet when this joins.
         let urgent = Profile::read().with_priority(Priority::Critical);
         let mut c = pool.enter(Submission::new(urgent, 7).with_key(7));
         tick(&mut scheduler);

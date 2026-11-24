@@ -10,7 +10,7 @@ use crate::{
     },
 };
 
-/// A bounded queue of `u32`s, each a request's [`Entry`](crate::queue::Entry) or a trip's
+/// A bounded queue of `u32`s, each a request's [`Entry`](crate::queue::Entry) or a group's
 /// index, with any number of producers and one consumer. A push is one `fetch_add` for a
 /// ticket and two stores; a pop, through the one [`Head`], is two loads and two stores with
 /// nobody to race.

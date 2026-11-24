@@ -1,4 +1,4 @@
-//! Weight: what a trip takes its slot with and gives back, the marks a policy holds the weight in
+//! Weight: what a group takes its slot with and gives back, the marks a policy holds the weight in
 //! flight to, and the cap a batch is held to by what it carries.
 
 use std::{
@@ -88,7 +88,7 @@ fn granted<'a>(acquire: &mut Acquire<'a, Req, Res>) -> Permit<'a, Req, Res> {
 }
 
 #[test]
-fn a_trip_takes_its_slot_with_its_weight_and_gives_both_back() {
+fn a_group_takes_its_slot_with_its_weight_and_gives_both_back() {
     let (pool, mut scheduler) = with_weight_limits([u32::MAX; 4]);
     let _light = pool.submit(work(1));
     let _heavy = pool.submit(work(40));
@@ -303,7 +303,7 @@ fn a_batch_grows_to_the_least_weight_any_member_will_carry() {
     let tickets: Vec<_> = [
         write.with_weight(4),
         write.with_weight(4).with_max_batch_weight(10),
-        // Would make twelve: over what the second member will carry. It leads the next trip.
+        // Would make twelve: over what the second member will carry. It leads the next group.
         write.with_weight(4),
         write.with_weight(4),
         // Heavier than its own cap: it travels with nothing else.
@@ -342,7 +342,7 @@ fn a_batch_grows_to_the_least_weight_any_member_will_carry() {
     assert_eq!(pool.status().weight(), 26);
 }
 
-/// The weight lane of a trip is sixteen bits, and a batch stops short of it: before, two
+/// The weight lane of a group is sixteen bits, and a batch stops short of it: before, two
 /// members of forty thousand carried into the slot lane beside it.
 #[test]
 fn a_batch_never_outgrows_its_weight_lane() {

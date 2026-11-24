@@ -69,7 +69,7 @@ four workers unless it says otherwise; each commit's message has the runs and th
 | bench rows for the floors, and for what a user would stack up | `bare`, `baton`, `stack: flight`, `stack: oneshot`, `stack: join`, `spawn, join`, and rows that switch a part of a pool row off. | The comparisons below. |
 | the slot a thread gives back is the one it tries next | One thread-local store beside the release. | `lease` 16/16: 98 to 69 on that commit alone. A lease with room, alone on a thread, pays the store: half a nanosecond to a nanosecond. |
 | a thread keeps a home in four arenas, not two | A pool's requests and slots are numbered two apart and threw each other's home out. | `enter` through the scheduler, alone on a thread: 84.2 to 75.3. `enter` that leads at once, 16/16: 153 to 111. |
-| an entry with nothing left to decide leads at once | With room, nothing queued at its urgency or above, and no trip open for its key, the caller takes its slot and leads: no trip, no pass, no wake. | `enter` 1/1: 489 to 373. 16/16: 471 to 108. |
+| an entry with nothing left to decide leads at once | With room, nothing queued at its urgency or above, and no group open for its key, the caller takes its slot and leads: no group, no pass, no wake. | `enter` 1/1: 489 to 373. 16/16: 471 to 108. |
 | a submission with nothing left to decide is dispatched by its caller | The same for work that shares nothing, under the driver whose callers may call the dispatch. | `submit`, combining, 1/1: 496 to 412. 16/16: 784 to 685, and 271 with a dispatch any thread may call. |
 | a submission looks at the ledger before it takes from it | One load, and no add that would be undone. | `submit`, combining, 16/4: 648 back to 616, against 598 before the study, in the same runs. |
 
@@ -155,7 +155,7 @@ in the other's, so read that column's gains less that much.
    twice, and was granted by a wake from the driver's worker that another worker then stole:
    0.73 crossed wakes and 0.47 steals an operation. One worker shows the part that is the
    pool's own: 153 against a lease's 48.
-6. **`submit` dearer with a slot for each than with four for sixteen.** More trips in flight
+6. **`submit` dearer with a slot for each than with four for sixteen.** More groups in flight
    means more stealing: 0.77 steals and 2320 ns of processor time an operation against 0.32
    and 1370. Runners are spawned from the driver's worker and must be stolen, where the
    user's stack spawns on the caller's own, with no crossed wake at all. On one worker the
@@ -195,7 +195,7 @@ two tasks to a key and a slot for every task `enter` reads 79 ns where it read 5
 stacks 103 to 350.
 
 1. **`Dispatch::group` is zero** for a submission its caller dispatched. A dispatch closure
-   that keys anything by the trip sees it. `slot` and `leader` are as before.
+   that keys anything by the group sees it. `slot` and `leader` are as before.
 2. **The scheduler's side is not under loom.** The three new words are: a key's slot in
    `flights` (six models, and one in `acquire.rs` for what a leader does with its list), the
    lease word's direct states (two), and the waker. What the scheduler does with a key's
@@ -205,11 +205,11 @@ stacks 103 to 350.
    promotes and drops a ticket under both drivers and compares, and by callers doing all
    of it at once on four workers.
 3. **A key that falls back to the scheduler stays there.** Built, on 2026-11-13: the
-   scheduler holds a key only while a trip of its own is open for it, and a slot its hold
+   scheduler holds a key only while a group of its own is open for it, and a slot its hold
    shows empty goes to the request it is attaching, which leads the key's next flight. See
    [a flight in a word](#a-flight-in-a-word). What is left of it: a request that comes too
-   late to join a flight leads a trip of the scheduler's beside it, and the key is the
-   scheduler's until that trip is retired.
+   late to join a flight leads a group of the scheduler's beside it, and the key is the
+   scheduler's until that group is retired.
 4. **Callers that share a key all go through the scheduler, and a stack built on a
    semaphore is ahead of them.** No bench row had callers sharing a key, so what a join of
    a direct departure costs had tests and no number. The `pairs` rows have two tasks to a
@@ -243,7 +243,7 @@ stacks 103 to 350.
 10. **Under the thread driver a lease seldom writes itself in.** It may only while the
     scheduler sleeps with nothing rung, and `driver::spawn`'s thread spins between passes,
     for 2 to 50 microseconds, so under callers in a closed loop it never sleeps. Each waiter
-    is pushed, and the pass leaves it in the place for one or hands it a slot: no trip and
+    is pushed, and the pass leaves it in the place for one or hands it a slot: no group and
     nothing to retire, but a pass for each handover. A third state of the bell, set by a
     thread that spins with nothing to do, would let a lease tell that from a pass under way.
     The tokio drivers do not spin.
@@ -274,7 +274,7 @@ stacks 103 to 350.
     the taker ran 36 executions, and with the other 328,739. Any first guess is a right one
     there, since the compare-and-swap that follows checks it.
 14. **Two leases with the scheduler keep each other there.** A lease the scheduler attaches
-    waits on a trip with its rank marked, and the lease that comes next finds the mark and
+    waits in a group with its rank marked, and the lease that comes next finds the mark and
     is attached behind it. With two tasks for one slot, each asking again as soon as it has
     given the slot back, that is every handover through a pass for as long as both keep
     asking, where a lease that waits alone is handed its slot by whoever gives it back. A
@@ -282,8 +282,8 @@ stacks 103 to 350.
     1,340 runs of two tasks on two processors: a slot went back between two of its looks.
     It looks again now, and judges by the word that refused it: none in 4,000 runs. The
     state itself is as it was, for a pool that has had two leases waiting at once, until a
-    moment when none waits. Not built: a pass that finds one lease waiting on a trip, and
-    nothing else to order, takes it back off the trip and leaves it in the place for one.
+    moment when none waits. Not built: a pass that finds one lease waiting in a group, and
+    nothing else to order, takes it back off the group and leaves it in the place for one.
 15. **Under `spawn_combining` a dispatch that owns a handle to its pool keeps the pool.**
     The pool keeps the dispatch, since any caller may call it, so a dispatch that answers
     and completes there and then, with a handle of its own, makes a ring of the two, and
@@ -305,7 +305,7 @@ stacks 103 to 350.
 
 ### What has ended
 
-A trip's completion took a ticket in a ring and published it two stores later. A thread the
+A group's completion took a ticket in a ring and published it two stores later. A thread the
 system took off its processor between the two held the front of the ring, and the scheduler
 could retire nothing behind it. Slots still went round, since a completion gives its slot
 back itself, but each finished request kept its place in the table until that thread ran
@@ -318,7 +318,7 @@ one round of 300, each of the two times that was tried, and in one of nine besid
 threads. A dump of one showed 62 places of a table of sixty-four held by leases given back
 and not yet retired.
 
-Now whoever ends a trip puts it on a pile, `queue::Stack`: one read of the top, one
+Now whoever ends a group puts it on a pile, `queue::Stack`: one read of the top, one
 compare-and-swap, and between them, when the pile is not empty, one store to a place of its
 own. The scheduler takes the pile whole by one swap. A thread caught before its
 compare-and-swap has put nothing yet, and holds up nobody. None in the same 300 rounds, run
@@ -370,10 +370,10 @@ the scheduler.
 
 The counts for `enter, pairs` with a slot for every task, an operation: 0.010 leave on
 their own, 0.034 are adopted, and 0.96 are admitted by the scheduler, half as leaders it
-grants a trip and half as members it attaches, in 0.50 passes. So the adoption itself is
+grants a group and half as members it attaches, in 0.50 passes. So the adoption itself is
 rare. What the row reads is the scheduler's own path for a key, all the time: once a
 request has come to share a key the scheduler holds the key until the pass that retires
-the key's last trip (item 3), and two tasks that ask again as soon as they have their
+the key's last group (item 3), and two tasks that ask again as soon as they have their
 answer are back before that pass. A flight then costs a pass, a grant and three wakes of
 its callers' tasks, 1.7 of them across workers, about a microsecond for its two callers,
 where the stack's second caller takes a lock and waits on a cell.
@@ -393,11 +393,11 @@ fourteen bits of the key's hash. A second word says when the flight left.
   than its leader.
 - The leader closes the list in the instruction that frees the slot, and answers and
   wakes each request on it.
-- A leader that finds no room keeps its flight, and waits with the scheduler on a trip
+- A leader that finds no room keeps its flight, and waits with the scheduler in a group
   that is only its place in the queue. A more urgent request for the key goes to the
   scheduler, which joins it and moves the flight up. (Since then a leader that is all
   that waits is handed its slot with no pass: [below](#a-leader-that-waits-alone).)
-- The scheduler holds a key only while a trip of its own is open for it. A flight its hold
+- The scheduler holds a key only while a group of its own is open for it. A flight its hold
   shows is joined on the request's behalf. A slot its hold shows empty is given to the
   request being attached, which leads the key's next flight.
 - A flight lost with requests aboard goes to the scheduler whole, under a hold taken before
@@ -473,17 +473,17 @@ What the pool decides is what it decided, with these exceptions:
 
 - A request capped in how many it shares with (`sharing_at_most`) neither leads nor joins
   a flight in the word, which keeps no count. The scheduler attaches it as before, and if it
-  meets such a flight it leads a trip of its own beside it, where before it rode.
+  meets such a flight it leads a group of its own beside it, where before it rode.
 - Whoever joins a flight is not among its leader's `Leader::members()`, also when it joined
   while the leader waited for a slot. Before, requests attached ahead of the departure were.
-- A request too late for a flight makes its key the scheduler's until the trip it then
+- A request too late for a flight makes its key the scheduler's until the group it then
   leads is retired.
 - Two keys whose hashes share a slot and fourteen more bits: the second caller joins the
   first's list, is found to have another key as the flight ends, and is sent to the
   scheduler to be attached. It waits for a flight that was not its own, and gets no wrong
   answer.
 - A scheduler that finds a flight between its leader's claim and the moment the leader
-  either has its slot or says it waits looks again a few times, and then leads a trip
+  either has its slot or says it waits looks again a few times, and then leads a group
   beside it.
 
 Thirty-three mutants of the protocol are each caught, by a loom model or a test: the list
@@ -504,7 +504,7 @@ One thing moved for it. The urgency a flight waits at, once a more urgent reques
 joined it, was a note of the scheduler's; a leader that waits where no pass comes cannot
 read that, so it is in the flight's word now, moved by the scheduler from a word it knows.
 The pass that moves a flight up takes its leader out of the place and attaches it at that
-urgency, behind what waits there already, as a trip that is moved up goes. A leader that
+urgency, behind what waits there already, as a group that is moved up goes. A leader that
 came to rest after that pass looked finds its word moved, and rings. Loom caught the first
 form of that look, a load: each side wrote and then read, with nothing to order the two,
 and both could miss. It is a `fetch_or` of no bits now, as the ledger's look is.
@@ -548,9 +548,9 @@ at its new urgency; and the leader's look, as a load, which only the model catch
 ### A submission that waits unseen
 
 Built on 2026-11-13. A submission that found no room woke the scheduler for a pass that
-could only attach it to a trip and leave the trip waiting, and the slot it waited for woke
+could only attach it to a group and leave the group waiting, and the slot it waited for woke
 the scheduler again. Now a request the scheduler would only hold marks its own rank in the
-ledger after it pushes, as the scheduler marks the rank of a trip it leaves waiting, and
+ledger after it pushes, as the scheduler marks the rank of a group it leaves waiting, and
 rings nobody. Whoever gives back a slot the rank may take rings, as for any rank the
 scheduler marked, and that one pass pops the request, attaches it and sends it off. Each pass
 takes up the marks callers set before it looks at anything else, and clears one only once
@@ -561,7 +561,7 @@ is not slept beside. Loom has that, on the real rings:
 
 Only what the scheduler would do nothing for but hold until a slot comes, so that a pass
 now and a pass then decide the same: interactive or critical work, which is neither timed
-nor turned away; not exclusive; nothing that rides, which a trip in flight may answer; no
+nor turned away; not exclusive; nothing that rides, which a group in flight may answer; no
 batch while the policy holds batches, whose hold counts from the pass that attaches the
 first; work the policy takes; under a driver, with no fence up and the scheduler asleep. A
 caller whose own take of a slot was undone may owe the scheduler a ring, and rings.
@@ -603,25 +603,25 @@ threads to a scheduler thread nothing got worse: woken callers, one at a time, 4
 
 ### A runner that finishes whom it was sent with
 
-Built on 2026-11-13. A runner's `complete` put its trip on the pile and rang, and the
+Built on 2026-11-13. A runner's `complete` put its group on the pile and rang, and the
 scheduler's next pass finished every member and woke it: a second pass for every
 submission, after the one that sent it, and every caller woken from the scheduler's
 worker. Now a runner finishes the members it was sent with and wakes them itself, as a
-semaphore's releaser or a batcher's oneshot does, and leaves the trip on the pile for
+semaphore's releaser or a batcher's oneshot does, and leaves the group on the pile for
 whatever pass comes next. It rings only if the scheduler has something to do now: a rank
 marked that the slot lets through, the fence, or a lease or a leader that waits alone,
-which is what a lease given back rings for; or a ride, taken by name, attached to the trip
+which is what a lease given back rings for; or a ride, taken by name, attached to the group
 after it left, which the runner was not sent with. Such a ride boards on a list of its
-own, and the first to board says so in the trip's word, by a bit beside the progress
+own, and the first to board says so in the group's word, by a bit beside the progress
 lane: the runner's end and that boarding each move the word once, so one sees the other.
 Loom has it: `loom_a_rider_that_boards_as_its_trip_ends_is_seen_by_one_side`.
 
-Whom the runner finishes is the pool's own record of the trip as it left, never the
-members a `Dispatch` names, which safe code can make up. A trip still open to riders as
+Whom the runner finishes is the pool's own record of the group as it left, never the
+members a `Dispatch` names, which safe code can make up. A group still open to riders as
 it leaves, which may take one by its key at any moment, is the scheduler's to finish, as
-before; so the `pairs` rows under `submit` do not move. A trip whose members are gone
-stands until a pass retires it while their indices lead trips again, so a pool keeps a
-trip for every request and one for every slot (`groups_for` has why that is enough); a
+before; so the `pairs` rows under `submit` do not move. A group whose members are gone
+stands until a pass retires it while their indices lead groups again, so a pool keeps a
+group for every request and one for every slot (`groups_for` has why that is enough); a
 pool too large for that keeps what it kept, and its scheduler finishes every member.
 
 Seven alternating runs against `b07a116`, four workers, the median with the least and
@@ -646,7 +646,7 @@ the most:
 | `batch, full`, before | 725 (711 to 744) | 490 (483 to 516) | 285 | 288 |
 | `batch, full`, now | 594 (555 to 622) | 456 (452 to 461) | 289 | 290 |
 
-With a batch forming while its trip waits for a slot, the pool is ahead of the hand-built
+With a batch forming while its group waits for a slot, the pool is ahead of the hand-built
 batcher with sixteen tasks, under either driver, where it trailed it. From callers'
 threads to a scheduler thread, `primitives`: one caller 364 to 296 ns, woken callers 428 to
 366, four callers 169 to 153.
@@ -665,7 +665,7 @@ an entry 89.4 to 90.4.
 
 One thing the pool does differently, and only in how: a keyed batch whose runner finished
 it with nothing waiting for its slot rings for nobody, so the scheduler holds its key until
-whatever pass comes next retires the trip, and the next entry for that key goes through
+whatever pass comes next retires the group, and the next entry for that key goes through
 that pass.
 
 ### A batch that boards
@@ -685,7 +685,7 @@ that takes the word back, on the real rings:
 `loom_a_request_that_takes_a_seat_and_does_not_ring_is_found_by_the_pass`.
 
 The first form had every batched request look at its key's word, a line the scheduler moves
-for every trip of the key, and with one task or two, where no batch has two seats to spare,
+for every group of the key, and with one task or two, where no batch has two seats to spare,
 that cost 9 to 10% for nothing: `batch, full` 454 to 498 with two tasks for one slot. Now
 the scheduler says whether any batch boards in a word of its own, stored as a pass ends
 when it has changed, and a request looks at its key's word only when that says one may.
@@ -747,10 +747,10 @@ same in all three, count for count.
 
 Estimates, each with what it rests on.
 
-- **Handing a granted trip over.** Half built, on 2026-11-13. A leader that waits keeps
+- **Handing a granted group over.** Half built, on 2026-11-13. A leader that waits keeps
   its own claim on its key, and the scheduler takes no hold for it, so the 17 ns of hold
   and unhold are gone and so is the stickiness: `enter` with four slots for sixteen reads
-  437 to 392. The trip it waits on is still granted and retired, 14 ns alone on a thread.
+  437 to 392. The group it waits on is still granted and retired, 14 ns alone on a thread.
 - **A leader handed its slot by whoever gives one back, when several wait.** With four
   slots for sixteen tasks and two to a key, 0.44 passes an operation are left, one for
   each leader that waited. The stack's waiters queue on the semaphore and are handed a
@@ -760,10 +760,10 @@ Estimates, each with what it rests on.
 - <a id="a-waiter-of-one"></a>**A waiter of one, for entries and submissions.** Built for
   leases on 2026-11-12. A lease that finds no room, the scheduler asleep and no rank marked
   writes itself into one word; whoever gives a slot back hands it that slot, count and all;
-  and the scheduler, of a lease that is all that waits, hands it a slot with no trip or
+  and the scheduler, of a lease that is all that waits, hands it a slot with no group or
   leaves it in that word, so a pool with one waiter at a time comes to rest there whatever
   went before. With three tasks for two slots, 6,800 to 8,100 of 8,100 waits are handed on;
-  before the scheduler kept that rule too, 33 to 146 were, since a slot held on a trip is
+  before the scheduler kept that rule too, 33 to 146 were, since a slot held in a group is
   the scheduler's to take back. Built for an entry that leads its key's flight on
   2026-11-13: [a leader that waits alone](#a-leader-that-waits-alone). An entry with no
   key would need whoever hands it the slot to make it the leader of a departure, as that
@@ -788,7 +788,7 @@ Estimates, each with what it rests on.
 - **A look at the ledger before every attempt.** See 6 above. For `submit` alone it stays:
   it gives back 32 to 39 ns with four slots for sixteen tasks, and costs 7 to 9 in 264 with a
   slot for each when any thread may dispatch, and 21 in 48 when that dispatch completes the
-  trip inline, with no runner.
+  group inline, with no runner.
 
 ## Where parity is not reached
 
@@ -808,7 +808,7 @@ From the sitting the README's table is from, on `545eed4`, unless a bullet says 
   with](#a-runner-that-finishes-whom-it-was-sent-with). Under the task driver it is ahead,
   580.
 - **Batched reads with one task, or two for one slot.** `batch` 569 and 492 against the
-  hand-built batcher's 522 and 461. A batch of one is a trip of one, sent by a pass, where
+  hand-built batcher's 522 and 461. A batch of one is a group of one, sent by a pass, where
   the batcher's task drains a channel.
 - **Batched reads held until full.** `batch, full` 230 and 234 with sixteen tasks against
   212 and 221, and 582 and 459 with one and two against 514 and 398: the pool holds a

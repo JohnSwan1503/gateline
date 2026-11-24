@@ -1,4 +1,4 @@
-//! The pool word: how many slots are busy, which urgencies are admitted, which have trips
+//! The pool word: how many slots are busy, which urgencies are admitted, which have groups
 //! waiting for a slot, and whether an exclusive job has fenced the pool. One word for the whole
 //! pool, so taking a slot is a `fetch_add`, releasing one is a `fetch_sub`, and the word either
 //! returns tells the caller what it needs: whether the take stuck, or whether the scheduler is
@@ -9,7 +9,7 @@
 //! ```text
 //! bits    lane      moves
 //!  0..3   floor     the least Priority admitted; raising is fetch_or, lowering is fetch_and
-//!  3..7   queued    one bit per urgency, by Priority::index: the scheduler has trips at that
+//!  3..7   queued    one bit per urgency, by Priority::index: the scheduler has groups at that
 //!                   rank it could not send; set by fetch_or, cleared by fetch_and, by the
 //!                   scheduler alone
 //!  7..9   fence     Open 0b00, Raised 0b01, Held 0b11; thermometer within one fence
@@ -32,10 +32,10 @@
 //! there costs, in whatever unit the caller counts in, and a [`Limit`] bounds both: work at a
 //! rank is admitted while the busy slots are below the rank's slot limit and the weight in
 //! flight is below its weight mark. The mark is a high-water mark. What is admitted is not
-//! weighed against it, so one rule serves a light trip and a heavy one, a heavy trip is never
+//! weighed against it, so one rule serves a light group and a heavy one, a heavy group is never
 //! starved by light ones that still fit, and a release can tell exactly whether it lets a
 //! waiting rank through without knowing what waits. The price is that the weight in flight may
-//! pass a mark, by less than the weight of one trip.
+//! pass a mark, by less than the weight of one group.
 //!
 //! The lane holds 31 bits. No mark is above [`Limit::WEIGHT_MAX`], half of that, so the weight
 //! admitted never reaches the top of the lane, whatever the policy asks, and the rest is room
@@ -45,7 +45,7 @@
 //! Taking a slot is optimistic: one `fetch_add`, and if the word it returns did not admit
 //! the taker after all, one `fetch_sub` to put it back. Two instructions at worst and no
 //! loop. The count may read one over the limit for the moment in between, which only ever
-//! turns a rival away early. The counts go both ways, so unlike the request and trip words
+//! turns a rival away early. The counts go both ways, so unlike the request and group words
 //! nothing bounds a compare-and-swap loop here; nothing needs one.
 //!
 //! ## The fence
@@ -65,13 +65,13 @@
 //! ## The queue lane
 //!
 //! A caller that runs its own work takes its slot here, with no scheduler between: a
-//! [`take_fast`](AtomicPoolStatus::take_fast). It must not jump ahead of trips the scheduler is holding for
-//! want of a slot, so the scheduler marks each rank it leaves trips waiting at, and a lease is
+//! [`take_fast`](AtomicPoolStatus::take_fast). It must not jump ahead of groups the scheduler is holding for
+//! want of a slot, so the scheduler marks each rank it leaves groups waiting at, and a lease is
 //! admitted only if nothing at its urgency or above is marked. The mark is in the word the
 //! lease adds to, so the check and the take are one instruction, and a release that finds a
 //! mark, or a raised fence, knows the scheduler is waiting on it and rings.
 //!
-//! The scheduler marks a rank before it gives up on a trip and looks once more after, so a
+//! The scheduler marks a rank before it gives up on a group and looks once more after, so a
 //! release either lands before the mark, and the second look sees it, or after, and rings.
 #![cfg_attr(feature = "internals", doc = "```")]
 #![cfg_attr(not(feature = "internals"), doc = "```ignore")]
@@ -169,8 +169,8 @@ pub struct Limit {
 
 impl Limit {
     /// The highest weight mark there is, and what no mark comes to: 2^30, half the weight lane,
-    /// or sixteen thousand of the heaviest trips there are in flight at once. Work is admitted
-    /// below a mark, so the weight in flight stays under this and one trip's weight more, which
+    /// or sixteen thousand of the heaviest groups there are in flight at once. Work is admitted
+    /// below a mark, so the weight in flight stays under this and one group's weight more, which
     /// the lane holds nearly twice over.
     pub const WEIGHT_MAX: u32 = 1 << (WEIGHT_BITS - 1);
 
@@ -208,7 +208,7 @@ impl Limit {
 
 /// The pool as it stood at one moment: how many slots are busy and what their work weighs, how
 /// many are taken past a fence, the floor, the fence, and which urgencies the scheduler holds
-/// trips at. [`Pool::status`](crate::Pool::status) reads one, with one load.
+/// groups at. [`Pool::status`](crate::Pool::status) reads one, with one load.
 ///
 /// Sixteen bytes: the pool word, every lane of it, and the slot count beside it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -352,7 +352,7 @@ impl PoolStatus {
     }
 }
 
-/// The queue lane's bit for `urgency`: the scheduler holds trips at this rank.
+/// The queue lane's bit for `urgency`: the scheduler holds groups at this rank.
 #[inline(always)]
 pub const fn queued_bit(priority: Priority) -> u8 {
     1 << priority.index()
@@ -390,7 +390,7 @@ impl PoolStatus {
         Priority::ALL[(self.bits & FLOOR).count_ones() as usize]
     }
 
-    /// Which urgencies the scheduler holds trips at, for want of a slot: one bit each, at
+    /// Which urgencies the scheduler holds groups at, for want of a slot: one bit each, at
     /// [`Priority::index`]. A [lease](crate::Pool::acquire) at a marked urgency, or a lower one,
     /// goes through the scheduler and not past them.
     #[inline(always)]
@@ -453,14 +453,14 @@ impl PoolStatus {
     }
 
     /// Would a [`take_fast`](AtomicPoolStatus::take_fast) for `urgency` stick? What an ordinary take asks,
-    /// and nothing queued at `urgency` or above: a lease does not jump trips the scheduler
+    /// and nothing queued at `urgency` or above: a lease does not jump groups the scheduler
     /// holds at its rank or a higher one.
     #[inline(always)]
     pub(crate) const fn admits_fast(&self, priority: Priority, limit: Limit) -> bool {
         self.queued() & queued_at_or_above(priority) == 0 && self.admits(priority, limit)
     }
 
-    /// For the word a release returns: may the scheduler be waiting on releases? Trips queued
+    /// For the word a release returns: may the scheduler be waiting on releases? Groups queued
     /// for a slot, or a fence waiting for the drain. If not, nobody needs to hear of this one;
     /// if so, [`acquire::wanted`](crate::acquire) says whether this one is worth a ring.
     #[inline(always)]
@@ -553,7 +553,7 @@ const _: () = {
 };
 
 /// The weight admitted stays in its lane: admitted below a mark, so never past the highest mark
-/// and one trip's weight, with as much again to spare for takers between an add and its undo.
+/// and one group's weight, with as much again to spare for takers between an add and its undo.
 const _: () = assert!(
     (Limit::WEIGHT_MAX as u64 + u16::MAX as u64) < (1 << WEIGHT_BITS),
     "a full pool's weight fits the lane"
@@ -753,7 +753,7 @@ impl AtomicPoolStatus {
         self.pool(self.word.fetch_or(0, Ordering::AcqRel))
     }
 
-    /// Mark these ranks queued: the scheduler is leaving trips at them waiting for a slot. One
+    /// Mark these ranks queued: the scheduler is leaving groups at them waiting for a slot. One
     /// `fetch_or`. Returns the pool as it was, which counts every release before the mark:
     /// one after it finds the mark, and rings.
     #[inline]
@@ -761,7 +761,7 @@ impl AtomicPoolStatus {
         self.pool(self.word.fetch_or(queue_field(queued), Ordering::AcqRel))
     }
 
-    /// Clear these ranks: the scheduler holds no trips at them any more. One `fetch_and`.
+    /// Clear these ranks: the scheduler holds no groups at them any more. One `fetch_and`.
     /// Returns the pool as it was.
     #[inline]
     pub fn dequeue(&self, queued: u8) -> PoolStatus {

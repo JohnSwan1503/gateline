@@ -1,5 +1,5 @@
 //! A request is a profile and a seat. The [`Profile`] says how the work behaves; the rest of
-//! the word says where the request sits, waiting for the pool or attached to a trip, and whether
+//! the word says where the request sits, waiting for the pool or attached to a group, and whether
 //! anyone still wants the answer. Whether the scheduler has finished it is kept on the
 //! [reader word](crate::readers) instead, so that finishing is one move on one word.
 //!
@@ -9,10 +9,10 @@
 //! bits    lane      moves
 //!  0..32  profile   urgency rises (fetch_or); the rest is fixed; see profile
 //! 32..40  history   0b1 cancelled; recorded once, never erased (fetch_or)
-//! 40..48  role      0b001 on a trip, 0b011 and gets its own answer, 0b111 and leads it;
-//!                   written once, with the trip, by the attaching compare-and-swap, and
-//!                   cleared with it, by one fetch_and, if the trip is abandoned
-//! 48..64  trip      which trip; written once, with the role, and cleared with it
+//! 40..48  role      0b001 in a group, 0b011 and gets its own answer, 0b111 and leads it;
+//!                   written once, with the group, by the attaching compare-and-swap, and
+//!                   cleared with it, by one fetch_and, if the group is abandoned
+//! 48..64  group      which group; written once, with the role, and cleared with it
 //! ```
 //!
 //! Every lane is set-once or set-only, except the seat, which is set once and may be cleared
@@ -30,13 +30,13 @@
 //! ```text
 //! role      finished    state
 //! None      no          Queued     in the queue; the scheduler may attach or refuse it
-//! some      no          Scheduled  on a trip; the scheduler finishes it as it retires the trip
-//! None      yes         Rejected   turned away before any trip
-//! some      yes         Done       the trip is over
+//! some      no          Scheduled  in a group; the scheduler finishes it as it retires the group
+//! None      yes         Rejected   turned away before any group
+//! some      yes         Done       the group is over
 //! ```
 //!
 //! Cancellation is orthogonal to state: nobody wants the answer. Recorded while waiting, the
-//! scheduler refuses the request instead of attaching it; recorded once attached, the trip runs
+//! scheduler refuses the request instead of attaching it; recorded once attached, the group runs
 //! regardless and the answer is dropped.
 //!
 //! Attaching is the one place two lanes must be read together, so it is a compare-and-swap: the
@@ -59,7 +59,7 @@
 //! let request = node.word();
 //! let group = 7;
 //!
-//! // The scheduler found a trip this request can ride.
+//! // The scheduler found a group this request can ride.
 //! let seen = request.load();
 //! if node.state() == State::Queued
 //!     && !seen.history().cancelled()
@@ -73,7 +73,7 @@
 //! assert_eq!(node.state(), State::Scheduled);
 //! assert_eq!(request.load().role(), Role::Follower);
 //!
-//! // The scheduler, when the trip is over, finishes everyone on it: one `fetch_or` each, on
+//! // The scheduler, when the group is over, finishes everyone on it: one `fetch_or` each, on
 //! // the reader word. The request word does not move.
 //! node.readers().finish();
 //! assert_eq!(node.state(), State::Done);
@@ -97,10 +97,10 @@ pub use state::State;
 
 use crate::profile::Profile;
 
-/// A profile and a seat: eight bytes, profile, history, role, trip, in that order in memory, so
+/// A profile and a seat: eight bytes, profile, history, role, group, in that order in memory, so
 /// [`Request::to_bits`] is free and an [`AtomicRequest`] can hold one and move it in place.
 ///
-/// A request exists only if it sits somewhere or nowhere: a role of `None` goes with trip zero.
+/// A request exists only if it sits somewhere or nowhere: a role of `None` goes with group zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(C)]
 pub struct Request {
@@ -108,9 +108,9 @@ pub struct Request {
     profile: Profile,
     /// What has happened that cannot unhappen.
     history: History,
-    /// How it sits on its trip. Written once.
+    /// How it sits in its group. Written once.
     role: Role,
-    /// Which trip. Written once, with the role.
+    /// Which group. Written once, with the role.
     group: u16,
 }
 
@@ -134,7 +134,7 @@ impl Request {
         }
     }
 
-    /// `None` if `role` is `None` but `trip` is not zero.
+    /// `None` if `role` is `None` but `group` is not zero.
     #[inline(always)]
     pub const fn try_new(
         profile: Profile,
@@ -172,11 +172,11 @@ impl Request {
         }
     }
 
-    /// Attached to `trip` as `role`.
+    /// Attached to `group` as `role`.
     ///
     /// ## Panics
     ///
-    /// Panics unless the request sits nowhere and `role` is on a trip. In a `const` that panic
+    /// Panics unless the request sits nowhere and `role` is in a group. In a `const` that panic
     /// is a build error:
     #[cfg_attr(feature = "internals", doc = "```compile_fail")]
     #[cfg_attr(not(feature = "internals"), doc = "```ignore")]
@@ -189,7 +189,7 @@ impl Request {
             !self.role.in_group(),
             "only a request sitting nowhere can be attached"
         );
-        assert!(role.in_group(), "a seat is a role on a trip");
+        assert!(role.in_group(), "a seat is a role in a group");
         Request {
             role,
             group,
@@ -197,7 +197,7 @@ impl Request {
         }
     }
 
-    /// Off its trip, sitting nowhere, as if never attached: a finish after this reads refused,
+    /// Off its group, sitting nowhere, as if never attached: a finish after this reads refused,
     /// not done.
     #[cfg(any(test, feature = "internals"))]
     pub const fn detached(self) -> Request {
@@ -211,7 +211,7 @@ impl Request {
 
 // Bits
 impl Request {
-    /// The request's bytes as one 64bit word. memory order: profile, history, role, trip.
+    /// The request's bytes as one 64bit word. memory order: profile, history, role, group.
     #[inline(always)]
     pub const fn to_bits(self) -> u64 {
         let [p0, p1, p2, p3] = self.profile.to_bits().to_ne_bytes();
@@ -229,7 +229,7 @@ impl Request {
     }
 
     /// `None` unless the profile decodes, the history and role name variants, and a request
-    /// with no role sits at trip zero.
+    /// with no role sits at group zero.
     #[inline(always)]
     pub const fn from_bits(bits: u64) -> Option<Request> {
         let [p0, p1, p2, p3, history, role, t0, t1] = bits.to_ne_bytes();
@@ -252,7 +252,7 @@ impl Request {
     ///
     /// `bits` must decode under [`Request::from_bits`]. A word from [`Request::to_bits`]
     /// qualifies, and so does one that has since had urgency bits or the cancelled bit OR'd
-    /// in, sharing bits cleared, the role and trip cleared together, or a whole `Request`
+    /// in, sharing bits cleared, the role and group cleared together, or a whole `Request`
     /// swapped in, which is all an [`AtomicRequest`] ever does to one.
     #[inline(always)]
     pub const unsafe fn from_bits_unchecked(bits: u64) -> Request {
@@ -293,7 +293,7 @@ const fn history_field(history: History) -> u64 {
     u64::from_ne_bytes([0, 0, 0, 0, history.discriminant(), 0, 0, 0])
 }
 
-/// The word with every role and trip bit set, to clear from a packed request.
+/// The word with every role and group bit set, to clear from a packed request.
 const fn attachment_field() -> u64 {
     u64::from_ne_bytes([0, 0, 0, 0, 0, u8::MAX, u8::MAX, u8::MAX])
 }

@@ -4,7 +4,7 @@
 //!
 //! ## Why one consumer
 //!
-//! Admission is cheap next to a round trip, so one scheduler thread per pool has orders of
+//! Admission is cheap next to a round group, so one scheduler thread per pool has orders of
 //! magnitude of headroom, and a single consumer is what makes the rings wait-free on the
 //! producers' side and contention-free on the scheduler's. A push is one `fetch_add` for a
 //! ticket and two stores. A pop is two loads and two stores with nobody to race. The pop
@@ -29,9 +29,9 @@
 //!
 //! ## What has ended
 //!
-//! A trip that is over goes back to the scheduler too, to be retired, and not through a
+//! A group that is over goes back to the scheduler too, to be retired, and not through a
 //! ring: a producer the system takes off its processor between its ticket and its stores
-//! holds a ring's front, and everything pushed behind it, and what waits behind a trip that
+//! holds a ring's front, and everything pushed behind it, and what waits behind a group that
 //! is over is every request finished since, each keeping its place in the table. Those go on
 //! a [`Stack`], which a thread joins by one compare-and-swap and the scheduler takes whole by
 //! one swap, so that no thread can hold another's up. It keeps no order, and what has ended
@@ -134,7 +134,7 @@ impl Entry {
     }
 }
 
-/// The halves do not overlap, and an entry round-trips at both ends.
+/// The halves do not overlap, and an entry round-groups at both ends.
 const _: () = {
     let low = Entry::from_bits(
         Entry {

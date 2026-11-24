@@ -31,7 +31,7 @@
 //! role      finished    state
 //! None      no          Waiting    in the queue; the scheduler may seat or refuse it
 //! some      no          Seated     on a trip; the scheduler finishes it as it retires the trip
-//! None      yes         Refused    turned away before any trip
+//! None      yes         Rejected   turned away before any trip
 //! some      yes         Done       the trip is over
 //! ```
 //!

@@ -1230,7 +1230,7 @@ impl<P, A> Scheduler<P, A> {
                 }
                 trip => self.raise(trip, word.profile().priority(), now),
             },
-            State::Refused | State::Done => {}
+            State::Rejected | State::Done => {}
         }
     }
 
@@ -2401,7 +2401,7 @@ fn resolve_target<P, A>(
     if seat.role().own_answer()
         || leader == 0
         || state == State::Waiting
-        || (refused && state == State::Refused)
+        || (refused && state == State::Rejected)
     {
         return (seat, state);
     }

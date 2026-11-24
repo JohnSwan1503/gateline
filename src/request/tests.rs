@@ -130,11 +130,11 @@ fn state_is_read_off_the_role_and_the_reader_word() {
     }
     assert_eq!(waiting.state(), State::Waiting);
     assert_eq!(seated.state(), State::Seated);
-    assert_eq!(refused.state(), State::Refused);
+    assert_eq!(refused.state(), State::Rejected);
     assert_eq!(done.state(), State::Done);
     assert_eq!(
         turned_away.state(),
-        State::Refused,
+        State::Rejected,
         "a seat taken back before the finish comes off as a refusal"
     );
     for node in [&waiting, &seated, &refused, &done] {

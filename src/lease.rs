@@ -2049,10 +2049,10 @@ impl<'a, P, A> Acquire<'a, P, A> {
             state => {
                 // Refused. A leased request is done only after its grant is completed, which
                 // only its caller does while it is here.
-                debug_assert_eq!(state, State::Refused, "done without a grant");
+                debug_assert_eq!(state, State::Rejected, "done without a grant");
                 self.index = 0;
                 leave(shared, index);
-                Poll::Ready(Err(Error::Refused))
+                Poll::Ready(Err(Error::Rejected))
             }
         }
     }

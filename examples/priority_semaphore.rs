@@ -58,7 +58,7 @@ fn main() {
         // Nice-to-have work does not wait for a busy pool: it is turned away at once. This
         // is `try_acquire`.
         let prefetch = Profile::read().with_priority(Priority::BestEffort);
-        assert_eq!(pool.acquire(prefetch).await.err(), Some(Error::Refused));
+        assert_eq!(pool.acquire(prefetch).await.err(), Some(Error::Rejected));
 
         // Five callers get in line, the least urgent first.
         let arrivals = [

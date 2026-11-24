@@ -127,7 +127,7 @@ fn park_caller(
                     break;
                 }
                 Poll::Ready(Outcome::NoResponse) => panic!("unanswered"),
-                Poll::Ready(Outcome::Refused) => panic!("refused"),
+                Poll::Ready(Outcome::Rejected) => panic!("refused"),
                 Poll::Ready(Outcome::Full) => panic!("the pool had room"),
                 Poll::Pending => {
                     let start = Instant::now();

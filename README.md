@@ -269,7 +269,7 @@ fn main() {
 It is `Pool::acquire` and no more, so it is not a fourth way in: a request waits in the one order
 everything leased, entered and submitted waits in, and the same pool can stand behind a
 service and be used by hand. A response is the service's own, or `Error::Full` if the pool
-had no room for the request to wait, `Error::Refused` if the pool turned it away, or
+had no room for the request to wait, `Error::Rejected` if the pool turned it away, or
 `Error::Service` with the service's error. The service must be `Clone`: its slot is asked for
 when a request is called, since only then is it known what the request asks.
 

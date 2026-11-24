@@ -820,7 +820,7 @@ fn share_sharing(tasks: u64, slots: u16, combining: bool, per: u64) -> Round {
                                 break;
                             }
                             Err(Error::Full) => yield_now().await,
-                            Err(Error::Refused) => panic!("a read is not refused"),
+                            Err(Error::Rejected) => panic!("a read is not refused"),
                         }
                     }
                 }
@@ -1048,7 +1048,7 @@ fn lease(tasks: u64, slots: u16, combining: bool) -> Round {
                         match pool.acquire(Profile::write()).await {
                             Ok(lease) => break lease,
                             Err(Error::Full) => yield_now().await,
-                            Err(Error::Refused) => panic!("not refused"),
+                            Err(Error::Rejected) => panic!("not refused"),
                         }
                     };
                     yield_now().await;

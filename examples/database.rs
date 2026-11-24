@@ -230,7 +230,7 @@ fn main() {
         // It wants a connection of its own, outside the pool.
         let listen = database.pool.acquire(LISTEN).await;
         println!("a subscription was turned away: {}", listen.is_err());
-        assert!(matches!(listen, Err(Error::Refused)));
+        assert!(matches!(listen, Err(Error::Rejected)));
 
         scheduler.stop();
         scheduler.join().await.unwrap();

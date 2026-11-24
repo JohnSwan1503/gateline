@@ -11,7 +11,7 @@
 //! share, takes its slot itself as a lease's fast path does, and leads at once. A caller
 //! that comes for the key while it flies, within the policy's ride window, puts itself on
 //! the flight's list by one swap, and the leader responds and wakes it as it finishes. No
-//! tick is made for any of them; see `flights` and `acquire::fly`. A leader that finds no room
+//! tick is made for any of them; see `flights` and `acquire::enter_flight`. A leader that finds no room
 //! keeps its flight and waits for a slot with the scheduler, which hands it one as a grant,
 //! and whoever comes for the key meanwhile joins the flight all the same. Work that shares
 //! nothing leads the same way, with room and nothing waiting at its priority or above, and

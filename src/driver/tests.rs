@@ -138,7 +138,7 @@ fn an_idle_driver_parks_and_a_stop_wakes_it() {
 }
 
 /// Of `requests` requests in a closed loop, how many had to wake the driver. Only a ring that
-/// finds it parked wakes it, and that ring stamps `rung_at` first, so a request across which
+/// finds it parked wakes it, and that ring stamps `notified_at` first, so a request across which
 /// the stamp moved had one.
 fn woken_across(pool: &Pool<u64, u64>, handle: &Handle, requests: u64) -> u64 {
     let stamp = || handle.control.notified_at.load(Ordering::Relaxed);

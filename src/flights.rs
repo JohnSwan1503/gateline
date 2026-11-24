@@ -531,7 +531,7 @@ impl Flights {
 
     /// A batch for `key` boards, says the scheduler, which holds the key for the group it is
     /// holding back to grow: one that waits at the priority whose place is `rank`, carries at
-    /// most `cap`, and has `seats` of those left. One compare-and-swap, from a word with
+    /// most `cap`, and has `room` of those left. One compare-and-swap, from a word with
     /// nothing in it but holds. `false`, with nothing changed, if a flight for another key
     /// is in the slot, or the batch is one the word cannot say: capped past a byte.
     #[inline]

@@ -1645,7 +1645,7 @@ fn owed_by(
 }
 
 /// [`wanted`], once the word says the scheduler may be waiting: the fence, or a marked rank the
-/// slot and the weight would let through under the limit `terms` holds for it.
+/// slot and the weight would let through under the limit `published` holds for it.
 #[inline]
 pub(crate) fn wanted_under(prior: PoolStatus, weight: u16, published: &PublishedPolicy) -> bool {
     if prior.exclusive().is_active() {
@@ -1668,8 +1668,8 @@ pub(crate) struct Inbox<'a> {
 /// Queue `entry` for the scheduler at `priority`, whose limit is `limit`: `true` if nobody
 /// need ring for it. With room, somebody must. With none, and if `may` says the request is
 /// one that may wait unseen, in the pool as this found it, the request marks its rank and
-/// waits ([`waits_marked`]). And with room or without, a request that `boards` a batch the
-/// scheduler holds back to grow, by a seat in its key's word that is not the last
+/// waits ([`waits_marked`]). And with room or without, a request that joined an open batch,
+/// as `joined_open_batch` says, by a place in its key's word that is not the last
 /// ([`Flights::join_batch`](crate::flights::Flights::join_batch)), waits for the tick that
 /// sends the batch off.
 ///
@@ -1679,7 +1679,7 @@ pub(crate) struct Inbox<'a> {
 /// batch's word before it looks at its rings: a request that took a seat before that is in
 /// its ring by then.
 ///
-/// A request looks at the pool status only if the scheduler sleeps, by `bell`. Awake, it is
+/// A request looks at the pool status only if the scheduler sleeps, by `park_state`. Awake, it is
 /// rung for nothing but a note to pass once more, which costs no wake; and the look would
 /// be one more visit to the line every consumer moves, for every request that finds room.
 /// Nothing rests on what the bell said: a scheduler that wakes the next instant is the

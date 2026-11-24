@@ -83,7 +83,7 @@ fn queued<'a>(pool: &'a Pool<Req, Res>, profile: Profile) -> Acquire<'a, Req, Re
     acquire
 }
 
-/// The lease `leasing` was granted.
+/// The lease `acquire` was granted.
 fn granted<'a>(acquire: &mut Acquire<'a, Req, Res>) -> Permit<'a, Req, Res> {
     match acquire.poll(&mut cx()) {
         Poll::Ready(Ok(permit)) => {

@@ -105,7 +105,7 @@ fn solo_requests_each_take_a_slot_and_finish_as_their_runner_completes() {
         assert_eq!(pool.members(dispatch).next(), Some(dispatch.leader));
         assert_eq!(dispatch.last, dispatch.leader, "a trip of one");
         assert!(!dispatch.exclusive && !dispatch.bypass);
-        assert_eq!(pool.trip(dispatch.group).progress(), Progress::Underway);
+        assert_eq!(pool.group(dispatch.group).progress(), Progress::Underway);
         pool.complete(dispatch);
     }
     assert_eq!(pool.status().busy(), 0);
@@ -144,7 +144,7 @@ fn identical_reads_ride_one_trip() {
     let dispatch = &dispatches[0];
     assert_eq!(pool.members(dispatch).count(), 3);
     assert_eq!(dispatch.leader, tickets[0].index());
-    assert_eq!(pool.trip(dispatch.group).members_up_to(u16::MAX), 3);
+    assert_eq!(pool.group(dispatch.group).members_up_to(u16::MAX), 3);
     assert_eq!(tickets[0].request().role(), Role::Leader);
     assert_eq!(tickets[1].request().role(), Role::Follower);
     assert_eq!(tickets[2].request().role(), Role::Follower);
@@ -218,7 +218,7 @@ fn distinct_writes_batch_up_to_the_smallest_cap() {
     assert_eq!(tickets[1].request().role(), Role::Member);
     assert_eq!(tickets[3].request().role(), Role::Leader);
     assert_eq!(tickets[4].request().role(), Role::Member);
-    assert_eq!(pool.trip(dispatches[0].group).weight(), 3);
+    assert_eq!(pool.group(dispatches[0].group).weight(), 3);
 }
 
 #[test]
@@ -243,7 +243,7 @@ fn a_rider_may_join_in_flight_within_the_window() {
     assert!(tick(&mut scheduler, now).is_empty(), "no new trip");
     assert_eq!(b.request().role(), Role::Follower);
     assert_eq!(b.request().group(), a.request().group());
-    assert_eq!(pool.trip(dispatches[0].group).members_up_to(u16::MAX), 2);
+    assert_eq!(pool.group(dispatches[0].group).members_up_to(u16::MAX), 2);
     assert_eq!(
         pool.members(&dispatches[0]).collect::<Vec<_>>(),
         [a.index()],
@@ -286,7 +286,7 @@ fn a_rider_cancelled_before_it_is_seated_leaves_no_ticket_on_the_trip() {
         pool.members(&dispatches[0]).collect::<Vec<_>>(),
         [leader.index()]
     );
-    let trip = pool.trip(dispatches[0].group);
+    let trip = pool.group(dispatches[0].group);
     assert_eq!(
         trip.member_count(),
         1,
@@ -310,14 +310,14 @@ fn a_rider_whose_trip_closes_as_it_joins_leads_a_new_one() {
     let rider = pool.submit(read);
     // A runner's `complete` closes the trip word first and pushes it to be retired last.
     // This is the instant between: closed, and still the open trip for its key.
-    pool.shared().trips.get(first[0].group).close();
+    pool.shared().groups.get(first[0].group).close();
     let second = tick(&mut scheduler, now);
     assert_eq!(second.len(), 1, "turned away from the trip: it leads");
     assert_eq!(second[0].leader, rider.index());
     assert_eq!(rider.request().role(), Role::Leader);
     assert_ne!(rider.request().group(), first[0].group);
     assert_eq!(
-        pool.trip(first[0].group).member_count(),
+        pool.group(first[0].group).member_count(),
         1,
         "no ticket on the closed trip"
     );
@@ -457,7 +457,7 @@ fn an_entry_that_outlives_its_request_is_not_taken_for_the_next_claim_of_its_ind
     assert_eq!(b.state(), State::Scheduled);
     assert_eq!(b.request().group(), dispatches[0].group);
     assert_eq!(
-        pool.trip(dispatches[0].group).progress(),
+        pool.group(dispatches[0].group).progress(),
         Progress::Underway,
         "on a fresh trip"
     );
@@ -608,8 +608,8 @@ fn opportunistic_work_is_turned_away_when_there_is_no_room() {
     );
     assert_eq!(prefetch.request().group(), 0, "and sits nowhere");
     assert_eq!(rider.request().group(), 0);
-    let abandoned = (1..=pool.shared().trips.capacity())
-        .filter(|&trip| pool.trip(trip).progress() == Progress::Abandoned)
+    let abandoned = (1..=pool.shared().groups.capacity())
+        .filter(|&trip| pool.group(trip).progress() == Progress::Abandoned)
         .count();
     assert_eq!(abandoned, 1, "the trip's progress says it never went");
     assert_eq!(scheduler.waiting(), 0);
@@ -3114,7 +3114,7 @@ fn a_submission_rings_the_parked_scheduler_once() {
     let (pool, scheduler) = pool(1);
     let rung = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&rung);
-    pool.on_ring(move || flag.store(true, Ordering::Release));
+    pool.on_notify(move || flag.store(true, Ordering::Release));
     assert!(scheduler.park(), "nothing to do");
     let _a = pool.submit(Submission::new(Profile::write(), "work"));
     assert!(
@@ -3154,7 +3154,7 @@ fn a_scheduler_thread_serves_callers_until_told_to_stop() {
         })
     };
     let handle = thread.thread().clone();
-    pool.on_ring(move || handle.unpark());
+    pool.on_notify(move || handle.unpark());
     let tickets: Vec<Ticket<'_, Req, Res>> = (0..20u64)
         .map(|i| pool.submit(Submission::new(Profile::read(), "work").with_key(i % 4)))
         .collect();
@@ -3288,7 +3288,7 @@ fn a_submission_that_owes_a_ring_rings_though_it_finds_no_room() {
     assert!(!scheduler.rung());
     // Pushed again as a caller that owes a ring pushes it. A second entry for a request is
     // one the scheduler meets as stale, or as a promotion that moves nothing.
-    let asked = Asked {
+    let asked = RequestMeta {
         profile: Profile::write(),
         key: 0,
         max_batch_size: u16::MAX,
@@ -3352,7 +3352,7 @@ fn a_batch_is_finished_by_its_runner_with_no_pass_and_no_ring() {
         );
     }
     assert!(tick(&mut scheduler, now).is_empty());
-    assert_eq!(pool.trip(sent[0].group).progress(), Progress::Done);
+    assert_eq!(pool.group(sent[0].group).progress(), Progress::Done);
 }
 
 /// A trip still open to riders as it leaves may take one by its key at any moment, as a
@@ -3418,7 +3418,7 @@ fn a_ride_that_boards_as_its_runner_ends_the_trip_is_finished_by_the_scheduler()
     let dispatch = sent[0];
     assert_eq!(pool.respond(ridden.index(), 7), Ok(()));
     let shared = pool.shared();
-    let trip = shared.trips.get(dispatch.group);
+    let trip = shared.groups.get(dispatch.group);
     trip.close();
     let (prior, late) = trip.end();
     assert!(!late);
@@ -3436,7 +3436,7 @@ fn a_ride_that_boards_as_its_runner_ends_the_trip_is_finished_by_the_scheduler()
         sent_with,
         prior.weight(),
         late,
-        Ringer::Waits,
+        Notifier::Waits,
     );
     assert_eq!(answered(Pin::new(&mut ridden).poll(&mut cx)), Some(7));
     assert!(tick(&mut scheduler, now).is_empty());
@@ -3476,8 +3476,8 @@ fn a_runner_finishes_whom_its_trip_was_sent_with_not_whom_its_departure_names() 
 #[test]
 #[cfg_attr(miri, ignore = "a pool of 65,534 requests")]
 fn a_pool_with_no_trips_to_spare_has_its_scheduler_finish_every_member() {
-    assert_eq!(trips_for(32, 4), 36);
-    assert_eq!(trips_for(u16::MAX - 1, 2), u16::MAX - 1);
+    assert_eq!(groups_for(32, 4), 36);
+    assert_eq!(groups_for(u16::MAX - 1, 2), u16::MAX - 1);
     let (pool, mut scheduler) = Pool::<Req, Res>::new(2, u16::MAX - 1, Policy::for_slots(2));
     let now = Instant::now();
     let mut cx = Context::from_waker(Waker::noop());
@@ -3558,7 +3558,7 @@ fn a_submission_the_scheduler_has_something_to_decide_for_rings() {
 fn a_mark_with_nothing_waiting_behind_it_is_cleared_by_the_next_pass() {
     let (pool, mut scheduler) = driven(Policy::for_slots(1));
     pool.shared()
-        .ledger
+        .status
         .queue(queued_bit(Priority::Interactive));
     assert!(tick(&mut scheduler, Instant::now()).is_empty());
     assert_eq!(pool.status().queued(), 0);
@@ -3585,14 +3585,17 @@ fn row() -> Submission<Req> {
 fn a_pass_says_when_it_leaves_a_batch_that_boards_and_when_it_leaves_none() {
     let (pool, mut scheduler) = holding();
     let now = Instant::now();
-    assert!(!pool.shared().terms.open_batches());
+    assert!(!pool.shared().published.open_batches());
     let _first = pool.submit(row());
     assert!(tick(&mut scheduler, now).is_empty(), "held back to grow");
-    assert!(pool.shared().terms.open_batches());
+    assert!(pool.shared().published.open_batches());
     let _second = pool.submit(row());
     let _third = pool.submit(row());
     assert_eq!(tick(&mut scheduler, now).len(), 1, "full, and sent off");
-    assert!(!pool.shared().terms.open_batches(), "and nothing boards");
+    assert!(
+        !pool.shared().published.open_batches(),
+        "and nothing boards"
+    );
 }
 
 /// A batch with one seat left says nothing in its key's word: whoever takes the last seat

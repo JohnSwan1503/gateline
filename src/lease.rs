@@ -146,10 +146,10 @@ use crate::{
     pool::{
         DIRECT as RETIRED_DIRECT,
         Error,
+        LEADER_LOST,
         LED,
-        LOST,
+        Notifier,
         Pool,
-        Ringer,
         Shared,
         complete,
         finish,
@@ -731,19 +731,19 @@ pub(crate) fn take<Req, Res>(
     profile: Profile,
     weight: u16,
 ) -> Result<u16, bool> {
-    if matches!(profile.access(), Access::Exclusive) || !shared.terms.accepts(profile) {
+    if matches!(profile.access(), Access::Exclusive) || !shared.published.accepts(profile) {
         return Err(false);
     }
     let priority = profile.priority();
-    let limit = shared.terms.limit(priority);
-    if let Err(undone) = shared.ledger.take_fast(priority, weight, limit) {
+    let limit = shared.published.limit(priority);
+    if let Err(undone) = shared.status.take_fast(priority, weight, limit) {
         return Err(owed(shared, undone, weight));
     }
     match shared.slots.claim_home() {
         Some(slot) => Ok(slot),
         // Counted, but no index free at this instant: a releaser between its two moves. Give
         // the count back, and queue.
-        None => Err(owed(shared, shared.ledger.release(weight), weight)),
+        None => Err(owed(shared, shared.status.release(weight), weight)),
     }
 }
 
@@ -756,7 +756,7 @@ pub(crate) fn take<Req, Res>(
 #[inline]
 fn give_back<Req, Res>(shared: &Shared<Req, Res>, slot: u16, weight: u16) {
     if hand_back(shared, slot, weight).is_some_and(|prior| owed(shared, prior, weight)) {
-        shared.ring_as(Ringer::RunsOn);
+        shared.notify_as(Notifier::RunsOn);
     }
 }
 
@@ -765,12 +765,12 @@ fn give_back<Req, Res>(shared: &Shared<Req, Res>, slot: u16, weight: u16) {
 /// as the release found it, for the ring that may be [`owed`].
 #[inline]
 fn hand_back<Req, Res>(shared: &Shared<Req, Res>, slot: u16, weight: u16) -> Option<PoolStatus> {
-    let waiter = shared.alone.waiter();
+    let waiter = shared.sole_waiter.waiter();
     if waiter != 0 && hand_on(shared, slot, weight, waiter) {
         return None;
     }
     shared.slots.release_home(slot);
-    Some(shared.ledger.release(weight))
+    Some(shared.status.release(weight))
 }
 
 /// Hand a slot that is being given back to `waiter`, the lease that waits alone, if the
@@ -795,7 +795,13 @@ fn hand_back<Req, Res>(shared: &Shared<Req, Res>, slot: u16, weight: u16) -> Opt
 /// lease it finds given up, and the slot goes back the ordinary way.
 #[inline(never)]
 fn hand_on<Req, Res>(shared: &Shared<Req, Res>, slot: u16, weight: u16, waiter: u64) -> bool {
-    if !claim_for(&shared.alone, &shared.ledger, &shared.terms, weight, waiter) {
+    if !claim_for(
+        &shared.sole_waiter,
+        &shared.status,
+        &shared.published,
+        weight,
+        waiter,
+    ) {
         return false;
     }
     let (index, ..) = SoleWaiter::read(waiter);
@@ -881,7 +887,7 @@ pub(crate) fn leave_sole_waiter<Req, Res>(
     generation: u16,
 ) -> Settled {
     let word = SoleWaiter::word(index, priority, weight, generation);
-    settle(&shared.alone, &shared.ledger, &shared.terms, word)
+    settle(&shared.sole_waiter, &shared.status, &shared.published, word)
 }
 
 /// [`hand_on`]'s decision and its claim, on the words they read and move: would the scheduler
@@ -946,7 +952,7 @@ pub(crate) fn wait_as_sole_waiter<Req, Res>(
 ) -> Wait {
     // What sends most waiters to the scheduler, first: a ring owed, which the push rings, and
     // a rank marked or a fence up. One load, of the line the fast path has just moved.
-    if owes || shared.ledger.load().awaited() {
+    if owes || shared.status.load().awaited() {
         return Wait::Queue;
     }
     write_in(shared, index, profile, weight)
@@ -965,8 +971,8 @@ fn write_in<Req, Res>(
     if priority < Priority::Interactive
         || matches!(profile.access(), Access::Exclusive)
         || shared.clock.get().is_none()
-        || !shared.terms.accepts(profile)
-        || !shared.bell.is_asleep()
+        || !shared.published.accepts(profile)
+        || !shared.park_state.is_asleep()
     {
         return Wait::Queue;
     }
@@ -976,7 +982,7 @@ fn write_in<Req, Res>(
         weight,
         shared.requests.get(index).generation(),
     );
-    match settle(&shared.alone, &shared.ledger, &shared.terms, word) {
+    match settle(&shared.sole_waiter, &shared.status, &shared.published, word) {
         Settled::SoleWaiter => Wait::SoleWaiter,
         // Taken back out, so the request is this caller's alone again, to free or to push.
         Settled::Room => match take(shared, profile, weight) {
@@ -1101,8 +1107,8 @@ fn dispatch_direct_by<Req, Res>(
     // look costs it with room, where the load and the add are two visits to a contended line.
     if runner {
         let priority = profile.priority();
-        let limit = shared.terms.limit(priority);
-        if !shared.ledger.load().admits_fast(priority, limit) {
+        let limit = shared.published.limit(priority);
+        if !shared.status.load().admits_fast(priority, limit) {
             return Err(false);
         }
     }
@@ -1177,7 +1183,7 @@ fn enter_flight_by<Req, Res>(
     let sharing = profile.sharing();
     // Work that only batches rides nothing: each member of a batch reads an answer of its
     // own, and a flight has one answer for everyone on it.
-    if !shared.terms.coalesces_in_flight()
+    if !shared.published.coalesces_in_flight()
         || !sharing.coalesces()
         || node.max_batch_size() != u16::MAX
         || matches!(profile.access(), Access::Exclusive)
@@ -1198,7 +1204,7 @@ fn enter_flight_by<Req, Res>(
         flights.look(key)
     };
     // Nobody rides a flight with work the policy will not take: the scheduler refuses it.
-    if !shared.terms.accepts(profile) {
+    if !shared.published.accepts(profile) {
         return Err(());
     }
     let priority = profile.priority();
@@ -1235,7 +1241,7 @@ fn enter_flight_by<Req, Res>(
         }
         match flights.admits(key, seen, priority.index() as u8, |left| {
             let now = *now.get_or_insert_with(|| shared.nanos(clock()));
-            now.saturating_sub(left) <= shared.terms.window(priority)
+            now.saturating_sub(left) <= shared.published.window(priority)
         }) {
             Admits::Join => {}
             Admits::Look => {
@@ -1345,7 +1351,7 @@ fn wait_alone_or_finish<Req, Res>(
     match wait_as_sole_waiter(shared, index, profile, weight, owes) {
         Wait::SoleWaiter => {
             if moved_up(&shared.flights, key, profile.priority()) {
-                shared.ring();
+                shared.notify();
             }
             Ok(())
         }
@@ -1483,7 +1489,7 @@ pub(crate) fn share_response(cell: &Node, follower: &Node, leader: u16) -> crate
     follower.readers().finish()
 }
 
-/// A direct departure is over: finished or completed, or `lost` by a caller that led it and
+/// A direct departure is over: finished or completed, or `leader_lost` by a caller that led it and
 /// went away. By whoever ran it: its `runner`, or its caller.
 ///
 /// A departure that led its key's flight ends the flight: the list of whoever joined is
@@ -1504,7 +1510,7 @@ pub(crate) fn end_direct<Req, Res>(
     dispatch: &Dispatch,
     runner: bool,
     leader_lost: bool,
-    notifier: Ringer,
+    notifier: Notifier,
 ) {
     let node = shared.requests.get(dispatch.leader);
     if let Some(ended) = node.grant().conclude(runner) {
@@ -1520,7 +1526,7 @@ pub(crate) fn end_concluded<Req, Res>(
     dispatch: &Dispatch,
     runner: bool,
     leader_lost: bool,
-    notifier: Ringer,
+    notifier: Notifier,
     ended: Concluded,
 ) {
     let leader = dispatch.leader;
@@ -1553,18 +1559,18 @@ pub(crate) fn end_concluded<Req, Res>(
             entry |= LED;
         }
         if leader_lost {
-            entry |= LOST;
+            entry |= LEADER_LOST;
         }
         shared.retire(entry);
-        shared.ring_as(notifier);
+        shared.notify_as(notifier);
         return;
     }
     probe!(Direct);
     let prior = if dispatch.bypass {
         // Admitted past a raised fence, which the scheduler waits behind.
         shared.slots.release(dispatch.slot);
-        shared.ledger.release_bypass();
-        shared.ring_as(notifier);
+        shared.status.release_bypass();
+        shared.notify_as(notifier);
         None
     } else {
         hand_back(shared, dispatch.slot, weight)
@@ -1581,7 +1587,7 @@ pub(crate) fn end_concluded<Req, Res>(
         leave(shared, leader);
     }
     if prior.is_some_and(|prior| owed(shared, prior, weight)) {
-        shared.ring_as(notifier);
+        shared.notify_as(notifier);
     }
 }
 
@@ -1624,7 +1630,7 @@ fn wanted(prior: PoolStatus, weight: u16, published: &PublishedPolicy) -> bool {
 /// or does not push after, strands such a waiter beside a free slot.
 #[inline]
 pub(crate) fn owed<Req, Res>(shared: &Shared<Req, Res>, prior: PoolStatus, weight: u16) -> bool {
-    owed_by(&shared.alone, &shared.terms, prior, weight)
+    owed_by(&shared.sole_waiter, &shared.published, prior, weight)
 }
 
 /// [`owed`], on the words it reads.
@@ -1764,7 +1770,7 @@ pub(crate) fn give_up<Req, Res>(shared: &Shared<Req, Res>, index: u16) -> Option
             adopted: false,
             flight: true,
         };
-        end_concluded(shared, &dispatch, false, true, Ringer::RunsOn, ended);
+        end_concluded(shared, &dispatch, false, true, Notifier::RunsOn, ended);
         return None;
     }
     leave(shared, index);
@@ -1786,7 +1792,7 @@ fn withdraw<Req, Res>(shared: &Shared<Req, Res>, index: u16) -> bool {
     let weight = node.weight();
     let priority = node.word().load().profile().priority();
     if !shared
-        .alone
+        .sole_waiter
         .claim(SoleWaiter::word(index, priority, weight, node.generation()))
     {
         return false;
@@ -1870,7 +1876,7 @@ impl<Req, Res> Drop for Permit<'_, Req, Res> {
                 // the index is not freed under the complete, and the finish then finds nobody
                 // reading and frees it without waking a caller that has moved on.
                 leave(shared, dispatch.leader);
-                complete(shared, &dispatch, Ringer::RunsOn);
+                complete(shared, &dispatch, Notifier::RunsOn);
             }
         }
     }
@@ -2134,7 +2140,7 @@ impl<Req, Res> Drop for Acquire<'_, Req, Res> {
         let weight = node.weight();
         let priority = node.word().load().profile().priority();
         if shared
-            .alone
+            .sole_waiter
             .claim(SoleWaiter::word(index, priority, weight, node.generation()))
         {
             // Nobody ever saw it: finished, then out, which frees the index.
@@ -2146,7 +2152,7 @@ impl<Req, Res> Drop for Acquire<'_, Req, Res> {
         match node.grant().leave_as(index) {
             Some(Granted::Group(dispatch)) => {
                 leave(shared, index);
-                complete(shared, &dispatch, Ringer::RunsOn);
+                complete(shared, &dispatch, Notifier::RunsOn);
             }
             Some(Granted::Slot(slot)) => {
                 // No scheduler will finish a request it never seated.

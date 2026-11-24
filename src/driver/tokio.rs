@@ -76,8 +76,8 @@ use tokio::{
 
 use crate::{
     pool::{
+        Notifier,
         Pool,
-        Ringer,
     },
     scheduler::{
         Dispatch,
@@ -148,7 +148,7 @@ where
     let (wake, timer) = wire(&scheduler);
     let ring = Arc::clone(&wake);
     pool.hand_clock(Instant::now);
-    pool.on_ring(move || wake_driver(&ring.waker));
+    pool.on_notify(move || wake_driver(&ring.waker));
     let seat = Own {
         scheduler,
         dispatch,
@@ -207,10 +207,10 @@ where
     })));
     let (ring, ringers) = (Arc::clone(&wake), Arc::clone(&seat));
     pool.hand_clock(Instant::now);
-    pool.on_ring_as(move |ringer| match ringer {
-        Ringer::Waits => combine(&ringers, &ring.waker),
+    pool.on_notify_as(move |ringer| match ringer {
+        Notifier::Waits => combine(&ringers, &ring.waker),
         // It has work of its own to get on with: the task's wake is cheaper to it than a pass.
-        Ringer::RunsOn => wake_driver(&ring.waker),
+        Notifier::RunsOn => wake_driver(&ring.waker),
     });
     // A caller that forms its own departure dispatches it too, with no lock: the scheduler
     // has no part in it.

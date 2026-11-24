@@ -173,16 +173,16 @@ use crate::{
 pub struct Shared<Req, Res> {
     /// Each request index's node, answer cell and payload cell, on a line of their own.
     pub(crate) requests: Records<Req, Res>,
-    pub(crate) trips: Slab<AtomicGroup>,
+    pub(crate) groups: Slab<AtomicGroup>,
     pub(crate) slots: Slab<()>,
-    pub(crate) ledger: AtomicPoolStatus,
+    pub(crate) status: AtomicPoolStatus,
     pub(crate) queue: Queue,
     /// What has ended, for the scheduler to retire; see [`Shared::retire`].
     pub(crate) retired: Arc<Stack>,
-    pub(crate) bell: CachePadded<AtomicParkState>,
+    pub(crate) park_state: CachePadded<AtomicParkState>,
     pub(crate) epoch: Instant,
     /// The scheduler's limits and `accepts`, for leases taken without it.
-    pub(crate) terms: PublishedPolicy,
+    pub(crate) published: PublishedPolicy,
     /// By trip index: the first member of the trip as it departed, whose cell its riders
     /// read; the last; and whether it went to a runner that finishes them itself
     /// ([`sent_with`]). Written by the scheduler before the trip's word says it has
@@ -194,7 +194,7 @@ pub struct Shared<Req, Res> {
     /// The lease that waits alone, if one does; see [`lease`]. A line of its
     /// own: it moves at every handover when two callers share a slot, and whoever gives a
     /// slot back reads it, so it must not ride on a line that moves for other reasons.
-    pub(crate) alone: CachePadded<lease::SoleWaiter>,
+    pub(crate) sole_waiter: CachePadded<lease::SoleWaiter>,
     /// Did the scheduler's last pass leave the pool with no room for interactive work? A
     /// hint, for a submission to go by before it looks at anything that moves
     /// ([`Shared::push_submitted`]): the scheduler stores it when it changes, as a pass
@@ -202,7 +202,7 @@ pub struct Shared<Req, Res> {
     /// looks where it need not have. A line of its own, so that a pool that fills and
     /// empties takes no line from whoever reads the terms.
     pub(crate) tight: CachePadded<core::sync::atomic::AtomicBool>,
-    wake: OnceLock<Box<dyn Fn(Ringer) + Send + Sync>>,
+    wake: OnceLock<Box<dyn Fn(Notifier) + Send + Sync>>,
     /// A driver's dispatch, for a thread that submits to call itself; see
     /// [`Pool::on_direct`].
     direct: OnceLock<Box<dyn Fn(Dispatch) + Send + Sync>>,
@@ -213,7 +213,7 @@ pub struct Shared<Req, Res> {
 /// What a submission asked for, less its payload, which is in its cell by the time the
 /// request is pushed.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Asked {
+pub(crate) struct RequestMeta {
     profile: Profile,
     key: u64,
     max_batch_size: u16,
@@ -224,7 +224,7 @@ pub(crate) struct Asked {
 /// work: worth it for a ringer that only waits for what it rang for, not for one with work of
 /// its own to get on with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Ringer {
+pub(crate) enum Notifier {
     /// The ringer waits next: a submission, a ride, a promotion, a queued lease or an entry,
     /// whose caller awaits what it rang for; or a runner, which returns.
     Waits,
@@ -257,7 +257,7 @@ impl<Req, Res> Shared<Req, Res> {
     /// at one is alone in it. The first row is a runner's, by the trip it completes: of all
     /// the completions of one trip only the first to record the trip over puts there, and the
     /// scheduler has popped it before the index names another trip. The second is a leader's,
-    /// by the trip it ends or leaves, [`LED`] or [`LOST`]: a trip has one leader at a time,
+    /// by the trip it ends or leaves, [`LED`] or [`LEADER_LOST`]: a trip has one leader at a time,
     /// and the next is given the lead by the pass that popped the last one's entry. The third
     /// is for a departure its caller formed, by its leader: its lease word lets one side end
     /// it, once. So a runner's `complete` of a departure it was never handed, which safe code
@@ -272,13 +272,13 @@ impl<Req, Res> Shared<Req, Res> {
     pub(crate) fn retire(&self, entry: u32) {
         let row = if entry & DIRECT != 0 {
             2
-        } else if entry & (LED | LOST) != 0 {
+        } else if entry & (LED | LEADER_LOST) != 0 {
             1
         } else {
             0
         };
         // A trip index is at least as large as any request's: see `Pool::new`.
-        let places = usize::from(self.trips.capacity()) + 1;
+        let places = usize::from(self.groups.capacity()) + 1;
         self.retired
             .push(row * places + usize::from(entry as u16), entry);
     }
@@ -286,13 +286,13 @@ impl<Req, Res> Shared<Req, Res> {
     /// Queue the request at `index` for the scheduler, at `urgency`: one push and one ring.
     /// By whoever holds the index, whose reset wrote the serial the entry carries.
     #[inline]
-    pub(crate) fn push(&self, index: u16, urgency: Priority) {
+    pub(crate) fn push(&self, index: u16, priority: Priority) {
         let entry = Entry {
             index,
             generation: self.requests.get(index).generation(),
         };
-        self.queue.push(urgency, entry);
-        self.ring();
+        self.queue.push(priority, entry);
+        self.notify();
     }
 
     /// Queue the submission at `index` for the scheduler: one push, and one ring unless the
@@ -310,44 +310,44 @@ impl<Req, Res> Shared<Req, Res> {
     ///
     /// And a request that batches, while the policy holds batches back to grow, has
     /// nothing to ring for if a batch boards for its key with a seat to spare
-    /// ([`boards`](Shared::boards)): the pass that sends the batch off seats it first.
+    /// ([`joined_open_batch`](Shared::joined_open_batch)): the pass that sends the batch off seats it first.
     #[inline]
-    pub(crate) fn push_submitted(&self, index: u16, asked: &Asked, owed: bool) {
+    pub(crate) fn push_submitted(&self, index: u16, asked: &RequestMeta, owed: bool) {
         let (profile, key) = (asked.profile, asked.key);
-        let urgency = profile.priority();
+        let priority = profile.priority();
         // Whether a batch may board for it: the policy holds batches, and the scheduler's
         // last pass left one that boards, for some key.
         let batches = key != 0
             && profile.sharing() == Sharing::Batch
-            && self.terms.lingers()
-            && self.terms.open_batches();
+            && self.published.lingers()
+            && self.published.open_batches();
         // A take this caller undid owes the scheduler a ring, which only a push that rings
         // settles. And a pool the last pass left with room has a departure to make, as far
         // as anyone can say without looking: push and ring, and read no word that moves.
         // Unless a batch boards: a batch is held back to grow while there is room.
         if owed || (!batches && !self.tight.load(core::sync::atomic::Ordering::Relaxed)) {
-            self.push(index, urgency);
+            self.push(index, priority);
             return;
         }
         let entry = Entry {
             index,
             generation: self.requests.get(index).generation(),
         };
-        let limit = self.terms.limit(urgency);
+        let limit = self.published.limit(priority);
         let quiet = lease::push_quietly(
             lease::Inbox {
                 queue: &self.queue,
-                park_state: &self.bell,
-                status: &self.ledger,
+                park_state: &self.park_state,
+                status: &self.status,
             },
-            urgency,
+            priority,
             entry,
             limit,
             |seen| self.waits_unseen(seen, profile, key),
-            || batches && self.boards(asked),
+            || batches && self.joined_open_batch(asked),
         );
         if !quiet {
-            self.ring();
+            self.notify();
         }
     }
 
@@ -362,13 +362,13 @@ impl<Req, Res> Shared<Req, Res> {
     /// driver, whose pass comes when the batch's hold is up.
     #[cold]
     #[inline(never)]
-    fn boards(&self, asked: &Asked) -> bool {
+    fn joined_open_batch(&self, asked: &RequestMeta) -> bool {
         let profile = asked.profile;
-        self.terms.lingers()
+        self.published.lingers()
             && asked.max_batch_weight == u16::MAX
             && !matches!(profile.access(), Access::Exclusive)
             && self.clock.get().is_some()
-            && self.terms.accepts(profile)
+            && self.published.accepts(profile)
             && self.flights.join_batch(
                 asked.key,
                 profile.priority().index() as u8,
@@ -398,28 +398,28 @@ impl<Req, Res> Shared<Req, Res> {
         let shares = key != 0 && profile.sharing() != Sharing::Unshared;
         profile.priority() >= Priority::Interactive
             && !matches!(profile.access(), Access::Exclusive)
-            && !(shares && (profile.sharing() != Sharing::Batch || self.terms.lingers()))
+            && !(shares && (profile.sharing() != Sharing::Batch || self.published.lingers()))
             && seen.exclusive() == ExclusiveState::Open
             && self.clock.get().is_some()
-            && self.terms.accepts(profile)
+            && self.published.accepts(profile)
     }
 
     /// Ring the bell, and wake the scheduler if this ring is the one that should: the one that
-    /// finds it parked. What waking it means is the driver's to say; see [`Pool::on_ring`].
+    /// finds it parked. What waking it means is the driver's to say; see [`Pool::on_notify`].
     #[inline]
-    pub(crate) fn ring(&self) {
-        self.ring_as(Ringer::Waits);
+    pub(crate) fn notify(&self) {
+        self.notify_as(Notifier::Waits);
     }
 
-    /// [`ring`](Shared::ring), saying what the ringer does next.
+    /// [`notify`](Shared::notify), saying what the ringer does next.
     #[inline]
-    pub(crate) fn ring_as(&self, ringer: Ringer) {
+    pub(crate) fn notify_as(&self, notifier: Notifier) {
         probe!(Ring);
-        if self.bell.notify()
+        if self.park_state.notify()
             && let Some(wake) = self.wake.get()
         {
             probe!(RingParked);
-            wake(ringer);
+            wake(notifier);
         }
     }
 }
@@ -477,7 +477,7 @@ impl<'a, Req, Res> Clone for Outcome<'a, Req, Res> {
     /// tickets and rides.
     fn clone(&self) -> Outcome<'a, Req, Res> {
         match self {
-            Outcome::Done(answer) => Outcome::Done(answer.clone()),
+            Outcome::Done(response) => Outcome::Done(response.clone()),
             Outcome::NoResponse => Outcome::NoResponse,
             Outcome::Rejected => Outcome::Rejected,
             Outcome::Full => Outcome::Full,
@@ -489,7 +489,7 @@ impl<'a, Req, Res> Clone for Outcome<'a, Req, Res> {
 impl<Req, Res: fmt::Debug> fmt::Debug for Outcome<'_, Req, Res> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Outcome::Done(answer) => f.debug_tuple("Done").field(answer).finish(),
+            Outcome::Done(response) => f.debug_tuple("Done").field(response).finish(),
             Outcome::NoResponse => f.write_str("NoResponse"),
             Outcome::Rejected => f.write_str("Rejected"),
             Outcome::Full => f.write_str("Full"),
@@ -559,7 +559,7 @@ pub struct Ticket<'a, Req, Res> {
     /// The request, or zero if the pool had no room for one.
     index: u16,
     /// What the ticket has seen of its request, which says what dropping it owes.
-    seen: TicketPhase,
+    phase: TicketPhase,
 }
 
 /// What a ticket has seen of its request.
@@ -610,37 +610,37 @@ impl<Req, Res> Pool<Req, Res> {
     /// [`Error::Full`](crate::Error::Full) for a lease.
     pub fn new(slots: u16, requests: u16, policy: Policy) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
         let (queue, consumer) = Queue::new(2 * requests as usize);
-        let trips = trips_for(requests, slots);
-        let (retired, retired_head) = Stack::new(3 * (usize::from(trips) + 1));
+        let groups = groups_for(requests, slots);
+        let (retired, retired_head) = Stack::new(3 * (usize::from(groups) + 1));
         let shared = Arc::new(Shared {
             requests: Records::new(requests),
-            trips: Slab::new(trips, |_| {
+            groups: Slab::new(groups, |_| {
                 AtomicGroup::new(Group::new(Sharing::Unshared, 0))
             }),
             // Spread over up to sixteen lines, so the threads that lease slots without the
             // scheduler each claim and release on a line of their own.
             slots: Slab::spread(slots, usize::from(slots).div_ceil(16), |_| ()),
-            ledger: AtomicPoolStatus::new(PoolStatus::new(slots)),
+            status: AtomicPoolStatus::new(PoolStatus::new(slots)),
             queue,
             retired,
-            bell: CachePadded(AtomicParkState::new()),
+            park_state: CachePadded(AtomicParkState::new()),
             epoch: Instant::now(),
-            terms: PublishedPolicy::new(policy.every_limit(), policy.accepts),
-            heads: (0..=trips)
+            published: PublishedPolicy::new(policy.every_limit(), policy.accepts),
+            heads: (0..=groups)
                 .map(|_| core::sync::atomic::AtomicU64::new(0))
                 .collect(),
             flights: Flights::for_requests(requests),
-            alone: CachePadded(lease::SoleWaiter::new()),
+            sole_waiter: CachePadded(lease::SoleWaiter::new()),
             tight: CachePadded(core::sync::atomic::AtomicBool::new(false)),
             wake: OnceLock::new(),
             direct: OnceLock::new(),
             clock: OnceLock::new(),
         });
         shared
-            .terms
+            .published
             .publish_coalesce_windows(policy.coalesce_windows());
         shared
-            .terms
+            .published
             .publish_lingers(policy.batch_linger != Duration::ZERO);
         let scheduler = Scheduler::new(Arc::clone(&shared), policy, consumer, retired_head);
         (Pool { shared }, scheduler)
@@ -728,7 +728,7 @@ impl<Req, Res> Pool<Req, Res> {
         };
         let record = shared.requests.record(index);
         let node = &record.node;
-        let urgency = submission.profile.priority();
+        let priority = submission.profile.priority();
         node.reset_as(&submission, 0, true);
         // SAFETY: the claimer of an index is its payload cell's one giver.
         let put = unsafe { record.payload.put_owned(submission.payload) };
@@ -747,7 +747,7 @@ impl<Req, Res> Pool<Req, Res> {
                 .map_err(drop)
         };
         if settled.is_err() {
-            shared.push(index, urgency);
+            shared.push(index, priority);
         }
         Enter::new(Ticket::live(self, index))
     }
@@ -755,14 +755,14 @@ impl<Req, Res> Pool<Req, Res> {
     /// How to wake the scheduler when it is parked. Set once, before anything is submitted;
     /// `thread::unpark` on the scheduler's handle, say. It runs on the thread whose ring found
     /// the scheduler parked: a caller's, a runner's, or a lease's as it is given back.
-    pub fn on_ring(&self, wake: impl Fn() + Send + Sync + 'static) {
+    pub fn on_notify(&self, wake: impl Fn() + Send + Sync + 'static) {
         let _ = self.shared.wake.set(Box::new(move |_| wake()));
     }
 
-    /// As [`on_ring`](Pool::on_ring), for a driver that wakes the scheduler differently by
+    /// As [`on_notify`](Pool::on_notify), for a driver that wakes the scheduler differently by
     /// what the ringer does next.
     #[cfg(feature = "tokio")]
-    pub(crate) fn on_ring_as(&self, wake: impl Fn(Ringer) + Send + Sync + 'static) {
+    pub(crate) fn on_notify_as(&self, wake: impl Fn(Notifier) + Send + Sync + 'static) {
         let _ = self.shared.wake.set(Box::new(wake));
     }
 
@@ -860,7 +860,7 @@ impl<Req, Res> Pool<Req, Res> {
         }
         shared.push_submitted(
             index,
-            &Asked {
+            &RequestMeta {
                 profile,
                 key: submission.key,
                 max_batch_size: submission.max_batch_size,
@@ -1009,7 +1009,7 @@ impl<Req, Res> Pool<Req, Res> {
             // The ring the fast path's undo owed, with no submission to make it; the caller
             // runs on with the error.
             if owed {
-                shared.ring_as(Ringer::RunsOn);
+                shared.notify_as(Notifier::RunsOn);
             }
             return Acquire::full(self);
         };
@@ -1120,8 +1120,8 @@ impl<Req, Res> Pool<Req, Res> {
 
     /// The runner's answer for the request at `index`, before [`complete`](Pool::complete).
     /// One compare-and-swap and one store; `Err` hands it back if one is there already.
-    pub fn respond(&self, index: u16, answer: Res) -> Result<(), Res> {
-        self.shared.requests.response(index).put(answer)
+    pub fn respond(&self, index: u16, response: Res) -> Result<(), Res> {
+        self.shared.requests.response(index).put(response)
     }
 
     /// The runner is done with a trip. It finishes the members it was sent with and wakes
@@ -1150,12 +1150,12 @@ impl<Req, Res> Pool<Req, Res> {
     /// Panics if `departure` names a trip or slot index past the pool's, a slot of zero, or no
     /// trip and a leader that is no request of the pool's; a slot after the ledger has moved.
     pub fn complete(&self, dispatch: &Dispatch) {
-        conclude(&self.shared, dispatch, 0, Ringer::Waits);
+        conclude(&self.shared, dispatch, 0, Notifier::Waits);
     }
 
     /// The pool as it stands: how many slots are busy, the floor, the fence. One load.
     pub fn status(&self) -> PoolStatus {
-        self.shared.ledger.load()
+        self.shared.status.load()
     }
 
     /// Shed load: admit nothing less urgent than `floor` from now on. One `fetch_or`; it never
@@ -1166,26 +1166,26 @@ impl<Req, Res> Pool<Req, Res> {
     /// opportunistic work is turned away, as it is whenever it finds no room. Critical work is
     /// never below the floor, and what already holds a slot keeps it.
     pub fn raise_floor(&self, floor: Priority) -> PoolStatus {
-        self.shared.ledger.raise_floor(floor)
+        self.shared.status.raise_floor(floor)
     }
 
     /// Let work back in: admit everything at least as urgent as `floor` from now on. One
     /// `fetch_and`, which never raises the floor, and one ring, so the scheduler sends what
     /// waited. Returns the pool as it was.
     pub fn lower_floor(&self, floor: Priority) -> PoolStatus {
-        let prior = self.shared.ledger.lower_floor(floor);
-        self.shared.ring();
+        let prior = self.shared.status.lower_floor(floor);
+        self.shared.notify();
         prior
     }
 
     #[cfg(test)]
-    pub(crate) fn trip(&self, trip: u16) -> Group {
-        self.shared.trips.get(trip).load()
+    pub(crate) fn group(&self, group: u16) -> Group {
+        self.shared.groups.get(group).load()
     }
 
     #[cfg(test)]
-    pub(crate) fn bell(&self) -> &AtomicParkState {
-        &self.shared.bell
+    pub(crate) fn park_state(&self) -> &AtomicParkState {
+        &self.shared.park_state
     }
 
     pub(crate) fn shared(&self) -> &Shared<Req, Res> {
@@ -1196,12 +1196,12 @@ impl<Req, Res> Pool<Req, Res> {
 /// The mark, on an entry of what has ended, for a trip whose leader went away before finishing
 /// it: the scheduler re-leads it or ends it, by the policy. Above the trip index's sixteen
 /// bits.
-pub(crate) const LOST: u32 = 1 << 16;
+pub(crate) const LEADER_LOST: u32 = 1 << 16;
 
 /// The mark for a direct departure whose end is the scheduler's to make: one it gave a trip
 /// for a request that rides it by name, or a flight lost with requests aboard. The entry
 /// names its leader, a request, where any other names a trip. Beside [`LED`] if its caller
-/// led it, and [`LOST`] if that caller went away.
+/// led it, and [`LEADER_LOST`] if that caller went away.
 pub(crate) const DIRECT: u32 = 1 << 18;
 
 /// The mark for a trip completed from its caller's side: by the caller that ran it, or for it
@@ -1213,9 +1213,9 @@ pub(crate) const LED: u32 = 1 << 17;
 
 /// The caller leading `trip` went away mid-flight. One put and one ring; the scheduler does
 /// the rest on its next pass.
-pub(crate) fn lost<Req, Res>(shared: &Shared<Req, Res>, trip: u16, ringer: Ringer) {
-    shared.retire(u32::from(trip) | LOST);
-    shared.ring_as(ringer);
+pub(crate) fn leader_lost<Req, Res>(shared: &Shared<Req, Res>, group: u16, notifier: Notifier) {
+    shared.retire(u32::from(group) | LEADER_LOST);
+    shared.notify_as(notifier);
 }
 
 /// A runner, or a lease's caller, or the scheduler for a lease whose caller gave up, is done
@@ -1224,8 +1224,12 @@ pub(crate) fn lost<Req, Res>(shared: &Shared<Req, Res>, trip: u16, ringer: Ringe
 /// count admits finds an index, as a lease taken without the scheduler counts on. An ordinary
 /// slot goes back with the weight it was taken with, the trip's, which the word its finish
 /// returns still holds: nothing adds weight to a trip once it has departed.
-pub(crate) fn complete<Req, Res>(shared: &Shared<Req, Res>, dispatch: &Dispatch, ringer: Ringer) {
-    conclude(shared, dispatch, LED, ringer);
+pub(crate) fn complete<Req, Res>(
+    shared: &Shared<Req, Res>,
+    dispatch: &Dispatch,
+    notifier: Notifier,
+) {
+    conclude(shared, dispatch, LED, notifier);
 }
 
 /// What [`complete`] and a runner's [`Pool::complete`] both do, with the mark that says which
@@ -1234,15 +1238,20 @@ pub(crate) fn complete<Req, Res>(shared: &Shared<Req, Res>, dispatch: &Dispatch,
 /// A runner finishes the members it was sent with itself, and wakes them, if nobody can
 /// still board the trip by its key: [`finish_sent`]. Then the scheduler has only the trip to
 /// retire, whenever it next passes, and is rung only for what cannot wait for that.
-fn conclude<Req, Res>(shared: &Shared<Req, Res>, dispatch: &Dispatch, side: u32, ringer: Ringer) {
+fn conclude<Req, Res>(
+    shared: &Shared<Req, Res>,
+    dispatch: &Dispatch,
+    side: u32,
+    notifier: Notifier,
+) {
     if dispatch.group == 0 {
         // A departure its caller formed, with no trip: its lease word says who ends it.
-        lease::end_direct(shared, dispatch, side != LED, false, ringer);
+        lease::end_direct(shared, dispatch, side != LED, false, notifier);
         return;
     }
-    let trip = shared.trips.get(dispatch.group);
-    trip.close();
-    let (prior, late) = trip.end();
+    let group = shared.groups.get(dispatch.group);
+    group.close();
+    let (prior, late) = group.end();
     if side != LED && prior.progress().over() {
         // A runner's second `complete` of a trip, or one that comes after the trip's leader
         // ended it: over already. Whoever recorded that gave the slot back, and may still lie
@@ -1255,20 +1264,20 @@ fn conclude<Req, Res>(shared: &Shared<Req, Res>, dispatch: &Dispatch, side: u32,
         let sent =
             shared.heads[usize::from(dispatch.group)].load(core::sync::atomic::Ordering::Relaxed);
         if sent & RUNS != 0 {
-            finish_sent(shared, dispatch, sent, prior.weight(), late, ringer);
+            finish_sent(shared, dispatch, sent, prior.weight(), late, notifier);
             return;
         }
     }
     shared.slots.release(dispatch.slot);
     if dispatch.exclusive {
-        shared.ledger.end_exclusive();
+        shared.status.end_exclusive();
     } else if dispatch.bypass {
-        shared.ledger.release_bypass();
+        shared.status.release_bypass();
     } else {
-        shared.ledger.release(prior.weight());
+        shared.status.release(prior.weight());
     }
     shared.retire(u32::from(dispatch.group) | side);
-    shared.ring_as(ringer);
+    shared.notify_as(notifier);
 }
 
 /// The mark, on an entry of what has ended, for a trip whose runner finished the members it
@@ -1297,7 +1306,7 @@ pub(crate) const fn sent_with(leader: u16, last: u16, runs: bool) -> u64 {
 /// have a leader of their own. A trip for every request, then, and one more for every slot.
 /// A pool so large that trip indices would run out keeps one for each request, and its
 /// scheduler finishes every member itself, as it always did.
-pub(crate) fn trips_for(requests: u16, slots: u16) -> u16 {
+pub(crate) fn groups_for(requests: u16, slots: u16) -> u16 {
     requests.checked_add(slots).unwrap_or(requests)
 }
 
@@ -1313,7 +1322,7 @@ const WAKES: usize = 16;
 /// The members are the pool's own record of the departure, not the caller's: a `Dispatch`
 /// is plain data that safe code can write. They are finished before the trip is put, so the
 /// scheduler never retires a trip a member still sits on. The slot goes back after the put,
-/// which is what bounds the trips that stand with their members gone ([`trips_for`]). And
+/// which is what bounds the trips that stand with their members gone ([`groups_for`]). And
 /// the members are woken after the slot is back, since a waker may take a while, and before
 /// the ring, so that under a driver whose wake runs the scheduler next it is the scheduler
 /// that runs next, with the slot to give away. A request is finished once its reader word
@@ -1333,7 +1342,7 @@ fn finish_sent<Req, Res>(
     sent: u64,
     weight: u16,
     late: bool,
-    ringer: Ringer,
+    notifier: Notifier,
 ) {
     let (leader, last) = (sent as u16, (sent >> 16) as u16);
     let mut wakes = [0_u16; WAKES];
@@ -1360,20 +1369,20 @@ fn finish_sent<Req, Res>(
     shared.retire(u32::from(dispatch.group) | DONE);
     shared.slots.release(dispatch.slot);
     let owed = if dispatch.exclusive {
-        shared.ledger.end_exclusive();
+        shared.status.end_exclusive();
         true
     } else if dispatch.bypass {
-        shared.ledger.release_bypass();
+        shared.status.release_bypass();
         true
     } else {
-        lease::owed(shared, shared.ledger.release(weight), weight)
+        lease::owed(shared, shared.status.release(weight), weight)
     };
     for &member in &wakes[..waking] {
         probe!(WakeFinish);
         shared.requests.get(member).wake();
     }
     if owed || late {
-        shared.ring_as(ringer);
+        shared.notify_as(notifier);
     }
 }
 
@@ -1384,7 +1393,7 @@ fn finish_sent<Req, Res>(
 #[cfg(feature = "tower")]
 pub(crate) struct RawTicket {
     index: u16,
-    seen: TicketPhase,
+    phase: TicketPhase,
 }
 
 #[cfg(feature = "tower")]
@@ -1393,7 +1402,7 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
     pub(crate) fn into_raw(self) -> RawTicket {
         let raw = RawTicket {
             index: self.index,
-            seen: self.seen,
+            phase: self.phase,
         };
         core::mem::forget(self);
         raw
@@ -1412,7 +1421,7 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
         Ticket {
             pool,
             index: raw.index,
-            seen: raw.seen,
+            phase: raw.phase,
         }
     }
 }
@@ -1424,7 +1433,7 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
         Ticket {
             pool,
             index,
-            seen: TicketPhase::Live,
+            phase: TicketPhase::Live,
         }
     }
 
@@ -1434,7 +1443,7 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
         Ticket {
             pool,
             index: 0,
-            seen: TicketPhase::Full(profile),
+            phase: TicketPhase::Full(profile),
         }
     }
 
@@ -1462,7 +1471,7 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
     /// The request's profile as it stands: as submitted, at the urgency it has been promoted
     /// to since. One load.
     pub fn profile(&self) -> Profile {
-        if let TicketPhase::Full(profile) = self.seen {
+        if let TicketPhase::Full(profile) = self.phase {
             return profile;
         }
         self.shared()
@@ -1487,15 +1496,15 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
     /// Raise the request's urgency. If this call is the one that raised it, the request is
     /// pushed again at the new urgency and the scheduler rung. Nothing, if the ticket has seen
     /// the request finished: a finished request goes nowhere.
-    pub fn promote(&self, urgency: Priority) {
-        if !matches!(self.seen, TicketPhase::Live) {
+    pub fn promote(&self, priority: Priority) {
+        if !matches!(self.phase, TicketPhase::Live) {
             return;
         }
         let shared = self.shared();
         let node = shared.requests.get(self.index);
-        let prior = node.word().promote(urgency);
-        if prior.profile().priority() < urgency {
-            shared.push(self.index, urgency);
+        let prior = node.word().promote(priority);
+        if prior.profile().priority() < priority {
+            shared.push(self.index, priority);
         }
     }
 
@@ -1553,7 +1562,7 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
         unsafe { node.register(cx.waker()) };
         match node.state() {
             State::Done => {
-                self.seen = TicketPhase::Finished;
+                self.phase = TicketPhase::Finished;
                 let at = match node.leader() {
                     0 => self.index,
                     leader => leader,
@@ -1576,7 +1585,7 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
                 })
             }
             State::Rejected => {
-                self.seen = TicketPhase::Finished;
+                self.phase = TicketPhase::Finished;
                 Poll::Ready(Outcome::Rejected)
             }
             State::Queued | State::Scheduled => Poll::Pending,
@@ -1600,7 +1609,7 @@ impl<Req, Res> Drop for Ticket<'_, Req, Res> {
     /// finished, the scheduler's finish will, or the last reader out after it. See `release`.
     fn drop(&mut self) {
         let shared = self.shared();
-        match self.seen {
+        match self.phase {
             TicketPhase::Live => {
                 shared.requests.get(self.index).word().cancel();
             }

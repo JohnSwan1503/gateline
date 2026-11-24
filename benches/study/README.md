@@ -621,7 +621,7 @@ members a `Dispatch` names, which safe code can make up. A trip still open to ri
 it leaves, which may take one by its key at any moment, is the scheduler's to finish, as
 before; so the `pairs` rows under `submit` do not move. A trip whose members are gone
 stands until a pass retires it while their indices lead trips again, so a pool keeps a
-trip for every request and one for every slot (`trips_for` has why that is enough); a
+trip for every request and one for every slot (`groups_for` has why that is enough); a
 pool too large for that keeps what it kept, and its scheduler finishes every member.
 
 Seven alternating runs against `b07a116`, four workers, the median with the least and

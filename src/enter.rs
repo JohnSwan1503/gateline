@@ -65,13 +65,13 @@ use crate::{
     },
     pool::{
         Error,
+        Notifier,
         Pool,
         Response,
-        Ringer,
         Ticket,
         complete,
+        leader_lost,
         leave,
-        lost,
     },
     request::State,
     scheduler::Dispatch,
@@ -173,12 +173,12 @@ impl<Req, Res> Leader<'_, Req, Res> {
         self.finished = true;
         let shared = self.pool.shared();
         if self.dispatch.group == 0 {
-            end_direct(shared, &self.dispatch, false, false, Ringer::RunsOn);
+            end_direct(shared, &self.dispatch, false, false, Notifier::RunsOn);
             return;
         }
         // Out of the request first, as a lease is; see `Permit`'s drop.
         leave(shared, self.dispatch.leader);
-        complete(shared, &self.dispatch, Ringer::RunsOn);
+        complete(shared, &self.dispatch, Notifier::RunsOn);
     }
 }
 
@@ -233,11 +233,11 @@ impl<Req, Res> Drop for Leader<'_, Req, Res> {
         let shared = self.pool.shared();
         shared.requests.get(self.dispatch.leader).word().cancel();
         if self.dispatch.group == 0 {
-            end_direct(shared, &self.dispatch, false, true, Ringer::RunsOn);
+            end_direct(shared, &self.dispatch, false, true, Notifier::RunsOn);
             return;
         }
         leave(shared, self.dispatch.leader);
-        lost(shared, self.dispatch.group, Ringer::RunsOn);
+        leader_lost(shared, self.dispatch.group, Notifier::RunsOn);
     }
 }
 
@@ -538,12 +538,12 @@ impl<'a, Req, Res> Enter<'a, Req, Res> {
             // It led from the moment it entered, and never ran: lost, as a lead dropped is.
             node.word().cancel();
             if let Some(dispatch) = node.grant().granted(index) {
-                end_direct(shared, &dispatch, false, true, Ringer::RunsOn);
+                end_direct(shared, &dispatch, false, true, Notifier::RunsOn);
             }
             return;
         }
         if let Some(dispatch) = give_up(shared, index) {
-            lost(shared, dispatch.group, Ringer::RunsOn);
+            leader_lost(shared, dispatch.group, Notifier::RunsOn);
         }
     }
 }
@@ -2175,7 +2175,7 @@ mod direct_tests {
     }
 
     fn waits_alone(pool: &Pool<u64, u64>) -> bool {
-        pool.shared().alone.waiter() != 0
+        pool.shared().sole_waiter.waiter() != 0
     }
 
     #[test]
@@ -2251,8 +2251,8 @@ mod direct_tests {
         let b = pool.enter(read());
         let mut c = pool.enter(read());
         // The claim a give-back makes, and then the caller goes.
-        let waiter = shared.alone.waiter();
-        assert!(waiter != 0 && shared.alone.claim(waiter));
+        let waiter = shared.sole_waiter.waiter();
+        assert!(waiter != 0 && shared.sole_waiter.claim(waiter));
         drop(b);
         assert_eq!(
             slot(&pool, 7),
@@ -2263,7 +2263,7 @@ mod direct_tests {
         let taken = crate::lease::take(shared, Profile::read(), 1).expect("the slot is back");
         assert!(!crate::lease::hand_slot(shared, waiter as u16, taken));
         shared.slots.release(taken);
-        shared.ledger.release(1);
+        shared.status.release(1);
         assert!(matches!(poll(&mut c), Poll::Ready(Entered::NoResponse)));
         drop(c);
         assert!(!scheduler.rung());

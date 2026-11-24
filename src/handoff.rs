@@ -7,7 +7,7 @@
 use core::mem::MaybeUninit;
 
 use crate::{
-    lane::bitfield,
+    bitfield::bitfield,
     sync::{
         AtomicU8,
         Ordering,

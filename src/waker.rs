@@ -16,7 +16,7 @@
 use core::task::Waker;
 
 use crate::{
-    lane::{
+    bitfield::{
         bitfield,
         or_closed,
     },

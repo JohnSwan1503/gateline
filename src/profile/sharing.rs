@@ -1,4 +1,4 @@
-use crate::lane::bitfield;
+use crate::bitfield::bitfield;
 
 /// Whether requests with the same [key](crate::Submission::key) may share a group, and whether
 /// they share its response: they *coalesce* (share the group and the response) or *batch*

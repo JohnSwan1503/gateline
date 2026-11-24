@@ -1,4 +1,4 @@
-use crate::lane::{
+use crate::bitfield::{
     bitfield,
     thermometer,
 };

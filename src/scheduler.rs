@@ -1151,7 +1151,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             return false;
         }
         let node = self.shared.requests.get(entry.index);
-        let Some((word, State::Queued)) = node.state_for(entry.serial) else {
+        let Some((word, State::Queued)) = node.state_for(entry.generation) else {
             return false;
         };
         let profile = word.profile();
@@ -1191,7 +1191,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             {
                 return false;
             }
-            match leave_alone(&self.shared, entry.index, urgency, weight, entry.serial) {
+            match leave_alone(&self.shared, entry.index, urgency, weight, entry.generation) {
                 Settled::Alone => return true,
                 // A slot went back in between, and the lease is out of the place again.
                 Settled::Room => {}
@@ -1216,7 +1216,8 @@ impl<Req, Res> Scheduler<Req, Res> {
     fn admit_one(&mut self, urgency: Priority, entry: Entry, now: &mut Now<'_>) {
         probe!(Admitted);
         let index = entry.index;
-        let Some((word, state)) = self.shared.requests.get(index).state_for(entry.serial) else {
+        let Some((word, state)) = self.shared.requests.get(index).state_for(entry.generation)
+        else {
             // The entry outlived its request: the index belongs to someone else now, or is
             // free.
             return;
@@ -2449,7 +2450,13 @@ fn pop(consumer: &mut Consumer, left: &mut [usize; 4]) -> Option<(Priority, Entr
 #[inline]
 fn adopt_alone<Req, Res>(shared: &Shared<Req, Res>) -> Option<(Priority, Entry)> {
     let (index, urgency, serial) = adopt(&shared.alone)?;
-    Some((urgency, Entry { index, serial }))
+    Some((
+        urgency,
+        Entry {
+            index,
+            generation: serial,
+        },
+    ))
 }
 
 /// Is `request` on the list `top` heads, the latest to join first? For the scheduler, of the

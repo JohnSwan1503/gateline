@@ -2816,7 +2816,7 @@ mod loom_tests {
             };
             let entry = crate::queue::Entry {
                 index: 5,
-                serial: 9,
+                generation: 9,
             };
             let door = Door {
                 queue: &queue,
@@ -2866,7 +2866,7 @@ mod loom_tests {
             };
             let entry = crate::queue::Entry {
                 index: 5,
-                serial: 9,
+                generation: 9,
             };
             let door = Door {
                 queue: &queue,

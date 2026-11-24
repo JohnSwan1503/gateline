@@ -129,7 +129,7 @@ impl Ring {
 #[cfg(test)]
 impl Ring {
     /// Take a ticket and publish nothing.
-    pub(crate) fn take_ticket(&self) -> usize {
+    pub(crate) fn claim_position(&self) -> usize {
         self.tail.0.fetch_add(1, Ordering::Relaxed)
     }
 

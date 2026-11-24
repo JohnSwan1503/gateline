@@ -389,7 +389,7 @@ fn an_entry_that_outlives_its_request_is_not_taken_for_the_next_claim_of_its_ind
     let opportunistic = pool.shared().queue.ring(Priority::BestEffort);
     let low = Profile::write().with_priority(Priority::BestEffort);
     // A producer has taken the front ticket of the opportunistic ring and not yet published.
-    let blocked = opportunistic.take_ticket();
+    let blocked = opportunistic.claim_position();
     let a = pool.submit(Submission::new(low, "a"));
     let (index, serial) = (a.index(), pool.shared().requests.get(a.index()).serial());
     a.promote(Priority::Interactive);
@@ -408,13 +408,20 @@ fn an_entry_that_outlives_its_request_is_not_taken_for_the_next_claim_of_its_ind
     assert!(!pool.shared().requests.is_claimed(index), "freed");
 
     // Another producer is caught the same way, so the next claim's own entry waits behind it.
-    let held = opportunistic.take_ticket();
+    let held = opportunistic.claim_position();
     let b = pool.submit(Submission::new(low, "b"));
     assert_eq!(b.index(), index, "one thread claims the same index again");
     assert_ne!(pool.shared().requests.get(index).serial(), serial);
 
     // The front is published at last, as an entry of the index under the old serial.
-    opportunistic.publish(blocked, Entry { index, serial }.to_bits());
+    opportunistic.publish(
+        blocked,
+        Entry {
+            index,
+            generation: serial,
+        }
+        .to_bits(),
+    );
     assert!(
         tick(&mut scheduler, now).is_empty(),
         "neither entry of the old request seats the new one"
@@ -428,7 +435,14 @@ fn an_entry_that_outlives_its_request_is_not_taken_for_the_next_claim_of_its_ind
     );
 
     // The held slot is published, stale too; behind it, the new request's own entry.
-    opportunistic.publish(held, Entry { index, serial }.to_bits());
+    opportunistic.publish(
+        held,
+        Entry {
+            index,
+            generation: serial,
+        }
+        .to_bits(),
+    );
     let dispatches = tick(&mut scheduler, now);
     assert_eq!(dispatches.len(), 1, "seated once, from its own entry");
     assert_eq!(dispatches[0].leader, index);
@@ -452,13 +466,13 @@ fn an_entry_whose_serial_is_not_the_nodes_is_skipped_without_touching_the_node()
     assert_eq!(dispatches.len(), 1, "the one slot is taken");
     // The request's own entry waits behind a producer that has not published.
     let interactive = pool.shared().queue.ring(Priority::Interactive);
-    let blocked = interactive.take_ticket();
+    let blocked = interactive.claim_position();
     let ticket = pool.submit(Submission::new(Profile::write(), "work"));
     let node = pool.shared().requests.get(ticket.index());
     let serial = node.serial();
     let wrong = Entry {
         index: ticket.index(),
-        serial: serial.wrapping_add(1),
+        generation: serial.wrapping_add(1),
     };
     pool.shared().queue.push(Priority::Critical, wrong);
     assert!(tick(&mut scheduler, now).is_empty());
@@ -1064,7 +1078,7 @@ fn a_pass_takes_at_most_a_ring_from_each_ring_and_rings_for_the_rest() {
     // never had.
     let stale = Entry {
         index: 1,
-        serial: u16::MAX,
+        generation: u16::MAX,
     };
     for _ in 0..capacity {
         queue.push(Priority::Background, stale);

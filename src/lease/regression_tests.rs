@@ -730,10 +730,10 @@ fn cost_while_a_lower_rank_waits(waiting: bool, n: u32) -> (Duration, usize, u32
         let mut policy = Policy::for_slots(8);
         policy.starvation_timeout = Duration::from_secs(3600);
         let (pool, mut scheduler) = Pool::<Req, Res>::new(8, 64, policy);
-        let passes = Arc::new(AtomicUsize::new(0));
+        let ticks = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let driver = {
-            let (passes, stop) = (Arc::clone(&passes), Arc::clone(&stop));
+            let (ticks, stop) = (Arc::clone(&ticks), Arc::clone(&stop));
             let ready = Arc::new(std::sync::Barrier::new(2));
             let thread = {
                 let ready = Arc::clone(&ready);
@@ -741,7 +741,7 @@ fn cost_while_a_lower_rank_waits(waiting: bool, n: u32) -> (Duration, usize, u32
                     ready.wait();
                     loop {
                         scheduler.tick(Instant::now(), &mut |_| unreachable!());
-                        passes.fetch_add(1, SeqCst);
+                        ticks.fetch_add(1, SeqCst);
                         if stop.load(SeqCst) {
                             return;
                         }
@@ -768,13 +768,13 @@ fn cost_while_a_lower_rank_waits(waiting: bool, n: u32) -> (Duration, usize, u32
             acquire
         });
         thread::sleep(Duration::from_millis(10));
-        let before = passes.load(SeqCst);
+        let before = ticks.load(SeqCst);
         let start = Instant::now();
         for _ in 0..n {
             drop(fast(&pool, Profile::write()));
         }
         let per = start.elapsed() / n;
-        let woke = passes.load(SeqCst) - before;
+        let woke = ticks.load(SeqCst) - before;
         drop(background);
         drop(held);
         stop.store(true, SeqCst);

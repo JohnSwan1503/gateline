@@ -114,7 +114,7 @@ fn settled<'a>(ticket: &mut Ticket<'a, u64, u64>) -> Outcome<'a, u64, u64> {
 }
 
 /// The answer in `outcome`, by value; a panic if there is none.
-fn answer(outcome: Outcome<'_, u64, u64>) -> u64 {
+fn response(outcome: Outcome<'_, u64, u64>) -> u64 {
     match outcome {
         Outcome::Done(response) => *response,
         other => panic!("{other:?}: no answer"),
@@ -127,7 +127,7 @@ fn awaited_tickets_resolve_to_their_answers() {
         let (pool, handle) = serve(2);
         for i in 0..20u64 {
             let ticket = pool.submit(Submission::new(Profile::read(), i).with_key(i % 4));
-            assert_eq!(answer(ticket.await), 2 * i);
+            assert_eq!(response(ticket.await), 2 * i);
         }
         handle.stop();
         handle.join().await.unwrap();
@@ -151,7 +151,7 @@ fn tasks_submit_at_once_and_each_gets_its_answer() {
                         })
                         .collect();
                     for (i, ticket) in tickets.into_iter().enumerate() {
-                        assert_eq!(answer(ticket.await), 2 * (task % 3 + i as u64));
+                        assert_eq!(response(ticket.await), 2 * (task % 3 + i as u64));
                     }
                 })
             })
@@ -176,7 +176,7 @@ fn callers_on_plain_threads_wake_the_task() {
                     for i in 0..25u64 {
                         let payload = caller * 100 + i;
                         let mut ticket = pool.submit(Submission::new(Profile::write(), payload));
-                        assert_eq!(answer(settled(&mut ticket)), 2 * payload);
+                        assert_eq!(response(settled(&mut ticket)), 2 * payload);
                     }
                 })
             })
@@ -320,7 +320,7 @@ fn within<T>(limit: Duration, what: &'static str, body: impl FnOnce() -> T) -> T
     ignore = "a budget of passes over a full ring for each turn: over six minutes of Miri"
 )]
 fn a_flood_from_other_threads_leaves_a_current_thread_runtime_to_its_other_tasks() {
-    within(PATIENCE, "a starved runtime", || {
+    within(TIMEOUT, "a starved runtime", || {
         block_on(async {
             let (pool, handle) = serve(2);
             let stop = Arc::new(AtomicBool::new(false));
@@ -355,7 +355,7 @@ fn a_flood_from_other_threads_leaves_a_current_thread_runtime_to_its_other_tasks
 
 /// How long a starved runtime is given to show it is not, and how many turns the other task
 /// takes: Miri runs a thousand times slower.
-const PATIENCE: Duration = Duration::from_secs(if cfg!(miri) { 900 } else { 20 });
+const TIMEOUT: Duration = Duration::from_secs(if cfg!(miri) { 900 } else { 20 });
 const TURNS: usize = if cfg!(miri) { 3 } else { 100 };
 
 /// How long a task of callers is given before one of them is called stranded. Miri's clock
@@ -365,7 +365,7 @@ const STRANDED: Duration = Duration::from_secs(if cfg!(miri) { 900 } else { 60 }
 
 #[test]
 fn a_task_that_always_finds_work_still_leaves_the_runtime_to_its_other_tasks() {
-    within(PATIENCE, "a starved runtime", || {
+    within(TIMEOUT, "a starved runtime", || {
         block_on(async {
             // In a static, so the runner can keep tickets on it from one trip to the next.
             static POOL: OnceLock<Pool<u64, u64>> = OnceLock::new();
@@ -422,7 +422,7 @@ fn a_runtime_without_a_timer_drives_a_policy_that_times_nothing() {
                 Priority::Interactive
             };
             let ticket = pool.submit(Submission::new(Profile::write().with_priority(priority), i));
-            assert_eq!(answer(ticket.await), 2 * i);
+            assert_eq!(response(ticket.await), 2 * i);
         }
         handle.stop();
         handle.join().await.unwrap();
@@ -452,7 +452,7 @@ fn a_held_batch_departs_when_the_timer_says_its_hold_is_up() {
                     .with_key(9)
                     .with_max_batch_size(3),
             );
-            assert_eq!(answer(ticket.await), 2 * (21 + round));
+            assert_eq!(response(ticket.await), 2 * (21 + round));
             let waited = started.elapsed();
             assert!(waited >= linger, "held for its hold: {waited:?}");
             assert!(
@@ -486,7 +486,7 @@ fn a_submission_with_nothing_to_decide_is_dispatched_by_its_caller() {
             let Poll::Ready(outcome) = ticket.poll(&mut cx) else {
                 panic!("answered already")
             };
-            assert_eq!(answer(outcome), 2 * i);
+            assert_eq!(response(outcome), 2 * i);
         }
         handle.stop();
         handle.join().await.unwrap();
@@ -529,7 +529,7 @@ fn two_callers_are_inside_the_dispatch_at_once() {
                     let Poll::Ready(outcome) = ticket.poll(&mut cx) else {
                         panic!("dispatched and answered before `submit` returned")
                     };
-                    assert_eq!(answer(outcome), 2 * i);
+                    assert_eq!(response(outcome), 2 * i);
                 })
             })
             .collect();
@@ -549,11 +549,11 @@ fn two_callers_are_inside_the_dispatch_at_once() {
 fn a_ride_of_a_submission_its_caller_dispatched_reads_its_answer() {
     block_on(async {
         let (pool, scheduler) = Pool::<u64, u64>::new(2, 8, Policy::for_slots(2));
-        let (runner, flown) = (
+        let (runner, dispatched) = (
             pool.clone(),
             Arc::new(std::sync::Mutex::new(VecDeque::new())),
         );
-        let kept = Arc::clone(&flown);
+        let kept = Arc::clone(&dispatched);
         // The dispatch keeps each departure for the test to complete when it likes.
         let handle = spawn_combining(pool.clone(), scheduler, move |dispatch| {
             kept.lock().unwrap().push_back(dispatch);
@@ -563,20 +563,20 @@ fn a_ride_of_a_submission_its_caller_dispatched_reads_its_answer() {
         assert_eq!(pool.status().busy(), 1, "departed as it was submitted");
         let follower = pool.follow(&ticket);
         tokio::task::yield_now().await;
-        let dispatch = flown.lock().unwrap().pop_front().expect("dispatched");
+        let dispatch = dispatched.lock().unwrap().pop_front().expect("dispatched");
         let _ = runner.respond(dispatch.leader, 50);
         runner.complete(&dispatch);
-        assert_eq!(answer(follower.await), 50);
-        assert_eq!(answer(ticket.await), 50);
+        assert_eq!(response(follower.await), 50);
+        assert_eq!(response(ticket.await), 50);
         // Ridden after it ended, with no pass between.
         let ticket = pool.submit(Submission::new(Profile::write(), 6));
-        let dispatch = flown.lock().unwrap().pop_front().expect("dispatched");
+        let dispatch = dispatched.lock().unwrap().pop_front().expect("dispatched");
         let _ = runner.respond(dispatch.leader, 60);
         runner.complete(&dispatch);
         assert_eq!(pool.status().busy(), 0, "ended alone");
         let follower = pool.follow(&ticket);
-        assert_eq!(answer(follower.await), 60);
-        assert_eq!(answer(ticket.await), 60);
+        assert_eq!(response(follower.await), 60);
+        assert_eq!(response(ticket.await), 60);
         handle.stop();
         handle.join().await.unwrap();
         assert_eq!(pool.status().busy(), 0);
@@ -620,7 +620,7 @@ fn callers_dispatch_at_once_and_each_gets_its_answer() {
                             }
                             tokio::task::yield_now().await;
                         };
-                        assert_eq!(answer(ticket.await), 2 * (task * 10_000 + i));
+                        assert_eq!(response(ticket.await), 2 * (task * 10_000 + i));
                     }
                 })
             })
@@ -774,8 +774,8 @@ fn nothing_claimed(pool: &Pool<u64, u64>, requests: u16) -> bool {
 fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
     block_on(async move {
         let (pool, scheduler) = Pool::<u64, u64>::new(2, 8, Policy::for_slots(2));
-        let flown = Arc::new(std::sync::Mutex::new(VecDeque::new()));
-        let kept = Arc::clone(&flown);
+        let dispatched = Arc::new(std::sync::Mutex::new(VecDeque::new()));
+        let kept = Arc::clone(&dispatched);
         let dispatch = move |work| kept.lock().unwrap().push_back(work);
         let handle = if direct {
             spawn_combining(pool.clone(), scheduler, dispatch)
@@ -783,7 +783,7 @@ fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
             spawn(pool.clone(), scheduler, dispatch)
         };
         let perform = |times: u64| {
-            let work = flown.lock().unwrap().pop_front().expect("dispatched");
+            let work = dispatched.lock().unwrap().pop_front().expect("dispatched");
             for member in pool.members(&work) {
                 if let Some(payload) = pool.payload(member) {
                     let _ = pool.respond(member, payload * times);
@@ -791,68 +791,68 @@ fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
             }
             pool.complete(&work);
         };
-        let pass = || tokio::task::yield_now();
+        let tick = || tokio::task::yield_now();
         let mut read = Vec::new();
 
         // Promoted while it flies, and again once it is over.
         let ticket = pool.submit(Submission::new(Profile::write(), 1));
-        pass().await;
+        tick().await;
         ticket.promote(Priority::Critical);
-        pass().await;
-        assert_eq!(flown.lock().unwrap().len(), 1, "dispatched once");
+        tick().await;
+        assert_eq!(dispatched.lock().unwrap().len(), 1, "dispatched once");
         perform(10);
-        pass().await;
+        tick().await;
         ticket.promote(Priority::Critical);
-        pass().await;
+        tick().await;
         read.push(format!("promoted: {:?}", ticket.await));
 
         // Dropped while it flies: the runner performs it all the same.
         let ticket = pool.submit(Submission::new(Profile::write(), 2));
-        pass().await;
+        tick().await;
         drop(ticket);
-        pass().await;
+        tick().await;
         perform(10);
-        pass().await;
+        tick().await;
         read.push(format!("dropped: busy {}", pool.status().busy()));
 
         // Ridden, and the ticket dropped before the ride is seated, and after.
         for attached_first in [false, true] {
             let ticket = pool.submit(Submission::new(Profile::write(), 3));
-            pass().await;
+            tick().await;
             let follower = pool.follow(&ticket);
             if attached_first {
-                pass().await;
+                tick().await;
             }
             drop(ticket);
-            pass().await;
+            tick().await;
             perform(10);
-            pass().await;
+            tick().await;
             read.push(format!("ride of a dropped ticket: {:?}", follower.await));
         }
 
         // Ridden, and the ride dropped while it flies.
         let ticket = pool.submit(Submission::new(Profile::write(), 4));
-        pass().await;
+        tick().await;
         let follower = pool.follow(&ticket);
-        pass().await;
+        tick().await;
         drop(follower);
-        pass().await;
+        tick().await;
         perform(10);
         read.push(format!("ride dropped: {:?}", ticket.await));
 
         // A ride of a ride, the first made before the departure ends and the second after.
         let ticket = pool.submit(Submission::new(Profile::write(), 5));
-        pass().await;
+        tick().await;
         let follower = pool.follow(&ticket);
-        pass().await;
+        tick().await;
         perform(10);
-        pass().await;
+        tick().await;
         let again = pool.follow(&follower);
         read.push(format!("a ride's ride: {:?}", again.await));
         read.push(format!("the ride: {:?}", follower.await));
         read.push(format!("the ticket: {:?}", ticket.await));
 
-        pass().await;
+        tick().await;
         handle.stop();
         handle.join().await.unwrap();
         assert_eq!(pool.status().busy(), 0, "every slot back");
@@ -925,14 +925,14 @@ fn callers_that_dispatch_ride_promote_and_drop_at_once() {
                                 tokio::task::yield_now().await;
                             };
                             match (i + task) % 6 {
-                                0 => assert_eq!(answer(ticket.await), 2 * payload),
+                                0 => assert_eq!(response(ticket.await), 2 * payload),
                                 1 => {
                                     let follower = pool.follow(&ticket);
                                     // A ride of index zero is one the pool had no room for.
                                     if follower.index() != 0 {
-                                        assert_eq!(answer(follower.await), 2 * payload);
+                                        assert_eq!(response(follower.await), 2 * payload);
                                     }
-                                    assert_eq!(answer(ticket.await), 2 * payload);
+                                    assert_eq!(response(ticket.await), 2 * payload);
                                 }
                                 2 => {
                                     let follower = pool.follow(&ticket);
@@ -941,12 +941,12 @@ fn callers_that_dispatch_ride_promote_and_drop_at_once() {
                                 }
                                 3 => {
                                     ticket.promote(Priority::Critical);
-                                    assert_eq!(answer(ticket.await), 2 * payload);
+                                    assert_eq!(response(ticket.await), 2 * payload);
                                 }
                                 4 => drop(ticket),
                                 _ => {
                                     let follower = pool.follow(&ticket);
-                                    assert_eq!(answer(ticket.await), 2 * payload);
+                                    assert_eq!(response(ticket.await), 2 * payload);
                                     drop(follower);
                                 }
                             }

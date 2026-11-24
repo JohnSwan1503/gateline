@@ -50,7 +50,7 @@ fn settled<'a>(ticket: &mut Ticket<'a, u64, u64>) -> Outcome<'a, u64, u64> {
 }
 
 /// The answer in `outcome`, by value; a panic if there is none.
-fn answer(outcome: Outcome<'_, u64, u64>) -> u64 {
+fn response(outcome: Outcome<'_, u64, u64>) -> u64 {
     match outcome {
         Outcome::Done(response) => *response,
         other => panic!("{other:?}: no answer"),
@@ -73,7 +73,7 @@ fn a_driver_serves_callers_until_stopped() {
         .map(|i| pool.submit(Submission::new(Profile::read(), i % 4).with_key(i % 4)))
         .collect();
     for (i, ticket) in tickets.iter_mut().enumerate() {
-        assert_eq!(answer(settled(ticket)), 2 * (i as u64 % 4));
+        assert_eq!(response(settled(ticket)), 2 * (i as u64 % 4));
     }
     handle.stop();
     handle.join().unwrap();
@@ -102,7 +102,7 @@ fn callers_on_many_threads_share_one_driver() {
                         )
                     };
                     let mut ticket = pool.submit(submission);
-                    assert_eq!(answer(settled(&mut ticket)), 2 * payload);
+                    assert_eq!(response(settled(&mut ticket)), 2 * payload);
                 }
             });
         }
@@ -117,7 +117,7 @@ fn a_submission_wakes_a_parked_driver() {
     let (pool, handle) = serve(1);
     wait_until_parked(&pool);
     let mut ticket = pool.submit(Submission::new(Profile::write(), 21));
-    assert_eq!(answer(settled(&mut ticket)), 42);
+    assert_eq!(response(settled(&mut ticket)), 42);
     handle.stop();
     handle.join().unwrap();
 }
@@ -145,7 +145,7 @@ fn woken_across(pool: &Pool<u64, u64>, handle: &Handle, requests: u64) -> u64 {
     let (mut woken, mut last) = (0, stamp());
     for i in 0..requests {
         let mut ticket = pool.submit(Submission::new(Profile::write(), i));
-        assert_eq!(answer(settled(&mut ticket)), 2 * i);
+        assert_eq!(response(settled(&mut ticket)), 2 * i);
         drop(ticket);
         if stamp() != last {
             woken += 1;
@@ -220,18 +220,18 @@ fn a_driver_told_not_to_spin_parks_at_once() {
     handle.spin_up_to(Duration::ZERO);
     for i in 0..20u64 {
         let mut ticket = pool.submit(Submission::new(Profile::write(), i));
-        assert_eq!(answer(settled(&mut ticket)), 2 * i);
+        assert_eq!(response(settled(&mut ticket)), 2 * i);
         drop(ticket);
         wait_until_parked(&pool);
     }
     handle.spin_up_to(Duration::from_micros(10));
     let mut ticket = pool.submit(Submission::new(Profile::write(), 7));
-    assert_eq!(answer(settled(&mut ticket)), 14);
+    assert_eq!(response(settled(&mut ticket)), 14);
     drop(ticket);
     // Nothing that long is a spin: it counts as a second, and the thread still serves.
     handle.spin_up_to(Duration::MAX);
     let mut ticket = pool.submit(Submission::new(Profile::write(), 8));
-    assert_eq!(answer(settled(&mut ticket)), 16);
+    assert_eq!(response(settled(&mut ticket)), 16);
     drop(ticket);
     handle.stop();
     handle.join().unwrap();
@@ -248,7 +248,7 @@ fn a_stop_ends_a_long_spin_at_once() {
     thread::sleep(Duration::from_millis(300));
     // A ring 300 ms after it went idle, within the ceiling: its next spin goes to twice that.
     let mut ticket = pool.submit(Submission::new(Profile::write(), 1));
-    assert_eq!(answer(settled(&mut ticket)), 2);
+    assert_eq!(response(settled(&mut ticket)), 2);
     drop(ticket);
     thread::sleep(Duration::from_millis(100));
     assert!(

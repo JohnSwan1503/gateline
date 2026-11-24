@@ -33,7 +33,7 @@ type Res = u32;
 
 /// Four slots, every urgency free to hold all of them, and each urgency's weight mark as given,
 /// by its index.
-fn marked(weights: [u32; 4]) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
+fn with_weight_limits(weights: [u32; 4]) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
     let policy = Policy {
         slot_limits: [4; 4],
         weight_limits: weights,
@@ -89,7 +89,7 @@ fn granted<'a>(acquire: &mut Acquire<'a, Req, Res>) -> Permit<'a, Req, Res> {
 
 #[test]
 fn a_trip_takes_its_slot_with_its_weight_and_gives_both_back() {
-    let (pool, mut scheduler) = marked([u32::MAX; 4]);
+    let (pool, mut scheduler) = with_weight_limits([u32::MAX; 4]);
     let _light = pool.submit(work(1));
     let _heavy = pool.submit(work(40));
     let _none = pool.submit(work(0));
@@ -108,7 +108,7 @@ fn a_trip_takes_its_slot_with_its_weight_and_gives_both_back() {
 
 #[test]
 fn work_waits_while_the_weight_in_flight_is_at_its_mark_and_goes_when_it_is_under() {
-    let (pool, mut scheduler) = marked([10; 4]);
+    let (pool, mut scheduler) = with_weight_limits([10; 4]);
     let _a = pool.submit(work(6));
     let _b = pool.submit(work(6));
     let c = pool.submit(work(1));
@@ -142,7 +142,7 @@ fn work_waits_while_the_weight_in_flight_is_at_its_mark_and_goes_when_it_is_unde
 fn each_urgency_goes_by_its_own_mark() {
     // Deferred work goes while less than five is in flight, interactive while less than twenty,
     // critical whatever is, and opportunistic work never.
-    let (pool, mut scheduler) = marked([0, 5, 20, u32::MAX]);
+    let (pool, mut scheduler) = with_weight_limits([0, 5, 20, u32::MAX]);
     let _held = pool.submit(work(6));
     assert_eq!(tick(&mut scheduler).len(), 1);
     let background = pool.submit(Submission::new(at(Priority::Background), "work"));
@@ -182,7 +182,7 @@ fn each_urgency_goes_by_its_own_mark() {
 fn a_give_back_rings_only_when_it_brings_the_weight_under_a_waiting_ranks_mark() {
     // Deferred work goes while less than five is in flight. Nine is, in three interactive
     // leases, with a slot free.
-    let (pool, mut scheduler) = marked([u32::MAX, 5, u32::MAX, u32::MAX]);
+    let (pool, mut scheduler) = with_weight_limits([u32::MAX, 5, u32::MAX, u32::MAX]);
     let four = fast(&pool, Profile::write(), 4);
     let three = fast(&pool, Profile::write(), 3);
     let two = fast(&pool, Profile::write(), 2);
@@ -217,7 +217,7 @@ fn a_give_back_rings_only_when_it_brings_the_weight_under_a_waiting_ranks_mark()
 
 #[test]
 fn a_lease_the_scheduler_grants_gives_back_the_weight_it_asked_with() {
-    let (pool, mut scheduler) = marked([10; 4]);
+    let (pool, mut scheduler) = with_weight_limits([10; 4]);
     let held = fast(&pool, Profile::write(), 10);
     let mut waiting = queued(&pool, Profile::write(), 7);
     assert!(tick(&mut scheduler).is_empty());
@@ -242,7 +242,7 @@ fn a_lease_the_scheduler_grants_gives_back_the_weight_it_asked_with() {
 
 #[test]
 fn a_fast_path_turned_away_by_the_weight_leaves_none_behind() {
-    let (pool, mut scheduler) = marked([10; 4]);
+    let (pool, mut scheduler) = with_weight_limits([10; 4]);
     let held = fast(&pool, Profile::write(), 10);
     let waiting = queued(&pool, Profile::write(), 300);
     assert_eq!(
@@ -258,7 +258,7 @@ fn a_fast_path_turned_away_by_the_weight_leaves_none_behind() {
 
 #[test]
 fn a_batch_weighs_what_its_members_do_and_riders_weigh_nothing() {
-    let (pool, mut scheduler) = marked([u32::MAX; 4]);
+    let (pool, mut scheduler) = with_weight_limits([u32::MAX; 4]);
     let write = Submission::new(Profile::write_batched(), "work").with_key(9);
     let _batch: Vec<_> = [3, 4, 5]
         .into_iter()
@@ -298,7 +298,7 @@ fn a_batch_weighs_what_its_members_do_and_riders_weigh_nothing() {
 
 #[test]
 fn a_batch_grows_to_the_least_weight_any_member_will_carry() {
-    let (pool, mut scheduler) = marked([u32::MAX; 4]);
+    let (pool, mut scheduler) = with_weight_limits([u32::MAX; 4]);
     let write = Submission::new(Profile::write_batched(), "work").with_key(9);
     let tickets: Vec<_> = [
         write.with_weight(4),
@@ -346,7 +346,7 @@ fn a_batch_grows_to_the_least_weight_any_member_will_carry() {
 /// members of forty thousand carried into the slot lane beside it.
 #[test]
 fn a_batch_never_outgrows_its_weight_lane() {
-    let (pool, mut scheduler) = marked([u32::MAX; 4]);
+    let (pool, mut scheduler) = with_weight_limits([u32::MAX; 4]);
     let write = Submission::new(Profile::write_batched(), "work").with_key(9);
     let _tickets: Vec<_> = [40_000, 25_535, 1, u16::MAX]
         .into_iter()
@@ -372,7 +372,7 @@ fn a_batch_never_outgrows_its_weight_lane() {
 
 #[test]
 fn a_batch_full_by_weight_is_not_held_back_to_grow() {
-    let (pool, mut scheduler) = marked([u32::MAX; 4]);
+    let (pool, mut scheduler) = with_weight_limits([u32::MAX; 4]);
     scheduler.policy_mut().batch_linger = Duration::from_secs(1);
     let write = Submission::new(Profile::write_batched(), "work");
     let full = pool.submit(write.with_key(1).with_weight(8).with_max_batch_weight(8));
@@ -393,7 +393,7 @@ fn a_batch_full_by_weight_is_not_held_back_to_grow() {
 
 #[test]
 fn what_passes_a_fence_and_the_job_behind_it_move_no_weight() {
-    let (pool, mut scheduler) = marked([10; 4]);
+    let (pool, mut scheduler) = with_weight_limits([10; 4]);
     let _held = pool.submit(work(3));
     let before = tick(&mut scheduler);
     let exclusive = Profile::new(
@@ -431,7 +431,7 @@ fn what_passes_a_fence_and_the_job_behind_it_move_no_weight() {
 
 #[test]
 fn work_a_caller_leads_is_weighed_as_it_is_for_a_runner() {
-    let (pool, mut scheduler) = marked([10; 4]);
+    let (pool, mut scheduler) = with_weight_limits([10; 4]);
     fn poll<'a>(enter: &mut Enter<'a, Req, Res>) -> Option<crate::enter::Leader<'a, Req, Res>> {
         match enter.poll(&mut cx()) {
             Poll::Ready(Entered::Leader(leader)) => Some(leader),
@@ -461,7 +461,7 @@ fn work_a_caller_leads_is_weighed_as_it_is_for_a_runner() {
 
 #[test]
 fn new_marks_reach_leases_at_the_next_pass() {
-    let (pool, mut scheduler) = marked([10; 4]);
+    let (pool, mut scheduler) = with_weight_limits([10; 4]);
     let held = fast(&pool, Profile::write(), 10);
     let mut waiting = queued(&pool, Profile::write(), 1);
     assert!(tick(&mut scheduler).is_empty());

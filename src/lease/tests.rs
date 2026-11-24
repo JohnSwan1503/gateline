@@ -492,7 +492,7 @@ fn dispatched_requests_still_go_to_the_dispatch_closure() {
     assert_eq!(departures.len(), 1, "only the submitted request");
     assert_eq!(departures[0].leader, ticket.index());
     assert_eq!(pool.payload(departures[0].leader), Some("dispatched"));
-    assert_eq!(pool.answer(departures[0].leader, 7), Ok(()));
+    assert_eq!(pool.respond(departures[0].leader, 7), Ok(()));
     pool.complete(&departures[0]);
     let lease = granted(&mut leasing);
     pass(&mut scheduler);

@@ -184,7 +184,7 @@ enum Turned<R> {
     /// Someone else led: a clone of its response.
     Done(R),
     /// Whoever led answered nothing: its service failed it, or it went away.
-    Unanswered,
+    NoResponse,
     Refused,
     /// The pool had no room for the request.
     Full,
@@ -219,7 +219,7 @@ impl<R> ShareGuard<R> {
             }
             // Cloned out of the cell the leader put it in, and the cell left.
             Poll::Ready(Turn::Done(answer)) => Poll::Ready(Turned::Done(R::clone(&answer))),
-            Poll::Ready(Turn::Unanswered) => Poll::Ready(Turned::Unanswered),
+            Poll::Ready(Turn::NoResponse) => Poll::Ready(Turned::NoResponse),
             Poll::Ready(Turn::Refused) => Poll::Ready(Turned::Refused),
             Poll::Ready(Turn::Full) => Poll::Ready(Turned::Full),
         }
@@ -240,7 +240,7 @@ impl<R> ShareGuard<R> {
         if let Some(response) = response {
             // Refused only if a leader before this one answered and then went away: what it
             // put is what the others read.
-            let _ = lead.answer(response.clone());
+            let _ = lead.respond(response.clone());
         }
         lead.finish();
     }
@@ -333,7 +333,7 @@ where
                     // Nothing to read: the leader's service failed it, or the leader went
                     // away and the policy ended its trip. This request asks again, and may
                     // lead: it still has its own service and request.
-                    Turned::Unanswered => this.hold.enter(*this.asked),
+                    Turned::NoResponse => this.hold.enter(*this.asked),
                     Turned::Refused => {
                         this.state.set(State::Done);
                         return Poll::Ready(Err(Error::Refused));

@@ -28,7 +28,7 @@ fn serve(slots: u16) -> (Pool<u64, u64>, Handle) {
     let handle = spawn(pool.clone(), scheduler, move |departure| {
         for member in runner.members(&departure) {
             if let Some(payload) = runner.payload(member) {
-                let _ = runner.answer(member, payload * 2);
+                let _ = runner.respond(member, payload * 2);
             }
         }
         runner.complete(&departure);

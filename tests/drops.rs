@@ -138,7 +138,7 @@ fn scenario<A: MakeAns>() {
                     let p = pool.payload(m).expect("the leader's payload");
                     if m != b_index {
                         let v = *p.v + 100;
-                        assert!(pool.answer(m, A::make(&c, v)).is_ok());
+                        assert!(pool.respond(m, A::make(&c, v)).is_ok());
                     }
                     drop(p);
                 }
@@ -160,7 +160,7 @@ fn scenario<A: MakeAns>() {
             panic!("the ride reads a")
         };
         assert!(std::ptr::eq(&*ans_a, &*ans_x), "read in place");
-        assert!(matches!(poll_now(&mut b), Outcome::Unanswered));
+        assert!(matches!(poll_now(&mut b), Outcome::NoResponse));
         let Outcome::Done(ans_l) = poll_now(&mut lead) else {
             panic!("lead answered")
         };
@@ -236,7 +236,7 @@ fn drops_zst() {
         for d in deps {
             for m in pool.members(&d) {
                 drop(pool.payload(m));
-                assert!(pool.answer(m, ()).is_ok());
+                assert!(pool.respond(m, ()).is_ok());
             }
             pool.complete(&d);
         }

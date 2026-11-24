@@ -207,7 +207,7 @@ where
     /// The pool, with its scheduler running on a thread of its own, for callers that do their
     /// own work under [`Pool::acquire`] and [`Pool::enter`]. Nothing performs what is
     /// [submitted](Pool::submit) to such a pool: it is answered with nothing,
-    /// [`Outcome::Unanswered`](crate::Outcome::Unanswered).
+    /// [`Outcome::NoResponse`](crate::Outcome::NoResponse).
     ///
     /// The handle stops the thread. Dropping it leaves the thread running for as long as the
     /// process does.
@@ -269,7 +269,7 @@ where
     ///         let job = pool.job(departure);
     ///         for member in job.members() {
     ///             if let Some(text) = member.payload() {
-    ///                 let _ = member.answer(text.len());
+    ///                 let _ = member.respond(text.len());
     ///             }
     ///         }
     ///     });
@@ -310,7 +310,7 @@ where
 }
 
 /// What a pool with no runner does with submitted work: ends it at once, with no answer, so
-/// its caller reads [`Outcome::Unanswered`](crate::Outcome::Unanswered) and its slot goes
+/// its caller reads [`Outcome::NoResponse`](crate::Outcome::NoResponse) and its slot goes
 /// back.
 fn answer_nothing<P, A>(pool: &Pool<P, A>, departure: Departure) {
     pool.complete(&departure);
@@ -424,7 +424,7 @@ mod tests {
         // Behind the lease, so through the scheduler: nothing performs it, and it is ended.
         let ticket = pool.submit(Submission::new(Profile::write(), 7));
         drop(lease);
-        assert_eq!(block_on(ticket), Outcome::Unanswered);
+        assert_eq!(block_on(ticket), Outcome::NoResponse);
         // The slot came back.
         assert!(block_on(pool.acquire(Profile::write())).is_ok());
         scheduler.stop();
@@ -441,7 +441,7 @@ mod tests {
             for (pool, departure) in departures {
                 for member in pool.members(&departure) {
                     if let Some(asked) = pool.payload(member) {
-                        let _ = pool.answer(member, asked + 1);
+                        let _ = pool.respond(member, asked + 1);
                     }
                 }
                 pool.complete(&departure);
@@ -471,7 +471,7 @@ mod tests {
             let lease = pool.acquire(Profile::write()).await.expect("not refused");
             let ticket = pool.submit(Submission::new(Profile::write(), ()));
             drop(lease);
-            assert_eq!(ticket.await, Outcome::Unanswered);
+            assert_eq!(ticket.await, Outcome::NoResponse);
             scheduler.stop();
             scheduler.join().await.unwrap();
 
@@ -481,7 +481,7 @@ mod tests {
                     tokio::spawn(async move {
                         for member in pool.members(&departure) {
                             if let Some(asked) = pool.payload(member) {
-                                let _ = pool.answer(member, asked + 1);
+                                let _ = pool.respond(member, asked + 1);
                             }
                         }
                         pool.complete(&departure);

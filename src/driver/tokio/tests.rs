@@ -66,7 +66,7 @@ fn serve_with(policy: Policy) -> (Pool<u64, u64>, Handle) {
     let dispatch = move |departure| {
         for member in runner.members(&departure) {
             if let Some(payload) = runner.payload(member) {
-                let _ = runner.answer(member, payload * 2);
+                let _ = runner.respond(member, payload * 2);
             }
         }
         runner.complete(&departure);
@@ -379,7 +379,7 @@ fn a_task_that_always_finds_work_still_leaves_the_runtime_to_its_other_tasks() {
                 move |departure| {
                     for member in pool.members(&departure) {
                         if let Some(payload) = pool.payload(member) {
-                            let _ = pool.answer(member, payload * 2);
+                            let _ = pool.respond(member, payload * 2);
                         }
                     }
                     pool.complete(&departure);
@@ -517,7 +517,7 @@ fn two_callers_are_inside_the_dispatch_at_once() {
                 both.fetch_add(1, Ordering::AcqRel);
             }
             let payload = runner.payload(departure.leader).expect("its payload");
-            let _ = runner.answer(departure.leader, payload * 2);
+            let _ = runner.respond(departure.leader, payload * 2);
             runner.complete(&departure);
         });
         let callers: Vec<_> = (0..2u64)
@@ -564,14 +564,14 @@ fn a_ride_of_a_submission_its_caller_dispatched_reads_its_answer() {
         let ride = pool.ride(&ticket);
         tokio::task::yield_now().await;
         let departure = flown.lock().unwrap().pop_front().expect("dispatched");
-        let _ = runner.answer(departure.leader, 50);
+        let _ = runner.respond(departure.leader, 50);
         runner.complete(&departure);
         assert_eq!(answer(ride.await), 50);
         assert_eq!(answer(ticket.await), 50);
         // Ridden after it ended, with no pass between.
         let ticket = pool.submit(Submission::new(Profile::write(), 6));
         let departure = flown.lock().unwrap().pop_front().expect("dispatched");
-        let _ = runner.answer(departure.leader, 60);
+        let _ = runner.respond(departure.leader, 60);
         runner.complete(&departure);
         assert_eq!(pool.ledger().busy(), 0, "ended alone");
         let ride = pool.ride(&ticket);
@@ -601,7 +601,7 @@ fn callers_dispatch_at_once_and_each_gets_its_answer() {
                 tokio::task::yield_now().await;
                 for member in pool.members(&departure) {
                     if let Some(payload) = pool.payload(member) {
-                        let _ = pool.answer(member, payload * 2);
+                        let _ = pool.respond(member, payload * 2);
                     }
                 }
                 pool.complete(&departure);
@@ -781,7 +781,7 @@ fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
             let departure = flown.lock().unwrap().pop_front().expect("dispatched");
             for member in pool.members(&departure) {
                 if let Some(payload) = pool.payload(member) {
-                    let _ = pool.answer(member, payload * times);
+                    let _ = pool.respond(member, payload * times);
                 }
             }
             pool.complete(&departure);
@@ -889,7 +889,7 @@ fn callers_that_dispatch_ride_promote_and_drop_at_once() {
             let perform = |pool: &Pool<u64, u64>, departure: &Departure| {
                 for member in pool.members(departure) {
                     if let Some(payload) = pool.payload(member) {
-                        let _ = pool.answer(member, payload * 2);
+                        let _ = pool.respond(member, payload * 2);
                     }
                 }
                 pool.complete(departure);

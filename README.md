@@ -126,7 +126,7 @@ fn main() {
                 let job = users.job(departure);
                 for member in job.members() {
                     if let Some(user) = member.payload() {
-                        let _ = member.answer(name_len(user));
+                        let _ = member.respond(name_len(user));
                     }
                 }
                 // As the job drops, whoever is aboard is told and the slot goes back.

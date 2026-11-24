@@ -13,7 +13,7 @@ impl<P, A> Pool<P, A> {
     /// [`Job`] is dropped. Once for each departure the dispatch closure is handed.
     ///
     /// It stands for [`members`](Pool::members), [`payload`](Pool::payload),
-    /// [`answer`](Pool::answer) and [`complete`](Pool::complete) called in turn with the
+    /// [`respond`](Pool::respond) and [`complete`](Pool::complete) called in turn with the
     /// same departure, and ends the work however the runner leaves it, a panic included.
     ///
     /// ```
@@ -43,7 +43,7 @@ impl<P, A> Pool<P, A> {
     /// let job = pool.job(departures[0]);
     /// for member in job.members() {
     ///     if let Some(text) = member.payload() {
-    ///         let _ = member.answer(text.len());
+    ///         let _ = member.respond(text.len());
     ///     }
     /// }
     /// // Everyone aboard is told, and the slot goes back.
@@ -72,7 +72,7 @@ impl<P, A> Pool<P, A> {
 ///
 /// The runner reads what each [member](Job::members) asked for, does the work, and answers
 /// them. Dropping the job ends it: every member reads its answer, or
-/// [`Outcome::Unanswered`](crate::Outcome::Unanswered) if it was given none, and the slot
+/// [`Outcome::NoResponse`](crate::Outcome::NoResponse) if it was given none, and the slot
 /// goes back to the pool. That happens however the runner leaves, so work that panics or
 /// returns early holds no slot and leaves nobody waiting.
 ///
@@ -140,8 +140,8 @@ impl<P, A> JobMember<'_, P, A> {
     }
 
     /// The answer for this request. One a request: `Err` hands a second one back.
-    pub fn answer(&self, answer: A) -> Result<(), A> {
-        self.pool.answer(self.index, answer)
+    pub fn respond(&self, answer: A) -> Result<(), A> {
+        self.pool.respond(self.index, answer)
     }
 }
 
@@ -204,8 +204,8 @@ mod tests {
         assert_eq!(members[0].index(), ticket.index());
         let text = members[0].payload().expect("what it asked for");
         assert_eq!(members[0].payload(), None, "taken once");
-        assert_eq!(members[0].answer(text.len()), Ok(()));
-        assert_eq!(members[0].answer(0), Err(0), "answered once");
+        assert_eq!(members[0].respond(text.len()), Ok(()));
+        assert_eq!(members[0].respond(0), Err(0), "answered once");
         assert_eq!(pool.ledger().busy(), 1, "held while the job lives");
         assert!(ticket.poll(&mut cx()).is_pending());
         drop(members);
@@ -231,7 +231,7 @@ mod tests {
             .collect();
         assert!(pass(&mut scheduler).is_empty());
         drop(pool.job(first[0]));
-        assert_eq!(held.poll(&mut cx()), Poll::Ready(Outcome::Unanswered));
+        assert_eq!(held.poll(&mut cx()), Poll::Ready(Outcome::NoResponse));
         let departures = pass(&mut scheduler);
         assert_eq!(departures.len(), 1, "one batch");
         let job = pool.job(departures[0]);
@@ -243,7 +243,7 @@ mod tests {
         for (text, member) in &asked {
             // The last is left unanswered.
             if text.len() < 3 {
-                member.answer(text.len()).unwrap();
+                member.respond(text.len()).unwrap();
             }
         }
         drop(asked);
@@ -253,7 +253,7 @@ mod tests {
             .iter_mut()
             .map(|ticket| match ticket.poll(&mut cx()) {
                 Poll::Ready(Outcome::Done(answer)) => Some(*answer),
-                Poll::Ready(Outcome::Unanswered) => None,
+                Poll::Ready(Outcome::NoResponse) => None,
                 other => panic!("finished: {other:?}"),
             })
             .collect();
@@ -274,13 +274,13 @@ mod tests {
         assert!(ran.is_err());
         assert_eq!(pool.ledger().busy(), 0, "the slot came back as it unwound");
         pass(&mut scheduler);
-        assert_eq!(ticket.poll(&mut cx()), Poll::Ready(Outcome::Unanswered));
+        assert_eq!(ticket.poll(&mut cx()), Poll::Ready(Outcome::NoResponse));
         // And the pool goes on.
         let mut next = pool.submit(Submission::new(Profile::write(), "next"));
         let departures = pass(&mut scheduler);
         let job = pool.job(departures[0]);
         for member in job.members() {
-            member.answer(1).unwrap();
+            member.respond(1).unwrap();
         }
         drop(job);
         pass(&mut scheduler);

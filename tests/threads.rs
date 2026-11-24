@@ -51,7 +51,7 @@ fn serve(
                 if let Some(p) = pool.payload(m)
                     && m == d.leader
                 {
-                    assert!(pool.answer(m, Box::new(p + 1)).is_ok());
+                    assert!(pool.respond(m, Box::new(p + 1)).is_ok());
                 }
             }
             pool.complete(&d);
@@ -110,7 +110,7 @@ fn threaded_keyed_riders_read_in_place() {
                                 drop(ans);
                                 assert_eq!(**again, key + 1);
                             }
-                            Outcome::Unanswered => panic!("unanswered"),
+                            Outcome::NoResponse => panic!("unanswered"),
                             Outcome::Refused => panic!("refused"),
                             Outcome::Full => panic!("the pool had room"),
                         }
@@ -170,7 +170,7 @@ fn threaded_rides_of_requests_being_promoted_are_never_refused() {
                 };
                 match out {
                     Outcome::Done(ans) => assert_eq!(**ans, i + 1),
-                    Outcome::Unanswered => panic!("unanswered"),
+                    Outcome::NoResponse => panic!("unanswered"),
                     Outcome::Refused => panic!("refused"),
                     Outcome::Full => panic!("the pool had room"),
                 }

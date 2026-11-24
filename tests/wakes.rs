@@ -49,7 +49,7 @@ use gateline::{
 fn run(pool: &Pool<u64, u64>, departure: &Departure) {
     for member in pool.members(departure) {
         if let Some(payload) = pool.payload(member) {
-            let _ = pool.answer(member, payload.wrapping_add(1));
+            let _ = pool.respond(member, payload.wrapping_add(1));
         }
     }
     pool.complete(departure);
@@ -126,7 +126,7 @@ fn park_caller(
                     }
                     break;
                 }
-                Poll::Ready(Outcome::Unanswered) => panic!("unanswered"),
+                Poll::Ready(Outcome::NoResponse) => panic!("unanswered"),
                 Poll::Ready(Outcome::Refused) => panic!("refused"),
                 Poll::Ready(Outcome::Full) => panic!("the pool had room"),
                 Poll::Pending => {

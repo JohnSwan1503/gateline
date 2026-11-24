@@ -57,16 +57,16 @@ fn work(weight: u16) -> Submission<Req> {
     Submission::new(Profile::write(), "work").with_weight(weight)
 }
 
-fn at(urgency: Priority) -> Profile {
-    Profile::write().with_priority(urgency)
+fn at(priority: Priority) -> Profile {
+    Profile::write().with_priority(priority)
 }
 
 /// A lease the fast path took at once.
 fn fast(pool: &Pool<Req, Res>, profile: Profile, weight: u16) -> Permit<'_, Req, Res> {
     match pool.acquire_weighted(profile, weight).poll(&mut cx()) {
-        Poll::Ready(Ok(lease)) => {
-            assert!(!lease.queued(), "the fast path took it");
-            lease
+        Poll::Ready(Ok(permit)) => {
+            assert!(!permit.queued(), "the fast path took it");
+            permit
         }
         other => panic!("{other:?}"),
     }
@@ -74,15 +74,15 @@ fn fast(pool: &Pool<Req, Res>, profile: Profile, weight: u16) -> Permit<'_, Req,
 
 /// A lease request the fast path turned to the scheduler.
 fn queued(pool: &Pool<Req, Res>, profile: Profile, weight: u16) -> Acquire<'_, Req, Res> {
-    let mut leasing = pool.acquire_weighted(profile, weight);
-    assert_ne!(leasing.index(), 0, "sent to the scheduler");
-    assert!(leasing.poll(&mut cx()).is_pending(), "waiting for a grant");
-    leasing
+    let mut acquire = pool.acquire_weighted(profile, weight);
+    assert_ne!(acquire.index(), 0, "sent to the scheduler");
+    assert!(acquire.poll(&mut cx()).is_pending(), "waiting for a grant");
+    acquire
 }
 
-fn granted<'a>(leasing: &mut Acquire<'a, Req, Res>) -> Permit<'a, Req, Res> {
-    match leasing.poll(&mut cx()) {
-        Poll::Ready(Ok(lease)) => lease,
+fn granted<'a>(acquire: &mut Acquire<'a, Req, Res>) -> Permit<'a, Req, Res> {
+    match acquire.poll(&mut cx()) {
+        Poll::Ready(Ok(permit)) => permit,
         other => panic!("{other:?}"),
     }
 }
@@ -95,11 +95,11 @@ fn a_trip_takes_its_slot_with_its_weight_and_gives_both_back() {
     let _none = pool.submit(work(0));
     let dispatches = tick(&mut scheduler);
     assert_eq!(dispatches.len(), 3);
-    let ledger = pool.status();
-    assert_eq!((ledger.busy(), ledger.weight()), (3, 41));
+    let status = pool.status();
+    assert_eq!((status.busy(), status.weight()), (3, 41));
     pool.complete(&dispatches[1]);
-    let ledger = pool.status();
-    assert_eq!((ledger.busy(), ledger.weight()), (2, 1), "the heavy one's");
+    let status = pool.status();
+    assert_eq!((status.busy(), status.weight()), (2, 1), "the heavy one's");
     pool.complete(&dispatches[0]);
     pool.complete(&dispatches[2]);
     tick(&mut scheduler);
@@ -118,10 +118,10 @@ fn work_waits_while_the_weight_in_flight_is_at_its_mark_and_goes_when_it_is_unde
         2,
         "six in flight is under the mark, so the second goes whole; twelve is not"
     );
-    let ledger = pool.status();
-    assert_eq!((ledger.busy(), ledger.weight()), (2, 12));
+    let status = pool.status();
+    assert_eq!((status.busy(), status.weight()), (2, 12));
     assert_eq!(
-        ledger.queued(),
+        status.queued(),
         queued_bit(Priority::Interactive),
         "the third waits, with two slots free, and its rank is marked"
     );
@@ -145,7 +145,7 @@ fn each_urgency_goes_by_its_own_mark() {
     let (pool, mut scheduler) = marked([0, 5, 20, u32::MAX]);
     let _held = pool.submit(work(6));
     assert_eq!(tick(&mut scheduler).len(), 1);
-    let deferred = pool.submit(Submission::new(at(Priority::Background), "work"));
+    let background = pool.submit(Submission::new(at(Priority::Background), "work"));
     let mut shed = pool.submit(Submission::new(at(Priority::BestEffort), "work"));
     let interactive = pool.submit(work(30));
     let dispatches = tick(&mut scheduler);
@@ -155,7 +155,7 @@ fn each_urgency_goes_by_its_own_mark() {
         interactive.index(),
         "six in flight is under interactive work's mark, and over deferred work's"
     );
-    assert_eq!(deferred.state(), State::Scheduled, "deferred work waits");
+    assert_eq!(background.state(), State::Scheduled, "deferred work waits");
     assert!(
         matches!(shed.poll(&mut cx()), Poll::Ready(Outcome::Rejected)),
         "opportunistic work at its mark is turned away, as with no slot"
@@ -187,7 +187,7 @@ fn a_give_back_rings_only_when_it_brings_the_weight_under_a_waiting_ranks_mark()
     let three = fast(&pool, Profile::write(), 3);
     let two = fast(&pool, Profile::write(), 2);
     assert_eq!(pool.status().weight(), 9);
-    let mut deferred = queued(&pool, at(Priority::Background), 1);
+    let mut background = queued(&pool, at(Priority::Background), 1);
     assert!(tick(&mut scheduler).is_empty());
     assert_eq!(pool.status().queued(), queued_bit(Priority::Background));
     assert!(scheduler.try_park());
@@ -207,10 +207,10 @@ fn a_give_back_rings_only_when_it_brings_the_weight_under_a_waiting_ranks_mark()
         "four in flight: under the mark"
     );
     tick(&mut scheduler);
-    let lease = granted(&mut deferred);
-    assert!(lease.queued());
+    let permit = granted(&mut background);
+    assert!(permit.queued());
     assert_eq!(pool.status().weight(), 5);
-    drop((lease, four));
+    drop((permit, four));
     tick(&mut scheduler);
     assert_eq!(pool.status(), PoolStatus::new(4));
 }
@@ -223,9 +223,9 @@ fn a_lease_the_scheduler_grants_gives_back_the_weight_it_asked_with() {
     assert!(tick(&mut scheduler).is_empty());
     drop(held);
     tick(&mut scheduler);
-    let lease = granted(&mut waiting);
+    let permit = granted(&mut waiting);
     assert_eq!(pool.status().weight(), 7, "the weight its request carried");
-    drop(lease);
+    drop(permit);
     assert_eq!(pool.status().weight(), 0);
 
     // One given up after its grant gives it back too, by whoever completes the grant.
@@ -267,7 +267,7 @@ fn a_batch_weighs_what_its_members_do_and_riders_weigh_nothing() {
     let read = Submission::new(Profile::read(), "work")
         .with_key(7)
         .with_weight(6);
-    let _riders: Vec<_> = (0..3).map(|_| pool.submit(read)).collect();
+    let _followers: Vec<_> = (0..3).map(|_| pool.submit(read)).collect();
     let dispatches = tick(&mut scheduler);
     assert_eq!(dispatches.len(), 2);
     assert_eq!(pool.members(&dispatches[0]).count(), 3);
@@ -314,7 +314,7 @@ fn a_batch_grows_to_the_least_weight_any_member_will_carry() {
     .map(|submission| pool.submit(submission))
     .collect();
     let dispatches = tick(&mut scheduler);
-    let trips: Vec<(usize, u16)> = dispatches
+    let groups: Vec<(usize, u16)> = dispatches
         .iter()
         .map(|dispatch| {
             (
@@ -323,7 +323,7 @@ fn a_batch_grows_to_the_least_weight_any_member_will_carry() {
             )
         })
         .collect();
-    assert_eq!(trips, [(2, 8), (2, 8), (1, 9), (1, 1)]);
+    assert_eq!(groups, [(2, 8), (2, 8), (1, 9), (1, 1)]);
     let roles: Vec<Role> = tickets
         .iter()
         .map(|ticket| ticket.request().role())
@@ -408,11 +408,11 @@ fn what_passes_a_fence_and_the_job_behind_it_move_no_weight() {
         "the fence is up, and drains"
     );
     let _probe = pool.submit(Submission::new(at(Priority::Critical), "probe").with_weight(700));
-    let passing = tick(&mut scheduler);
-    assert_eq!(passing.len(), 1, "the probe passes the fence");
-    assert!(passing[0].bypass);
+    let bypassing = tick(&mut scheduler);
+    assert_eq!(bypassing.len(), 1, "the probe passes the fence");
+    assert!(bypassing[0].bypass);
     assert_eq!(pool.status().weight(), 3, "unweighed");
-    pool.complete(&passing[0]);
+    pool.complete(&bypassing[0]);
     assert_eq!(pool.status().weight(), 3);
     pool.complete(&before[0]);
     assert_eq!(pool.status().weight(), 0);
@@ -432,9 +432,9 @@ fn what_passes_a_fence_and_the_job_behind_it_move_no_weight() {
 #[test]
 fn work_a_caller_leads_is_weighed_as_it_is_for_a_runner() {
     let (pool, mut scheduler) = marked([10; 4]);
-    fn poll<'a>(entering: &mut Enter<'a, Req, Res>) -> Option<crate::enter::Leader<'a, Req, Res>> {
-        match entering.poll(&mut cx()) {
-            Poll::Ready(Entered::Leader(lead)) => Some(lead),
+    fn poll<'a>(enter: &mut Enter<'a, Req, Res>) -> Option<crate::enter::Leader<'a, Req, Res>> {
+        match enter.poll(&mut cx()) {
+            Poll::Ready(Entered::Leader(leader)) => Some(leader),
             _ => None,
         }
     }
@@ -443,17 +443,17 @@ fn work_a_caller_leads_is_weighed_as_it_is_for_a_runner() {
     let mut b = pool.enter(write.with_weight(5));
     let mut c = pool.enter(work(1));
     tick(&mut scheduler);
-    let lead = poll(&mut a).expect("the first leads the batch");
-    assert_eq!(lead.members().count(), 2);
+    let leader = poll(&mut a).expect("the first leads the batch");
+    assert_eq!(leader.members().count(), 2);
     assert_eq!(pool.status().weight(), 11);
     assert!(poll(&mut b).is_none(), "aboard, and not leading");
     assert!(poll(&mut c).is_none(), "over the mark: it waits");
-    lead.finish();
+    leader.finish();
     assert_eq!(pool.status().weight(), 0);
     tick(&mut scheduler);
-    let lead = poll(&mut c).expect("and goes once the batch is done");
+    let leader = poll(&mut c).expect("and goes once the batch is done");
     assert_eq!(pool.status().weight(), 1);
-    lead.finish();
+    leader.finish();
     tick(&mut scheduler);
     drop((a, b, c));
     assert_eq!(pool.status(), PoolStatus::new(4));
@@ -471,10 +471,10 @@ fn new_marks_reach_leases_at_the_next_pass() {
         Limit::slots(4)
     );
     tick(&mut scheduler);
-    let lease = granted(&mut waiting);
+    let permit = granted(&mut waiting);
     assert_eq!(pool.status().weight(), 11);
     drop(fast(&pool, Profile::write(), 1));
-    drop((lease, held));
+    drop((permit, held));
     tick(&mut scheduler);
     assert_eq!(pool.status(), PoolStatus::new(4));
 }

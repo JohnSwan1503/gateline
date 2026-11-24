@@ -1505,7 +1505,7 @@ const ROWS: [(&str, bool, Workload); 23] = [
 #[cfg(feature = "tower")]
 const LAYERED: [(&str, bool, Workload); 4] = [
     ("acquire, tower layer", false, layered),
-    ("acquire, tower, combining", true, layered),
+    ("acquire, tower layer combining", true, layered),
     ("enter, tower layer", false, layered_share),
     ("enter, tower layer, combining", true, layered_share),
 ];

@@ -312,7 +312,7 @@ fn a_follower_whose_group_closes_as_it_joins_leads_a_new_one() {
     // This is the instant between: closed, and still the open group for its key.
     pool.shared().groups.get(first[0].group).close();
     let second = tick(&mut scheduler, now);
-    assert_eq!(second.len(), 1, "rejected from the group: it leads");
+    assert_eq!(second.len(), 1, "kept out of the group: it leads");
     assert_eq!(second[0].leader, follower.index());
     assert_eq!(follower.request().role(), Role::Leader);
     assert_ne!(follower.request().group(), first[0].group);

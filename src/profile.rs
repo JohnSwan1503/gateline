@@ -28,7 +28,7 @@
 //!           0b100   it is the pool's own
 //! ```
 //!
-//! The low two bits of effect, hold and sharing are one lane: effect and hold say what they
+//! The low two bits of effect, hold and sharing are one field: effect and hold say what they
 //! withhold there and sharing says what it needs, so a profile holds together exactly when
 //! nothing it needs is withheld, `sharing & (effect | hold) == 0`. [`Profile::try_new`] and
 //! [`Profile::from_bits`] are that one mask. Bit 2 is each knob's own property. Access and

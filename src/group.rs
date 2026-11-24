@@ -5,12 +5,12 @@
 //!
 //! A request that joins no open group leads a fresh one, so every attached request is on exactly
 //! one group and a solo request is a group of one. Groups live in a [`Slab`](crate::slab::Slab),
-//! indexed by the `u16` in the request word's group lane, with zero reserved to mean none.
+//! indexed by the `u16` in the request word's group field, with zero reserved to mean none.
 //!
 //! ## The word
 //!
 //! ```text
-//! bits    lane      moves
+//! bits    field      moves
 //!  0..8   open      who may still join, a Sharing; narrows only (fetch_and). Batching ends
 //!                   at dispatch, riding when the policy's window does
 //!  8..16  progress  0b01 departed, 0b10 over; each recorded once (fetch_or). And 0b100
@@ -27,7 +27,7 @@
 //! ticket that is not good is void. It costs nothing and is never undone, and the member who
 //! fills the group closes it, so a flood stops at the next load rather than the next add. The
 //! cohort is therefore the tickets below the cap, and the exact figure at any moment is in
-//! the word a lane operation returns.
+//! the word a field operation returns.
 //!
 //! Open and progress are monotone, so like the request word they bound the changes they can
 //! make. Tickets and weight are not, until the group closes, so a compare-and-swap loop on a
@@ -124,7 +124,7 @@ const _: () = {
     assert!(size_of::<Group>() == 8, "a group is one word");
     assert!(
         align_of::<Group>() == 2,
-        "and no stricter than its widest lane"
+        "and no stricter than its widest field"
     );
 };
 
@@ -277,13 +277,13 @@ impl Group {
     ///
     /// `bits` must decode under [`Group::from_bits`]. A word from [`Group::to_bits`] qualifies,
     /// and so does one that has since had open bits cleared, progress bits OR'd in, tickets or
-    /// weight added within their lanes, a slot OR'd in once with departed after batching was
+    /// weight added within their fields, a slot OR'd in once with departed after batching was
     /// cleared, or a whole `Group` swapped in, which is all an [`AtomicGroup`] ever does to one.
     #[inline(always)]
     pub const unsafe fn from_bits_unchecked(bits: u64) -> Group {
         debug_assert!(Group::from_bits(bits).is_some());
         // SAFETY: `Group` is `repr(C)`, eight bytes with no padding, and the caller promises
-        // every lane holds a value its type admits.
+        // every field holds a value its type admits.
         unsafe { core::mem::transmute(bits) }
     }
 }
@@ -330,7 +330,7 @@ impl Group {
     }
 
     /// Would the group weigh at most `most` with `weight` more aboard? What keeps a batch
-    /// under its members' weight cap, and the weight within its lane.
+    /// under its members' weight cap, and the weight within its field.
     #[inline(always)]
     pub const fn fits_weight(&self, weight: u16, most: u16) -> bool {
         self.weight as u32 + weight as u32 <= most as u32
@@ -347,38 +347,38 @@ const fn progress_field(progress: Progress) -> u64 {
     u64::from_ne_bytes([0, progress.discriminant(), 0, 0, 0, 0, 0, 0])
 }
 
-/// The word with only `tickets` in the tickets lane, to add to a packed group.
+/// The word with only `tickets` in the tickets field, to add to a packed group.
 const fn members_field(members: u16) -> u64 {
     let [t0, t1] = members.to_ne_bytes();
     u64::from_ne_bytes([0, 0, t0, t1, 0, 0, 0, 0])
 }
 
-/// The word with only `weight` in the weight lane, to add to a packed group.
+/// The word with only `weight` in the weight field, to add to a packed group.
 const fn weight_field(weight: u16) -> u64 {
     let [w0, w1] = weight.to_ne_bytes();
     u64::from_ne_bytes([0, 0, 0, 0, w0, w1, 0, 0])
 }
 
-/// Somebody boarded after the group left: a bit beside the progress lane's two, which no
+/// Somebody boarded after the group left: a bit beside the progress field's two, which no
 /// [`Group`] carries and every [`AtomicGroup`] read takes off. Whoever ends the group reads it in
 /// the word its end returns ([`AtomicGroup::end`]), and whoever sets it reads there whether
 /// the group had ended ([`AtomicGroup::join_late`]): each moves the word once, so of an end
 /// and a boarding at the same instant one sees the other.
 const LATE: u64 = u64::from_ne_bytes([0, 0b100, 0, 0, 0, 0, 0, 0]);
 
-/// The word with only `slot` in the slot lane, to OR into a packed group.
+/// The word with only `slot` in the slot field, to OR into a packed group.
 const fn slot_field(slot: u16) -> u64 {
     let [s0, s1] = slot.to_ne_bytes();
     u64::from_ne_bytes([0, 0, 0, 0, 0, 0, s0, s1])
 }
 
-/// A group that can change while others read it. Every lane moves by one instruction, and
+/// A group that can change while others read it. Every field moves by one instruction, and
 /// every word ever stored is a valid group.
 ///
 /// [`join`] is one `fetch_add` of a ticket and the joiner's weight. [`narrow`] and [`close`]
-/// are one `fetch_and` on the open lane. [`start`] is a narrowing then a record; [`finish`]
+/// are one `fetch_and` on the open field. [`start`] is a narrowing then a record; [`finish`]
 /// is a record. Each returns the group as it was, so the caller sees the cohort and weight at
-/// that moment. Tickets must stay within their lane, which is the caller's cap to keep; the
+/// that moment. Tickets must stay within their field, which is the caller's cap to keep; the
 /// weight does, since a joiner the group cannot bear is turned away.
 ///
 /// [`join`]: AtomicGroup::join
@@ -423,7 +423,7 @@ impl AtomicGroup {
     }
 }
 
-// Open lane
+// Open field
 impl AtomicGroup {
     /// No longer open to these ways of joining. One `fetch_and`; never widens. Returns the
     /// group as it was.
@@ -485,7 +485,7 @@ impl AtomicGroup {
     }
 }
 
-// Progress lane
+// Progress field
 impl AtomicGroup {
     /// Depart on `slot`. Ends batching with one `fetch_and`, then records departed and the
     /// slot with one `fetch_or`; the word is valid between them. Returns the group as it was
@@ -540,9 +540,9 @@ impl AtomicGroup {
     fn decode(bits: u64) -> Group {
         // SAFETY: the word was written by `new` or `reset` from a `Group`, then only ever had
         // open bits cleared, progress bits OR'd in, tickets or weight added within their
-        // lanes, the slot OR'd in by `start` after it cleared batching, or a whole `Group`
+        // fields, the slot OR'd in by `start` after it cleared batching, or a whole `Group`
         // swapped in, or the bit for a late boarder OR'd in, which is taken off here. Every
-        // two-bit value is a sharing and a progress, the number lanes admit anything, and
+        // two-bit value is a sharing and a progress, the number fields admit anything, and
         // departed and the slot are only ever set together.
         unsafe { Group::from_bits_unchecked(bits & !LATE) }
     }

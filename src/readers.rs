@@ -11,10 +11,10 @@
 //! cost in memory; and if the count came round to one, the word would say last out with a live
 //! answer in the cell. So [`add`] looks at the word its `fetch_add` returns, as `Arc::clone`
 //! does. At 2^30 it takes the reader back and panics, on the thread that asked. That is half the
-//! lane, and the half above it is the margin for adds that have counted and not yet taken
+//! field, and the half above it is the margin for adds that have counted and not yet taken
 //! themselves back: one per thread, and no machine has 2^30 threads.
 //!
-//! The lane is thirty-one bits because a limit a real fan-out can reach is no use: 32,768 followers
+//! The field is thirty-one bits because a limit a real fan-out can reach is no use: 32,768 followers
 //! each holding an answer is 65,536 readers, with nothing forgotten.
 //!
 //! Only a clone, a poll or a [`Pool::follow`] looks for the limit. The scheduler's adds do not:
@@ -49,10 +49,10 @@ pub struct Readers {
 /// The finished bit, below the count.
 const FINISHED: u32 = 1;
 
-/// One reader, in the count lane.
+/// One reader, in the count field.
 const ONE: u32 = FINISHED << 1;
 
-/// How many readers a request may have: half of what the count lane holds. See the module docs.
+/// How many readers a request may have: half of what the count field holds. See the module docs.
 pub(crate) const LIMIT: u32 = 1 << (u32::BITS - 2);
 
 impl Readers {
@@ -87,7 +87,7 @@ impl Readers {
     }
 }
 
-/// The lanes do not overlap, and a word round-groups at both ends.
+/// The fields do not overlap, and a word round-groups at both ends.
 const _: () = {
     assert!(FINISHED < ONE, "finished sits below the count");
     let full = Readers::from_bits(
@@ -172,7 +172,7 @@ impl AtomicReaders {
     /// this request, and is made under a claim on it, held directly or through a request that
     /// holds one. An index holds one claim through its leader at a time, so such adds sit at
     /// most 65,535 above the limit the looking adds keep to, and with the adds about to take
-    /// themselves back, one per thread, still far below the top of the lane: the count never
+    /// themselves back, one per thread, still far below the top of the field: the count never
     /// carries out of it, nor comes round to one.
     #[inline]
     pub(crate) unsafe fn add_unchecked(&self) -> Readers {
@@ -250,7 +250,7 @@ mod tests {
             }
             .to_bits(),
             !FINISHED,
-            "a count too big for the lane stays out of the finished bit"
+            "a count too big for the field stays out of the finished bit"
         );
     }
 

@@ -7,7 +7,7 @@
 //! ## The word
 //!
 //! ```text
-//! bits    lane      moves
+//! bits    field      moves
 //!  0..3   floor     the least Priority admitted; raising is fetch_or, lowering is fetch_and
 //!  3..7   queued    one bit per priority, by Priority::index: the scheduler has groups at that
 //!                   rank it could not send; set by fetch_or, cleared by fetch_and, by the
@@ -37,9 +37,9 @@
 //! waiting rank through without knowing what waits. The price is that the weight in flight may
 //! pass a mark, by less than the weight of one group.
 //!
-//! The lane holds 31 bits. No mark is above [`Limit::WEIGHT_MAX`], half of that, so the weight
-//! admitted never reaches the top of the lane, whatever the policy asks, and the rest is room
-//! for takers between their add and their undo. The passing lane holds eight, which is why the
+//! The field holds 31 bits. No mark is above [`Limit::WEIGHT_MAX`], half of that, so the weight
+//! admitted never reaches the top of the field, whatever the policy asks, and the rest is room
+//! for takers between their add and their undo. The passing field holds eight, which is why the
 //! policy's room beside an exclusive job is a `u8`.
 //!
 //! Taking a slot is optimistic: one `fetch_add`, and if the word it returns did not admit
@@ -60,9 +60,9 @@
 //!
 //! Load shedding. Raise the floor to turn away everything less urgent; lower it to let them
 //! back in. Because priority is a thermometer code, raising is OR and lowering is AND, and the
-//! lane can never hold anything but a priority. Critical work is never below the floor.
+//! field can never hold anything but a priority. Critical work is never below the floor.
 //!
-//! ## The queue lane
+//! ## The queue field
 //!
 //! A caller that runs its own work takes its slot here, with no scheduler between: a
 //! [`take_fast`](AtomicPoolStatus::take_fast). It must not jump ahead of groups the scheduler is holding for
@@ -148,14 +148,14 @@ use crate::{
 
 /// The floor's bits: a [`Priority`] discriminant, at the bottom of the word.
 const FLOOR: u64 = 0b111;
-/// The queue lane's bits, once shifted down.
+/// The queue field's bits, once shifted down.
 const QUEUED: u8 = 0b1111;
 const QUEUE_SHIFT: u32 = 3;
 const EXCLUSIVE_SHIFT: u32 = 7;
 const BUSY_SHIFT: u32 = 9;
 const BYPASS_SHIFT: u32 = 25;
 const WEIGHT_SHIFT: u32 = 33;
-/// How wide the weight lane is: what is left of the word.
+/// How wide the weight field is: what is left of the word.
 const WEIGHT_BITS: u32 = u64::BITS - WEIGHT_SHIFT;
 
 /// What a rank may hold of the pool: ordinary slots, and weight in flight. Work at the rank is
@@ -168,10 +168,10 @@ pub struct Limit {
 }
 
 impl Limit {
-    /// The highest weight mark there is, and what no mark comes to: 2^30, half the weight lane,
+    /// The highest weight mark there is, and what no mark comes to: 2^30, half the weight field,
     /// or sixteen thousand of the heaviest groups there are in flight at once. Work is admitted
     /// below a mark, so the weight in flight stays under this and one group's weight more, which
-    /// the lane holds nearly twice over.
+    /// the field holds nearly twice over.
     pub const WEIGHT_MAX: u32 = 1 << (WEIGHT_BITS - 1);
 
     /// At most `slots` ordinary slots busy, and work admitted while the weight in flight is
@@ -210,10 +210,10 @@ impl Limit {
 /// many are taken past a fence, the floor, the fence, and which priorities the scheduler holds
 /// groups at. [`Pool::status`](crate::Pool::status) reads one, with one load.
 ///
-/// Sixteen bytes: the pool word, every lane of it, and the slot count beside it.
+/// Sixteen bytes: the pool word, every field of it, and the slot count beside it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PoolStatus {
-    /// Every lane; see the module's table.
+    /// Every field; see the module's table.
     bits: u64,
     /// How many slots there are. Written once.
     slots: u16,
@@ -254,7 +254,7 @@ impl PoolStatus {
     }
 
     /// The same pool with its busy slots' work weighing exactly `weight`, or as much of it as
-    /// the lane holds.
+    /// the field holds.
     #[cfg(any(test, feature = "internals"))]
     pub const fn with_weight(self, weight: u32) -> PoolStatus {
         let field = !0 << WEIGHT_SHIFT;
@@ -344,7 +344,7 @@ impl PoolStatus {
         }
     }
 
-    /// The word, as an [`AtomicPoolStatus`] holds it: every lane, and not the slot count.
+    /// The word, as an [`AtomicPoolStatus`] holds it: every field, and not the slot count.
     #[cfg(any(test, feature = "internals"))]
     #[inline(always)]
     pub const fn to_bits(self) -> u64 {
@@ -352,13 +352,13 @@ impl PoolStatus {
     }
 }
 
-/// The queue lane's bit for `priority`: the scheduler holds groups at this rank.
+/// The queue field's bit for `priority`: the scheduler holds groups at this rank.
 #[inline(always)]
 pub const fn queued_bit(priority: Priority) -> u8 {
     1 << priority.index()
 }
 
-/// The queue lane's bits for `priority` and every rank above it: the ranks a lease at `priority`
+/// The queue field's bits for `priority` and every rank above it: the ranks a lease at `priority`
 /// must not jump.
 #[inline(always)]
 pub const fn queued_at_or_above(priority: Priority) -> u8 {
@@ -385,7 +385,7 @@ impl PoolStatus {
         (self.bits >> WEIGHT_SHIFT) as u32
     }
 
-    /// The least priority admitted: as many priorities up as the lane has bits set.
+    /// The least priority admitted: as many priorities up as the field has bits set.
     pub const fn floor(&self) -> Priority {
         Priority::ALL[(self.bits & FLOOR).count_ones() as usize]
     }
@@ -398,7 +398,7 @@ impl PoolStatus {
         (self.bits >> QUEUE_SHIFT) as u8 & QUEUED
     }
 
-    /// Whether an exclusive job has the pool: held if the lane's high bit is set, and raised if
+    /// Whether an exclusive job has the pool: held if the field's high bit is set, and raised if
     /// only its low one is.
     #[inline(always)]
     pub const fn exclusive(&self) -> ExclusiveState {
@@ -498,17 +498,17 @@ impl fmt::Debug for PoolStatus {
     }
 }
 
-/// The word with `n` in the busy lane, to add to or subtract from a packed pool.
+/// The word with `n` in the busy field, to add to or subtract from a packed pool.
 const fn busy_field(n: u16) -> u64 {
     (n as u64) << BUSY_SHIFT
 }
 
-/// The word with `n` in the passing lane, to add to or subtract from a packed pool.
+/// The word with `n` in the passing field, to add to or subtract from a packed pool.
 const fn bypass_field(n: u8) -> u64 {
     (n as u64) << BYPASS_SHIFT
 }
 
-/// The word with `weight` in the weight lane, to add to or subtract from a packed pool.
+/// The word with `weight` in the weight field, to add to or subtract from a packed pool.
 const fn weight_field(weight: u16) -> u64 {
     (weight as u64) << WEIGHT_SHIFT
 }
@@ -518,23 +518,23 @@ const fn ordinary(weight: u16) -> u64 {
     busy_field(1) | weight_field(weight)
 }
 
-/// The word with only this priority in the floor lane.
+/// The word with only this priority in the floor field.
 const fn floor_field(floor: Priority) -> u64 {
     floor.discriminant() as u64
 }
 
-/// The word with only these ranks in the queue lane.
+/// The word with only these ranks in the queue field.
 const fn queue_field(queued: u8) -> u64 {
     ((queued & QUEUED) as u64) << QUEUE_SHIFT
 }
 
-/// The word with only this fence in the fence lane.
+/// The word with only this fence in the fence field.
 const fn exclusive_field(exclusive: ExclusiveState) -> u64 {
     (exclusive.discriminant() as u64) << EXCLUSIVE_SHIFT
 }
 
-/// Everything but the counts sits below them, each lane clear of the next, so no carry or borrow
-/// reaches a lane that is not a count, and the weight's runs off the end of the word.
+/// Everything but the counts sits below them, each field clear of the next, so no carry or borrow
+/// reaches a field that is not a count, and the weight's runs off the end of the word.
 const _: () = {
     assert!(
         floor_field(Priority::Critical) == FLOOR,
@@ -552,14 +552,14 @@ const _: () = {
     assert!(queued_at_or_above(Priority::Critical) == queued_bit(Priority::Critical));
 };
 
-/// The weight admitted stays in its lane: admitted below a mark, so never past the highest mark
+/// The weight admitted stays in its field: admitted below a mark, so never past the highest mark
 /// and one group's weight, with as much again to spare for takers between an add and its undo.
 const _: () = assert!(
     (Limit::WEIGHT_MAX as u64 + u16::MAX as u64) < (1 << WEIGHT_BITS),
-    "a full pool's weight fits the lane"
+    "a full pool's weight fits the field"
 );
 
-/// The pool word, moved in place, and the slot count beside it. Every lane moves by one
+/// The pool word, moved in place, and the slot count beside it. Every field moves by one
 /// instruction, and every word is a pool. It pads itself: the word has a cache line to itself,
 /// so the callers' takes and releases take no other field's line from whoever reads it next.
 ///
@@ -567,7 +567,7 @@ const _: () = assert!(
 /// came back turned the taker away after all. [`release`] and [`release_bypass`] are one
 /// `fetch_sub`. [`begin_drain`], [`hold_exclusive`], [`raise_floor`] and [`queue`] are one `fetch_or`;
 /// [`end_exclusive`], [`lower_floor`] and [`dequeue`] one `fetch_and`. Each returns the pool as it was.
-/// The fence has one actor, the scheduler, and so does the queue lane; the counts and the floor
+/// The fence has one actor, the scheduler, and so does the queue field; the counts and the floor
 /// may be moved from anywhere.
 ///
 /// [`take`]: AtomicPoolStatus::take
@@ -685,7 +685,7 @@ impl AtomicPoolStatus {
     /// at all; see [`PoolStatus::awaited`].
     ///
     /// Giving back a slot nobody holds is a bug, caught in debug builds. Without them it borrows
-    /// from the lanes above, which are then wrong too, and goes no further.
+    /// from the fields above, which are then wrong too, and goes no further.
     #[inline]
     pub fn release(&self, weight: u16) -> PoolStatus {
         let prior = self.pool(self.word.fetch_sub(ordinary(weight), Ordering::AcqRel));
@@ -694,7 +694,7 @@ impl AtomicPoolStatus {
     }
 
     /// Take a slot past the fence, if the pool admits one; see [`PoolStatus::admits_bypass`]. Same
-    /// shape as [`take`](AtomicPoolStatus::take), in the passing lane, and with no weight: what
+    /// shape as [`take`](AtomicPoolStatus::take), in the passing field, and with no weight: what
     /// runs beside an exclusive job is counted by the slot.
     #[inline]
     pub fn take_bypass(&self, limit: u8) -> Result<PoolStatus, PoolStatus> {

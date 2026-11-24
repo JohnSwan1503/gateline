@@ -98,7 +98,7 @@
 //! it finds a grant, or the scheduler, if it finds `GONE`. Nobody leaks the slot.
 //!
 //! ```text
-//! bits    lane      meaning
+//! bits    field      meaning
 //!  0..11  tag       0 dispatch, 1 wanted, 2 gone, 3 wanted and a slot alone will do; or
 //!                   0b100 granted with 0b1000 exclusive and 0b10000 passing; and, of a
 //!                   grant with no group, 0b100000 a dispatch its caller formed, with its
@@ -522,7 +522,7 @@ pub(crate) struct Concluded {
 /// [a waiter of one](self#a-waiter-of-one). One word, zero while nobody waits there:
 ///
 /// ```text
-/// bits    lane      meaning
+/// bits    field      meaning
 ///  0..16  request   the waiter's request
 /// 16..32  weight    what its work weighs
 /// 32..34  priority   its priority's index

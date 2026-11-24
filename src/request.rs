@@ -6,7 +6,7 @@
 //! ## The word
 //!
 //! ```text
-//! bits    lane      moves
+//! bits    field      moves
 //!  0..32  profile   priority rises (fetch_or); the rest is fixed; see profile
 //! 32..40  history   0b1 cancelled; recorded once, never erased (fetch_or)
 //! 40..48  role      0b001 in a group, 0b011 and gets its own answer, 0b111 and leads it;
@@ -15,7 +15,7 @@
 //! 48..64  group      which group; written once, with the role, and cleared with it
 //! ```
 //!
-//! Every lane is set-once or set-only, except the seat, which is set once and may be cleared
+//! Every field is set-once or set-only, except the seat, which is set once and may be cleared
 //! once, so a word changes at most eight times in its life: three priority bits can rise, two
 //! sharing bits can fall, one event can be recorded, and the seat can be written and
 //! cleared. Any compare-and-swap loop on the word therefore retries at most eight times: it is
@@ -39,7 +39,7 @@
 //! scheduler refuses the request instead of attaching it; recorded once attached, the group runs
 //! regardless and the answer is dropped.
 //!
-//! Attaching is the one place two lanes must be read together, so it is a compare-and-swap: the
+//! Attaching is the one place two fields must be read together, so it is a compare-and-swap: the
 //! scheduler loads the word, decides from the profile and history it saw, and swaps the seat in
 //! only if the word is still exactly that. Anything that moved it in between, a promotion, a
 //! cancellation, another seat, fails the swap and hands back the word to decide
@@ -118,7 +118,7 @@ const _: () = {
     assert!(size_of::<Request>() == 8, "a request is one word");
     assert!(
         align_of::<Request>() == 2,
-        "and no stricter than its widest lane"
+        "and no stricter than its widest field"
     );
 };
 
@@ -258,7 +258,7 @@ impl Request {
     pub const unsafe fn from_bits_unchecked(bits: u64) -> Request {
         debug_assert!(Request::from_bits(bits).is_some());
         // SAFETY: `Request` is `repr(C)`, eight bytes with no padding, and the caller promises
-        // every lane holds a value its type admits.
+        // every field holds a value its type admits.
         unsafe { core::mem::transmute(bits) }
     }
 }
@@ -282,7 +282,7 @@ impl Request {
     }
 }
 
-/// A profile word, in the profile lane of a request word.
+/// A profile word, in the profile field of a request word.
 const fn profile_field(word: u32) -> u64 {
     let [p0, p1, p2, p3] = word.to_ne_bytes();
     u64::from_ne_bytes([p0, p1, p2, p3, 0, 0, 0, 0])

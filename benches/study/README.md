@@ -613,7 +613,7 @@ marked that the slot lets through, the fence, or a lease or a leader that waits 
 which is what a lease given back rings for; or a ride, taken by name, attached to the group
 after it left, which the runner was not sent with. Such a ride boards on a list of its
 own, and the first to board says so in the group's word, by a bit beside the progress
-lane: the runner's end and that boarding each move the word once, so one sees the other.
+field: the runner's end and that boarding each move the word once, so one sees the other.
 Loom has it: `loom_a_rider_that_boards_as_its_trip_ends_is_seen_by_one_side`.
 
 Whom the runner finishes is the pool's own record of the group as it left, never the

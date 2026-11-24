@@ -1,5 +1,5 @@
 //! A fixed table of words indexed by `u16`, with zero reserved to mean none, so an index can
-//! sit in a lane of another word: the group lane of a request, the leader of a group.
+//! sit in a field of another word: the group field of a request, the leader of a group.
 //!
 //! Claiming an index is one `fetch_or` on a bitmap word: the first to set a bit owns it, and
 //! a claimer whose `fetch_or` finds the bit already set moves to the next clear one, so a

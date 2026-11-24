@@ -10,7 +10,7 @@ use std::{
 use super::*;
 
 const I: Priority = Priority::Interactive;
-/// The weight lane, full.
+/// The weight field, full.
 const WEIGHT_ALL: u32 = (1 << WEIGHT_BITS) - 1;
 
 fn pools() -> impl Iterator<Item = PoolStatus> {
@@ -239,7 +239,7 @@ fn every_word_is_a_pool() {
 }
 
 #[test]
-fn lanes_sit_where_the_docs_say() {
+fn fields_sit_where_the_docs_say() {
     let pool = PoolStatus::new(8);
     assert_eq!(pool.to_bits(), 0, "an empty, open pool is zero");
     assert_eq!(pool.taken(0).to_bits(), busy_field(1));
@@ -508,7 +508,7 @@ fn debug_shows_the_pool_not_the_word() {
 }
 
 #[test]
-fn the_queue_lane_sits_above_the_floor_and_each_moves_alone() {
+fn the_queue_field_sits_above_the_floor_and_each_moves_alone() {
     for floor in Priority::ALL {
         for queued in 0..16u8 {
             let pool = PoolStatus::new(8).floor_raised(floor).with_queued(queued);
@@ -671,7 +671,7 @@ fn no_mark_is_above_the_highest() {
             "packs and reads back"
         );
     }
-    // Admitted below the highest mark, the heaviest group there is leaves the lane half empty.
+    // Admitted below the highest mark, the heaviest group there is leaves the field half empty.
     let most = Limit::WEIGHT_MAX - 1 + u32::from(u16::MAX);
     assert!(most < WEIGHT_ALL / 2 + u32::from(u16::MAX) + 1);
     let pool = PoolStatus::new(u16::MAX).with_weight(Limit::WEIGHT_MAX - 1);

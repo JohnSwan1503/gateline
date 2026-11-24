@@ -46,8 +46,8 @@ fn pool(slots: u16) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
     Pool::new(slots, 32, Policy::for_slots(slots))
 }
 
-fn at(urgency: Priority) -> Profile {
-    Profile::write().with_priority(urgency)
+fn at(priority: Priority) -> Profile {
+    Profile::write().with_priority(priority)
 }
 
 /// A pass, collecting what it dispatches. By a clock that stands still: deferred work is
@@ -64,12 +64,12 @@ fn cx() -> Context<'static> {
 
 /// A lease the fast path took at once.
 fn fast<'a>(pool: &'a Pool<Req, Res>, profile: Profile) -> Permit<'a, Req, Res> {
-    let mut leasing = pool.acquire(profile);
-    assert_eq!(leasing.index(), 0, "the fast path took it");
-    match leasing.poll(&mut cx()) {
-        Poll::Ready(Ok(lease)) => {
-            assert!(!lease.queued());
-            lease
+    let mut acquire = pool.acquire(profile);
+    assert_eq!(acquire.index(), 0, "the fast path took it");
+    match acquire.poll(&mut cx()) {
+        Poll::Ready(Ok(permit)) => {
+            assert!(!permit.queued());
+            permit
         }
         other => panic!("{other:?}"),
     }
@@ -77,18 +77,18 @@ fn fast<'a>(pool: &'a Pool<Req, Res>, profile: Profile) -> Permit<'a, Req, Res> 
 
 /// A lease request the fast path turned to the scheduler.
 fn queued<'a>(pool: &'a Pool<Req, Res>, profile: Profile) -> Acquire<'a, Req, Res> {
-    let mut leasing = pool.acquire(profile);
-    assert_ne!(leasing.index(), 0, "sent to the scheduler");
-    assert!(leasing.poll(&mut cx()).is_pending(), "waiting for a grant");
-    leasing
+    let mut acquire = pool.acquire(profile);
+    assert_ne!(acquire.index(), 0, "sent to the scheduler");
+    assert!(acquire.poll(&mut cx()).is_pending(), "waiting for a grant");
+    acquire
 }
 
 /// The lease `leasing` was granted.
-fn granted<'a>(leasing: &mut Acquire<'a, Req, Res>) -> Permit<'a, Req, Res> {
-    match leasing.poll(&mut cx()) {
-        Poll::Ready(Ok(lease)) => {
-            assert!(lease.queued(), "the scheduler granted it");
-            lease
+fn granted<'a>(acquire: &mut Acquire<'a, Req, Res>) -> Permit<'a, Req, Res> {
+    match acquire.poll(&mut cx()) {
+        Poll::Ready(Ok(permit)) => {
+            assert!(permit.queued(), "the scheduler granted it");
+            permit
         }
         other => panic!("{other:?}"),
     }
@@ -105,9 +105,9 @@ impl Wake for Counter {
 #[test]
 fn a_lease_takes_a_slot_at_once_and_gives_it_back() {
     let (pool, mut scheduler) = pool(2);
-    let lease = fast(&pool, Profile::write());
-    assert!((1..=2).contains(&lease.slot()));
-    assert!(pool.shared().slots.is_claimed(lease.slot()));
+    let permit = fast(&pool, Profile::write());
+    assert!((1..=2).contains(&permit.slot()));
+    assert!(pool.shared().slots.is_claimed(permit.slot()));
     assert_eq!(pool.status().busy(), 1);
     assert!(
         !pool.park_state().is_notified(),
@@ -115,9 +115,9 @@ fn a_lease_takes_a_slot_at_once_and_gives_it_back() {
     );
     assert_eq!(pool.shared().queue.len(), 0, "nothing queued");
     let other = fast(&pool, Profile::read());
-    assert_ne!(other.slot(), lease.slot(), "a slot each");
-    let slot = lease.slot();
-    drop(lease);
+    assert_ne!(other.slot(), permit.slot(), "a slot each");
+    let slot = permit.slot();
+    drop(permit);
     assert!(!pool.shared().slots.is_claimed(slot));
     assert_eq!(pool.status().busy(), 1);
     drop(other);
@@ -136,9 +136,9 @@ fn a_lease_with_no_room_is_granted_by_the_scheduler_when_a_slot_comes_back() {
     let counter = Arc::new(Counter(AtomicUsize::new(0)));
     let waker = Waker::from(Arc::clone(&counter));
     let held = [(); 2].map(|()| fast(&pool, Profile::write()));
-    let mut leasing = pool.acquire(Profile::write());
+    let mut acquire = pool.acquire(Profile::write());
     assert!(
-        leasing.poll(&mut Context::from_waker(&waker)).is_pending(),
+        acquire.poll(&mut Context::from_waker(&waker)).is_pending(),
         "no room: it waits for the scheduler"
     );
     assert!(
@@ -165,11 +165,11 @@ fn a_lease_with_no_room_is_granted_by_the_scheduler_when_a_slot_comes_back() {
         "granted to its caller, not dispatched"
     );
     assert_eq!(counter.0.load(Ordering::Acquire), 1, "the caller is woken");
-    let lease = granted(&mut leasing);
+    let permit = granted(&mut acquire);
     assert_eq!(pool.status().busy(), 2);
     assert_eq!(pool.status().queued(), 0, "nothing waits now: unmarked");
-    drop(leasing);
-    drop(lease);
+    drop(acquire);
+    drop(permit);
     drop(second);
     assert!(tick(&mut scheduler).is_empty(), "retires the granted trip");
     assert_eq!(pool.status(), crate::ledger::PoolStatus::new(2));
@@ -198,7 +198,7 @@ fn a_lease_does_not_jump_a_trip_waiting_at_its_rank_or_above() {
     assert_eq!(pool.status().busy(), 5, "three free, under every limit");
     // Interactive and deferred leases do not take them ahead of the waiting trip...
     let mut interactive = queued(&pool, Profile::write());
-    let mut deferred = queued(&pool, at(Priority::Background));
+    let mut background = queued(&pool, at(Priority::Background));
     // ...but critical outranks it, as at the scheduler.
     let critical = fast(&pool, at(Priority::Critical));
     assert_eq!(pool.status().busy(), 6);
@@ -206,16 +206,16 @@ fn a_lease_does_not_jump_a_trip_waiting_at_its_rank_or_above() {
     let dispatches = tick(&mut scheduler);
     assert_eq!(dispatches.len(), 1);
     assert_eq!(dispatches[0].leader, ticket.index());
-    let lease = granted(&mut interactive);
-    assert!(deferred.poll(&mut cx()).is_pending());
+    let permit = granted(&mut interactive);
+    assert!(background.poll(&mut cx()).is_pending());
     assert_eq!(pool.status().queued(), queued_bit(Priority::Background));
     pool.complete(&dispatches[0]);
     drop(critical);
-    drop(lease);
+    drop(permit);
     tick(&mut scheduler);
-    let lease = granted(&mut deferred);
+    let permit = granted(&mut background);
     assert_eq!(pool.status().queued(), 0);
-    drop((lease, interactive, deferred, ticket, held));
+    drop((permit, interactive, background, ticket, held));
     tick(&mut scheduler);
     assert_eq!(pool.status(), crate::ledger::PoolStatus::new(8));
 }
@@ -224,7 +224,7 @@ fn a_lease_does_not_jump_a_trip_waiting_at_its_rank_or_above() {
 fn urgency_order_holds_under_contention() {
     let (pool, mut scheduler) = pool(1);
     let held = fast(&pool, Profile::write());
-    let mut deferred = queued(&pool, at(Priority::Background));
+    let mut background = queued(&pool, at(Priority::Background));
     let mut interactive = queued(&pool, at(Priority::Interactive));
     let mut critical = queued(&pool, at(Priority::Critical));
     assert!(tick(&mut scheduler).is_empty());
@@ -236,29 +236,29 @@ fn urgency_order_holds_under_contention() {
     let mut late = queued(&pool, at(Priority::Interactive));
     drop(held);
     tick(&mut scheduler);
-    let lease = granted(&mut critical);
+    let permit = granted(&mut critical);
     assert!(interactive.poll(&mut cx()).is_pending());
-    assert!(deferred.poll(&mut cx()).is_pending());
-    drop(lease);
+    assert!(background.poll(&mut cx()).is_pending());
+    drop(permit);
     tick(&mut scheduler);
-    let lease = granted(&mut interactive);
+    let permit = granted(&mut interactive);
     assert!(late.poll(&mut cx()).is_pending());
-    assert!(deferred.poll(&mut cx()).is_pending());
+    assert!(background.poll(&mut cx()).is_pending());
     assert_eq!(
         pool.status().queued(),
         queued_bit(INTERACTIVE) | queued_bit(Priority::Background),
         "critical has nothing waiting now"
     );
-    drop(lease);
+    drop(permit);
     tick(&mut scheduler);
-    let lease = granted(&mut late);
-    drop(lease);
+    let permit = granted(&mut late);
+    drop(permit);
     tick(&mut scheduler);
-    let lease = granted(&mut deferred);
+    let permit = granted(&mut background);
     assert_eq!(pool.status().queued(), 0);
-    drop(lease);
+    drop(permit);
     tick(&mut scheduler);
-    drop((critical, interactive, late, deferred));
+    drop((critical, interactive, late, background));
     assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
 }
 
@@ -267,7 +267,7 @@ fn an_overdue_deferred_trip_holds_back_interactive_leases_too() {
     let (pool, mut scheduler) = pool(4);
     // Deferred may hold three of the four slots; fill those three.
     let held = [(); 3].map(|()| fast(&pool, Profile::write()));
-    let mut deferred = queued(&pool, at(Priority::Background));
+    let mut background = queued(&pool, at(Priority::Background));
     tick(&mut scheduler);
     assert_eq!(pool.status().queued(), queued_bit(Priority::Background));
     // An interactive lease may pass a deferred trip.
@@ -289,8 +289,8 @@ fn an_overdue_deferred_trip_holds_back_interactive_leases_too() {
     let [first, ..] = held;
     drop(first);
     scheduler.tick(later, &mut |_| unreachable!());
-    let lease = granted(&mut deferred);
-    drop((lease, deferred, interactive));
+    let permit = granted(&mut background);
+    drop((permit, background, interactive));
 }
 
 #[test]
@@ -335,12 +335,12 @@ fn a_lease_that_said_the_pool_was_full_is_not_polled_again() {
 }
 
 fn fast_or_none<'a>(pool: &'a Pool<Req, Res>, profile: Profile) -> Option<Permit<'a, Req, Res>> {
-    let mut leasing = pool.acquire(profile);
-    if leasing.index() != 0 {
+    let mut acquire = pool.acquire(profile);
+    if acquire.index() != 0 {
         return None;
     }
-    match leasing.poll(&mut cx()) {
-        Poll::Ready(lease) => lease.ok(),
+    match acquire.poll(&mut cx()) {
+        Poll::Ready(permit) => permit.ok(),
         Poll::Pending => None,
     }
 }
@@ -367,19 +367,19 @@ fn a_fence_stops_leases_and_waits_for_the_ones_out_to_drain() {
     assert!(job.poll(&mut cx()).is_pending(), "one still out");
     drop(second);
     tick(&mut scheduler);
-    let lease = granted(&mut job);
-    assert!(lease.exclusive());
+    let permit = granted(&mut job);
+    assert!(permit.exclusive());
     assert_eq!(pool.status().exclusive(), ExclusiveState::Held);
     assert!(fast_or_none(&pool, Profile::write()).is_none(), "fenced");
-    drop(lease);
+    drop(permit);
     assert_eq!(
         pool.status().exclusive(),
         ExclusiveState::Open,
         "lowered by the drop"
     );
     tick(&mut scheduler);
-    let lease = granted(&mut blocked);
-    drop((lease, blocked, job));
+    let permit = granted(&mut blocked);
+    drop((permit, blocked, job));
     tick(&mut scheduler);
     assert_eq!(pool.status(), crate::ledger::PoolStatus::new(2));
 }
@@ -388,17 +388,17 @@ fn a_fence_stops_leases_and_waits_for_the_ones_out_to_drain() {
 fn the_floor_sends_leases_below_it_to_the_scheduler() {
     let (pool, mut scheduler) = pool(2);
     pool.shared().status.raise_floor(INTERACTIVE);
-    let mut deferred = queued(&pool, at(Priority::Background));
+    let mut background = queued(&pool, at(Priority::Background));
     drop(fast(&pool, Profile::write()));
     assert!(tick(&mut scheduler).is_empty());
     assert!(
-        deferred.poll(&mut cx()).is_pending(),
+        background.poll(&mut cx()).is_pending(),
         "shed while the floor is up"
     );
     pool.shared().status.lower_floor(Priority::BestEffort);
     tick(&mut scheduler);
-    drop(granted(&mut deferred));
-    drop(deferred);
+    drop(granted(&mut background));
+    drop(background);
     tick(&mut scheduler);
     assert_eq!(pool.status().busy(), 0);
 }
@@ -407,10 +407,10 @@ fn the_floor_sends_leases_below_it_to_the_scheduler() {
 fn a_leasing_dropped_before_its_grant_leaves_the_slot_to_the_next() {
     let (pool, mut scheduler) = pool(1);
     let held = fast(&pool, Profile::write());
-    let leasing = queued(&pool, Profile::write());
-    let index = leasing.index();
+    let acquire = queued(&pool, Profile::write());
+    let index = acquire.index();
     assert!(tick(&mut scheduler).is_empty());
-    drop(leasing);
+    drop(acquire);
     drop(held);
     // The trip departs to nobody: the scheduler completes it at once.
     assert!(tick(&mut scheduler).is_empty());
@@ -427,9 +427,9 @@ fn a_leasing_dropped_before_its_grant_leaves_the_slot_to_the_next() {
 fn a_leasing_dropped_while_still_waiting_is_refused_and_freed() {
     let (pool, mut scheduler) = pool(1);
     let held = fast(&pool, Profile::write());
-    let leasing = queued(&pool, Profile::write());
-    let index = leasing.index();
-    drop(leasing);
+    let acquire = queued(&pool, Profile::write());
+    let index = acquire.index();
+    drop(acquire);
     assert!(
         tick(&mut scheduler).is_empty(),
         "cancelled: refused, not seated"
@@ -443,8 +443,8 @@ fn a_leasing_dropped_while_still_waiting_is_refused_and_freed() {
 fn a_leasing_dropped_after_its_grant_completes_it() {
     let (pool, mut scheduler) = pool(1);
     let held = fast(&pool, Profile::write());
-    let leasing = queued(&pool, Profile::write());
-    let index = leasing.index();
+    let acquire = queued(&pool, Profile::write());
+    let index = acquire.index();
     tick(&mut scheduler);
     drop(held);
     tick(&mut scheduler);
@@ -457,7 +457,7 @@ fn a_leasing_dropped_after_its_grant_completes_it() {
             .is_some()
     );
     assert_eq!(pool.status().busy(), 1, "granted, held");
-    drop(leasing);
+    drop(acquire);
     assert_eq!(pool.status().busy(), 0, "completed by the drop");
     tick(&mut scheduler);
     assert!(!pool.shared().requests.is_claimed(index));
@@ -468,13 +468,13 @@ fn a_refused_lease_resolves_to_none() {
     let (pool, mut scheduler) = pool(1);
     // Opportunistic work with no room is turned away.
     let held = fast(&pool, Profile::write());
-    let mut opportunistic = queued(&pool, at(Priority::BestEffort));
+    let mut best_effort = queued(&pool, at(Priority::BestEffort));
     tick(&mut scheduler);
     assert!(matches!(
-        opportunistic.poll(&mut cx()),
+        best_effort.poll(&mut cx()),
         Poll::Ready(Err(crate::Error::Rejected))
     ));
-    drop(opportunistic);
+    drop(best_effort);
     drop(held);
     // An open-ended hold is kept out by the default policy, here and at the scheduler.
     let feed = Profile::new(
@@ -483,13 +483,13 @@ fn a_refused_lease_resolves_to_none() {
         Sharing::Unshared,
         Priority::Interactive,
     );
-    let mut leasing = queued(&pool, feed);
+    let mut acquire = queued(&pool, feed);
     tick(&mut scheduler);
     assert!(matches!(
-        leasing.poll(&mut cx()),
+        acquire.poll(&mut cx()),
         Poll::Ready(Err(crate::Error::Rejected))
     ));
-    drop(leasing);
+    drop(acquire);
     assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
     assert!((1..=32).all(|index| !pool.shared().requests.is_claimed(index)));
 }
@@ -499,7 +499,7 @@ fn dispatched_requests_still_go_to_the_dispatch_closure() {
     let (pool, mut scheduler) = pool(2);
     let held = [(); 2].map(|()| fast(&pool, Profile::write()));
     let ticket = pool.submit(Submission::new(Profile::write(), "dispatched"));
-    let mut leasing = queued(&pool, Profile::write());
+    let mut acquire = queued(&pool, Profile::write());
     drop(held);
     let dispatches = tick(&mut scheduler);
     assert_eq!(dispatches.len(), 1, "only the submitted request");
@@ -507,14 +507,14 @@ fn dispatched_requests_still_go_to_the_dispatch_closure() {
     assert_eq!(pool.payload(dispatches[0].leader), Some("dispatched"));
     assert_eq!(pool.respond(dispatches[0].leader, 7), Ok(()));
     pool.complete(&dispatches[0]);
-    let lease = granted(&mut leasing);
+    let permit = granted(&mut acquire);
     tick(&mut scheduler);
     let mut ticket = ticket;
     match Pin::new(&mut ticket).poll(&mut cx()) {
-        Poll::Ready(Outcome::Done(answer)) => assert_eq!(*answer, 7),
+        Poll::Ready(Outcome::Done(response)) => assert_eq!(*response, 7),
         other => panic!("{other:?}"),
     }
-    drop((lease, leasing, ticket));
+    drop((permit, acquire, ticket));
 }
 
 #[test]
@@ -545,7 +545,7 @@ fn a_lease_from_a_thread_is_woken_by_a_driver_thread() {
     let held = fast(&pool, Profile::write());
     thread::scope(|scope| {
         let waiter = scope.spawn(|| {
-            let mut leasing = pool.acquire(Profile::write());
+            let mut acquire = pool.acquire(Profile::write());
             let me = thread::current();
             struct Unpark(thread::Thread);
             impl Wake for Unpark {
@@ -557,8 +557,8 @@ fn a_lease_from_a_thread_is_woken_by_a_driver_thread() {
             let mut cx = Context::from_waker(&waker);
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                if let Poll::Ready(lease) = leasing.poll(&mut cx) {
-                    break lease.expect("granted").slot();
+                if let Poll::Ready(permit) = acquire.poll(&mut cx) {
+                    break permit.expect("granted").slot();
                 }
                 assert!(Instant::now() < deadline, "never granted");
                 thread::park_timeout(Duration::from_millis(100));
@@ -597,23 +597,23 @@ fn leases_from_many_threads_never_hold_more_than_the_slots() {
                 }
                 let waker = Waker::from(Arc::new(Unpark(thread::current())));
                 let mut cx = Context::from_waker(&waker);
-                let urgency = [
+                let priority = [
                     Priority::Background,
                     Priority::Interactive,
                     Priority::Critical,
                 ][caller % 3];
                 let rounds = if cfg!(miri) { 20 } else { 2_000 };
                 for i in 0..rounds {
-                    let mut leasing = pool.acquire(at(urgency));
+                    let mut acquire = pool.acquire(at(priority));
                     let deadline = Instant::now() + Duration::from_secs(10);
-                    let lease = loop {
-                        if let Poll::Ready(lease) = leasing.poll(&mut cx) {
-                            break lease.expect("nothing here is refused");
+                    let permit = loop {
+                        if let Poll::Ready(permit) = acquire.poll(&mut cx) {
+                            break permit.expect("nothing here is refused");
                         }
                         assert!(Instant::now() < deadline, "a lease was never granted");
                         thread::park_timeout(Duration::from_millis(1));
                     };
-                    if lease.queued() {
+                    if permit.queued() {
                         granted.fetch_add(1, Ordering::Relaxed);
                     }
                     let now = holding.fetch_add(1, Ordering::AcqRel) + 1;
@@ -622,7 +622,7 @@ fn leases_from_many_threads_never_hold_more_than_the_slots() {
                         thread::yield_now();
                     }
                     holding.fetch_sub(1, Ordering::AcqRel);
-                    drop(lease);
+                    drop(permit);
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
@@ -672,7 +672,7 @@ fn leases_from_many_threads_never_hold_more_than_the_slots() {
 fn a_give_back_rings_only_if_the_slot_could_serve_what_waits() {
     let (pool, mut scheduler) = pool(8);
     let mut held: Vec<_> = (0..6).map(|_| fast(&pool, Profile::write())).collect();
-    let mut deferred = queued(&pool, at(Priority::Background));
+    let mut background = queued(&pool, at(Priority::Background));
     assert!(tick(&mut scheduler).is_empty());
     assert_eq!(pool.status().queued(), queued_bit(Priority::Background));
     assert!(scheduler.try_park());
@@ -689,8 +689,8 @@ fn a_give_back_rings_only_if_the_slot_could_serve_what_waits() {
         "five busy: deferred work fits"
     );
     tick(&mut scheduler);
-    let lease = granted(&mut deferred);
-    drop((lease, deferred, held));
+    let permit = granted(&mut background);
+    drop((permit, background, held));
     tick(&mut scheduler);
     assert_eq!(pool.status(), crate::ledger::PoolStatus::new(8));
 }
@@ -702,7 +702,7 @@ fn an_undo_owes_a_ring_only_if_it_leaves_room_for_what_waits() {
     // deferred lease waits, and marks.
     let (pool, mut scheduler) = pool(4);
     let mut held: Vec<_> = (0..4).map(|_| fast(&pool, Profile::write())).collect();
-    let mut deferred = queued(&pool, at(Priority::Background));
+    let mut background = queued(&pool, at(Priority::Background));
     tick(&mut scheduler);
     assert_eq!(pool.status().queued(), queued_bit(Priority::Background));
     assert!(scheduler.try_park());
@@ -725,8 +725,8 @@ fn an_undo_owes_a_ring_only_if_it_leaves_room_for_what_waits() {
     // the room it found, which the waiting deferred work could use, so it owes a ring.
     assert_eq!(take(pool.shared(), at(Priority::Background), 1), Err(true));
     tick(&mut scheduler);
-    let lease = granted(&mut deferred);
-    drop((lease, deferred, held));
+    let permit = granted(&mut background);
+    drop((permit, background, held));
     tick(&mut scheduler);
     assert_eq!(pool.status(), crate::ledger::PoolStatus::new(4));
 }
@@ -738,7 +738,7 @@ fn an_undo_owes_a_ring_only_if_it_leaves_room_for_what_waits() {
 fn a_give_back_rings_by_the_limits_published_last() {
     let (pool, mut scheduler) = pool(8);
     let mut held: Vec<_> = (0..7).map(|_| fast(&pool, Profile::write())).collect();
-    let mut deferred = queued(&pool, at(Priority::Background));
+    let mut background = queued(&pool, at(Priority::Background));
     tick(&mut scheduler);
     assert_eq!(pool.status().queued(), queued_bit(Priority::Background));
     scheduler.policy_mut().slot_limits[Priority::Background.index()] = 7;
@@ -753,8 +753,8 @@ fn a_give_back_rings_by_the_limits_published_last() {
         "six busy: room under the new limit"
     );
     tick(&mut scheduler);
-    let lease = granted(&mut deferred);
-    drop((lease, deferred, held));
+    let permit = granted(&mut background);
+    drop((permit, background, held));
     tick(&mut scheduler);
 }
 
@@ -767,7 +767,7 @@ fn an_overdue_deferred_trip_holds_back_interactive_leases_only_when_next_in_line
     // Eight slots; deferred work is admitted while fewer than six are busy. Seven held.
     let (pool, mut scheduler) = pool(8);
     let mut held: Vec<_> = (0..7).map(|_| fast(&pool, Profile::write())).collect();
-    let mut deferred = queued(&pool, at(Priority::Background));
+    let mut background = queued(&pool, at(Priority::Background));
     tick(&mut scheduler);
     let later = still() + scheduler.policy().starvation_timeout * 2;
     scheduler.tick(later, &mut |_| unreachable!());
@@ -795,10 +795,10 @@ fn an_overdue_deferred_trip_holds_back_interactive_leases_only_when_next_in_line
         "five busy: room for the deferred trip"
     );
     scheduler.tick(later, &mut |_| unreachable!());
-    let first = granted(&mut deferred);
+    let first = granted(&mut background);
     let second = granted(&mut interactive);
     assert_eq!(pool.status().queued(), 0, "nothing waits");
-    drop((first, second, deferred, interactive, held));
+    drop((first, second, background, interactive, held));
     tick(&mut scheduler);
     assert_eq!(pool.status(), crate::ledger::PoolStatus::new(8));
 }

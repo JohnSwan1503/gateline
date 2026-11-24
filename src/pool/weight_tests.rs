@@ -20,9 +20,9 @@ use crate::{
     profile::{
         Effect,
         Hold,
+        Priority,
         Profile,
         Sharing,
-        Urgency,
     },
     request::Role,
     scheduler::still,
@@ -57,8 +57,8 @@ fn work(weight: u16) -> Submission<P> {
     Submission::new(Profile::write(), "work").weighing(weight)
 }
 
-fn at(urgency: Urgency) -> Profile {
-    Profile::write().with_urgency(urgency)
+fn at(urgency: Priority) -> Profile {
+    Profile::write().with_priority(urgency)
 }
 
 /// A lease the fast path took at once.
@@ -122,7 +122,7 @@ fn work_waits_while_the_weight_in_flight_is_at_its_mark_and_goes_when_it_is_unde
     assert_eq!((ledger.busy(), ledger.weight()), (2, 12));
     assert_eq!(
         ledger.queued(),
-        queued_bit(Urgency::Interactive),
+        queued_bit(Priority::Interactive),
         "the third waits, with two slots free, and its rank is marked"
     );
     assert_eq!(c.state(), State::Seated);
@@ -145,8 +145,8 @@ fn each_urgency_goes_by_its_own_mark() {
     let (pool, mut scheduler) = marked([0, 5, 20, u32::MAX]);
     let _held = pool.submit(work(6));
     assert_eq!(pass(&mut scheduler).len(), 1);
-    let deferred = pool.submit(Submission::new(at(Urgency::Deferred), "work"));
-    let mut shed = pool.submit(Submission::new(at(Urgency::Opportunistic), "work"));
+    let deferred = pool.submit(Submission::new(at(Priority::Background), "work"));
+    let mut shed = pool.submit(Submission::new(at(Priority::BestEffort), "work"));
     let interactive = pool.submit(work(30));
     let departures = pass(&mut scheduler);
     assert_eq!(departures.len(), 1);
@@ -161,11 +161,11 @@ fn each_urgency_goes_by_its_own_mark() {
         "opportunistic work at its mark is turned away, as with no slot"
     );
     assert_eq!(pool.ledger().weight(), 36);
-    assert_eq!(pool.ledger().queued(), queued_bit(Urgency::Deferred));
+    assert_eq!(pool.ledger().queued(), queued_bit(Priority::Background));
 
     // Thirty-six is over interactive work's mark too. Critical work has none.
     let next = pool.submit(work(1));
-    let critical = pool.submit(Submission::new(at(Urgency::Critical), "work").weighing(u16::MAX));
+    let critical = pool.submit(Submission::new(at(Priority::Critical), "work").weighing(u16::MAX));
     let departures = pass(&mut scheduler);
     assert_eq!(departures.len(), 1);
     assert_eq!(departures[0].leader, critical.index());
@@ -173,7 +173,7 @@ fn each_urgency_goes_by_its_own_mark() {
     assert_eq!(pool.ledger().weight(), 36 + u32::from(u16::MAX));
     assert_eq!(
         pool.ledger().queued(),
-        queued_bit(Urgency::Deferred) | queued_bit(Urgency::Interactive)
+        queued_bit(Priority::Background) | queued_bit(Priority::Interactive)
     );
 }
 
@@ -186,9 +186,9 @@ fn a_give_back_rings_only_when_it_brings_the_weight_under_a_waiting_ranks_mark()
     let three = fast(&pool, Profile::write(), 3);
     let two = fast(&pool, Profile::write(), 2);
     assert_eq!(pool.ledger().weight(), 9);
-    let mut deferred = queued(&pool, at(Urgency::Deferred), 1);
+    let mut deferred = queued(&pool, at(Priority::Background), 1);
     assert!(pass(&mut scheduler).is_empty());
-    assert_eq!(pool.ledger().queued(), queued_bit(Urgency::Deferred));
+    assert_eq!(pool.ledger().queued(), queued_bit(Priority::Background));
     assert!(scheduler.park());
 
     drop(two);
@@ -388,14 +388,14 @@ fn what_passes_a_fence_and_the_job_behind_it_move_no_weight() {
         Effect::Exclusive,
         Hold::Brief,
         Sharing::Unshared,
-        Urgency::Interactive,
+        Priority::Interactive,
     );
     let _job = pool.submit(Submission::new(exclusive, "job").weighing(500));
     assert!(
         pass(&mut scheduler).is_empty(),
         "the fence is up, and drains"
     );
-    let _probe = pool.submit(Submission::new(at(Urgency::Critical), "probe").weighing(700));
+    let _probe = pool.submit(Submission::new(at(Priority::Critical), "probe").weighing(700));
     let passing = pass(&mut scheduler);
     assert_eq!(passing.len(), 1, "the probe passes the fence");
     assert!(passing[0].passing);
@@ -455,7 +455,7 @@ fn new_marks_reach_leases_at_the_next_pass() {
     assert!(pass(&mut scheduler).is_empty());
     scheduler.policy_mut().weights = [u32::MAX; 4];
     assert_eq!(
-        scheduler.policy().limit(Urgency::Interactive),
+        scheduler.policy().limit(Priority::Interactive),
         Limit::slots(4)
     );
     pass(&mut scheduler);

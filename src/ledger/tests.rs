@@ -9,12 +9,12 @@ use std::{
 
 use super::*;
 
-const I: Urgency = Urgency::Interactive;
+const I: Priority = Priority::Interactive;
 /// The weight lane, full.
 const WEIGHT_ALL: u32 = (1 << WEIGHT_BITS) - 1;
 
 fn pools() -> impl Iterator<Item = Ledger> {
-    Urgency::ALL.into_iter().flat_map(|floor| {
+    Priority::ALL.into_iter().flat_map(|floor| {
         Fence::ALL.into_iter().flat_map(move |fence| {
             [
                 (0, 0, 0),
@@ -71,10 +71,10 @@ fn new_is_empty_open_and_admits_everything() {
     let pool = Ledger::new(8);
     assert_eq!((pool.busy(), pool.passing(), pool.slots()), (0, 0, 8));
     assert_eq!(pool.weight(), 0);
-    assert_eq!(pool.floor(), Urgency::Opportunistic);
+    assert_eq!(pool.floor(), Priority::BestEffort);
     assert_eq!(pool.fence(), Fence::Open);
     assert_eq!(pool.free(), 8);
-    for urgency in Urgency::ALL {
+    for urgency in Priority::ALL {
         assert!(pool.admits(urgency, Limit::slots(8)), "{urgency:?}");
         assert!(!pool.admits(urgency, Limit::slots(0)), "a limit of none");
     }
@@ -84,17 +84,17 @@ fn new_is_empty_open_and_admits_everything() {
 
 #[test]
 fn admits_checks_floor_fence_limit_and_room() {
-    let pool = Ledger::new(4).floor_raised(Urgency::Deferred);
+    let pool = Ledger::new(4).floor_raised(Priority::Background);
     assert!(
-        !pool.admits(Urgency::Opportunistic, Limit::slots(4)),
+        !pool.admits(Priority::BestEffort, Limit::slots(4)),
         "below the floor"
     );
     assert!(
-        pool.admits(Urgency::Deferred, Limit::slots(4)),
+        pool.admits(Priority::Background, Limit::slots(4)),
         "at the floor"
     );
     assert!(
-        pool.admits(Urgency::Critical, Limit::slots(4)),
+        pool.admits(Priority::Critical, Limit::slots(4)),
         "never below it"
     );
     assert!(
@@ -118,7 +118,10 @@ fn admits_checks_floor_fence_limit_and_room() {
         "over for a moment"
     );
     let fenced = pool.taken(1).raised();
-    assert!(!fenced.admits(Urgency::Critical, Limit::slots(4)), "fenced");
+    assert!(
+        !fenced.admits(Priority::Critical, Limit::slots(4)),
+        "fenced"
+    );
     assert!(fenced.admits_past(1));
     assert!(
         !fenced.passed().admits_past(1),
@@ -140,19 +143,21 @@ fn value_moves_match_the_atomic_ones() {
     assert_eq!(pool.passed().passing_released(), pool);
     assert_eq!(pool.floor_raised(I).floor(), I);
     assert_eq!(
-        pool.floor_raised(I).floor_raised(Urgency::Deferred).floor(),
+        pool.floor_raised(I)
+            .floor_raised(Priority::Background)
+            .floor(),
         I,
         "never lowers"
     );
     assert_eq!(
         pool.floor_raised(I)
-            .floor_lowered(Urgency::Deferred)
+            .floor_lowered(Priority::Background)
             .floor(),
-        Urgency::Deferred
+        Priority::Background
     );
     assert_eq!(
         pool.floor_lowered(I).floor(),
-        Urgency::Opportunistic,
+        Priority::BestEffort,
         "never raises"
     );
     assert_eq!(pool.raised().fence(), Fence::Raised);
@@ -190,14 +195,14 @@ fn every_pool_has_a_word_of_its_own_and_reads_back() {
 fn every_word_is_a_pool() {
     let pool = AtomicLedger::new(Ledger::new(8));
     for (bits, floor) in [
-        (0b000, Urgency::Opportunistic),
-        (0b001, Urgency::Deferred),
-        (0b010, Urgency::Deferred),
-        (0b100, Urgency::Deferred),
+        (0b000, Priority::BestEffort),
+        (0b001, Priority::Background),
+        (0b010, Priority::Background),
+        (0b100, Priority::Background),
         (0b011, I),
         (0b101, I),
         (0b110, I),
-        (0b111, Urgency::Critical),
+        (0b111, Priority::Critical),
     ] {
         assert_eq!(pool.pool(bits).floor(), floor, "{bits:#05b}");
     }
@@ -216,7 +221,7 @@ fn every_word_is_a_pool() {
     );
     assert_eq!(
         (full.floor(), full.fence()),
-        (Urgency::Critical, Fence::Held)
+        (Priority::Critical, Fence::Held)
     );
 }
 
@@ -230,18 +235,18 @@ fn lanes_sit_where_the_docs_say() {
     assert_eq!(pool.floor_raised(I).to_bits(), floor_lane(I));
     assert_eq!(pool.raised().to_bits(), fence_lane(Fence::Raised));
     assert_eq!(
-        Ledger::of(3, 2, Urgency::Critical, Fence::Held, 8)
+        Ledger::of(3, 2, Priority::Critical, Fence::Held, 8)
             .with_queued(0b1010)
             .with_weight(9)
             .to_bits(),
         busy_lane(3)
             | passing_lane(2)
-            | floor_lane(Urgency::Critical)
+            | floor_lane(Priority::Critical)
             | fence_lane(Fence::Held)
             | queue_lane(0b1010)
             | weight_lane(9)
     );
-    assert_eq!(floor_lane(Urgency::Critical), 0b111, "bits 0..3");
+    assert_eq!(floor_lane(Priority::Critical), 0b111, "bits 0..3");
     assert_eq!(queue_lane(0b1111), 0b1111 << 3, "bits 3..7");
     assert_eq!(fence_lane(Fence::Held), 0b11 << 7, "bits 7..9");
     assert_eq!(busy_lane(1), 1 << 9);
@@ -256,7 +261,7 @@ fn lanes_sit_where_the_docs_say() {
 /// going too far: the carry or the borrow stays among the counts, and runs off the end.
 #[test]
 fn a_carry_or_a_borrow_stays_among_the_counts() {
-    for floor in Urgency::ALL {
+    for floor in Priority::ALL {
         for fence in Fence::ALL {
             for queued in [0, 0b1111] {
                 let of = |busy, passing, weight| {
@@ -345,7 +350,7 @@ fn the_release_that_drains_a_raised_fence_knows_it() {
     );
     assert_eq!(pool.load().fence(), Fence::Raised);
     assert!(
-        pool.take(Urgency::Critical, 1, Limit::slots(4)).is_err(),
+        pool.take(Priority::Critical, 1, Limit::slots(4)).is_err(),
         "fenced, even for critical"
     );
     assert!(!pool.release(1).last_out(), "one still in");
@@ -364,8 +369,7 @@ fn the_release_that_drains_a_raised_fence_knows_it() {
     assert_eq!(pool.lower().fence(), Fence::Held);
     assert_eq!(pool.load(), Ledger::new(4));
     assert!(
-        pool.take(Urgency::Opportunistic, 1, Limit::slots(4))
-            .is_ok(),
+        pool.take(Priority::BestEffort, 1, Limit::slots(4)).is_ok(),
         "open again"
     );
     assert!(pool.take_bypass(1).is_err(), "nothing to pass while open");
@@ -382,26 +386,25 @@ fn the_release_that_drains_a_raised_fence_knows_it() {
 fn the_floor_moves_both_ways_and_stays_an_urgency() {
     let pool = AtomicLedger::new(Ledger::new(4));
     assert_eq!(
-        pool.raise_floor(Urgency::Deferred).floor(),
-        Urgency::Opportunistic
+        pool.raise_floor(Priority::Background).floor(),
+        Priority::BestEffort
     );
     assert!(
-        pool.take(Urgency::Opportunistic, 1, Limit::slots(4))
-            .is_err(),
+        pool.take(Priority::BestEffort, 1, Limit::slots(4)).is_err(),
         "shed"
     );
-    assert!(pool.take(Urgency::Deferred, 1, Limit::slots(4)).is_ok());
+    assert!(pool.take(Priority::Background, 1, Limit::slots(4)).is_ok());
     pool.raise_floor(I);
     assert_eq!(pool.load().floor(), I);
-    assert_eq!(pool.raise_floor(Urgency::Deferred).floor(), I);
+    assert_eq!(pool.raise_floor(Priority::Background).floor(), I);
     assert_eq!(pool.load().floor(), I, "raising lower is a no-op");
-    assert_eq!(pool.lower_floor(Urgency::Critical).floor(), I);
+    assert_eq!(pool.lower_floor(Priority::Critical).floor(), I);
     assert_eq!(pool.load().floor(), I, "lowering higher is a no-op");
-    pool.lower_floor(Urgency::Deferred);
-    assert_eq!(pool.load().floor(), Urgency::Deferred);
+    pool.lower_floor(Priority::Background);
+    assert_eq!(pool.load().floor(), Priority::Background);
     assert_eq!(pool.load().busy(), 1, "the rest of the word is kept");
-    for a in Urgency::ALL {
-        for b in Urgency::ALL {
+    for a in Priority::ALL {
+        for b in Priority::ALL {
             let pool = AtomicLedger::new(Ledger::new(1).floor_raised(a));
             pool.raise_floor(b);
             assert_eq!(pool.load().floor(), a.max(b), "OR is max");
@@ -486,7 +489,7 @@ fn debug_shows_the_pool_not_the_word() {
 
 #[test]
 fn the_queue_lane_sits_above_the_floor_and_each_moves_alone() {
-    for floor in Urgency::ALL {
+    for floor in Priority::ALL {
         for queued in 0..16u8 {
             let pool = Ledger::new(8).floor_raised(floor).with_queued(queued);
             assert_eq!((pool.floor(), pool.queued()), (floor, queued));
@@ -495,15 +498,15 @@ fn the_queue_lane_sits_above_the_floor_and_each_moves_alone() {
                 u64::from(floor.discriminant()) | u64::from(queued) << 3
             );
             let atomic = AtomicLedger::new(pool);
-            atomic.raise_floor(Urgency::Critical);
+            atomic.raise_floor(Priority::Critical);
             assert_eq!(
                 atomic.load().queued(),
                 queued,
                 "raising the floor keeps the queue"
             );
-            atomic.lower_floor(Urgency::Opportunistic);
+            atomic.lower_floor(Priority::BestEffort);
             assert_eq!(atomic.load().queued(), queued, "lowering it too");
-            assert_eq!(atomic.load().floor(), Urgency::Opportunistic);
+            assert_eq!(atomic.load().floor(), Priority::BestEffort);
             atomic.raise_floor(floor);
             assert_eq!(
                 atomic.queue(0b1111).queued(),
@@ -514,7 +517,7 @@ fn the_queue_lane_sits_above_the_floor_and_each_moves_alone() {
             atomic.dequeue(0b1111);
             assert_eq!(atomic.load(), pool.with_queued(0), "and so does dequeueing");
             assert_eq!(
-                pool.floor_raised(Urgency::Critical)
+                pool.floor_raised(Priority::Critical)
                     .floor_lowered(floor)
                     .queued(),
                 queued,
@@ -527,7 +530,7 @@ fn the_queue_lane_sits_above_the_floor_and_each_moves_alone() {
 #[test]
 fn a_lease_is_admitted_only_with_nothing_queued_at_or_above_it() {
     let pool = Ledger::new(8);
-    for urgency in Urgency::ALL {
+    for urgency in Priority::ALL {
         assert!(
             pool.admits_lease(urgency, Limit::slots(8)),
             "nothing queued"
@@ -537,34 +540,34 @@ fn a_lease_is_admitted_only_with_nothing_queued_at_or_above_it() {
             queued_bit(urgency)
         );
     }
-    let deferred = pool.with_queued(queued_bit(Urgency::Deferred));
-    assert!(!deferred.admits_lease(Urgency::Opportunistic, Limit::slots(8)));
+    let deferred = pool.with_queued(queued_bit(Priority::Background));
+    assert!(!deferred.admits_lease(Priority::BestEffort, Limit::slots(8)));
     assert!(
-        !deferred.admits_lease(Urgency::Deferred, Limit::slots(8)),
+        !deferred.admits_lease(Priority::Background, Limit::slots(8)),
         "its own rank"
     );
     assert!(deferred.admits_lease(I, Limit::slots(8)), "above it");
-    assert!(deferred.admits_lease(Urgency::Critical, Limit::slots(8)));
+    assert!(deferred.admits_lease(Priority::Critical, Limit::slots(8)));
     assert!(
-        deferred.admits(Urgency::Deferred, Limit::slots(8)),
+        deferred.admits(Priority::Background, Limit::slots(8)),
         "the scheduler's own take ignores it"
     );
-    let critical = pool.with_queued(queued_bit(Urgency::Critical));
+    let critical = pool.with_queued(queued_bit(Priority::Critical));
     assert!(
-        Urgency::ALL
+        Priority::ALL
             .iter()
             .all(|&u| !critical.admits_lease(u, Limit::slots(8)))
     );
     assert!(
         !pool
             .raised()
-            .admits_lease(Urgency::Critical, Limit::slots(8)),
+            .admits_lease(Priority::Critical, Limit::slots(8)),
         "fenced"
     );
     assert!(
         !pool
             .floor_raised(I)
-            .admits_lease(Urgency::Deferred, Limit::slots(8)),
+            .admits_lease(Priority::Background, Limit::slots(8)),
         "below the floor"
     );
     assert!(
@@ -580,17 +583,21 @@ fn a_lease_is_admitted_only_with_nothing_queued_at_or_above_it() {
         .expect_err("marked at its rank");
     assert_eq!(undone.busy(), 2, "added, then undone");
     assert!(undone.awaited(), "an undo the scheduler may wait on");
-    assert!(atomic.lease(Urgency::Deferred, 1, Limit::slots(2)).is_err());
+    assert!(
+        atomic
+            .lease(Priority::Background, 1, Limit::slots(2))
+            .is_err()
+    );
     assert_eq!(atomic.load().busy(), 1, "every undo undone");
     assert_eq!(
         atomic
-            .lease(Urgency::Critical, 1, Limit::slots(2))
+            .lease(Priority::Critical, 1, Limit::slots(2))
             .map(|p| p.busy()),
         Ok(1)
     );
     assert_eq!(atomic.load().busy(), 2);
     let undone = atomic
-        .lease(Urgency::Critical, 1, Limit::slots(2))
+        .lease(Priority::Critical, 1, Limit::slots(2))
         .expect_err("full");
     assert_eq!(undone.busy(), 3, "over for a moment, and put back");
     assert_eq!(atomic.load().busy(), 2);
@@ -600,10 +607,7 @@ fn a_lease_is_admitted_only_with_nothing_queued_at_or_above_it() {
 fn a_release_is_awaited_while_trips_are_queued_or_a_fence_drains() {
     let pool = Ledger::new(4).taken(1);
     assert!(!pool.awaited(), "nobody waits on it");
-    assert!(
-        pool.with_queued(queued_bit(Urgency::Opportunistic))
-            .awaited()
-    );
+    assert!(pool.with_queued(queued_bit(Priority::BestEffort)).awaited());
     assert!(
         pool.raised().awaited(),
         "an exclusive job waits for the drain"

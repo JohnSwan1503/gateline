@@ -40,14 +40,14 @@ use crate::{
 type P = &'static str;
 type A = u32;
 
-const INTERACTIVE: Urgency = Urgency::Interactive;
+const INTERACTIVE: Priority = Priority::Interactive;
 
 fn pool(slots: u16) -> (Pool<P, A>, Scheduler<P, A>) {
     Pool::new(slots, 32, Policy::for_slots(slots))
 }
 
-fn at(urgency: Urgency) -> Profile {
-    Profile::write().with_urgency(urgency)
+fn at(urgency: Priority) -> Profile {
+    Profile::write().with_priority(urgency)
 }
 
 /// A pass, collecting what it dispatches. By a clock that stands still: deferred work is
@@ -189,9 +189,9 @@ fn a_lease_does_not_jump_a_trip_waiting_at_its_rank_or_above() {
     assert_eq!(pool.ledger().busy(), 5, "three free, under every limit");
     // Interactive and deferred leases do not take them ahead of the waiting trip...
     let mut interactive = queued(&pool, Profile::write());
-    let mut deferred = queued(&pool, at(Urgency::Deferred));
+    let mut deferred = queued(&pool, at(Priority::Background));
     // ...but critical outranks it, as at the scheduler.
-    let critical = fast(&pool, at(Urgency::Critical));
+    let critical = fast(&pool, at(Priority::Critical));
     assert_eq!(pool.ledger().busy(), 6);
     // The waiting trip goes first, then the interactive lease; deferred finds its six held.
     let departures = pass(&mut scheduler);
@@ -199,7 +199,7 @@ fn a_lease_does_not_jump_a_trip_waiting_at_its_rank_or_above() {
     assert_eq!(departures[0].leader, ticket.index());
     let lease = granted(&mut interactive);
     assert!(deferred.poll(&mut cx()).is_pending());
-    assert_eq!(pool.ledger().queued(), queued_bit(Urgency::Deferred));
+    assert_eq!(pool.ledger().queued(), queued_bit(Priority::Background));
     pool.complete(&departures[0]);
     drop(critical);
     drop(lease);
@@ -215,16 +215,16 @@ fn a_lease_does_not_jump_a_trip_waiting_at_its_rank_or_above() {
 fn urgency_order_holds_under_contention() {
     let (pool, mut scheduler) = pool(1);
     let held = fast(&pool, Profile::write());
-    let mut deferred = queued(&pool, at(Urgency::Deferred));
-    let mut interactive = queued(&pool, at(Urgency::Interactive));
-    let mut critical = queued(&pool, at(Urgency::Critical));
+    let mut deferred = queued(&pool, at(Priority::Background));
+    let mut interactive = queued(&pool, at(Priority::Interactive));
+    let mut critical = queued(&pool, at(Priority::Critical));
     assert!(pass(&mut scheduler).is_empty());
     assert_eq!(
         pool.ledger().queued(),
-        queued_bit(Urgency::Critical) | queued_bit(INTERACTIVE) | queued_bit(Urgency::Deferred)
+        queued_bit(Priority::Critical) | queued_bit(INTERACTIVE) | queued_bit(Priority::Background)
     );
     // A late interactive lease does not pass the interactive request already waiting.
-    let mut late = queued(&pool, at(Urgency::Interactive));
+    let mut late = queued(&pool, at(Priority::Interactive));
     drop(held);
     pass(&mut scheduler);
     let lease = granted(&mut critical);
@@ -237,7 +237,7 @@ fn urgency_order_holds_under_contention() {
     assert!(deferred.poll(&mut cx()).is_pending());
     assert_eq!(
         pool.ledger().queued(),
-        queued_bit(INTERACTIVE) | queued_bit(Urgency::Deferred),
+        queued_bit(INTERACTIVE) | queued_bit(Priority::Background),
         "critical has nothing waiting now"
     );
     drop(lease);
@@ -258,9 +258,9 @@ fn an_overdue_deferred_trip_holds_back_interactive_leases_too() {
     let (pool, mut scheduler) = pool(4);
     // Deferred may hold three of the four slots; fill those three.
     let held = [(); 3].map(|()| fast(&pool, Profile::write()));
-    let mut deferred = queued(&pool, at(Urgency::Deferred));
+    let mut deferred = queued(&pool, at(Priority::Background));
     pass(&mut scheduler);
-    assert_eq!(pool.ledger().queued(), queued_bit(Urgency::Deferred));
+    assert_eq!(pool.ledger().queued(), queued_bit(Priority::Background));
     // An interactive lease may pass a deferred trip.
     drop(fast(&pool, Profile::write()));
     // Once the deferred trip has waited past the policy's patience, it goes first.
@@ -268,13 +268,13 @@ fn an_overdue_deferred_trip_holds_back_interactive_leases_too() {
     scheduler.tick(later, &mut |_| unreachable!());
     assert_eq!(
         pool.ledger().queued(),
-        queued_bit(INTERACTIVE) | queued_bit(Urgency::Deferred),
+        queued_bit(INTERACTIVE) | queued_bit(Priority::Background),
         "ranked with interactive work, and still a deferred trip, which a give-back that would \
          let it through rings for"
     );
     let interactive = queued(&pool, Profile::write());
     assert!(
-        fast_or_none(&pool, at(Urgency::Critical)).is_some(),
+        fast_or_none(&pool, at(Priority::Critical)).is_some(),
         "critical still passes"
     );
     let [first, ..] = held;
@@ -344,7 +344,7 @@ fn a_fence_stops_leases_and_waits_for_the_ones_out_to_drain() {
         Effect::Exclusive,
         Hold::Brief,
         Sharing::Unshared,
-        Urgency::Interactive,
+        Priority::Interactive,
     );
     let mut job = queued(&pool, exclusive);
     assert!(pass(&mut scheduler).is_empty());
@@ -375,14 +375,14 @@ fn a_fence_stops_leases_and_waits_for_the_ones_out_to_drain() {
 fn the_floor_sends_leases_below_it_to_the_scheduler() {
     let (pool, mut scheduler) = pool(2);
     pool.shared().ledger.raise_floor(INTERACTIVE);
-    let mut deferred = queued(&pool, at(Urgency::Deferred));
+    let mut deferred = queued(&pool, at(Priority::Background));
     drop(fast(&pool, Profile::write()));
     assert!(pass(&mut scheduler).is_empty());
     assert!(
         deferred.poll(&mut cx()).is_pending(),
         "shed while the floor is up"
     );
-    pool.shared().ledger.lower_floor(Urgency::Opportunistic);
+    pool.shared().ledger.lower_floor(Priority::BestEffort);
     pass(&mut scheduler);
     drop(granted(&mut deferred));
     drop(deferred);
@@ -455,7 +455,7 @@ fn a_refused_lease_resolves_to_none() {
     let (pool, mut scheduler) = pool(1);
     // Opportunistic work with no room is turned away.
     let held = fast(&pool, Profile::write());
-    let mut opportunistic = queued(&pool, at(Urgency::Opportunistic));
+    let mut opportunistic = queued(&pool, at(Priority::BestEffort));
     pass(&mut scheduler);
     assert!(matches!(
         opportunistic.poll(&mut cx()),
@@ -468,7 +468,7 @@ fn a_refused_lease_resolves_to_none() {
         Effect::ReadOnly,
         Hold::OpenEnded,
         Sharing::Unshared,
-        Urgency::Interactive,
+        Priority::Interactive,
     );
     let mut leasing = queued(&pool, feed);
     pass(&mut scheduler);
@@ -519,7 +519,7 @@ fn leases_follow_the_policy_the_scheduler_has_now() {
     scheduler.policy_mut().may_take = |_| false;
     pass(&mut scheduler);
     assert!(
-        fast_or_none(&pool, at(Urgency::Critical)).is_none(),
+        fast_or_none(&pool, at(Priority::Critical)).is_none(),
         "nothing may take"
     );
     pass(&mut scheduler);
@@ -584,8 +584,11 @@ fn leases_from_many_threads_never_hold_more_than_the_slots() {
                 }
                 let waker = Waker::from(Arc::new(Unpark(thread::current())));
                 let mut cx = Context::from_waker(&waker);
-                let urgency =
-                    [Urgency::Deferred, Urgency::Interactive, Urgency::Critical][caller % 3];
+                let urgency = [
+                    Priority::Background,
+                    Priority::Interactive,
+                    Priority::Critical,
+                ][caller % 3];
                 let rounds = if cfg!(miri) { 20 } else { 2_000 };
                 for i in 0..rounds {
                     let mut leasing = pool.lease(at(urgency));
@@ -656,9 +659,9 @@ fn leases_from_many_threads_never_hold_more_than_the_slots() {
 fn a_give_back_rings_only_if_the_slot_could_serve_what_waits() {
     let (pool, mut scheduler) = pool(8);
     let mut held: Vec<_> = (0..6).map(|_| fast(&pool, Profile::write())).collect();
-    let mut deferred = queued(&pool, at(Urgency::Deferred));
+    let mut deferred = queued(&pool, at(Priority::Background));
     assert!(pass(&mut scheduler).is_empty());
-    assert_eq!(pool.ledger().queued(), queued_bit(Urgency::Deferred));
+    assert_eq!(pool.ledger().queued(), queued_bit(Priority::Background));
     assert!(scheduler.park());
     for _ in 0..3 {
         drop(fast(&pool, Profile::write()));
@@ -683,9 +686,9 @@ fn an_undo_owes_a_ring_only_if_it_leaves_room_for_what_waits() {
     // deferred lease waits, and marks.
     let (pool, mut scheduler) = pool(4);
     let mut held: Vec<_> = (0..4).map(|_| fast(&pool, Profile::write())).collect();
-    let mut deferred = queued(&pool, at(Urgency::Deferred));
+    let mut deferred = queued(&pool, at(Priority::Background));
     pass(&mut scheduler);
-    assert_eq!(pool.ledger().queued(), queued_bit(Urgency::Deferred));
+    assert_eq!(pool.ledger().queued(), queued_bit(Priority::Background));
     assert!(scheduler.park());
     // An interactive lease finds no room, and its undo leaves four busy: deferred work cannot
     // use that, so no ring is owed.
@@ -701,7 +704,7 @@ fn an_undo_owes_a_ring_only_if_it_leaves_room_for_what_waits() {
     assert!(pool.bell().is_rung(), "two busy: deferred work fits");
     // Before the scheduler looks, a deferred lease is turned away by the mark; its undo leaves
     // the room it found, which the waiting deferred work could use, so it owes a ring.
-    assert_eq!(take(pool.shared(), at(Urgency::Deferred), 1), Err(true));
+    assert_eq!(take(pool.shared(), at(Priority::Background), 1), Err(true));
     pass(&mut scheduler);
     let lease = granted(&mut deferred);
     drop((lease, deferred, held));
@@ -716,10 +719,10 @@ fn an_undo_owes_a_ring_only_if_it_leaves_room_for_what_waits() {
 fn a_give_back_rings_by_the_limits_published_last() {
     let (pool, mut scheduler) = pool(8);
     let mut held: Vec<_> = (0..7).map(|_| fast(&pool, Profile::write())).collect();
-    let mut deferred = queued(&pool, at(Urgency::Deferred));
+    let mut deferred = queued(&pool, at(Priority::Background));
     pass(&mut scheduler);
-    assert_eq!(pool.ledger().queued(), queued_bit(Urgency::Deferred));
-    scheduler.policy_mut().limits[Urgency::Deferred.index()] = 7;
+    assert_eq!(pool.ledger().queued(), queued_bit(Priority::Background));
+    scheduler.policy_mut().limits[Priority::Background.index()] = 7;
     assert!(
         pass(&mut scheduler).is_empty(),
         "seven busy: still no room at seven"
@@ -742,13 +745,13 @@ fn an_overdue_deferred_trip_holds_back_interactive_leases_only_when_next_in_line
     // Eight slots; deferred work is admitted while fewer than six are busy. Seven held.
     let (pool, mut scheduler) = pool(8);
     let mut held: Vec<_> = (0..7).map(|_| fast(&pool, Profile::write())).collect();
-    let mut deferred = queued(&pool, at(Urgency::Deferred));
+    let mut deferred = queued(&pool, at(Priority::Background));
     pass(&mut scheduler);
     let later = still() + scheduler.policy().patience * 2;
     scheduler.tick(later, &mut |_| unreachable!());
     assert_eq!(
         pool.ledger().queued(),
-        queued_bit(Urgency::Deferred),
+        queued_bit(Priority::Background),
         "overdue, but two slots from going: interactive leases keep the fast path"
     );
     drop(fast(&pool, Profile::write()));
@@ -761,7 +764,7 @@ fn an_overdue_deferred_trip_holds_back_interactive_leases_only_when_next_in_line
     scheduler.tick(later, &mut |_| unreachable!());
     assert_eq!(
         pool.ledger().queued(),
-        queued_bit(Urgency::Deferred) | queued_bit(INTERACTIVE)
+        queued_bit(Priority::Background) | queued_bit(INTERACTIVE)
     );
     let mut interactive = queued(&pool, Profile::write());
     drop(held.pop());

@@ -51,7 +51,7 @@
 //!         Entry,
 //!         Queue,
 //!     },
-//!     profile::Urgency,
+//!     profile::Priority,
 //! };
 //!
 //! let (queue, mut consumer) = Queue::new(64);
@@ -59,9 +59,9 @@
 //! let entry = |index| Entry { index, serial: 1 };
 //!
 //! // Callers push their requests' entries and ring the bell.
-//! queue.push(Urgency::Deferred, entry(7));
-//! queue.push(Urgency::Interactive, entry(9));
-//! queue.push(Urgency::Deferred, entry(8));
+//! queue.push(Priority::Background, entry(7));
+//! queue.push(Priority::Interactive, entry(9));
+//! queue.push(Priority::Background, entry(8));
 //! assert!(
 //!     !bell.ring(),
 //!     "the scheduler is awake: it will see these on its next look"
@@ -69,9 +69,9 @@
 //!
 //! // The scheduler looks: the most urgent first, in order within an urgency.
 //! bell.looking();
-//! assert_eq!(consumer.pop(), Some((Urgency::Interactive, entry(9))));
-//! assert_eq!(consumer.pop(), Some((Urgency::Deferred, entry(7))));
-//! assert_eq!(consumer.pop(), Some((Urgency::Deferred, entry(8))));
+//! assert_eq!(consumer.pop(), Some((Priority::Interactive, entry(9))));
+//! assert_eq!(consumer.pop(), Some((Priority::Background, entry(7))));
+//! assert_eq!(consumer.pop(), Some((Priority::Background, entry(8))));
 //! assert_eq!(consumer.pop(), None);
 //! assert!(
 //!     bell.park(),
@@ -100,7 +100,7 @@ pub use ring::{
     Ring,
 };
 
-use crate::profile::Urgency;
+use crate::profile::Priority;
 
 /// What a ring carries for a request: its index, and its
 /// [serial](crate::node::Node::serial), which says which claim of the index it is. Four bytes,
@@ -164,7 +164,7 @@ pub struct Consumer {
     heads: [Head; 4],
 }
 
-const _: () = assert!(Urgency::ALL.len() == 4, "one ring per urgency");
+const _: () = assert!(Priority::ALL.len() == 4, "one ring per urgency");
 
 impl Queue {
     /// Four rings of at least `capacity` slots each, and their one consumer.
@@ -182,11 +182,11 @@ impl Queue {
 
     /// Push `entry` at the back of the ring for `urgency`. One `fetch_add` and two stores.
     #[inline]
-    pub fn push(&self, urgency: Urgency, entry: Entry) {
+    pub fn push(&self, urgency: Priority, entry: Entry) {
         self.rings[urgency.index()].push(entry.to_bits());
     }
 
-    pub fn ring(&self, urgency: Urgency) -> &Ring {
+    pub fn ring(&self, urgency: Priority) -> &Ring {
         &self.rings[urgency.index()]
     }
 
@@ -212,8 +212,8 @@ impl Consumer {
     /// The front of the most urgent ring that has one published, and which ring it is.
     #[cfg(any(test, feature = "internals"))]
     #[inline]
-    pub fn pop(&mut self) -> Option<(Urgency, Entry)> {
-        Urgency::ALL
+    pub fn pop(&mut self) -> Option<(Priority, Entry)> {
+        Priority::ALL
             .into_iter()
             .rev()
             .find_map(|urgency| self.pop_from(urgency).map(|entry| (urgency, entry)))
@@ -222,17 +222,17 @@ impl Consumer {
     /// The front of the ring for `urgency`, if one is published. For sweeping a lower ring,
     /// or honouring patience.
     #[inline]
-    pub fn pop_from(&mut self, urgency: Urgency) -> Option<Entry> {
+    pub fn pop_from(&mut self, urgency: Priority) -> Option<Entry> {
         self.heads[urgency.index()].pop().map(Entry::from_bits)
     }
 
     /// The front of the ring for `urgency`, if one is published, without taking it.
-    pub fn peek_from(&self, urgency: Urgency) -> Option<Entry> {
+    pub fn peek_from(&self, urgency: Priority) -> Option<Entry> {
         self.heads[urgency.index()].peek().map(Entry::from_bits)
     }
 
     #[cfg(any(test, feature = "internals"))]
-    pub fn head(&self, urgency: Urgency) -> &Head {
+    pub fn head(&self, urgency: Priority) -> &Head {
         &self.heads[urgency.index()]
     }
 }

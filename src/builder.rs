@@ -9,7 +9,7 @@ use crate::{
     driver,
     policy::Policy,
     pool::Pool,
-    profile::Urgency,
+    profile::Priority,
     scheduler::{
         Departure,
         Scheduler,
@@ -62,14 +62,14 @@ use crate::{
 ///
 /// use gateline::{
 ///     Pool,
-///     profile::Urgency,
+///     profile::Priority,
 /// };
 ///
 /// let (pool, scheduler) = Pool::<u64, String>::builder(8)
 ///     // As many as 1,000 callers may be waiting or working at once.
 ///     .room_for(1_000)
 ///     // Background work stops being let in once six of the eight slots are busy.
-///     .limit(Urgency::Deferred, 6)
+///     .limit(Priority::Background, 6)
 ///     // A batch waits up to a millisecond for more to join it.
 ///     .batch_hold(Duration::from_millis(1))
 ///     // Two slots, not one, for urgent work while an exclusive job has the pool.
@@ -140,7 +140,7 @@ impl<P, A> Builder<P, A> {
     ///
     /// By default opportunistic work stops at half the slots, deferred work at three
     /// quarters, and interactive and critical work use them all.
-    pub fn limit(mut self, urgency: Urgency, slots: u16) -> Builder<P, A> {
+    pub fn limit(mut self, urgency: Priority, slots: u16) -> Builder<P, A> {
         self.policy.limits[urgency.index()] = slots;
         self
     }
@@ -152,7 +152,7 @@ impl<P, A> Builder<P, A> {
     /// the total can pass it by one piece of work.
     ///
     /// By default weight limits nothing.
-    pub fn weight_limit(mut self, urgency: Urgency, weight: u32) -> Builder<P, A> {
+    pub fn weight_limit(mut self, urgency: Priority, weight: u32) -> Builder<P, A> {
         self.policy.weights[urgency.index()] = weight;
         self
     }
@@ -395,9 +395,9 @@ mod tests {
     #[test]
     fn each_setting_lands_in_its_field() {
         let (_pool, scheduler) = Pool::<(), ()>::builder(8)
-            .limit(Urgency::Deferred, 2)
-            .limit(Urgency::Interactive, 6)
-            .weight_limit(Urgency::Opportunistic, 10)
+            .limit(Priority::Background, 2)
+            .limit(Priority::Interactive, 6)
+            .weight_limit(Priority::BestEffort, 10)
             .patience(Duration::from_millis(7))
             .ride_window(Duration::from_millis(3))
             .batch_hold(Duration::from_millis(5))

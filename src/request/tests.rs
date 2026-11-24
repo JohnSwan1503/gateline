@@ -11,9 +11,9 @@ use crate::{
     profile::{
         Effect,
         Hold,
+        Priority,
         Sharing,
-        Urgency,
-        urgency_bits,
+        priority_bits,
     },
 };
 
@@ -28,14 +28,14 @@ const COMMIT: Profile = Profile::new(
     Effect::Write,
     Hold::Brief,
     Sharing::Any,
-    Urgency::Opportunistic,
+    Priority::BestEffort,
 );
 
 fn profiles() -> impl Iterator<Item = Profile> {
     Effect::ALL.into_iter().flat_map(|effect| {
         Hold::ALL.into_iter().flat_map(move |hold| {
             Sharing::ALL.into_iter().flat_map(move |sharing| {
-                Urgency::ALL
+                Priority::ALL
                     .into_iter()
                     .filter_map(move |urgency| Profile::try_new(effect, hold, sharing, urgency))
             })
@@ -203,8 +203,8 @@ fn lanes_sit_where_the_docs_say() {
         waiting.to_bits() | history_lane(History::Cancelled)
     );
     assert_eq!(
-        waiting.promoted(Urgency::Critical).to_bits(),
-        waiting.to_bits() | profile_lane(urgency_bits(Urgency::Critical))
+        waiting.promoted(Priority::Critical).to_bits(),
+        waiting.to_bits() | profile_lane(priority_bits(Priority::Critical))
     );
     let seated = waiting.seated(Role::Leader, 0x1234);
     let [_, _, _, _, history, role, t0, t1] = seated.to_bits().to_ne_bytes();
@@ -246,9 +246,9 @@ fn from_bits_rejects_junk() {
 #[test]
 fn profile_lane_moves_without_touching_the_seat() {
     let request = AtomicRequest::new(Request::new(COMMIT).seated(Role::Member, 42));
-    assert_eq!(request.promote(Urgency::Interactive).profile(), COMMIT);
+    assert_eq!(request.promote(Priority::Interactive).profile(), COMMIT);
     let now = request.load();
-    assert_eq!(now.profile(), COMMIT.promoted(Urgency::Interactive));
+    assert_eq!(now.profile(), COMMIT.promoted(Priority::Interactive));
     assert_eq!(now.role(), Role::Member);
     assert_eq!(now.trip(), 42);
 }
@@ -322,10 +322,10 @@ fn monotone_lanes_bound_the_retries() {
     for _ in 0..if cfg!(miri) { 5 } else { 50 } {
         let request = Arc::new(AtomicRequest::new(Request::new(COMMIT)));
         let movers: Vec<_> = [
-            Box::new(|r: &AtomicRequest| r.promote(Urgency::Deferred))
+            Box::new(|r: &AtomicRequest| r.promote(Priority::Background))
                 as Box<dyn Fn(&AtomicRequest) -> Request + Send>,
-            Box::new(|r: &AtomicRequest| r.promote(Urgency::Interactive)),
-            Box::new(|r: &AtomicRequest| r.promote(Urgency::Critical)),
+            Box::new(|r: &AtomicRequest| r.promote(Priority::Interactive)),
+            Box::new(|r: &AtomicRequest| r.promote(Priority::Critical)),
             Box::new(|r: &AtomicRequest| r.cancel()),
         ]
         .into_iter()
@@ -356,7 +356,7 @@ fn monotone_lanes_bound_the_retries() {
         );
         let end = request.load();
         assert_eq!(end.role(), Role::Rider);
-        assert_eq!(end.profile(), COMMIT.promoted(Urgency::Critical));
+        assert_eq!(end.profile(), COMMIT.promoted(Priority::Critical));
         assert!(end.history().cancelled());
     }
 }
@@ -364,7 +364,7 @@ fn monotone_lanes_bound_the_retries() {
 #[test]
 fn a_reset_starts_the_word_over_whatever_it_held() {
     let request = AtomicRequest::new(Request::new(COMMIT).seated(Role::Leader, 3));
-    request.promote(Urgency::Critical);
+    request.promote(Priority::Critical);
     request.cancel();
     request.reset(Request::new(Profile::read()));
     assert_eq!(

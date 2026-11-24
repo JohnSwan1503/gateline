@@ -104,7 +104,7 @@ use crate::profile::Profile;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(C)]
 pub struct Request {
-    /// How the work behaves. Urgency only rises; the rest is fixed.
+    /// How the work behaves. Priority only rises; the rest is fixed.
     profile: Profile,
     /// What has happened that cannot unhappen.
     history: History,
@@ -156,7 +156,7 @@ impl Request {
 
     /// Raise urgency to `urgency` if that is higher. Never lowers it.
     #[cfg(any(test, feature = "internals"))]
-    pub const fn promoted(self, urgency: crate::profile::Urgency) -> Request {
+    pub const fn promoted(self, urgency: crate::profile::Priority) -> Request {
         Request {
             profile: self.profile.promoted(urgency),
             ..self

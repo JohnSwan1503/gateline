@@ -4,7 +4,7 @@ use crate::lane::{
 };
 
 /// How a request sits on its trip. The bits nest: a member is a rider with an answer of its
-/// own, and a leader is a member who took the slot, so like [`Urgency`](crate::profile::Urgency) this is a thermometer
+/// own, and a leader is a member who took the slot, so like [`Priority`](crate::profile::Priority) this is a thermometer
 /// code, and [`Role::on_trip`], [`Role::own_answer`] and [`Role::leads`] are each one bit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]

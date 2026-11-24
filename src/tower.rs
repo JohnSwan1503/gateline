@@ -19,8 +19,8 @@
 //! use gateline::{
 //!     Pool,
 //!     profile::{
+//!         Priority,
 //!         Profile,
-//!         Urgency,
 //!     },
 //!     tower::AdmitLayer,
 //! };
@@ -36,7 +36,7 @@
 //!
 //! // A health check goes ahead of whatever else is waiting.
 //! let admit = AdmitLayer::new(pool, |path: &&'static str| match *path {
-//!     "/health" => Profile::read().with_urgency(Urgency::Critical),
+//!     "/health" => Profile::read().with_priority(Priority::Critical),
 //!     _ => Profile::read(),
 //! });
 //! let service = ServiceBuilder::new()

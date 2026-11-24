@@ -145,27 +145,27 @@ fn many_producers_one_consumer_keeps_each_producers_order() {
 fn queue_pops_the_most_urgent_first_and_in_order_within() {
     let (queue, mut consumer) = Queue::new(8);
     assert!(queue.is_empty());
-    queue.push(Urgency::Opportunistic, entry(1));
-    queue.push(Urgency::Deferred, entry(2));
-    queue.push(Urgency::Critical, entry(3));
-    queue.push(Urgency::Deferred, entry(4));
-    queue.push(Urgency::Interactive, entry(5));
+    queue.push(Priority::BestEffort, entry(1));
+    queue.push(Priority::Background, entry(2));
+    queue.push(Priority::Critical, entry(3));
+    queue.push(Priority::Background, entry(4));
+    queue.push(Priority::Interactive, entry(5));
     assert_eq!(queue.len(), 5);
-    assert_eq!(queue.ring(Urgency::Deferred).len(), 2);
-    assert_eq!(consumer.peek_from(Urgency::Deferred), Some(entry(2)));
-    assert_eq!(consumer.pop(), Some((Urgency::Critical, entry(3))));
-    assert_eq!(consumer.pop(), Some((Urgency::Interactive, entry(5))));
+    assert_eq!(queue.ring(Priority::Background).len(), 2);
+    assert_eq!(consumer.peek_from(Priority::Background), Some(entry(2)));
+    assert_eq!(consumer.pop(), Some((Priority::Critical, entry(3))));
+    assert_eq!(consumer.pop(), Some((Priority::Interactive, entry(5))));
     assert_eq!(
-        consumer.pop_from(Urgency::Opportunistic),
+        consumer.pop_from(Priority::BestEffort),
         Some(entry(1)),
         "patience, say"
     );
-    assert_eq!(consumer.pop(), Some((Urgency::Deferred, entry(2))));
-    assert_eq!(consumer.pop(), Some((Urgency::Deferred, entry(4))));
+    assert_eq!(consumer.pop(), Some((Priority::Background, entry(2))));
+    assert_eq!(consumer.pop(), Some((Priority::Background, entry(4))));
     assert_eq!(consumer.pop(), None);
     assert!(queue.is_empty());
     assert_eq!(queue.stalls(), 0);
-    assert_eq!(consumer.head(Urgency::Critical).ring().capacity(), 8);
+    assert_eq!(consumer.head(Priority::Critical).ring().capacity(), 8);
 }
 
 #[test]
@@ -174,13 +174,13 @@ fn the_consumer_is_one_handle_that_moves() {
     let queue = Arc::new(queue);
     let producer = {
         let queue = Arc::clone(&queue);
-        thread::spawn(move || queue.push(Urgency::Interactive, entry(42)))
+        thread::spawn(move || queue.push(Priority::Interactive, entry(42)))
     };
     producer.join().unwrap();
     let scheduler = thread::spawn(move || consumer.pop());
     assert_eq!(
         scheduler.join().unwrap(),
-        Some((Urgency::Interactive, entry(42)))
+        Some((Priority::Interactive, entry(42)))
     );
 }
 
@@ -262,7 +262,7 @@ fn bell_hands_off_between_real_threads() {
                     scheduler.thread().clone(),
                 );
                 thread::spawn(move || {
-                    queue.push(Urgency::Interactive, entry(trip));
+                    queue.push(Priority::Interactive, entry(trip));
                     if bell.ring() {
                         scheduler.unpark();
                     }

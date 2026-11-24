@@ -26,8 +26,8 @@ use gateline::{
     Scheduler,
     Submission,
     profile::{
+        Priority,
         Profile,
-        Urgency,
     },
 };
 
@@ -138,7 +138,7 @@ fn threaded_rides_of_requests_being_promoted_are_never_refused() {
         s.spawn(move || serve(pool, scheduler, stop, Duration::from_micros(50)));
         let _stop = Stop(stop);
         let mut cx = Context::from_waker(Waker::noop());
-        let deferred = Profile::read().with_urgency(Urgency::Deferred);
+        let deferred = Profile::read().with_priority(Priority::Background);
         for base in (0..ROUNDS).step_by(BATCH as usize) {
             let mut targets: Vec<_> = (base..ROUNDS.min(base + BATCH))
                 .map(|i| pool.submit(Submission::new(deferred, i)))
@@ -147,13 +147,13 @@ fn threaded_rides_of_requests_being_promoted_are_never_refused() {
                 let targets = &targets;
                 batch.spawn(move || {
                     for target in targets {
-                        target.promote(Urgency::Critical);
+                        target.promote(Priority::Critical);
                     }
                 });
                 let rider = batch.spawn(move || {
                     let ride = |target| {
                         let ride = pool.ride(target);
-                        ride.promote(Urgency::Critical);
+                        ride.promote(Priority::Critical);
                         ride
                     };
                     targets.iter().map(ride).collect::<Vec<_>>()

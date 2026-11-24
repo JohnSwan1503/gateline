@@ -33,9 +33,9 @@ use gateline::{
     profile::{
         Effect,
         Hold,
+        Priority,
         Profile,
         Sharing,
-        Urgency,
     },
 };
 
@@ -44,7 +44,7 @@ const MIGRATION: Profile = Profile::new(
     Effect::Exclusive,
     Hold::Long,
     Sharing::Unshared,
-    Urgency::Interactive,
+    Priority::Interactive,
 );
 
 /// A subscription: it ends only when the client goes away.
@@ -52,11 +52,11 @@ const LISTEN: Profile = Profile::new(
     Effect::ReadOnly,
     Hold::OpenEnded,
     Sharing::Unshared,
-    Urgency::Interactive,
+    Priority::Interactive,
 );
 
 /// A health check: brief, and it must not wait behind anything.
-const PING: Profile = Profile::read().with_urgency(Urgency::Critical);
+const PING: Profile = Profile::read().with_priority(Priority::Critical);
 
 struct Connection {
     id: usize,

@@ -6,7 +6,7 @@ use crate::lane::{
 /// Whether an exclusive job has the pool. Open; then raised while the ordinary work drains;
 /// then held while the job runs; then open again. Within one fence the bits only ever go on,
 /// so raising and holding are each a `fetch_or`, and lowering clears both with one
-/// `fetch_and`. Like [`Urgency`](crate::profile::Urgency) this is a thermometer code: held
+/// `fetch_and`. Like [`Priority`](crate::profile::Priority) this is a thermometer code: held
 /// keeps the raised bit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]

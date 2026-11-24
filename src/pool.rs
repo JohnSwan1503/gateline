@@ -142,9 +142,9 @@ use crate::{
     policy::Policy,
     profile::{
         Effect,
+        Priority,
         Profile,
         Sharing,
-        Urgency,
     },
     queue::{
         AtomicBell,
@@ -286,7 +286,7 @@ impl<P, A> Shared<P, A> {
     /// Queue the request at `index` for the scheduler, at `urgency`: one push and one ring.
     /// By whoever holds the index, whose reset wrote the serial the entry carries.
     #[inline]
-    pub(crate) fn push(&self, index: u16, urgency: Urgency) {
+    pub(crate) fn push(&self, index: u16, urgency: Priority) {
         let entry = Entry {
             index,
             serial: self.requests.get(index).serial(),
@@ -314,7 +314,7 @@ impl<P, A> Shared<P, A> {
     #[inline]
     pub(crate) fn push_submitted(&self, index: u16, asked: &Asked, owed: bool) {
         let (profile, key) = (asked.profile, asked.key);
-        let urgency = profile.urgency();
+        let urgency = profile.priority();
         // Whether a batch may board for it: the policy holds batches, and the scheduler's
         // last pass left one that boards, for some key.
         let batches = key != 0
@@ -371,7 +371,7 @@ impl<P, A> Shared<P, A> {
             && self.terms.may_take(profile)
             && self
                 .flights
-                .take_seat(asked.key, profile.urgency().index() as u8, asked.batch_max)
+                .take_seat(asked.key, profile.priority().index() as u8, asked.batch_max)
                 == crate::flights::Boarded::Seated
     }
 
@@ -395,7 +395,7 @@ impl<P, A> Shared<P, A> {
     #[inline(never)]
     fn waits_unseen(&self, seen: Ledger, profile: Profile, key: u64) -> bool {
         let shares = key != 0 && profile.sharing() != Sharing::Unshared;
-        profile.urgency() >= Urgency::Interactive
+        profile.priority() >= Priority::Interactive
             && !matches!(profile.effect(), Effect::Exclusive)
             && !(shares && (profile.sharing() != Sharing::Batch || self.terms.holds()))
             && seen.fence() == Fence::Open
@@ -723,7 +723,7 @@ impl<P, A> Pool<P, A> {
         };
         let record = shared.requests.record(index);
         let node = &record.node;
-        let urgency = submission.profile.urgency();
+        let urgency = submission.profile.priority();
         node.reset_as(&submission, 0, true);
         // SAFETY: the claimer of an index is its payload cell's one giver.
         let put = unsafe { record.payload.put_owned(submission.payload) };
@@ -1024,7 +1024,7 @@ impl<P, A> Pool<P, A> {
                 leave(shared, index);
                 return Leasing::ready(self, slot, weight);
             }
-            lease::Wait::Queue => shared.push(index, profile.urgency()),
+            lease::Wait::Queue => shared.push(index, profile.priority()),
         }
         Leasing::queued(self, index)
     }
@@ -1088,7 +1088,7 @@ impl<P, A> Pool<P, A> {
             !requests.payload(index).is_full() && !requests.answer(index).is_full(),
             "a released index leaves its cells empty"
         );
-        shared.push(index, profile.urgency());
+        shared.push(index, profile.priority());
         Ticket::live(self, index)
     }
 
@@ -1160,14 +1160,14 @@ impl<P, A> Pool<P, A> {
     /// floor to come down, and the trips behind them at their urgency wait with them;
     /// opportunistic work is turned away, as it is whenever it finds no room. Critical work is
     /// never below the floor, and what already holds a slot keeps it.
-    pub fn raise_floor(&self, floor: Urgency) -> Ledger {
+    pub fn raise_floor(&self, floor: Priority) -> Ledger {
         self.shared.ledger.raise_floor(floor)
     }
 
     /// Let work back in: admit everything at least as urgent as `floor` from now on. One
     /// `fetch_and`, which never raises the floor, and one ring, so the scheduler sends what
     /// waited. Returns the pool as it was.
-    pub fn lower_floor(&self, floor: Urgency) -> Ledger {
+    pub fn lower_floor(&self, floor: Priority) -> Ledger {
         let prior = self.shared.ledger.lower_floor(floor);
         self.shared.ring();
         prior
@@ -1479,14 +1479,14 @@ impl<'a, P, A> Ticket<'a, P, A> {
     /// Raise the request's urgency. If this call is the one that raised it, the request is
     /// pushed again at the new urgency and the scheduler rung. Nothing, if the ticket has seen
     /// the request finished: a finished request goes nowhere.
-    pub fn promote(&self, urgency: Urgency) {
+    pub fn promote(&self, urgency: Priority) {
         if !matches!(self.seen, TicketPhase::Live) {
             return;
         }
         let shared = self.shared();
         let node = shared.requests.get(self.index);
         let prior = node.word().promote(urgency);
-        if prior.profile().urgency() < urgency {
+        if prior.profile().priority() < urgency {
             shared.push(self.index, urgency);
         }
     }

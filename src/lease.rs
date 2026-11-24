@@ -158,9 +158,9 @@ use crate::{
     },
     profile::{
         Effect,
+        Priority,
         Profile,
         Sharing,
-        Urgency,
     },
     request::{
         Request,
@@ -555,7 +555,7 @@ impl Alone {
     /// The word for the lease whose request is `index`, on the claim of it that `serial`
     /// names.
     #[inline]
-    fn word(index: u16, urgency: Urgency, weight: u16, serial: u16) -> u64 {
+    fn word(index: u16, urgency: Priority, weight: u16, serial: u16) -> u64 {
         debug_assert!(index != 0, "request zero is nobody");
         u64::from(index)
             | u64::from(weight) << 16
@@ -565,10 +565,10 @@ impl Alone {
 
     /// The request, the urgency and the weight of the waiter in `word`.
     #[inline]
-    fn read(word: u64) -> (u16, Urgency, u16) {
+    fn read(word: u64) -> (u16, Priority, u16) {
         (
             word as u16,
-            Urgency::ALL[(word >> 32) as usize & 0b11],
+            Priority::ALL[(word >> 32) as usize & 0b11],
             (word >> 16) as u16,
         )
     }
@@ -677,7 +677,7 @@ impl Terms {
 
     /// How long after a flight left a caller at `urgency` may still join it, in nanoseconds.
     #[inline]
-    fn window(&self, urgency: Urgency) -> u64 {
+    fn window(&self, urgency: Priority) -> u64 {
         self.windows[urgency.index()].load(core::sync::atomic::Ordering::Relaxed)
     }
 
@@ -699,7 +699,7 @@ impl Terms {
 
     /// `urgency`'s limit: one load.
     #[inline]
-    pub(crate) fn limit(&self, urgency: Urgency) -> Limit {
+    pub(crate) fn limit(&self, urgency: Priority) -> Limit {
         Limit::from_bits(self.limits[urgency.index()].load(Ordering::Relaxed))
     }
 
@@ -730,7 +730,7 @@ pub(crate) fn take<P, A>(
     if matches!(profile.effect(), Effect::Exclusive) || !shared.terms.may_take(profile) {
         return Err(false);
     }
-    let urgency = profile.urgency();
+    let urgency = profile.priority();
     let limit = shared.terms.limit(urgency);
     if let Err(undone) = shared.ledger.lease(urgency, weight, limit) {
         return Err(owed(shared, undone, weight));
@@ -872,7 +872,7 @@ fn hand_flight<P, A>(shared: &Shared<P, A>, leader: u16, slot: u16) -> bool {
 pub(crate) fn leave_alone<P, A>(
     shared: &Shared<P, A>,
     index: u16,
-    urgency: Urgency,
+    urgency: Priority,
     weight: u16,
     serial: u16,
 ) -> Settled {
@@ -950,8 +950,8 @@ pub(crate) fn wait_alone<P, A>(
 /// nowhere near it.
 #[inline(never)]
 fn write_in<P, A>(shared: &Shared<P, A>, index: u16, profile: Profile, weight: u16) -> Wait {
-    let urgency = profile.urgency();
-    if urgency < Urgency::Interactive
+    let urgency = profile.priority();
+    if urgency < Priority::Interactive
         || matches!(profile.effect(), Effect::Exclusive)
         || shared.clock.get().is_none()
         || !shared.terms.may_take(profile)
@@ -1016,7 +1016,7 @@ fn settle(alone: &Alone, ledger: &AtomicLedger, terms: &Terms, word: u64) -> Set
 /// free it: one that gives up now leaves word in the lease word and cancels, as the caller
 /// of any lease the scheduler holds does.
 #[inline]
-pub(crate) fn adopt(alone: &Alone) -> Option<(u16, Urgency, u16)> {
+pub(crate) fn adopt(alone: &Alone) -> Option<(u16, Priority, u16)> {
     let waiter = alone.waiter();
     if waiter == 0 || !alone.claim(waiter) {
         return None;
@@ -1079,7 +1079,7 @@ fn depart_by<P, A>(
     // leads its own work does not look: its undone take costs it under 10 ns, less than the
     // look costs it with room, where the load and the add are two visits to a contended line.
     if runner {
-        let urgency = profile.urgency();
+        let urgency = profile.priority();
         let limit = shared.terms.limit(urgency);
         if !shared.ledger.load().admits_lease(urgency, limit) {
             return Err(false);
@@ -1180,7 +1180,7 @@ fn fly_by<P, A>(
     if !shared.terms.may_take(profile) {
         return Err(());
     }
-    let urgency = profile.urgency();
+    let urgency = profile.priority();
     // The clock is read once, for the first flight that asks it: a later look in this call
     // goes by the same moment, as every request a pass seats goes by the pass's one read.
     let mut now = None;
@@ -1290,13 +1290,13 @@ fn wait_or_land<P, A>(
     owes: bool,
     clock: fn() -> Instant,
 ) -> Result<(), ()> {
-    if profile.urgency() < Urgency::Interactive {
+    if profile.priority() < Priority::Interactive {
         // Deferred work is timed and opportunistic work with no room is turned away, each
         // with its trip and everyone on it: the scheduler's to do, on a trip of its own.
         send_on(shared, shared.flights.end(key));
         return Err(());
     }
-    shared.flights.wait(key, profile.urgency().index() as u8);
+    shared.flights.wait(key, profile.priority().index() as u8);
     shared.requests.get(index).lease().wait_flight();
     rest_or_land(shared, index, profile, key, weight, owes, clock)
 }
@@ -1321,7 +1321,7 @@ fn rest_or_land<P, A>(
     let node = shared.requests.get(index);
     match wait_alone(shared, index, profile, weight, owes) {
         Wait::Alone => {
-            if moved_up(&shared.flights, key, profile.urgency()) {
+            if moved_up(&shared.flights, key, profile.priority()) {
                 shared.ring();
             }
             Ok(())
@@ -1349,7 +1349,7 @@ fn rest_or_land<P, A>(
 /// is in the word this returns; one that comes after has acquired the leader's writing in,
 /// and finds the leader.
 #[inline]
-pub(crate) fn moved_up(flights: &crate::flights::Flights, key: u64, urgency: Urgency) -> bool {
+pub(crate) fn moved_up(flights: &crate::flights::Flights, key: u64, urgency: Priority) -> bool {
     usize::from(flights.look_after(key).waits()) > urgency.index()
 }
 
@@ -1379,7 +1379,7 @@ pub(crate) fn send_on<P, A>(shared: &Shared<P, A>, top: u16) {
 fn send_one_on<P, A>(shared: &Shared<P, A>, rider: u16) {
     let node = shared.requests.get(rider);
     node.set_next(0);
-    let urgency = node.word().unseat().profile().urgency();
+    let urgency = node.word().unseat().profile().priority();
     shared.push(rider, urgency);
 }
 
@@ -1618,7 +1618,7 @@ pub(crate) fn wanted_under(prior: Ledger, weight: u16, terms: &Terms) -> bool {
         return true;
     }
     let (queued, after) = (prior.queued(), prior.released(weight));
-    Urgency::ALL.into_iter().any(|urgency| {
+    Priority::ALL.into_iter().any(|urgency| {
         queued & queued_bit(urgency) != 0 && after.admits(urgency, terms.limit(urgency))
     })
 }
@@ -1653,7 +1653,7 @@ pub(crate) struct Door<'a> {
 #[inline]
 pub(crate) fn push_quietly(
     door: Door<'_>,
-    urgency: Urgency,
+    urgency: Priority,
     entry: crate::queue::Entry,
     limit: Limit,
     may: impl FnOnce(Ledger) -> bool,
@@ -1674,7 +1674,7 @@ pub(crate) fn push_quietly(
 /// back rings ([`wanted`]). A fence raised meanwhile is in the word too, and is the
 /// scheduler's to decide by.
 #[inline]
-fn waits_marked(ledger: &AtomicLedger, urgency: Urgency, limit: Limit) -> bool {
+fn waits_marked(ledger: &AtomicLedger, urgency: Priority, limit: Limit) -> bool {
     let prior = ledger.queue(queued_bit(urgency));
     !prior.fence().raised() && !prior.admits(urgency, limit)
 }
@@ -1688,10 +1688,10 @@ fn waits_marked(ledger: &AtomicLedger, urgency: Urgency, limit: Limit) -> bool {
 pub(crate) fn unmark(
     ledger: &AtomicLedger,
     stale: u8,
-    mut pushed: impl FnMut(Urgency) -> bool,
+    mut pushed: impl FnMut(Priority) -> bool,
 ) -> bool {
     ledger.dequeue(stale);
-    Urgency::ALL
+    Priority::ALL
         .into_iter()
         .any(|urgency| stale & queued_bit(urgency) != 0 && pushed(urgency))
 }
@@ -1754,7 +1754,7 @@ fn withdraw<P, A>(shared: &Shared<P, A>, index: u16) -> bool {
     // The request's own fields, read while the index is this claim's: they make the word it
     // wrote, if it wrote itself in.
     let weight = node.weight();
-    let urgency = node.word().load().profile().urgency();
+    let urgency = node.word().load().profile().priority();
     if !shared
         .alone
         .claim(Alone::word(index, urgency, weight, node.serial()))
@@ -2093,7 +2093,7 @@ impl<P, A> Drop for Leasing<'_, P, A> {
         // The request's own fields, read while the index is this claim's: they make the
         // word it wrote, if it wrote itself in.
         let weight = node.weight();
-        let urgency = node.word().load().profile().urgency();
+        let urgency = node.word().load().profile().priority();
         if shared
             .alone
             .claim(Alone::word(index, urgency, weight, node.serial()))
@@ -2547,7 +2547,7 @@ mod loom_tests {
         });
     }
 
-    const I: Urgency = Urgency::Interactive;
+    const I: Priority = Priority::Interactive;
 
     /// The words a waiter of one, a give-back and the scheduler move between them, for a pool
     /// of one slot that is held, and one request that wants a lease.
@@ -2893,7 +2893,7 @@ mod loom_tests {
                 let (words, flights) = (Arc::clone(&words), Arc::clone(&flights));
                 thread::spawn(move || {
                     let seen = flights.hold(7);
-                    let raised = flights.raise(7, seen, Urgency::Critical.index() as u8);
+                    let raised = flights.raise(7, seen, Priority::Critical.index() as u8);
                     flights.unhold(7);
                     let waiter = words.alone.waiter();
                     (raised, waiter != 0 && words.alone.claim(waiter))

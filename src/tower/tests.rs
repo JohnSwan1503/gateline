@@ -26,7 +26,7 @@ use crate::{
     Policy,
     Pool,
     Scheduler,
-    profile::Urgency,
+    profile::Priority,
 };
 
 /// What the service behind the pool sees, shared by its clones.
@@ -228,7 +228,7 @@ fn the_more_urgent_request_goes_first() {
     // A request says its own urgency: a hundred and over is critical.
     let mut service = Admit::new(inner, pool.clone(), |request: &u32| {
         if *request >= 100 {
-            Profile::write().with_urgency(Urgency::Critical)
+            Profile::write().with_priority(Priority::Critical)
         } else {
             Profile::write()
         }
@@ -412,7 +412,7 @@ fn work_the_pool_turns_away_says_so() {
     // Opportunistic work is not queued: with no room it is turned away.
     let mut service = Admit::new(inner, pool.clone(), |request: &u32| {
         if *request >= 100 {
-            Profile::write().with_urgency(Urgency::Opportunistic)
+            Profile::write().with_priority(Priority::BestEffort)
         } else {
             Profile::write()
         }

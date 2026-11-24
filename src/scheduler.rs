@@ -122,8 +122,8 @@ use crate::{
     },
     profile::{
         Effect,
+        Priority,
         Sharing,
-        Urgency,
     },
     queue::{
         Consumer,
@@ -276,7 +276,7 @@ struct Standing {
     leader: u16,
     /// The latest to join, whose node the next to join is linked from.
     last: u16,
-    urgency: Urgency,
+    urgency: Priority,
     /// When the pass that seated the leader read its clock, in nanoseconds since the pool
     /// began, for a trip that something counts time from: deferred work, whose patience runs
     /// from here, and a batch while the policy holds batches, whose hold does. A trip that
@@ -330,10 +330,10 @@ enum Attempt {
 impl Standing {
     /// The trip moves up to `urgency`, from below it. Work that becomes deferred, as only
     /// opportunistic work can, counts its patience from here, unless it was timed already.
-    fn move_up<P, A>(&mut self, urgency: Urgency, now: &mut Now<'_>, shared: &Shared<P, A>) {
+    fn move_up<P, A>(&mut self, urgency: Priority, now: &mut Now<'_>, shared: &Shared<P, A>) {
         debug_assert!(urgency > self.urgency, "a trip only moves up");
         self.urgency = urgency;
-        if urgency == Urgency::Deferred && self.since.is_none() {
+        if urgency == Priority::Background && self.since.is_none() {
             self.since = Some(now.nanos(shared));
         }
     }
@@ -418,7 +418,7 @@ impl<P, A> Scheduler<P, A> {
         let refused = vec![false; requests + 1];
         let spare = usize::from(capacity) >= requests + usize::from(shared.slots.capacity());
         let mut shares = [0; 4];
-        for urgency in Urgency::ALL {
+        for urgency in Priority::ALL {
             shares[urgency.index()] = shared.queue.ring(urgency).capacity();
         }
         Scheduler {
@@ -520,12 +520,12 @@ impl<P, A> Scheduler<P, A> {
     /// ledger, and a store when the pool has filled or emptied since the last pass.
     #[inline]
     fn publish_tight(&mut self) {
-        let limit = self.published.0[Urgency::Interactive.index()];
+        let limit = self.published.0[Priority::Interactive.index()];
         let tight = !self
             .shared
             .ledger
             .load()
-            .admits(Urgency::Interactive, limit);
+            .admits(Priority::Interactive, limit);
         if tight != self.tight {
             self.tight = tight;
             self.shared
@@ -735,7 +735,7 @@ impl<P, A> Scheduler<P, A> {
             weight_cap: node.weight_max(),
             leader,
             last: leader,
-            urgency: profile.urgency(),
+            urgency: profile.priority(),
             since: None,
             departed: Some(shared.epoch),
             exclusive: false,
@@ -812,7 +812,7 @@ impl<P, A> Scheduler<P, A> {
             weight_cap: node.weight_max(),
             leader,
             last,
-            urgency: profile.urgency(),
+            urgency: profile.priority(),
             since: None,
             departed: Some(shared.at(left).unwrap_or(shared.epoch)),
             exclusive: false,
@@ -856,7 +856,7 @@ impl<P, A> Scheduler<P, A> {
     /// gave back, or ended, and has nothing to move up.
     ///
     /// [`lead_flight`]: Scheduler::lead_flight
-    fn raise_flight(&mut self, key: u64, seen: FlightView, urgency: Urgency, now: &mut Now<'_>) {
+    fn raise_flight(&mut self, key: u64, seen: FlightView, urgency: Priority, now: &mut Now<'_>) {
         let rank = urgency.index() as u8;
         if rank <= seen.waits() || !self.shared.flights.raise(key, seen, rank) {
             return;
@@ -876,7 +876,7 @@ impl<P, A> Scheduler<P, A> {
     /// ([`ride_beside`](Scheduler::ride_beside)).
     #[cold]
     #[inline(never)]
-    fn raise_aboard(&mut self, index: u16, urgency: Urgency, now: &mut Now<'_>) {
+    fn raise_aboard(&mut self, index: u16, urgency: Priority, now: &mut Now<'_>) {
         let leader = self.riding[usize::from(index)];
         let key = self.shared.requests.get(leader).key();
         let seen = self.shared.flights.hold(key);
@@ -936,7 +936,7 @@ impl<P, A> Scheduler<P, A> {
                 self.refused[usize::from(index)] = false;
                 self.riding[usize::from(index)] = leader;
                 if seen.waits() != 0 {
-                    self.raise_flight(key, seen.joined(index), word.profile().urgency(), now);
+                    self.raise_flight(key, seen.joined(index), word.profile().priority(), now);
                 }
                 return;
             }
@@ -944,7 +944,7 @@ impl<P, A> Scheduler<P, A> {
             node.set_next(0);
         }
         shared.flights.unhold(key);
-        shared.push(index, word.profile().urgency());
+        shared.push(index, word.profile().priority());
     }
 
     /// For a ride of the request at `owner`, which is seated on no trip: the trip of the
@@ -1047,7 +1047,7 @@ impl<P, A> Scheduler<P, A> {
                 self.put_first(urgency, entry.index);
             }
         }
-        if Urgency::ALL
+        if Priority::ALL
             .into_iter()
             .any(|urgency| left[urgency.index()] == 0 && self.consumer.peek_from(urgency).is_some())
         {
@@ -1063,7 +1063,7 @@ impl<P, A> Scheduler<P, A> {
     /// as it came or after, or is a batch held back to grow, which anything may pass. And
     /// every pass takes the waiter, so nothing is seated in a pass before the one that
     /// seats it.
-    fn put_first(&mut self, urgency: Urgency, index: u16) {
+    fn put_first(&mut self, urgency: Priority, index: u16) {
         let queue = &mut self.waiting[urgency.index()];
         if let Some(&trip) = queue.back()
             && self.trips[trip as usize]
@@ -1090,9 +1090,9 @@ impl<P, A> Scheduler<P, A> {
     /// everything a pass pops. The entry may be stale, and the rest is asked of the request
     /// itself there.
     #[inline]
-    fn sole(&self, urgency: Urgency, entry: Entry) -> bool {
+    fn sole(&self, urgency: Priority, entry: Entry) -> bool {
         self.shared.requests.get(entry.index).lease().sole()
-            && urgency >= Urgency::Interactive
+            && urgency >= Priority::Interactive
             && self.quiet()
             && self.shared.clock.get().is_some()
     }
@@ -1131,10 +1131,10 @@ impl<P, A> Scheduler<P, A> {
     #[inline(never)]
     fn settle_sole(
         &mut self,
-        urgency: Urgency,
+        urgency: Priority,
         entry: Entry,
         left: &mut [usize; 4],
-        behind: &mut Option<(Urgency, Entry)>,
+        behind: &mut Option<(Priority, Entry)>,
     ) -> bool {
         if behind.is_none() {
             *behind = pop(&mut self.consumer, left);
@@ -1148,7 +1148,7 @@ impl<P, A> Scheduler<P, A> {
         };
         let profile = word.profile();
         if word.history().cancelled()
-            || profile.urgency() != urgency
+            || profile.priority() != urgency
             || matches!(profile.effect(), Effect::Exclusive)
             || !self.policy.may_take(profile)
             || !node.lease().sole()
@@ -1198,14 +1198,14 @@ impl<P, A> Scheduler<P, A> {
     /// key's word, for the leader of a flight, and nothing for a lease.
     #[cold]
     #[inline(never)]
-    fn moved_up(&self, index: u16, urgency: Urgency) -> bool {
+    fn moved_up(&self, index: u16, urgency: Priority) -> bool {
         let node = self.shared.requests.get(index);
         node.lease().flies() && lease::moved_up(&self.shared.flights, node.key(), urgency)
     }
 
     /// Seat one popped entry, act on its promotion, or skip it as stale.
     #[inline]
-    fn admit_one(&mut self, urgency: Urgency, entry: Entry, now: &mut Now<'_>) {
+    fn admit_one(&mut self, urgency: Priority, entry: Entry, now: &mut Now<'_>) {
         probe!(Admitted);
         let index = entry.index;
         let Some((word, state)) = self.shared.requests.get(index).state_for(entry.serial) else {
@@ -1215,7 +1215,7 @@ impl<P, A> Scheduler<P, A> {
         };
         match state {
             State::Waiting => {
-                if word.profile().urgency() > urgency {
+                if word.profile().priority() > urgency {
                     // Promoted since: the higher ring has it.
                     return;
                 }
@@ -1226,9 +1226,9 @@ impl<P, A> Scheduler<P, A> {
             // still waits.
             State::Seated => match word.trip() {
                 0 if word.role() == Role::Rider => {
-                    self.raise_aboard(index, word.profile().urgency(), now);
+                    self.raise_aboard(index, word.profile().priority(), now);
                 }
-                trip => self.raise(trip, word.profile().urgency(), now),
+                trip => self.raise(trip, word.profile().priority(), now),
             },
             State::Refused | State::Done => {}
         }
@@ -1338,7 +1338,7 @@ impl<P, A> Scheduler<P, A> {
                     && self
                         .shared
                         .flights
-                        .cede(key, index, profile.urgency().index() as u8)
+                        .cede(key, index, profile.priority().index() as u8)
                 {
                     // Nothing in the slot but this hold: the key goes back to its callers.
                     // This request leads the flight kept there, and waits for its slot of
@@ -1365,7 +1365,7 @@ impl<P, A> Scheduler<P, A> {
             refuse(&self.shared, index);
             return;
         }
-        let timed = profile.urgency() == Urgency::Deferred
+        let timed = profile.priority() == Priority::Background
             || (self.policy.batch_hold != Duration::ZERO && open.batches());
         self.trips[trip as usize] = Some(Standing {
             key,
@@ -1373,7 +1373,7 @@ impl<P, A> Scheduler<P, A> {
             weight_cap: weight_max,
             leader: index,
             last: index,
-            urgency: profile.urgency(),
+            urgency: profile.priority(),
             since: timed.then(|| now.nanos(&self.shared)),
             departed: None,
             exclusive: matches!(profile.effect(), Effect::Exclusive),
@@ -1391,7 +1391,7 @@ impl<P, A> Scheduler<P, A> {
             let named = self.open.insert(key, trip);
             debug_assert!(named, "a slot for every trip");
         }
-        self.waiting[profile.urgency().index()].push_back(trip);
+        self.waiting[profile.priority().index()].push_back(trip);
     }
 
     /// May a request with this profile lead the flight in its key's slot while it waits
@@ -1403,7 +1403,7 @@ impl<P, A> Scheduler<P, A> {
         // The clock first: a scheduler passed by hand has none, and asks nothing more.
         self.shared.clock.get().is_some()
             && profile.sharing() == Sharing::Coalesce
-            && profile.urgency() >= Urgency::Interactive
+            && profile.priority() >= Priority::Interactive
             && !matches!(profile.effect(), Effect::Exclusive)
             && self.policy.rides_in_flight()
     }
@@ -1437,14 +1437,14 @@ impl<P, A> Scheduler<P, A> {
             refuse(&self.shared, index);
             return;
         }
-        let mut urgency = word.profile().urgency();
+        let mut urgency = word.profile().priority();
         let seen = shared.flights.look(node.key());
         debug_assert!(
             seen.leader() == index && seen.waits() != 0,
             "it leads, and waits"
         );
         if seen.leader() == index && usize::from(seen.waits()) > urgency.index() {
-            urgency = Urgency::ALL[usize::from(seen.waits())];
+            urgency = Priority::ALL[usize::from(seen.waits())];
         }
         self.trips[usize::from(trip)] = Some(Standing {
             key: 0,
@@ -1536,7 +1536,7 @@ impl<P, A> Scheduler<P, A> {
                     }
                     continue;
                 }
-                let window = nanos(self.policy.ride_window(profile.urgency()));
+                let window = nanos(self.policy.ride_window(profile.priority()));
                 if now.nanos(shared).saturating_sub(left) > window {
                     return false;
                 }
@@ -1552,7 +1552,7 @@ impl<P, A> Scheduler<P, A> {
                     // and its index claimed again at any moment. Nothing more is read of it.
                     self.riding[usize::from(index)] = leader;
                     if waits {
-                        self.raise_flight(key, seen.joined(index), profile.urgency(), now);
+                        self.raise_flight(key, seen.joined(index), profile.priority(), now);
                     }
                     return true;
                 }
@@ -1659,7 +1659,7 @@ impl<P, A> Scheduler<P, A> {
             }
             if let Some(at) = departed
                 && (kind != Sharing::Coalesce
-                    || now.get().duration_since(at) > self.policy.ride_window(profile.urgency()))
+                    || now.get().duration_since(at) > self.policy.ride_window(profile.priority()))
             {
                 continue;
             }
@@ -1715,9 +1715,9 @@ impl<P, A> Scheduler<P, A> {
                 standing.weight_cap = weight_cap;
             }
             link(&self.shared, standing, index);
-            if departed.is_none() && profile.urgency() > urgency {
-                standing.move_up(profile.urgency(), now, &self.shared);
-                self.waiting[profile.urgency().index()].push_back(trip);
+            if departed.is_none() && profile.priority() > urgency {
+                standing.move_up(profile.priority(), now, &self.shared);
+                self.waiting[profile.priority().index()].push_back(trip);
             }
             return true;
         }
@@ -1799,7 +1799,7 @@ impl<P, A> Scheduler<P, A> {
             // A ride queues at the urgency of what it rides, so it is above its trip only if
             // it was promoted since, and that promotion's entry found it waiting and did
             // nothing.
-            let urgency = word.profile().urgency();
+            let urgency = word.profile().priority();
             if standing.departed.is_none() && urgency > standing.urgency {
                 standing.move_up(urgency, now, shared);
                 self.waiting[urgency.index()].push_back(trip);
@@ -1809,7 +1809,7 @@ impl<P, A> Scheduler<P, A> {
     }
 
     /// A member of `trip` was promoted to `urgency`: the trip moves up if it is still waiting.
-    fn raise(&mut self, trip: u16, urgency: Urgency, now: &mut Now<'_>) {
+    fn raise(&mut self, trip: u16, urgency: Priority, now: &mut Now<'_>) {
         if let Some(standing) = self.trips[trip as usize].as_mut()
             && standing.departed.is_none()
             && urgency > standing.urgency
@@ -1848,17 +1848,17 @@ impl<P, A> Scheduler<P, A> {
             .is_some_and(|since| now.nanos(&self.shared) >= since.saturating_add(patience));
         let order = if overdue {
             [
-                Urgency::Critical,
-                Urgency::Deferred,
-                Urgency::Interactive,
-                Urgency::Opportunistic,
+                Priority::Critical,
+                Priority::Background,
+                Priority::Interactive,
+                Priority::BestEffort,
             ]
         } else {
             [
-                Urgency::Critical,
-                Urgency::Interactive,
-                Urgency::Deferred,
-                Urgency::Opportunistic,
+                Priority::Critical,
+                Priority::Interactive,
+                Priority::Background,
+                Priority::BestEffort,
             ]
         };
         let hold = nanos(self.policy.batch_hold);
@@ -1867,7 +1867,7 @@ impl<P, A> Scheduler<P, A> {
         for urgency in order {
             let queue = urgency.index();
             // An overdue deferred trip goes before interactive work; see `ranks`.
-            let overdue_here = overdue && urgency == Urgency::Deferred;
+            let overdue_here = overdue && urgency == Priority::Background;
             // What stays, a batch held back or the first trip that cannot go, is parked in
             // the scratch and put back in front of the rest at the end, in order.
             while let Some(trip) = self.waiting[queue].pop_front() {
@@ -1965,7 +1965,7 @@ impl<P, A> Scheduler<P, A> {
 
     /// The trip, if it still waits in `urgency`'s queue. An entry is stale, and `None`, once its
     /// trip is gone, has departed, or has moved up to a higher queue.
-    fn live(&self, trip: u16, urgency: Urgency) -> Option<&Standing> {
+    fn live(&self, trip: u16, urgency: Priority) -> Option<&Standing> {
         self.trips[trip as usize]
             .as_ref()
             .filter(|standing| standing.departed.is_none() && standing.urgency == urgency)
@@ -2085,7 +2085,7 @@ impl<P, A> Scheduler<P, A> {
     /// and sending interactive leases through the scheduler would cost them two hops each for
     /// no change in order: the scheduler admits interactive trips past a deferred trip it
     /// cannot send. One load, for an overdue deferred trip only.
-    fn ranks(&self, urgency: Urgency, overdue: bool) -> u8 {
+    fn ranks(&self, urgency: Priority, overdue: bool) -> u8 {
         let own = queued_bit(urgency);
         if !overdue {
             return own;
@@ -2094,7 +2094,7 @@ impl<P, A> Scheduler<P, A> {
         let next_in_line =
             word.busy() > 0 && word.released(0).admits(urgency, self.policy.limit(urgency));
         if next_in_line {
-            own | queued_bit(Urgency::Interactive)
+            own | queued_bit(Priority::Interactive)
         } else {
             own
         }
@@ -2109,7 +2109,7 @@ impl<P, A> Scheduler<P, A> {
     /// room, and whoever undoes acts on it as a releaser would: a lessee rings, or queues and
     /// rings; the scheduler rings itself here. A give-back after the undo sees the mark and the
     /// room, and rings.
-    fn ring_if_room(&self, urgency: Urgency, fenced: bool) {
+    fn ring_if_room(&self, urgency: Priority, fenced: bool) {
         if !fenced
             && self
                 .shared
@@ -2137,7 +2137,13 @@ impl<P, A> Scheduler<P, A> {
     /// Try to send `trip`, waiting at `urgency`: take an ordinary slot, with the weight the
     /// trip has gathered, or a passing one past a raised fence if the policy lets the leader's
     /// profile past, then a slot index.
-    fn attempt(&mut self, trip: u16, urgency: Urgency, fenced: bool, now: &mut Now<'_>) -> Attempt {
+    fn attempt(
+        &mut self,
+        trip: u16,
+        urgency: Priority,
+        fenced: bool,
+        now: &mut Now<'_>,
+    ) -> Attempt {
         let leader = self.trips[trip as usize]
             .as_ref()
             .expect("a waiting trip stands")
@@ -2175,7 +2181,7 @@ impl<P, A> Scheduler<P, A> {
                     Attempt::Blocked
                 }
             },
-            Err(()) if urgency == Urgency::Opportunistic && !fenced => Attempt::TurnAway,
+            Err(()) if urgency == Priority::BestEffort && !fenced => Attempt::TurnAway,
             Err(()) => Attempt::Blocked,
         }
     }
@@ -2184,7 +2190,7 @@ impl<P, A> Scheduler<P, A> {
     /// nanoseconds since the pool began, dropping stale entries ahead of it. Every deferred trip
     /// is stamped, as it is seated or as it becomes deferred, so `None` is an empty queue.
     fn oldest_deferred(&mut self) -> Option<u64> {
-        let urgency = Urgency::Deferred;
+        let urgency = Priority::Background;
         let queue = urgency.index();
         while let Some(&trip) = self.waiting[queue].front() {
             if let Some(standing) = self.live(trip, urgency) {
@@ -2412,8 +2418,8 @@ fn resolve_target<P, A>(
 /// The next entry callers have pushed, the most urgent ring first, while its ring has share
 /// left in this pass.
 #[inline]
-fn pop(consumer: &mut Consumer, left: &mut [usize; 4]) -> Option<(Urgency, Entry)> {
-    for urgency in Urgency::ALL.into_iter().rev() {
+fn pop(consumer: &mut Consumer, left: &mut [usize; 4]) -> Option<(Priority, Entry)> {
+    for urgency in Priority::ALL.into_iter().rev() {
         let left = &mut left[urgency.index()];
         if *left != 0
             && let Some(entry) = consumer.pop_from(urgency)
@@ -2432,7 +2438,7 @@ fn pop(consumer: &mut Consumer, left: &mut [usize; 4]) -> Option<(Urgency, Entry
 /// the scheduler's hands: a second waiter's push, a release it could not be handed, a floor
 /// lowered.
 #[inline]
-fn adopt_alone<P, A>(shared: &Shared<P, A>) -> Option<(Urgency, Entry)> {
+fn adopt_alone<P, A>(shared: &Shared<P, A>) -> Option<(Priority, Entry)> {
     let (index, urgency, serial) = adopt(&shared.alone)?;
     Some((urgency, Entry { index, serial }))
 }

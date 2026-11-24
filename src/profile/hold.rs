@@ -6,7 +6,7 @@ use crate::{
 /// How long the work keeps its slot, and whether the resource can tell when it is done.
 ///
 /// Holds are not ordered: an open-ended subscription can be shared where a pinned transaction
-/// cannot, so unlike [`Urgency`](crate::profile::Urgency) the OR of two holds is not a hold.
+/// cannot, so unlike [`Priority`](crate::profile::Priority) the OR of two holds is not a hold.
 ///
 /// The low two bits of the discriminant are what the hold *withholds* from sharers, in
 /// [`Sharing`] bits, and [`Hold::RELEASE`] is set when the resource cannot tell when the slot is

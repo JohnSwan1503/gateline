@@ -18,7 +18,7 @@
 //!                   itself to the one before through its node, and swaps itself in
 //! 32..48  held      how many keys that hash here the scheduler holds trips of its own
 //!                   open for; fetch_add, fetch_sub
-//! 48..50  waits     the urgency the flight waits at, as its place in `Urgency::ALL`,
+//! 48..50  waits     the urgency the flight waits at, as its place in `Priority::ALL`,
 //!                   while its leader waits for a slot of the pool, or zero; fetch_or by a
 //!                   leader that found no room, or set with a leader the scheduler gives
 //!                   the slot to; moved up by the scheduler, from a word it knows, for a
@@ -153,7 +153,7 @@ impl FlightView {
     }
 
     /// The urgency the flight's leader waits for a slot of the pool at, as its place in
-    /// `Urgency::ALL`, or zero: the flight has left, or its leader has yet to learn whether
+    /// `Priority::ALL`, or zero: the flight has left, or its leader has yet to learn whether
     /// it must wait, which the moment in the slot tells apart.
     #[inline]
     pub(crate) fn waits(self) -> u8 {
@@ -378,7 +378,7 @@ impl Flights {
             .is_ok()
     }
 
-    /// May a request whose urgency has the place `rank` in `Urgency::ALL` join the flight
+    /// May a request whose urgency has the place `rank` in `Priority::ALL` join the flight
     /// `seen` shows in `key`'s slot, which is [open](FlightView::open) to it? What a caller asks
     /// between its look and its swap from that word, and the answer is good for the flight
     /// the swap puts it on; see the module's words on who may do what.
@@ -456,7 +456,7 @@ impl Flights {
     }
 
     /// The leader of the flight in `key`'s slot found no slot of the pool, it says, and
-    /// waits for one at the urgency whose place in `Urgency::ALL` is `rank`, which is not
+    /// waits for one at the urgency whose place in `Priority::ALL` is `rank`, which is not
     /// the first. One `fetch_or`. From here a caller joins the flight by that urgency, and
     /// not by a moment: the slot's still reads [`CLOSED`].
     #[inline]

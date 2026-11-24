@@ -8,8 +8,8 @@ use core::{
 
 use crate::{
     profile::{
-        Urgency,
-        urgency_bits,
+        Priority,
+        priority_bits,
     },
     request::{
         History,
@@ -61,10 +61,10 @@ impl AtomicRequest {
     /// Raise urgency to at least `urgency`. One `fetch_or`; never lowers. Returns the request
     /// as it was.
     #[inline]
-    pub fn promote(&self, urgency: Urgency) -> Request {
+    pub fn promote(&self, urgency: Priority) -> Request {
         Self::decode(
             self.0
-                .fetch_or(profile_lane(urgency_bits(urgency)), Ordering::AcqRel),
+                .fetch_or(profile_lane(priority_bits(urgency)), Ordering::AcqRel),
         )
     }
 }

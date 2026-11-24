@@ -27,8 +27,8 @@ use gateline::{
     Submission,
     driver,
     profile::{
+        Priority,
         Profile,
-        Urgency,
     },
     tower::{
         AdmitLayer,
@@ -105,7 +105,7 @@ fn service(
     let flying = Arc::clone(flying);
     let admit = AdmitLayer::new(pool.clone(), |request: &u32| {
         let profile = match request % 3 {
-            0 => Profile::write().with_urgency(Urgency::Critical),
+            0 => Profile::write().with_priority(Priority::Critical),
             _ => Profile::write(),
         };
         (profile, if request.is_multiple_of(7) { 2 } else { 1 })

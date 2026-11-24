@@ -1,4 +1,4 @@
-//! The knobs. Plain data indexed by [`Urgency::index`], plus two predicates a pool may
+//! The knobs. Plain data indexed by [`Priority::index`], plus two predicates a pool may
 //! replace, so a decision is a table lookup or a function call and never a lock.
 
 use core::time::Duration;
@@ -8,8 +8,8 @@ use crate::{
     profile::{
         Effect,
         Hold,
+        Priority,
         Profile,
-        Urgency,
     },
 };
 
@@ -27,10 +27,10 @@ pub enum Lost {
 /// What the scheduler consults. Build one with [`Policy::for_slots`] and change fields.
 #[derive(Debug, Clone, Copy)]
 pub struct Policy {
-    /// Ordinary slots each urgency may hold at once, by [`Urgency::index`]. Lower urgencies
+    /// Ordinary slots each urgency may hold at once, by [`Priority::index`]. Lower urgencies
     /// get a smaller share, so the pool keeps room for what matters when it is busy.
     pub limits: [u16; 4],
-    /// The weight in flight at which each urgency stops being admitted, by [`Urgency::index`]:
+    /// The weight in flight at which each urgency stops being admitted, by [`Priority::index`]:
     /// work at an urgency goes while the weight of the work that holds ordinary slots, a
     /// [`Submission`](crate::Submission)'s `weight` each, is below its mark. A high-water mark:
     /// what is admitted is not weighed against it, so the weight in flight passes a mark by
@@ -89,7 +89,7 @@ impl Policy {
             fence_patience: Duration::MAX,
             may_take: |profile| !matches!(profile.hold(), Hold::OpenEnded),
             passes_fence: |profile| {
-                matches!(profile.urgency(), Urgency::Critical)
+                matches!(profile.priority(), Priority::Critical)
                     && matches!(profile.hold(), Hold::Brief)
                     && !matches!(profile.effect(), Effect::Exclusive)
             },
@@ -102,13 +102,13 @@ impl Policy {
 
     /// What `urgency` may hold: its slots and its weight mark.
     #[inline]
-    pub const fn limit(&self, urgency: Urgency) -> Limit {
+    pub const fn limit(&self, urgency: Priority) -> Limit {
         Limit::new(self.limits[urgency.index()], self.weights[urgency.index()])
     }
 
-    /// Every urgency's limit, by [`Urgency::index`].
+    /// Every urgency's limit, by [`Priority::index`].
     pub(crate) fn every_limit(&self) -> [Limit; 4] {
-        Urgency::ALL.map(|urgency| self.limit(urgency))
+        Priority::ALL.map(|urgency| self.limit(urgency))
     }
 
     /// May a rider of every urgency join a trip in flight, for some while?
@@ -127,7 +127,7 @@ impl Policy {
 
     /// How long after a trip departs a rider at `urgency` may still join it.
     #[inline]
-    pub const fn ride_window(&self, urgency: Urgency) -> Duration {
+    pub const fn ride_window(&self, urgency: Priority) -> Duration {
         self.ride_window[urgency.index()]
     }
 
@@ -166,13 +166,13 @@ mod tests {
             "never a share of none"
         );
         assert_eq!(Policy::for_slots(2).limits, [1, 1, 2, 2]);
-        assert_eq!(policy.limit(Urgency::Opportunistic), Limit::slots(4));
-        assert_eq!(policy.limit(Urgency::Critical), Limit::slots(8));
+        assert_eq!(policy.limit(Priority::BestEffort), Limit::slots(4));
+        assert_eq!(policy.limit(Priority::Critical), Limit::slots(8));
         let marked = Policy {
             weights: [10, 20, u32::MAX, u32::MAX],
             ..policy
         };
-        assert_eq!(marked.limit(Urgency::Deferred), Limit::new(6, 20));
+        assert_eq!(marked.limit(Priority::Background), Limit::new(6, 20));
         assert_eq!(
             marked.every_limit(),
             [
@@ -187,13 +187,13 @@ mod tests {
             Effect::ReadOnly,
             Hold::OpenEnded,
             Sharing::Coalesce,
-            Urgency::Interactive,
+            Priority::Interactive,
         );
         assert!(
             !policy.may_take(feed),
             "open-ended holds stay out of general slots"
         );
-        let probe = Profile::read().with_urgency(Urgency::Critical);
+        let probe = Profile::read().with_priority(Priority::Critical);
         assert!(policy.passes_fence(probe), "brief critical work passes");
         assert!(
             !policy.passes_fence(Profile::read()),
@@ -203,11 +203,11 @@ mod tests {
             Effect::Exclusive,
             Hold::Brief,
             Sharing::Unshared,
-            Urgency::Critical,
+            Priority::Critical,
         );
         assert!(!policy.passes_fence(migration), "nor another exclusive job");
         assert_eq!(
-            policy.ride_window(Urgency::Deferred),
+            policy.ride_window(Priority::Background),
             Duration::from_millis(1)
         );
         assert_eq!(policy.fence_patience, Duration::MAX, "waits for the drain");

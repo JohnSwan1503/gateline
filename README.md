@@ -14,7 +14,7 @@ not stacked on top of each other and kept in step by hand.
 ```rust
 use gateline::{
     Pool,
-    profile::{Profile, Urgency},
+    profile::{Profile, Priority},
 };
 
 fn main() {
@@ -27,7 +27,7 @@ fn main() {
         let (pool, scheduler) = Pool::<(), ()>::builder(8).spawn_tokio();
 
         // Wait for a slot, ahead of whatever is less urgent, and work while holding it.
-        let health_check = Profile::read().with_urgency(Urgency::Critical);
+        let health_check = Profile::read().with_priority(Priority::Critical);
         let lease = pool.lease(health_check).await.expect("a slot");
         drop(lease);
 
@@ -51,7 +51,7 @@ fn main() {
 
 ## What the pool decides
 
-- **Urgency.** Four levels: critical, interactive, deferred, opportunistic. The most urgent
+- **Priority.** Four levels: critical, interactive, deferred, opportunistic. The most urgent
   work goes first, and each level has its own share of the slots. Deferred work is not
   starved: once it has waited the policy's patience it goes ahead of interactive work.
   Opportunistic work that finds no room is turned away, not queued. A request that waits can
@@ -93,7 +93,7 @@ With the `tokio` feature, the scheduler is one task on the runtime:
 ```rust
 use gateline::{
     Error, Outcome, Pool, Submission,
-    profile::{Profile, Urgency},
+    profile::{Profile, Priority},
 };
 
 /// The pool carries a user's id to whoever does the work, and the length of a name back.
@@ -142,7 +142,7 @@ fn main() {
         drop(answer);
 
         // lease: the caller does the work, under a slot. Critical work goes first.
-        let urgent = Profile::write().with_urgency(Urgency::Critical);
+        let urgent = Profile::write().with_priority(Priority::Critical);
         let lease = users.lease(urgent).await.expect("a slot");
         assert!((1..=8).contains(&lease.slot()));
         drop(lease);
@@ -173,7 +173,7 @@ and what it may share with:
 ```rust
 use gateline::{
     Submission,
-    profile::{Effect, Hold, Profile, Sharing, Urgency},
+    profile::{Effect, Hold, Profile, Sharing, Priority},
 };
 
 // Four ready-made profiles.
@@ -188,7 +188,7 @@ const REPORT: Profile = Profile::new(
     Effect::ReadOnly,
     Hold::Long,
     Sharing::Coalesce,
-    Urgency::Deferred,
+    Priority::Background,
 );
 
 let submission = Submission::new(batched, "row")
@@ -197,9 +197,9 @@ let submission = Submission::new(batched, "row")
     .sharing_at_most(16) // in a batch of at most sixteen
     .carrying_at_most(64); // that weighs at most sixty-four
 
-assert_eq!(read.urgency(), write.urgency());
+assert_eq!(read.priority(), write.priority());
 assert_eq!(lookups.effect(), read.effect());
-assert_eq!(REPORT.urgency(), Urgency::Deferred);
+assert_eq!(REPORT.priority(), Priority::Background);
 assert_eq!(submission.weight, 3);
 
 // A key that is not a number already is hashed: equal keys agree anywhere in the process.
@@ -231,7 +231,7 @@ use std::convert::Infallible;
 
 use gateline::{
     Pool,
-    profile::{Profile, Urgency},
+    profile::{Profile, Priority},
     tower::AdmitLayer,
 };
 use tower::{ServiceBuilder, ServiceExt};
@@ -247,7 +247,7 @@ fn main() {
 
         // A health check goes ahead of whatever is waiting, and an upload counts for four.
         let admit = AdmitLayer::new(pool.clone(), |path: &&'static str| match *path {
-            "/health" => (Profile::read().with_urgency(Urgency::Critical), 1),
+            "/health" => (Profile::read().with_priority(Priority::Critical), 1),
             "/upload" => (Profile::write(), 4),
             _ => (Profile::read(), 1),
         });
@@ -258,7 +258,7 @@ fn main() {
         assert_eq!(service.oneshot("/health").await, Ok(7));
 
         // Shed load: nothing less urgent than interactive is admitted until this is lowered.
-        pool.raise_floor(Urgency::Interactive);
+        pool.raise_floor(Priority::Interactive);
 
         scheduler.stop();
         scheduler.join().await.unwrap();

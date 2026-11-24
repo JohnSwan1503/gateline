@@ -13,21 +13,21 @@ use crate::lane::{
 /// The discriminants are a thermometer code: each level keeps the bits of the one below and
 /// adds its own, `0b001` it must run, `0b010` someone is waiting, `0b100` it is the pool's own.
 /// So the OR of two urgencies is the higher one, and raising a request's urgency is one
-/// `fetch_or` on its word. [`Urgency::index`] is the position in [`Urgency::ALL`], not the
+/// `fetch_or` on its word. [`Priority::index`] is the position in [`Priority::ALL`], not the
 /// discriminant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
-pub enum Urgency {
+pub enum Priority {
     /// Nice to have, and not required to run: a prefetch, cache warming.
     ///
     /// The first work turned away when the pool is busy: opportunistic work that finds no room
     /// is refused, not queued.
-    Opportunistic = 0b000,
+    BestEffort = 0b000,
     /// Nobody is waiting, but it must run eventually: compaction, garbage collection.
     ///
     /// It goes after interactive work until it has waited the policy's
     /// [`patience`](crate::Policy::patience), and before it from then on.
-    Deferred = 0b001,
+    Background = 0b001,
     /// A caller is waiting on the answer. What most work is.
     Interactive = 0b011,
     /// The pool's own housekeeping: health probes, lease renewals, cache coherence.
@@ -39,15 +39,15 @@ pub enum Urgency {
     Critical = 0b111,
 }
 
-lane!(Urgency {
-    Opportunistic,
-    Deferred,
+lane!(Priority {
+    BestEffort,
+    Background,
     Interactive,
     Critical
 });
 
-impl Urgency {
-    /// Position in [`Urgency::ALL`]: 0 to 3, for tables.
+impl Priority {
+    /// Position in [`Priority::ALL`]: 0 to 3, for tables.
     #[inline(always)]
     pub const fn index(self) -> usize {
         self.discriminant().count_ones() as usize
@@ -55,4 +55,4 @@ impl Urgency {
 }
 
 // The OR of any two urgencies is the higher one. Promotion depends on it, so the build does.
-thermometer!(Urgency);
+thermometer!(Priority);

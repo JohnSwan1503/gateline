@@ -5,7 +5,7 @@
 //! pool decides who goes next. One admission decision does the work of a semaphore, a priority
 //! queue, a single-flight group and a batcher:
 //!
-//! - **Urgency.** The most urgent work goes first, each urgency has its share of the slots, and
+//! - **Priority.** The most urgent work goes first, each urgency has its share of the slots, and
 //!   deferred work is not starved: past the policy's patience it goes ahead of interactive work.
 //! - **Weight.** Work may weigh more than one, and each urgency stops being admitted at its
 //!   weight mark, so a few heavy jobs do not count the same as a few light ones.

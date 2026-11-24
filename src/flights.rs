@@ -1,8 +1,8 @@
 //! The keys in flight in groups no scheduler formed.
 //!
 //! A caller that [enters](crate::Pool::enter) for a key leads that key's *flight* itself when
-//! it can: it writes its request into the key's slot here, takes a slot of the pool as a
-//! lease does, and runs the work, with no group, no tick and no wake. A caller that finds a
+//! it can: it writes its request into the key's slot here, takes a slot of the pool as an
+//! acquire does, and runs the work, with no group, no tick and no wake. A caller that finds a
 //! flight for its key in the slot joins it there, by one compare-and-swap, and the leader
 //! responds to it and wakes it as the flight ends. The scheduler's own table of open groups is its
 //! alone, so what both sides need to know is kept here: two words for each of a fixed number
@@ -12,11 +12,11 @@
 //! bits    field      moves
 //!  0..16  leader    the request leading the flight kept here, or zero; set by a
 //!                   compare-and-swap from a word of zero, its caller's, or from the
-//!                   scheduler's one hold by the scheduler; cleared with the list as the
-//!                   flight ends, by one fetch_and
+//!                   scheduler's one reservation by the scheduler; cleared with the list as
+//!                   the flight ends, by one fetch_and
 //! 16..32  top       the request that joined the flight last, or zero; each joiner links
 //!                   itself to the one before through its node, and swaps itself in
-//! 32..48  held      how many keys that hash here the scheduler holds groups of its own
+//! 32..48  reserved  how many keys that hash here the scheduler holds groups of its own
 //!                   open for; fetch_add, fetch_sub
 //! 48..50  waits     the priority the flight waits at, as its place in `Priority::ALL`,
 //!                   while its leader waits for a slot of the pool, or zero; fetch_or by a
@@ -27,16 +27,16 @@
 //! 50..64  tag       fourteen more bits of the leader's key's hash, set with the leader
 //! ```
 //!
-//! The second word is when the flight left, by the pool's clock, for the policy's ride
+//! The second word is when the flight left, by the pool's clock, for the policy's coalesce
 //! window. It reads [`CLOSED`] from the moment a flight's end begins until the next flight
 //! in the slot has left: until its leader has its slot of the pool, at once or after a wait.
 //!
 //! ## Who may do what
 //!
 //! A caller leads only from a word of zero: no flight there, and nothing of the scheduler's.
-//! A caller joins only a word that names a leader, carries its own key's tag, and holds
-//! nothing: by a compare-and-swap from the word it read, so it is on the list exactly if
-//! the flight had not ended, and nothing had been held, between its read and its swap. The
+//! A caller joins only a word that names a leader, carries its own key's tag, and has
+//! nothing reserved: by a compare-and-swap from the word it read, so it is on the list exactly if
+//! the flight had not ended, and nothing had been reserved, between its read and its swap. The
 //! tag only saves a caller a wait on another key's flight: keys are compared whole by
 //! whoever serves the list, before a request is given a response.
 //!
@@ -52,36 +52,36 @@
 //! Whoever ends the flight closes the list in the one instruction that frees the slot: a
 //! `fetch_and` that clears the leader, the list and the tag, and returns them. Every request
 //! on the list it returns is that party's to finish, and nothing joins after. So a flight is
-//! always ended by its leader, or for it by the scheduler if it never got a slot, and a hold
+//! always ended by its leader, or for it by the scheduler if it never got a slot, and a reservation
 //! never changes that.
 //!
-//! The scheduler holds a key's slot, one `fetch_add`, before it leads a group of its own for
+//! The scheduler reserves a key's slot, one `fetch_add`, before it leads a group of its own for
 //! a key it has no group open for. From then on no caller leads or joins there, and the word
 //! that returns shows the flight in the air at that instant, if any: the scheduler joins a
 //! request to it on the caller's behalf, as the caller would have, or leads a group of its
-//! own beside it. With its hold the only thing in the word, it may give the slot to a
+//! own beside it. With its reservation the only thing in the word, it may give the slot to a
 //! request it is attaching, which then leads the flight kept there and waits for its slot, so
 //! a key that came to the scheduler goes back to its callers with the next flight.
 //!
-//! ## A batch that boards
+//! ## An open batch
 //!
-//! A slot with no flight in it has its leader's field at zero, and the scheduler, which holds
-//! the key of every group it has open, may say more there of one such group: a batch it is
-//! holding back to grow. The field of the latest joiner then counts the seats the batch has
+//! A slot with no flight in it has its leader's field at zero, and the scheduler, which reserves
+//! the key of every group it has open, may say more there of one such group: a batch it
+//! lets linger. The field of the latest joiner then counts the places the batch has
 //! left, in its low byte, with the batch's cap in its high byte; the field of the priority a
 //! flight waits at says the batch's; and the tag is its key's.
 //!
-//! A tick could do nothing for a request that joins such a batch but seat it. So the
-//! request, pushed for the scheduler as ever, takes a seat by one compare-and-swap and does
-//! not ring; whoever takes the last seat rings, since a full batch leaves. The scheduler
-//! takes the word back at the start of every tick, by the one `fetch_and` that ends a
-//! flight, before it looks at its rings, and says it again as it leaves the batch held. A
-//! request that took its seat before that pushed before it did, so it is in the ring by
-//! then; one that comes after finds no seat, and rings.
+//! A tick could do nothing for a request that joins such a batch but attach it. So the request,
+//! pushed for the scheduler as ever, takes a place by one compare-and-swap and does not notify the
+//! scheduler; whoever takes the last place does, since a full batch leaves. The scheduler takes
+//! the word back at the start of every tick, by the one `fetch_and` that ends a flight, before it
+//! looks at its rings, and says it again as it leaves the batch to linger. A request that took its
+//! place before that pushed before it did, so it is in the ring by then; one that comes after
+//! finds no place, and notifies the scheduler.
 //!
-//! No flight begins in such a slot: the word is not zero, and not the one hold a slot is
-//! given away from. And no flight is there when the scheduler says a batch boards: it says
-//! so from a word that holds nothing but holds.
+//! No flight begins in such a slot: the word is not zero, and not the one reservation a slot is
+//! given away from. And no flight is there when the scheduler says a batch is open: it says
+//! so from a word that holds nothing but reservations.
 //!
 //! ## The moves
 //!
@@ -101,9 +101,9 @@ const LEADER: u64 = 0xFFFF;
 /// Where the latest joiner's bits begin.
 const TOP_SHIFT: u32 = 16;
 const TOP: u64 = 0xFFFF << TOP_SHIFT;
-/// Where the scheduler's count of keys held begins.
+/// Where the scheduler's count of keys reserved begins.
 const RESERVED_SHIFT: u32 = 32;
-/// One key held by the scheduler.
+/// One key reserved by the scheduler.
 const RESERVED: u64 = 1 << RESERVED_SHIFT;
 const RESERVED_FIELD: u64 = 0xFFFF << RESERVED_SHIFT;
 /// Where the priority a waiting leader waits at begins.
@@ -146,7 +146,7 @@ impl FlightView {
         ((self.word & TOP) >> TOP_SHIFT) as u16
     }
 
-    /// How many keys the scheduler holds there.
+    /// How many keys the scheduler reserves there.
     #[inline]
     pub(crate) fn reserved(self) -> u16 {
         ((self.word & RESERVED_FIELD) >> RESERVED_SHIFT) as u16
@@ -166,26 +166,26 @@ impl FlightView {
         self.word & LEADER != 0 && self.word >> TAG_SHIFT == self.tag
     }
 
-    /// May a caller join the flight there: one with this key's tag, and nothing held?
+    /// May a caller join the flight there: one with this key's tag, and nothing reserved?
     #[inline]
     pub(crate) fn open(self) -> bool {
         self.has_flight() && self.word & RESERVED_FIELD == 0
     }
 
-    /// Does a batch for this key board there, with a seat left?
+    /// Is a batch for this key open there, with a place left?
     #[inline]
     pub(crate) fn batch_open(self) -> bool {
         self.word & LEADER == 0 && self.batch_room() != 0 && self.word >> TAG_SHIFT == self.tag
     }
 
-    /// The seats a boarding batch has left, or [`PLENTY`] for one that takes whoever comes.
+    /// The places an open batch has left, or [`PLENTY`] for one that takes whoever comes.
     #[inline]
     fn batch_room(self) -> u8 {
         (self.word >> TOP_SHIFT) as u8
     }
 
-    /// The most a boarding batch carries: no request that asks for fewer may board it by
-    /// the word, since the scheduler would have to say the seats again.
+    /// The most an open batch carries: no request that asks for fewer may join it by
+    /// the word, since the scheduler would have to say the places again.
     #[inline]
     fn batch_cap(self) -> u16 {
         match (self.word >> CAP_SHIFT) as u8 {
@@ -205,21 +205,21 @@ impl FlightView {
     }
 }
 
-/// Where a boarding batch's cap begins: the high byte of the latest joiner's field.
+/// Where an open batch's cap begins: the high byte of the latest joiner's field.
 const CAP_SHIFT: u32 = TOP_SHIFT + 8;
-/// A batch with no cap, as its cap and as its seats, which then never run out.
+/// A batch with no cap, as its cap and as its places, which then never run out.
 const PLENTY: u8 = u8::MAX;
-/// How often a request tries for a seat while others take theirs.
+/// How often a request tries for a place while others take theirs.
 const TRIES: usize = 4;
 
-/// How a request fared at the batch that boards for its key.
+/// How a request fared at the open batch for its key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BatchJoin {
-    /// It has a seat, and others are left: nobody need ring for it.
+    /// It has a place, and others are left: nobody need notify the scheduler for it.
     Joined,
-    /// It has the last seat: the batch is full, and leaves when the scheduler hears.
+    /// It has the last place: the batch is full, and leaves when the scheduler hears.
     Last,
-    /// No batch boards for its key, or not one it may board by the word.
+    /// No batch is open for its key, or not one it may join by the word.
     No,
 }
 
@@ -356,15 +356,16 @@ impl Flights {
     }
 
     /// The flight `seen` shows in `key`'s slot, which waits, waits from here at the priority
-    /// whose place is `rank`, a higher one: says the scheduler, which holds the key and has
+    /// whose place is `rank`, a higher one: says the scheduler, which reserves the key and has
     /// joined a request that urgent to the flight. One compare-and-swap from that word, so
     /// it takes only on a flight that waited all the while. `false` if the word moved on:
     /// the flight left or ended at that instant, and has nothing to move up.
     ///
     /// The word is where the flight's priority is kept because every party reads it there. A
-    /// caller joins by it; the scheduler queues the leader's group by it, when the leader
-    /// comes for one; and a leader that waits where no tick finds it looks at it once it is
-    /// there ([`look_after`](Flights::look_after)), and rings if it was moved up meanwhile.
+    /// caller joins by it; the scheduler queues the leader's group by it, when the leader comes
+    /// for one; and a leader that waits where no tick finds it looks at it once it is there
+    /// ([`look_after`](Flights::look_after)), and notifies the scheduler if it was moved up
+    /// meanwhile.
     #[inline]
     pub(crate) fn raise(&self, key: u64, seen: FlightView, rank: u8) -> bool {
         debug_assert!(
@@ -380,14 +381,14 @@ impl Flights {
 
     /// May a request whose priority has the place `rank` in `Priority::ALL` join the flight
     /// `seen` shows in `key`'s slot, which is [open](FlightView::open) to it? What a caller asks
-    /// between its look and its swap from that word, and the response is good for the flight
+    /// between its look and its swap from that word, and the answer is good for the flight
     /// the swap puts it on; see the module's words on who may do what.
     ///
     /// A flight that waits for its slot of the pool takes whoever is no more urgent than it
     /// waits at, whenever they come: its place in the scheduler's queue is theirs too, and
     /// a more urgent request must move it up, which is the scheduler's to do. A flight that
     /// has left takes a request while `in_time` says so of the moment it left, which is the
-    /// policy's ride window for the request, by a clock the caller reads if it is asked.
+    /// policy's coalesce window for the request, by a clock the caller reads if it is asked.
     #[inline]
     pub(crate) fn admits(
         &self,
@@ -410,7 +411,7 @@ impl Flights {
 
     /// The flight in `key`'s slot is over, says whoever ends it: its leader, or the
     /// scheduler for a leader that never got a slot. Its moment is closed first, then one
-    /// `fetch_and` frees the slot of all but the scheduler's holds. Returns the request that
+    /// `fetch_and` frees the slot of all but the scheduler's reservations. Returns the request that
     /// joined last, the head of the list of those the caller must now finish, or zero.
     #[inline]
     pub(crate) fn end(&self, key: u64) -> u16 {
@@ -422,13 +423,13 @@ impl Flights {
     }
 
     /// The flight in `key`'s slot is lost, says its leader, which went away before
-    /// finishing: if anyone is aboard it is the scheduler's to lead again or to end. One
-    /// `fetch_add` holds the key in the scheduler's name, and then one `fetch_and` frees the
+    /// finishing: if anyone has joined it is the scheduler's to lead again or to end. One
+    /// `fetch_add` reserves the key in the scheduler's name, and then one `fetch_and` frees the
     /// slot of the flight, in that order, so that no caller leads a flight there in between.
     /// Returns the head of the list, or zero. The moment the flight left stays in the slot,
-    /// for the scheduler to read, and the hold stays too: whoever called gives both up
+    /// for the scheduler to read, and the reservation stays too: whoever called gives both up
     /// ([`stamp`](Flights::stamp) with [`CLOSED`], and [`unreserve`](Flights::unreserve)) if
-    /// nobody was aboard, and otherwise the scheduler does as it takes the flight on.
+    /// nobody had joined, and otherwise the scheduler does as it takes the flight on.
     #[inline]
     pub(crate) fn lose(&self, key: u64) -> u16 {
         let (slot, _) = self.slot(key);
@@ -491,8 +492,8 @@ impl Flights {
         );
     }
 
-    /// The scheduler holds `key`: it has, or is about to have, a group of its own open for
-    /// it. One `fetch_add`. Returns the word as the hold left it: its flight, if one is
+    /// The scheduler reserves `key`: it has, or is about to have, a group of its own open for
+    /// it. One `fetch_add`. Returns the word as the reservation left it: its flight, if one is
     /// there, stands until its end, and no caller joins it or leads there from here.
     #[inline]
     pub(crate) fn reserve(&self, key: u64) -> FlightView {
@@ -501,17 +502,20 @@ impl Flights {
         FlightView { word, tag }
     }
 
-    /// The scheduler holds `key` no longer. One `fetch_sub`.
+    /// The scheduler reserves `key` no longer. One `fetch_sub`.
     #[inline]
     pub(crate) fn unreserve(&self, key: u64) {
         let prior = self.slot(key).0.word.fetch_sub(RESERVED, Ordering::AcqRel);
-        debug_assert!(prior & RESERVED_FIELD != 0, "let go of a key nobody held");
+        debug_assert!(
+            prior & RESERVED_FIELD != 0,
+            "let go of a key nobody reserved"
+        );
     }
 
-    /// The scheduler, whose one hold is all `key`'s slot has, gives the slot to `leader`, a
+    /// The scheduler, whose one reservation is all `key`'s slot has, gives the slot to `leader`, a
     /// request it is attaching: that request leads the flight kept there, which waits at the
-    /// priority whose place is `rank` ([`wait`](Flights::wait)), and the hold is gone, in one
-    /// compare-and-swap. `false` if anything else is there, with nothing changed.
+    /// priority whose place is `rank` ([`wait`](Flights::wait)), and the reservation is gone, in
+    /// one compare-and-swap. `false` if anything else is there, with nothing changed.
     #[inline]
     pub(crate) fn yield_to(&self, key: u64, leader: u16, rank: u8) -> bool {
         debug_assert!(
@@ -529,10 +533,10 @@ impl Flights {
             .is_ok()
     }
 
-    /// A batch for `key` boards, says the scheduler, which holds the key for the group it is
-    /// holding back to grow: one that waits at the priority whose place is `rank`, carries at
+    /// A batch for `key` is open, says the scheduler, which reserves the key for the group it
+    /// lets linger: one that waits at the priority whose place is `rank`, carries at
     /// most `cap`, and has `room` of those left. One compare-and-swap, from a word with
-    /// nothing in it but holds. `false`, with nothing changed, if a flight for another key
+    /// nothing in it but reservations. `false`, with nothing changed, if a flight for another key
     /// is in the slot, or the batch is one the word cannot say: capped past a byte.
     #[inline]
     pub(crate) fn open_batch(&self, key: u64, rank: u8, cap: u16, room: u16) -> bool {
@@ -561,9 +565,9 @@ impl Flights {
             .is_ok()
     }
 
-    /// The batch for `key` boards no longer, says the scheduler, which said it did. One
-    /// `fetch_and`, which leaves the holds. Whoever took a seat before it pushed its
-    /// request before that, and whoever comes after it finds no seat.
+    /// The batch for `key` is open no longer, says the scheduler, which said it was. One
+    /// `fetch_and`, which leaves the reservations. Whoever took a place before it pushed its
+    /// request before that, and whoever comes after it finds no place.
     #[inline]
     pub(crate) fn close_batch(&self, key: u64) {
         let prior = self
@@ -573,18 +577,18 @@ impl Flights {
             .fetch_and(RESERVED_FIELD, Ordering::AcqRel);
         debug_assert!(
             prior & LEADER == 0 && prior & RESERVED_FIELD != 0,
-            "a batch boards in a slot the scheduler holds, with no flight"
+            "a batch is open in a slot the scheduler reserved, with no flight"
         );
     }
 
-    /// Take a seat in the batch that boards for `key`, for a request already pushed for
+    /// Take a place in the open batch for `key`, for a request already pushed for
     /// the scheduler: one whose priority has the place `rank`, and which will share with
     /// `max_batch_size` at most. One compare-and-swap from the word it read, again while others
     /// take theirs.
     ///
     /// Only a request the scheduler would simply attach to that batch: no more urgent than
-    /// the batch waits at, which would move it up, and asking for no fewer aboard than the
-    /// batch carries, which would change its seats.
+    /// the batch waits at, which would move it up, and asking for no fewer in it than the
+    /// batch carries, which would change its places.
     #[inline]
     pub(crate) fn join_batch(&self, key: u64, rank: u8, max_batch_size: u16) -> BatchJoin {
         let (slot, tag) = self.slot(key);
@@ -610,7 +614,7 @@ impl Flights {
         BatchJoin::No
     }
 
-    /// The word for `key`, for tests: its leader, the latest to join, and the holds.
+    /// The word for `key`, for tests: its leader, the latest to join, and the reservations.
     #[cfg(test)]
     pub(crate) fn load(&self, key: u64) -> (u16, u16, u16) {
         let (slot, tag) = self.slot(key);
@@ -627,17 +631,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_batch_boards_in_a_held_slot_until_its_seats_are_taken_or_it_is_taken_back() {
+    fn a_batch_is_open_in_a_reserved_slot_until_its_places_are_taken_or_it_is_taken_back() {
         let flights = Flights::for_requests(8);
         assert!(
             !flights.open_batch(7, 2, 3, 2),
-            "not in a slot nobody holds"
+            "not in a slot nobody reserved"
         );
         flights.reserve(7);
         assert_eq!(
             flights.join_batch(7, 2, u16::MAX),
             BatchJoin::No,
-            "nothing boards"
+            "nothing is open"
         );
         assert!(flights.open_batch(7, 2, 3, 2));
         assert!(flights.claim(7, 5).is_err(), "no flight begins there");
@@ -652,13 +656,17 @@ mod tests {
         assert_eq!(
             flights.join_batch(7, 2, 2),
             BatchJoin::No,
-            "asks for fewer aboard"
+            "asks for fewer in the batch"
         );
         assert_eq!(flights.join_batch(7, 1, 3), BatchJoin::Joined);
         assert_eq!(flights.join_batch(7, 2, u16::MAX), BatchJoin::Last);
         assert_eq!(flights.join_batch(7, 2, u16::MAX), BatchJoin::No, "full");
         flights.close_batch(7);
-        assert_eq!(flights.load(7), (0, 0, 1), "the hold, and nothing else");
+        assert_eq!(
+            flights.load(7),
+            (0, 0, 1),
+            "the reservation, and nothing else"
+        );
         // A batch with no cap takes whoever comes, if they ask for no cap either.
         assert!(flights.open_batch(7, 2, u16::MAX, 0));
         for _ in 0..600 {
@@ -672,7 +680,7 @@ mod tests {
         flights.close_batch(7);
         flights.unreserve(7);
         assert!(flights.look(7).free());
-        // Nor beside a flight: another key's, in the slot when this key was held.
+        // Nor beside a flight: another key's, in the slot when this key was reserved.
         assert!(flights.claim(7, 5).is_ok());
         flights.reserve(7);
         assert!(!flights.open_batch(7, 2, 3, 2));
@@ -699,7 +707,7 @@ mod tests {
             Admits::Join,
             "whoever is no more urgent than it waits at now joins by the word"
         );
-        // It leaves, and the word a hold read while it waited moves it nowhere.
+        // It leaves, and the word a reservation read while it waited moves it nowhere.
         let reserved = flights.reserve(7);
         flights.start(7, 9);
         assert!(flights.join(7, reserved, 5).is_err(), "the word moved on");
@@ -719,12 +727,12 @@ mod tests {
     }
 
     #[test]
-    fn a_slot_is_led_from_nothing_joined_by_its_key_and_held_by_count() {
+    fn a_slot_is_led_from_nothing_joined_by_its_key_and_reserved_by_count() {
         let flights = Flights::for_requests(8);
         assert!(flights.look(7).free());
         assert!(flights.claim(7, 3).is_ok());
         let seen = flights.claim(7, 4).expect_err("one flight a slot");
-        assert!(seen.open(), "its own key's flight, and nothing held");
+        assert!(seen.open(), "its own key's flight, and nothing reserved");
         assert_eq!((seen.leader(), seen.top()), (3, 0));
         assert!(flights.join(7, seen, 4).is_ok());
         let stale = flights.join(7, seen, 5).expect_err("the word moved on");
@@ -741,18 +749,21 @@ mod tests {
     }
 
     #[test]
-    fn a_hold_stops_callers_and_leaves_the_flight_to_its_leader() {
+    fn a_reservation_stops_callers_and_leaves_the_flight_to_its_leader() {
         let flights = Flights::for_requests(8);
         assert!(flights.claim(7, 3).is_ok());
         let seen = flights.look(7);
         let reserved = flights.reserve(7);
         assert_eq!((reserved.leader(), reserved.reserved()), (3, 1));
         assert!(reserved.has_flight() && !reserved.open());
-        assert!(flights.join(7, seen, 4).is_err(), "held: no caller joins");
+        assert!(
+            flights.join(7, seen, 4).is_err(),
+            "reserved: no caller joins"
+        );
         assert!(flights.join(7, reserved, 4).is_ok(), "the scheduler may");
         assert_eq!(flights.end(7), 4, "and the leader ends it all the same");
         assert_eq!(flights.load(7), (0, 0, 1));
-        assert!(flights.claim(7, 5).is_err(), "held: no caller leads");
+        assert!(flights.claim(7, 5).is_err(), "reserved: no caller leads");
         assert!(
             flights.yield_to(7, 5, 2),
             "but the scheduler may give the slot away"
@@ -762,7 +773,10 @@ mod tests {
         assert_eq!(flights.end(7), 0);
         flights.reserve(7);
         flights.reserve(7);
-        assert!(!flights.yield_to(7, 6, 2), "two keys held: not its to give");
+        assert!(
+            !flights.yield_to(7, 6, 2),
+            "two keys reserved: not its to give"
+        );
         flights.unreserve(7);
         flights.unreserve(7);
         assert!(flights.look(7).free());
@@ -867,9 +881,9 @@ mod loom_tests {
         Sent,
     }
 
-    /// `acquire::enter_flight_by`, less everything but the words: a caller of priority `rank` comes for
-    /// key 7, to lead if `leads` and the slot is free, or to join the flight there if the
-    /// flight admits it, looking at the slot `tries` times after its first look.
+    /// `acquire::enter_flight_by`, less everything but the words: a caller of priority `rank`
+    /// comes for key 7, to lead if `leads` and the slot is free, or to join the flight there if
+    /// the flight admits it, looking at the slot `tries` times after its first look.
     fn come(
         flights: &Flights,
         me: u16,
@@ -976,14 +990,14 @@ mod loom_tests {
         });
     }
 
-    /// A caller comes for a key while the scheduler holds it and a flight for it ends. The
-    /// caller leads or joins only a word with nothing held: so it leads the next flight only
-    /// if the first ended before the hold, joins only what the hold's word then shows, and is
-    /// otherwise sent to the scheduler. And the scheduler's own join, from the word its hold
-    /// returned, takes exactly if the flight that word shows had not ended: it is on that
-    /// flight's list, and on no other.
+    /// A caller comes for a key while the scheduler reserves it and a flight for it ends. The
+    /// caller leads or joins only a word with nothing reserved: so it leads the next flight only
+    /// if the first ended before the reservation, joins only what the reservation's word then
+    /// shows, and is otherwise sent to the scheduler. And the scheduler's own join, from the word
+    /// its reservation returned, takes exactly if the flight that word shows had not ended: it is
+    /// on that flight's list, and on no other.
     #[test]
-    fn loom_a_hold_stops_callers_and_the_scheduler_joins_what_still_flies() {
+    fn loom_a_reservation_stops_callers_and_the_scheduler_joins_what_is_still_in_flight() {
         loom::model(|| {
             let flights = Arc::new(Flights::for_requests(1));
             let links: Arc<Vec<AtomicU64>> = Arc::new((0..6).map(|_| AtomicU64::new(0)).collect());
@@ -1018,23 +1032,28 @@ mod loom_tests {
                 "joined {joined} under {seen:?}: on that flight's list, and on no other"
             );
             match fared {
-                // From a word of zero: the first flight was over, and nothing was held yet.
+                // From a word of zero: the first flight was over, and nothing was reserved yet.
                 Some(true) => assert!(seen.leader() == 4 && !first.contains(&4)),
                 Some(false) => {
                     assert!(
                         first.contains(&4),
                         "joined the first flight, so served by it"
                     );
-                    // Before the hold: the hold's word shows it, if it shows that flight.
+                    // Before the reservation: the reservation's word shows it, if it shows that
+                    // flight.
                     assert!(seen.leader() != 3 || listed(seen.top(), &links).contains(&4));
                 }
                 None => assert!(!first.contains(&4), "sent on, and on a list"),
             }
-            assert_eq!(flights.load(7), (0, 0, 1), "the hold is all that is left");
+            assert_eq!(
+                flights.load(7),
+                (0, 0, 1),
+                "the reservation is all that is left"
+            );
         });
     }
 
-    /// The scheduler gives a slot it alone holds to a request it is attaching, while a caller
+    /// The scheduler gives a slot it alone reserves to a request it is attaching, while a caller
     /// comes for the key: the caller never leads beside it, and joins the flight exactly
     /// when its swap finds that leader.
     #[test]
@@ -1056,7 +1075,7 @@ mod loom_tests {
             let (leader, top, reserved) = flights.load(7);
             assert_eq!(reserved, 0);
             match fared {
-                // It led before the hold, or after the scheduler let go.
+                // It led before the reservation, or after the scheduler let go.
                 Some(true) => assert!(!ceded && (leader, top) == (4, 0)),
                 Some(false) => assert!(ceded && (leader, top) == (3, 4)),
                 None => assert!(leader == 3 || leader == 0),
@@ -1064,11 +1083,11 @@ mod loom_tests {
         });
     }
 
-    /// A flight is lost with a caller coming for its key: the leader holds the key in the
+    /// A flight is lost with a caller coming for its key: the leader reserves the key in the
     /// scheduler's name before it closes the list, so the caller never leads a flight of its
     /// own in between, and is on the list handed over exactly if its join took.
     #[test]
-    fn loom_a_lost_flight_is_held_before_its_slot_is_freed() {
+    fn loom_a_lost_flights_key_is_reserved_before_its_slot_is_freed() {
         loom::model(|| {
             let flights = Arc::new(Flights::for_requests(1));
             let links: Arc<Vec<AtomicU64>> = Arc::new((0..6).map(|_| AtomicU64::new(0)).collect());
@@ -1087,7 +1106,7 @@ mod loom_tests {
             assert_eq!(
                 flights.load(7),
                 (0, 0, 1),
-                "the scheduler's, under the hold"
+                "the scheduler's, under the reservation"
             );
         });
     }

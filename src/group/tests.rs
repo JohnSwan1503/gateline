@@ -71,7 +71,7 @@ fn progress_only_accumulates() {
 #[test]
 fn new_is_a_group_of_one() {
     let group = Group::new(Sharing::Any, 5);
-    assert_eq!(group.member_count(), 1, "the leader's ticket");
+    assert_eq!(group.member_count(), 1, "the leader's place");
     assert_eq!(group.weight(), 5);
     assert_eq!(group.slot(), 0);
     assert_eq!(group.progress(), Progress::Pending);
@@ -104,7 +104,7 @@ fn value_moves_match_the_atomic_ones() {
     assert_eq!(
         started.open(),
         Sharing::Coalesce,
-        "batching ended, riding did not"
+        "batching ended, coalescing did not"
     );
     assert!(!started.admits(Sharing::Batch, CAP));
     assert!(started.admits(Sharing::Coalesce, CAP));
@@ -118,11 +118,11 @@ fn value_moves_match_the_atomic_ones() {
         catch_unwind(|| group.started(0)).is_err(),
         "slot zero means none"
     );
-    assert!(catch_unwind(|| started.started(8)).is_err(), "departs once");
+    assert!(catch_unwind(|| started.started(8)).is_err(), "starts once");
 }
 
 #[test]
-fn bits_round_group_every_group() {
+fn bits_round_trip_every_group() {
     let mut seen = HashSet::new();
     let mut count = 0;
     for group in groups() {
@@ -132,7 +132,7 @@ fn bits_round_group_every_group() {
         assert!(seen.insert(bits), "two groups share a word");
         count += 1;
     }
-    // 4 opens x 2 pending-or-abandoned x 2 unslotted samples, plus departed: slotted samples
+    // 4 opens x 2 pending-or-abandoned x 2 unslotted samples, plus started: slotted samples
     // x 2 progresses x the 2 opens that do not batch.
     assert_eq!(count, 4 * 2 * 2 + 3 * 2 * 2);
 }
@@ -177,12 +177,12 @@ fn from_bits_rejects_junk() {
     assert_eq!(
         Group::try_new(Sharing::Unshared, Progress::Underway, 1, 0, 0),
         None,
-        "departed without a slot"
+        "started without a slot"
     );
     assert_eq!(
         Group::try_new(Sharing::Unshared, Progress::Pending, 1, 0, 7),
         None,
-        "a slot without departing"
+        "a slot without starting"
     );
     assert_eq!(
         Group::try_new(Sharing::Batch, Progress::Underway, 1, 0, 7),
@@ -197,7 +197,7 @@ fn from_bits_rejects_junk() {
 }
 
 #[test]
-fn join_hands_out_tickets_and_the_filler_closes() {
+fn join_hands_out_places_and_the_filler_closes() {
     let group = AtomicGroup::new(Group::new(Sharing::Any, 2));
     assert_eq!(group.join(Sharing::Coalesce, 3, 1, u16::MAX), Ok(1));
     assert_eq!(group.open(), Sharing::Any, "room for one more");
@@ -209,7 +209,7 @@ fn join_hands_out_tickets_and_the_filler_closes() {
     assert_eq!(
         full.member_count(),
         3,
-        "rejected at the load, no ticket taken"
+        "rejected at the load, no place taken"
     );
     assert_eq!(full.members_up_to(3), 3);
     assert_eq!(full.weight(), 7);
@@ -225,15 +225,11 @@ fn join_checks_the_kind() {
         group.join(Sharing::Coalesce, CAP, 0, u16::MAX).is_err(),
         "the window closed"
     );
-    assert_eq!(
-        group.load().member_count(),
-        2,
-        "no void tickets at the load"
-    );
+    assert_eq!(group.load().member_count(), 2, "no void places at the load");
 }
 
 #[test]
-fn a_void_ticket_costs_nothing_but_closes_a_full_group() {
+fn a_void_place_costs_nothing_but_closes_a_full_group() {
     // A joiner that loaded before the group filled, and added after.
     let group =
         AtomicGroup::new(Group::try_new(Sharing::Any, Progress::Pending, CAP, 0, 0).unwrap());
@@ -243,7 +239,7 @@ fn a_void_ticket_costs_nothing_but_closes_a_full_group() {
         "what the late joiner saw"
     );
     let prior = Group::from_bits(group.0.fetch_add(members_field(1), Ordering::AcqRel)).unwrap();
-    assert!(!prior.admits(Sharing::Coalesce, CAP), "the ticket is void");
+    assert!(!prior.admits(Sharing::Coalesce, CAP), "the place is void");
     assert_eq!(group.load().member_count(), CAP + 1, "and never undone");
     assert_eq!(
         group.load().members_up_to(CAP),
@@ -254,11 +250,11 @@ fn a_void_ticket_costs_nothing_but_closes_a_full_group() {
     let group =
         AtomicGroup::new(Group::try_new(Sharing::Any, Progress::Pending, CAP, 0, 0).unwrap());
     assert!(group.join(Sharing::Coalesce, CAP, 1, u16::MAX).is_err());
-    assert_eq!(group.load().weight(), 0, "no weight for a void ticket");
+    assert_eq!(group.load().weight(), 0, "no weight for a void place");
 }
 
 #[test]
-fn dispatch_ends_batching_not_riding() {
+fn dispatch_ends_batching_not_coalescing() {
     let group = AtomicGroup::new(Group::new(Sharing::Any, 2));
     assert_eq!(group.join(Sharing::Batch, CAP, 3, u16::MAX), Ok(1));
     let before = group.start(7);
@@ -294,7 +290,7 @@ fn finish_is_done_or_abandoned() {
 }
 
 #[test]
-fn concurrent_joins_hand_out_distinct_tickets_up_to_the_cap() {
+fn concurrent_joins_hand_out_distinct_places_up_to_the_cap() {
     for _ in 0..if cfg!(miri) { 2 } else { 20 } {
         let group = Arc::new(AtomicGroup::new(Group::new(Sharing::Any, 1)));
         let members: Vec<u16> = (0..16)
@@ -321,7 +317,7 @@ fn concurrent_joins_hand_out_distinct_tickets_up_to_the_cap() {
         let end = group.load();
         assert_eq!(end.open(), Sharing::Unshared, "the filler closed it");
         assert_eq!(end.members_up_to(8), 8);
-        assert_eq!(end.weight(), 8, "one per member, none for a void ticket");
+        assert_eq!(end.weight(), 8, "one per member, none for a void place");
         assert!(end.member_count() >= 8);
     }
 }

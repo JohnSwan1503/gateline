@@ -8,7 +8,7 @@ pub enum State {
     /// On a trip, which has not been retired: waiting for a slot, or running.
     Seated,
     /// Turned away before any trip.
-    Refused,
+    Rejected,
     /// The trip is over. Whether it was answered is the [`Outcome`](crate::Outcome)'s to say.
     Done,
 }

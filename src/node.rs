@@ -385,7 +385,7 @@ impl Node {
         match (self.word.load().role().on_trip(), finished) {
             (false, false) => State::Waiting,
             (true, false) => State::Seated,
-            (false, true) => State::Refused,
+            (false, true) => State::Rejected,
             (true, true) => State::Done,
         }
     }
@@ -404,7 +404,7 @@ impl Node {
         let state = match (word.role().on_trip(), self.readers.load().finished) {
             (false, false) => State::Waiting,
             (true, false) => State::Seated,
-            (false, true) => State::Refused,
+            (false, true) => State::Rejected,
             (true, true) => State::Done,
         };
         (word, state)
@@ -469,7 +469,7 @@ mod loom_tests {
             if let Some((_, state)) = node.state_for(serial) {
                 assert_eq!(
                     state,
-                    State::Refused,
+                    State::Rejected,
                     "read {state:?} for a refused request"
                 );
             }

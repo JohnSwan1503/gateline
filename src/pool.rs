@@ -440,14 +440,14 @@ pub enum Error {
     /// The pool will not give this work a slot: opportunistic work that found none free,
     /// which never waits, or work the policy does not take
     /// ([`Policy::may_take`](crate::Policy::may_take)).
-    Refused,
+    Rejected,
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Error::Full => "no slot free, and no room to wait for one",
-            Error::Refused => "turned away by the pool",
+            Error::Rejected => "turned away by the pool",
         })
     }
 }
@@ -461,7 +461,7 @@ pub enum Outcome<'a, P, A> {
     /// The trip ran, and the runner answered nothing for this request.
     NoResponse,
     /// Turned away before any trip.
-    Refused,
+    Rejected,
     /// The pool had no room for another request in flight, and never took this one: its
     /// payload was dropped as it was submitted. Said by the ticket's first poll.
     Full,
@@ -478,7 +478,7 @@ impl<'a, P, A> Clone for Outcome<'a, P, A> {
         match self {
             Outcome::Done(answer) => Outcome::Done(answer.clone()),
             Outcome::NoResponse => Outcome::NoResponse,
-            Outcome::Refused => Outcome::Refused,
+            Outcome::Rejected => Outcome::Rejected,
             Outcome::Full => Outcome::Full,
         }
     }
@@ -489,8 +489,8 @@ impl<P, A: fmt::Debug> fmt::Debug for Outcome<'_, P, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Outcome::Done(answer) => f.debug_tuple("Done").field(answer).finish(),
-            Outcome::NoResponse => f.write_str("Unanswered"),
-            Outcome::Refused => f.write_str("Refused"),
+            Outcome::NoResponse => f.write_str("NoResponse"),
+            Outcome::Rejected => f.write_str("Rejected"),
             Outcome::Full => f.write_str("Full"),
         }
     }
@@ -501,7 +501,7 @@ impl<P, A: PartialEq> PartialEq for Outcome<'_, P, A> {
         match (self, other) {
             (Outcome::Done(a), Outcome::Done(b)) => a == b,
             (Outcome::NoResponse, Outcome::NoResponse) => true,
-            (Outcome::Refused, Outcome::Refused) => true,
+            (Outcome::Rejected, Outcome::Rejected) => true,
             (Outcome::Full, Outcome::Full) => true,
             _ => false,
         }
@@ -1471,7 +1471,7 @@ impl<'a, P, A> Ticket<'a, P, A> {
     /// room for reads refused: it was turned away before any trip.
     pub fn state(&self) -> State {
         if self.index == 0 {
-            return State::Refused;
+            return State::Rejected;
         }
         self.shared().requests.get(self.index).state()
     }
@@ -1567,9 +1567,9 @@ impl<'a, P, A> Ticket<'a, P, A> {
                     None => Outcome::NoResponse,
                 })
             }
-            State::Refused => {
+            State::Rejected => {
                 self.seen = TicketPhase::Finished;
-                Poll::Ready(Outcome::Refused)
+                Poll::Ready(Outcome::Rejected)
             }
             State::Waiting | State::Seated => Poll::Pending,
         }

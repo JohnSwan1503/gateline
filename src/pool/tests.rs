@@ -579,7 +579,7 @@ fn opportunistic_work_is_turned_away_when_there_is_no_room() {
     assert!(pass(&mut scheduler, now).is_empty());
     assert_eq!(
         (prefetch.state(), rider.state()),
-        (State::Refused, State::Refused),
+        (State::Rejected, State::Rejected),
         "turned away, its rider too: it never went"
     );
     assert_eq!(prefetch.request().trip(), 0, "and sits nowhere");
@@ -613,7 +613,7 @@ fn a_raised_floor_holds_work_below_it_until_it_is_lowered() {
     assert_eq!(deferred.state(), State::Seated, "below the floor: it waits");
     assert_eq!(
         prefetch.state(),
-        State::Refused,
+        State::Rejected,
         "opportunistic: turned away"
     );
     assert!(scheduler.park(), "nothing more to do until the floor moves");
@@ -1274,7 +1274,7 @@ fn open_ended_holds_are_refused_by_the_default_policy() {
     );
     let ticket = pool.submit(Submission::new(feed, "work"));
     assert!(pass(&mut scheduler, Instant::now()).is_empty());
-    assert_eq!(ticket.state(), State::Refused);
+    assert_eq!(ticket.state(), State::Rejected);
 }
 
 #[test]
@@ -1289,7 +1289,7 @@ fn the_pool_fills_and_frees() {
         "back",
     ));
     assert_eq!(full.index(), 0);
-    assert_eq!(full.state(), State::Refused);
+    assert_eq!(full.state(), State::Rejected);
     assert_eq!(full.profile().priority(), Priority::Background);
     full.promote(Priority::Critical);
     let mut cx = Context::from_waker(Waker::noop());
@@ -1516,7 +1516,7 @@ fn a_refusal_wakes_too() {
     assert_eq!(counter.0.load(Ordering::Acquire), 1);
     assert_eq!(
         Pin::new(&mut ticket).poll(&mut cx),
-        Poll::Ready(Outcome::Refused)
+        Poll::Ready(Outcome::Rejected)
     );
 }
 
@@ -2599,7 +2599,7 @@ fn a_ride_promoted_past_a_dropped_target_is_refused_with_it() {
     let index = target.index();
     drop(target);
     assert!(pass(&mut scheduler, now).is_empty());
-    assert_eq!(ride.poll(&mut cx), Poll::Ready(Outcome::Refused));
+    assert_eq!(ride.poll(&mut cx), Poll::Ready(Outcome::Rejected));
     assert_eq!(readers(&pool, index).count, 1, "the ride reads it still");
     drop(ride);
     assert!(!pool.shared().requests.is_claimed(index));
@@ -2628,7 +2628,7 @@ fn a_ride_of_a_refused_ride_is_refused() {
         1,
         "the target departs, seated before the ride"
     );
-    assert_eq!(first.poll(&mut cx), Poll::Ready(Outcome::Refused));
+    assert_eq!(first.poll(&mut cx), Poll::Ready(Outcome::Rejected));
     let mut second = pool.ride(&first);
     let dropped = pool.ride(&first);
     let mut third = pool.ride(&dropped);
@@ -2638,8 +2638,8 @@ fn a_ride_of_a_refused_ride_is_refused() {
     assert_eq!(pool.respond(target.index(), 42), Ok(()));
     pool.complete(&departures[0]);
     pass(&mut scheduler, now);
-    assert_eq!(second.poll(&mut cx), Poll::Ready(Outcome::Refused));
-    assert_eq!(third.poll(&mut cx), Poll::Ready(Outcome::Refused));
+    assert_eq!(second.poll(&mut cx), Poll::Ready(Outcome::Rejected));
+    assert_eq!(third.poll(&mut cx), Poll::Ready(Outcome::Rejected));
     assert_eq!(
         readers(&pool, index).count,
         2,
@@ -2843,10 +2843,10 @@ fn a_ride_of_a_refused_ticket_is_refused() {
     let refused = pool.submit(Submission::new(feed, "work"));
     let index = refused.index();
     assert!(pass(&mut scheduler, Instant::now()).is_empty());
-    assert_eq!(refused.state(), State::Refused);
+    assert_eq!(refused.state(), State::Rejected);
     let mut e = pool.ride(&refused);
     assert!(pass(&mut scheduler, Instant::now()).is_empty());
-    assert_eq!(e.poll(&mut cx), Poll::Ready(Outcome::Refused));
+    assert_eq!(e.poll(&mut cx), Poll::Ready(Outcome::Rejected));
     assert_eq!(readers(&pool, index).count, 2, "read until the ride drops");
     drop(e);
     assert_eq!(readers(&pool, index).count, 1);

@@ -86,7 +86,7 @@ pub enum Turn<'a, P, A> {
     /// A leader ran it and answered nothing for this request, or every leader went away.
     NoResponse,
     /// Turned away before any trip.
-    Refused,
+    Rejected,
     /// The pool had no room for another request in flight, and never took this one: its
     /// payload was dropped as it was entered. Said by the first poll.
     Full,
@@ -98,8 +98,8 @@ impl<P, A: fmt::Debug> fmt::Debug for Turn<'_, P, A> {
         match self {
             Turn::Lead(lead) => f.debug_tuple("Lead").field(lead).finish(),
             Turn::Done(answer) => f.debug_tuple("Done").field(answer).finish(),
-            Turn::NoResponse => f.write_str("Unanswered"),
-            Turn::Refused => f.write_str("Refused"),
+            Turn::NoResponse => f.write_str("NoResponse"),
+            Turn::Rejected => f.write_str("Rejected"),
             Turn::Full => f.write_str("Full"),
         }
     }
@@ -322,7 +322,7 @@ impl<P, A> Pool<P, A> {
     ///   its own `work`, under a slot.
     ///
     /// The future resolves to the answer, or to why the pool gave none: [`Error::Full`] if it
-    /// had no room for another request in flight, [`Error::Refused`] if it turned the caller
+    /// had no room for another request in flight, [`Error::Rejected`] if it turned the caller
     /// away.
     ///
     /// ```
@@ -407,7 +407,7 @@ impl<P, A> Pool<P, A> {
                     // Whoever ran it went away before answering, and the policy ended the
                     // work there: ask again, and perhaps run it.
                     Turn::NoResponse => entering = self.enter(asked.clone()),
-                    Turn::Refused => return Err(Error::Refused),
+                    Turn::Rejected => return Err(Error::Rejected),
                     Turn::Full => return Err(Error::Full),
                 }
             }
@@ -489,7 +489,7 @@ impl<'a, P, A> Entering<'a, P, A> {
         let shared = pool.shared();
         let turn = match node.state() {
             State::Waiting | State::Seated => return Poll::Pending,
-            State::Refused => Turn::Refused,
+            State::Rejected => Turn::Rejected,
             State::Done => {
                 let leader = node.leader();
                 let at = if leader == 0 { index } else { leader };
@@ -769,7 +769,7 @@ mod tests {
         pass(&mut scheduler);
         assert_eq!(
             refused.as_mut().poll(&mut cx()),
-            Poll::Ready(Err(Error::Refused))
+            Poll::Ready(Err(Error::Rejected))
         );
         drop(held);
     }
@@ -1223,7 +1223,7 @@ mod tests {
                                 }
                                 // Every leader of its trip went away.
                                 Turn::NoResponse => {}
-                                Turn::Refused => panic!("nothing refuses a read with room"),
+                                Turn::Rejected => panic!("nothing refuses a read with room"),
                                 Turn::Full => panic!("the pool had room"),
                             }
                         }
@@ -1418,7 +1418,7 @@ mod tests {
                                         assert_eq!(*answer, key * 10, "the key's answer");
                                     }
                                     Outcome::NoResponse => {}
-                                    Outcome::Refused => panic!("nothing refuses a read"),
+                                    Outcome::Rejected => panic!("nothing refuses a read"),
                                     Outcome::Full => panic!("the pool had room"),
                                 }
                                 if let Some(mut ride) = ride {
@@ -1427,7 +1427,7 @@ mod tests {
                                             assert_eq!(*answer, key * 10, "the key's answer");
                                         }
                                         Outcome::NoResponse => {}
-                                        Outcome::Refused => panic!("nothing refuses a read"),
+                                        Outcome::Rejected => panic!("nothing refuses a read"),
                                         Outcome::Full => panic!("the pool had room"),
                                     }
                                 }
@@ -1473,7 +1473,7 @@ mod tests {
                                 }
                                 // Every leader of its flight went away.
                                 Turn::NoResponse => {}
-                                Turn::Refused => panic!("nothing refuses a read"),
+                                Turn::Rejected => panic!("nothing refuses a read"),
                                 Turn::Full => panic!("the pool had room"),
                             }
                         }
@@ -1608,7 +1608,7 @@ mod tests {
                                     answered.fetch_add(1, Ordering::Relaxed);
                                 }
                                 Err(Error::Full) => tokio::task::yield_now().await,
-                                Err(Error::Refused) => panic!("a read is not refused"),
+                                Err(Error::Rejected) => panic!("a read is not refused"),
                             }
                         }
                     })
@@ -2578,14 +2578,14 @@ mod direct_tests {
         let mut b = pool.enter(read());
         assert_eq!(slot(&pool, 7), (true, true, 0));
         pass(&mut scheduler);
-        assert!(matches!(poll(&mut a), Poll::Ready(Turn::Refused)));
+        assert!(matches!(poll(&mut a), Poll::Ready(Turn::Rejected)));
         pass(&mut scheduler);
         let lead = lead(&mut b);
         // And one the policy will not take does not join a flight in the air.
         let mut c = pool.enter(Submission::new(unwanted, 7).keyed(7));
         assert_eq!(slot(&pool, 7), (true, false, 0), "not on the list");
         pass(&mut scheduler);
-        assert!(matches!(poll(&mut c), Poll::Ready(Turn::Refused)));
+        assert!(matches!(poll(&mut c), Poll::Ready(Turn::Rejected)));
         lead.finish();
         pass(&mut scheduler);
         at_rest(&pool);

@@ -157,7 +157,7 @@ fn each_urgency_goes_by_its_own_mark() {
     );
     assert_eq!(deferred.state(), State::Seated, "deferred work waits");
     assert!(
-        matches!(shed.poll(&mut cx()), Poll::Ready(Outcome::Refused)),
+        matches!(shed.poll(&mut cx()), Poll::Ready(Outcome::Rejected)),
         "opportunistic work at its mark is turned away, as with no slot"
     );
     assert_eq!(pool.ledger().weight(), 36);

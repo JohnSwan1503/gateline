@@ -111,7 +111,7 @@ fn threaded_keyed_riders_read_in_place() {
                                 assert_eq!(**again, key + 1);
                             }
                             Outcome::NoResponse => panic!("unanswered"),
-                            Outcome::Refused => panic!("refused"),
+                            Outcome::Rejected => panic!("refused"),
                             Outcome::Full => panic!("the pool had room"),
                         }
                     }
@@ -171,7 +171,7 @@ fn threaded_rides_of_requests_being_promoted_are_never_refused() {
                 match out {
                     Outcome::Done(ans) => assert_eq!(**ans, i + 1),
                     Outcome::NoResponse => panic!("unanswered"),
-                    Outcome::Refused => panic!("refused"),
+                    Outcome::Rejected => panic!("refused"),
                     Outcome::Full => panic!("the pool had room"),
                 }
             }

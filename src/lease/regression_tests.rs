@@ -265,7 +265,7 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
                         };
                         match wait(&flag, &mut cx, stats, |cx| ticket.poll(cx)) {
                             Outcome::Done(answer) => assert_eq!(*answer, payload + 1),
-                            Outcome::Refused => {
+                            Outcome::Rejected => {
                                 stats.refused.fetch_add(1, SeqCst);
                             }
                             Outcome::NoResponse => panic!("every dispatched member is answered"),
@@ -543,7 +543,7 @@ fn opportunistic_work_is_refused_while_a_lessees_add_is_in_flight() {
     assert!(in_flight.is_ok());
     assert!(pass(&mut scheduler).is_empty());
     assert!(
-        matches!(ticket.poll(&mut cx()), Poll::Ready(Outcome::Refused)),
+        matches!(ticket.poll(&mut cx()), Poll::Ready(Outcome::Rejected)),
         "refused for a count held across both looks"
     );
     // The undo.

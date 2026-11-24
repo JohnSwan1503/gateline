@@ -383,7 +383,7 @@ fn only_work_the_scheduler_would_simply_hold_waits_alone() {
                 assert!(
                     matches!(
                         leasing.poll(&mut cx()),
-                        Poll::Ready(Err(crate::Error::Refused))
+                        Poll::Ready(Err(crate::Error::Rejected))
                     ),
                     "turned away, as it always was"
                 );

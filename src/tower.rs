@@ -170,7 +170,7 @@ pub enum Error<E> {
     Full,
     /// The pool turned the request away: opportunistic work that found no room, or work the
     /// policy will not take.
-    Refused,
+    Rejected,
     /// The service's own error.
     Service(E),
 }
@@ -179,7 +179,7 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Full => f.write_str("no room for another request in flight"),
-            Error::Refused => f.write_str("turned away by the pool"),
+            Error::Rejected => f.write_str("turned away by the pool"),
             Error::Service(error) => error.fmt(f),
         }
     }
@@ -188,7 +188,7 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
 impl<E: std::error::Error + 'static> std::error::Error for Error<E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Error::Full | Error::Refused => None,
+            Error::Full | Error::Rejected => None,
             Error::Service(error) => Some(error),
         }
     }
@@ -199,7 +199,7 @@ impl<E> From<crate::Error> for Error<E> {
     fn from(error: crate::Error) -> Error<E> {
         match error {
             crate::Error::Full => Error::Full,
-            crate::Error::Refused => Error::Refused,
+            crate::Error::Rejected => Error::Rejected,
         }
     }
 }

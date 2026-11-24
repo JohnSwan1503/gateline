@@ -405,7 +405,7 @@ fn measure_pool(threads: &[usize]) -> Vec<Row> {
                                     }
                                     spin_loop();
                                 };
-                                while !matches!(ticket.state(), State::Done | State::Refused) {
+                                while !matches!(ticket.state(), State::Done | State::Rejected) {
                                     spin_loop();
                                 }
                                 drop(ticket);

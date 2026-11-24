@@ -69,7 +69,7 @@ async fn load(users: &Users, id: u64) -> Result<Option<String>, Unavailable> {
         Outcome::Done(name) => Ok(Option::clone(&name)),
         // Nothing was said of this id, which is not the same as no such user. Nor is a
         // lookup the pool turned away, or had no room for.
-        Outcome::NoResponse | Outcome::Refused | Outcome::Full => Err(Unavailable),
+        Outcome::NoResponse | Outcome::Rejected | Outcome::Full => Err(Unavailable),
     }
 }
 

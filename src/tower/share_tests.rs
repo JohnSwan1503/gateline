@@ -289,7 +289,7 @@ fn work_the_pool_turns_away_says_so() {
     pass(&mut scheduler);
     assert_eq!(
         spare.as_mut().poll(&mut cx()),
-        Poll::Ready(Err(Error::Refused))
+        Poll::Ready(Err(Error::Rejected))
     );
     assert_eq!(*seen.called.lock().unwrap(), [42], "never called for it");
 }

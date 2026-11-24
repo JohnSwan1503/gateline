@@ -346,9 +346,9 @@ away part way, the next request aboard calls, for a read.
   they came. A submission that finds no room while the scheduler sleeps rings nobody: it
   marks its rank in the ledger, as the scheduler marks the rank of a trip it leaves
   waiting, and whoever gives back a slot that rank may take rings for it. And a batch the
-  scheduler holds back to grow says so in its key's word, with the seats it has left: a
+  scheduler holds back to grow says so in its key's word, with the attaches it has left: a
   request for it takes a seat there and rings nobody, and the pass that ends the hold
-  seats everyone who did.
+  attaches everyone who did.
 - **Answers read in place.** A runner puts an answer once, and every reader holds a reference
   into that one cell. The answer type need not be `Clone`.
 - **No dependencies** unless a feature asks: `tokio` for tokio, and `tower` for
@@ -451,7 +451,7 @@ tokio's semaphore:
   461. Held until full, with sixteen tasks the pool reads 230 to 240 against 212 to 221 for
   the channel, and with one task or two 538 to 582 and 459 to 493 against 514 and 398: a
   member takes a seat in a held batch with one compare-and-swap and rings nobody, and is
-  still pushed, and seated by the pass that sends the batch off. Against the loader told to
+  still pushed, and attached by the pass that sends the batch off. Against the loader told to
   run a batch as large as the tasks it is ahead in every column but one task, where the two
   are level, 582 against 576.
 - As a tower layer the pool costs a lease and one count on its handle: 85 ns with a slot for

@@ -1,5 +1,5 @@
 //! A request is a profile and a seat. The [`Profile`] says how the work behaves; the rest of
-//! the word says where the request sits, waiting for the pool or seated on a trip, and whether
+//! the word says where the request sits, waiting for the pool or attached to a trip, and whether
 //! anyone still wants the answer. Whether the scheduler has finished it is kept on the
 //! [reader word](crate::readers) instead, so that finishing is one move on one word.
 //!
@@ -10,7 +10,7 @@
 //!  0..32  profile   urgency rises (fetch_or); the rest is fixed; see profile
 //! 32..40  history   0b1 cancelled; recorded once, never erased (fetch_or)
 //! 40..48  role      0b001 on a trip, 0b011 and gets its own answer, 0b111 and leads it;
-//!                   written once, with the trip, by the seating compare-and-swap, and
+//!                   written once, with the trip, by the attaching compare-and-swap, and
 //!                   cleared with it, by one fetch_and, if the trip is abandoned
 //! 48..64  trip      which trip; written once, with the role, and cleared with it
 //! ```
@@ -29,17 +29,17 @@
 //!
 //! ```text
 //! role      finished    state
-//! None      no          Queued     in the queue; the scheduler may seat or refuse it
+//! None      no          Queued     in the queue; the scheduler may attach or refuse it
 //! some      no          Scheduled  on a trip; the scheduler finishes it as it retires the trip
 //! None      yes         Rejected   turned away before any trip
 //! some      yes         Done       the trip is over
 //! ```
 //!
 //! Cancellation is orthogonal to state: nobody wants the answer. Recorded while waiting, the
-//! scheduler refuses the request instead of seating it; recorded once seated, the trip runs
+//! scheduler refuses the request instead of attaching it; recorded once attached, the trip runs
 //! regardless and the answer is dropped.
 //!
-//! Seating is the one place two lanes must be read together, so it is a compare-and-swap: the
+//! Attaching is the one place two lanes must be read together, so it is a compare-and-swap: the
 //! scheduler loads the word, decides from the profile and history it saw, and swaps the seat in
 //! only if the word is still exactly that. Anything that moved it in between, a promotion, a
 //! cancellation, another seat, fails the swap and hands back the word to decide
@@ -172,7 +172,7 @@ impl Request {
         }
     }
 
-    /// Seated on `trip` as `role`.
+    /// Attached to `trip` as `role`.
     ///
     /// ## Panics
     ///
@@ -187,7 +187,7 @@ impl Request {
     pub const fn attached(self, role: Role, group: u16) -> Request {
         assert!(
             !self.role.in_group(),
-            "only a request sitting nowhere can be seated"
+            "only a request sitting nowhere can be attached"
         );
         assert!(role.in_group(), "a seat is a role on a trip");
         Request {
@@ -197,7 +197,7 @@ impl Request {
         }
     }
 
-    /// Off its trip, sitting nowhere, as if never seated: a finish after this reads refused,
+    /// Off its trip, sitting nowhere, as if never attached: a finish after this reads refused,
     /// not done.
     #[cfg(any(test, feature = "internals"))]
     pub const fn detached(self) -> Request {

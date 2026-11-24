@@ -60,7 +60,7 @@
 //! that returns shows the flight in the air at that instant, if any: the scheduler joins a
 //! request to it on the caller's behalf, as the caller would have, or leads a trip of its
 //! own beside it. With its hold the only thing in the word, it may give the slot to a
-//! request it is seating, which then leads the flight kept there and waits for its slot, so
+//! request it is attaching, which then leads the flight kept there and waits for its slot, so
 //! a key that came to the scheduler goes back to its callers with the next flight.
 //!
 //! ## A batch that boards
@@ -231,7 +231,7 @@ pub(crate) enum Admits {
     /// Look at the slot again: the flight is between its leader's claim and its leaving, or
     /// at its end, a few instructions either way.
     Look,
-    /// Not this request's to join: the scheduler seats it.
+    /// Not this request's to join: the scheduler attaches it.
     No,
 }
 
@@ -509,7 +509,7 @@ impl Flights {
     }
 
     /// The scheduler, whose one hold is all `key`'s slot has, gives the slot to `leader`, a
-    /// request it is seating: that request leads the flight kept there, which waits at the
+    /// request it is attaching: that request leads the flight kept there, which waits at the
     /// urgency whose place is `rank` ([`wait`](Flights::wait)), and the hold is gone, in one
     /// compare-and-swap. `false` if anything else is there, with nothing changed.
     #[inline]
@@ -582,7 +582,7 @@ impl Flights {
     /// `max_batch_size` at most. One compare-and-swap from the word it read, again while others
     /// take theirs.
     ///
-    /// Only a request the scheduler would simply seat on that batch: no more urgent than
+    /// Only a request the scheduler would simply attach to that batch: no more urgent than
     /// the batch waits at, which would move it up, and asking for no fewer aboard than the
     /// batch carries, which would change its seats.
     #[inline]
@@ -1034,7 +1034,7 @@ mod loom_tests {
         });
     }
 
-    /// The scheduler gives a slot it alone holds to a request it is seating, while a caller
+    /// The scheduler gives a slot it alone holds to a request it is attaching, while a caller
     /// comes for the key: the caller never leads beside it, and joins the flight exactly
     /// when its swap finds that leader.
     #[test]

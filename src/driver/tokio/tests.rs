@@ -815,7 +815,7 @@ fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
         tick().await;
         read.push(format!("dropped: busy {}", pool.status().busy()));
 
-        // Ridden, and the ticket dropped before the ride is seated, and after.
+        // Ridden, and the ticket dropped before the ride is attached, and after.
         for attached_first in [false, true] {
             let ticket = pool.submit(Submission::new(Profile::write(), 3));
             tick().await;

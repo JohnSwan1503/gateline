@@ -127,7 +127,7 @@ fn threaded_keyed_followers_read_in_place() {
 
 /// Requests promoted on one thread while another rides each and promotes the ride, and a
 /// scheduler that passes now and then. A ride is pushed at an urgency its target has not been
-/// pushed at yet, or is promoted past it, so a pass can come to the ride first: it seats the
+/// pushed at yet, or is promoted past it, so a pass can come to the ride first: it attaches the
 /// target before it, and the ride reads the target's answer, never refused.
 #[test]
 fn threaded_follows_of_requests_being_promoted_are_never_rejected() {

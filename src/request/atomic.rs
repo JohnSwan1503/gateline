@@ -95,7 +95,7 @@ impl AtomicRequest {
     ///
     /// ## Panics
     ///
-    /// Panics unless `waiting` is waiting and `role` is on a trip; see [`Request::seated`].
+    /// Panics unless `waiting` is waiting and `role` is on a trip; see [`Request::attached`].
     #[inline]
     pub fn attach(&self, waiting: Request, role: Role, group: u16) -> Result<Request, Request> {
         self.compare_exchange(waiting, waiting.attached(role, group))

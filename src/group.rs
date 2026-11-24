@@ -3,7 +3,7 @@
 //! still join, how far along it is, how many are aboard and how heavy they are, and which
 //! slot it holds.
 //!
-//! A request that joins no open trip leads a fresh one, so every seated request is on exactly
+//! A request that joins no open trip leads a fresh one, so every attached request is on exactly
 //! one trip and a solo request is a trip of one. Trips live in a [`Slab`](crate::slab::Slab),
 //! indexed by the `u16` in the request word's trip lane, with zero reserved to mean none.
 //!
@@ -566,7 +566,7 @@ mod loom_tests {
 
     use super::*;
 
-    /// The scheduler seats a rider on a trip that has left, by name, as its runner ends the
+    /// The scheduler attaches a rider to a trip that has left, by name, as its runner ends the
     /// trip having finished whom it was sent with. One of the two sees the other: the
     /// runner reads of the rider in the word its end returns, and rings for the scheduler
     /// to finish it; or the scheduler reads that the trip is over in the word its boarding

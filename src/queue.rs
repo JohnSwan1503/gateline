@@ -15,7 +15,7 @@
 //!
 //! Nothing is ever removed from the middle of a ring. A promoted request is pushed again
 //! into the higher ring and its entry in the lower one goes stale: when the scheduler pops
-//! it, the request's word says so, already seated or more urgent than this ring, and it is
+//! it, the request's word says so, already attached or more urgent than this ring, and it is
 //! skipped. A ring therefore holds at most one live entry per request plus the stale ones not
 //! yet swept. Sizing each ring at twice the request arena keeps it from ever filling, provided
 //! the scheduler sweeps every ring each pass, which it does. Should a ring fill regardless,

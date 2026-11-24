@@ -7,7 +7,7 @@
 //!
 //! Every party touches all three at its turn. The caller writes the node and puts the payload
 //! at submit, then reads the node and the answer at its last poll, clears both cells and frees
-//! the index. The scheduler reads and seats the node as it admits the request, and finishes
+//! the index. The scheduler reads and attaches the node as it admits the request, and finishes
 //! and wakes it as it retires the trip. The runner takes the payload and puts the answer in
 //! between. In an arena of nodes and one of each cell, packed side by side, every turn would
 //! move three lines, each of which also held other requests' state. Together, a turn moves

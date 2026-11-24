@@ -177,7 +177,7 @@ pub struct Node {
     /// Who still reads the answer cell, and whether the scheduler is done with the request.
     readers: AtomicReaders,
     /// For a rider, the request whose cell holds its answer; zero for anyone else. Set by the
-    /// scheduler as it seats a rider or follows a ride, or by
+    /// scheduler as it attaches a rider or follows a ride, or by
     /// [`Pool::follow`](crate::pool::Pool::follow) before the index is published, which is how the
     /// scheduler tells a ride from a keyed request. Through `sync`, so loom checks it against
     /// the reader word.
@@ -191,7 +191,7 @@ pub struct Node {
     generation: sync::AtomicU16,
     /// Whether the caller runs the request itself, and the departure the scheduler grants it
     /// if so; see [`acquire`](crate::acquire). Written by the claimer at reset, read by the
-    /// scheduler as it seats the request, then the handshake between the two.
+    /// scheduler as it attaches the request, then the handshake between the two.
     grant: AtomicGrant,
 }
 
@@ -290,7 +290,7 @@ impl Node {
     /// serial. A state read from the request's own reader word stays the request's: if it says
     /// finished, the scheduler leaves the request be, and if not, nothing can free the index
     /// while the scheduler acts on it, since only the scheduler finishes a request that was
-    /// pushed to it. But for a lease it does not seat, which it hands a slot with no trip or
+    /// pushed to it. But for a lease it does not attach, which it hands a slot with no trip or
     /// leaves to wait alone: that one is its caller's to finish from that moment, and the
     /// scheduler has done with it by then, its one entry popped; see `acquire::hand_slot`.
     /// One whose caller formed its departure itself was never pushed; see
@@ -305,10 +305,10 @@ impl Node {
     /// is read before it, though, so it can be the claim before's: the claimer's state paired
     /// with the claim before's word. The scheduler then acts on the claimer's request from the
     /// wrong word, perhaps before its payload is in, and the request's own entry finds it
-    /// seated or refused. From the wrong word it can skip the seat, if the word's urgency is
+    /// attached or refused. From the wrong word it can skip the seat, if the word's urgency is
     /// above the entry's ring, which leaves it to the request's own entry; refuse it spuriously,
     /// if the word is cancelled or its profile is one the policy will not take; fail
-    /// `attach_word`, if the word is on a trip, which refuses it too; or seat it, the swap
+    /// `attach_word`, if the word is on a trip, which refuses it too; or attach it, the swap
     /// retrying from the claimer's word, on a trip shaped by the wrong profile. Logic only:
     /// the reader count moves only by a claim the request then holds, as for any seat, and
     /// is given back once.
@@ -385,10 +385,10 @@ impl Node {
     }
 
     /// Where the request is in its life: the reader word's finished bit, then the word's role.
-    /// Two loads, in that order. The scheduler seats and unseats before it finishes, never
+    /// Two loads, in that order. The scheduler attaches and detaches before it finishes, never
     /// after, so a first load that reads finished makes the second read the role the request
     /// finished with: done on a trip, refused off one. A finish that lands between the two
-    /// reads as the state before it, waiting or seated, which is safe: nothing acts on a
+    /// reads as the state before it, waiting or attached, which is safe: nothing acts on a
     /// request before it reads finished, and the finish wakes whoever registered.
     #[inline]
     pub fn state(&self) -> State {
@@ -403,11 +403,11 @@ impl Node {
 
     /// The word, and the state it and the reader word give: for the scheduler, of a request it
     /// knows is claimed. Two loads, where the word and then [`state`](Node::state) are three.
-    /// Of a request that was pushed to it, the scheduler alone seats, unseats and finishes, so
+    /// Of a request that was pushed to it, the scheduler alone attaches, detaches and finishes, so
     /// for it the role in the word and the finished bit are of one moment in whichever order
     /// they are read; a caller's promotion or cancel moves neither. A departure its caller
-    /// formed is seated before anything can name it, and finished once, by whoever ran it: a
-    /// finish that lands between the two loads reads as seated, the state before it, and the
+    /// formed is attached before anything can name it, and finished once, by whoever ran it: a
+    /// finish that lands between the two loads reads as attached, the state before it, and the
     /// scheduler settles which it is by the departure's lease word; see `attach_follower`.
     #[inline]
     pub(crate) fn word_and_state(&self) -> (Request, State) {

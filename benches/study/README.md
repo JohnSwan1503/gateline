@@ -71,7 +71,7 @@ four workers unless it says otherwise; each commit's message has the runs and th
 | a thread keeps a home in four arenas, not two | A pool's requests and slots are numbered two apart and threw each other's home out. | `enter` through the scheduler, alone on a thread: 84.2 to 75.3. `enter` that leads at once, 16/16: 153 to 111. |
 | an entry with nothing left to decide leads at once | With room, nothing queued at its priority or above, and no group open for its key, the caller takes its slot and leads: no group, no pass, no wake. | `enter` 1/1: 489 to 373. 16/16: 471 to 108. |
 | a submission with nothing left to decide is dispatched by its caller | The same for work that shares nothing, under the driver whose callers may call the dispatch. | `submit`, combining, 1/1: 496 to 412. 16/16: 784 to 685, and 271 with a dispatch any thread may call. |
-| a submission looks at the ledger before it takes from it | One load, and no add that would be undone. | `submit`, combining, 16/4: 648 back to 616, against 598 before the study, in the same runs. |
+| a submission looks at the pool status before it takes from it | One load, and no add that would be undone. | `submit`, combining, 16/4: 648 back to 616, against 598 before the study, in the same runs. |
 
 ## Where the time went
 
@@ -223,9 +223,9 @@ stacks 103 to 350.
 5. **A fast path that is tried and not taken costs.** With four slots for sixteen tasks
    `enter` pays 3 to 9% keyed and 1 to 4% with no key. Builds with parts switched off put
    about 9 ns of the keyed cell on the attempt and 17 on the scheduler's hold and unhold of
-   the key, and leave about 9 unplaced. A look at the ledger first takes the attempt's part
+   the key, and leave about 9 unplaced. A look at the pool status first takes the attempt's part
    back and costs more than it gives where there is room, 114 ns to 127 at 16/16, so `enter`
-   does not look and `submit` does. Not tried: a word off the ledger's line that says
+   does not look and `submit` does. Not tried: a word off the pool status's line that says
    something waits, and a thread that stops trying for a while after it fails.
 6. **A driver written outside the crate gets no direct path.** `Pool::hand_clock` is
    `pub(crate)`, called by the three drivers here.
@@ -507,7 +507,7 @@ The pass that moves a flight up takes its leader out of the place and attaches i
 priority, behind what waits there already, as a group that is moved up goes. A leader that
 came to rest after that pass looked finds its word moved, and rings. Loom caught the first
 form of that look, a load: each side wrote and then read, with nothing to order the two,
-and both could miss. It is a `fetch_or` of no bits now, as the ledger's look is.
+and both could miss. It is a `fetch_or` of no bits now, as the pool status's look is.
 
 Seven alternating runs against `93e9422`, four workers, the median with the least and the
 most:
@@ -550,7 +550,7 @@ at its new priority; and the leader's look, as a load, which only the model catc
 Built on 2026-11-13. A submission that found no room woke the scheduler for a pass that
 could only attach it to a group and leave the group waiting, and the slot it waited for woke
 the scheduler again. Now a request the scheduler would only hold marks its own rank in the
-ledger after it pushes, as the scheduler marks the rank of a group it leaves waiting, and
+pool status after it pushes, as the scheduler marks the rank of a group it leaves waiting, and
 rings nobody. Whoever gives back a slot the rank may take rings, as for any rank the
 scheduler marked, and that one pass pops the request, attaches it and sends it off. Each pass
 takes up the marks callers set before it looks at anything else, and clears one only once
@@ -568,7 +568,7 @@ caller whose own take of a slot was undone may owe the scheduler a ring, and rin
 
 A pool the scheduler's last pass left with room is one a submission rings in without
 looking: the scheduler says which in a word of its own as a pass ends, when it has
-changed. The first form looked at the bell and the ledger in every submission, and the
+changed. The first form looked at the bell and the pool status in every submission, and the
 rows with a slot for every task read 2 to 7% more for it: `dispatch, inline` 264 to 279.
 
 Seven alternating runs against `ba92ab8`, four workers, the median with the least and the
@@ -592,7 +592,7 @@ With four slots for sixteen tasks, under the combining driver, a submission is l
 the stack that answers through a task's handle, where it was a fifth behind. Nothing moved
 outside the runs' spread with one task, nor in the rows for leases.
 
-What it costs is a look at the ledger for every pass, for the marks, and a word stored when
+What it costs is a look at the pool status for every pass, for the marks, and a word stored when
 the pool fills or empties. `enter` with four slots for sixteen tasks, which passes for
 every leader that waits, reads 394 (389 to 399) to 404 (401 to 415), 2.5%. Alone on a
 thread, `primitives`, seven alternating runs: an entry led
@@ -785,7 +785,7 @@ Estimates, each with what it rests on.
   A caller that dispatches gets that for nothing: its runner is spawned on its own worker.
 - **Where tokio puts the pool's wakes.** A worker's wake lands in its own LIFO slot. Beyond
   the one more poll, no count tells the pool from what it is read against at 2/1.
-- **A look at the ledger before every attempt.** See 6 above. For `submit` alone it stays:
+- **A look at the pool status before every attempt.** See 6 above. For `submit` alone it stays:
   it gives back 32 to 39 ns with four slots for sixteen tasks, and costs 7 to 9 in 264 with a
   slot for each when any thread may dispatch, and 21 in 48 when that dispatch completes the
   group inline, with no runner.

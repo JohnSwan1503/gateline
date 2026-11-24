@@ -344,7 +344,7 @@ away part way, the next request aboard calls, for a read.
   waiting leaves it nothing to order: whoever gives a slot back hands it that slot, if the
   scheduler would have, and a second waiter puts both in the scheduler's hands, in the order
   they came. A submission that finds no room while the scheduler sleeps rings nobody: it
-  marks its rank in the ledger, as the scheduler marks the rank of a group it leaves
+  marks its rank in the pool status, as the scheduler marks the rank of a group it leaves
   waiting, and whoever gives back a slot that rank may take rings for it. And a batch the
   scheduler holds back to grow says so in its key's word, with the attaches it has left: a
   request for it takes a seat there and rings nobody, and the pass that ends the hold
@@ -489,7 +489,7 @@ The parts, on their own (`cargo bench --bench primitives --features internals`):
 | | ns |
 |---|---:|
 | `AtomicU64::fetch_add`, one thread, for scale | 1.6 |
-| take a slot from the ledger and give it back | 3.2 |
+| take a slot from the pool status and give it back | 3.2 |
 | claim an index and release it | 3.4 |
 | push to a ring and pop it | 3.7 |
 | take a lease with room and give it back | 9.8 |

@@ -166,8 +166,8 @@ use crate::{
 
 /// What every party holds a reference to.
 ///
-/// The two words that move, the ledger and the bell, have a cache line each, so the
-/// scheduler's look at the bell on every pass and the callers' rings do not take the ledger's
+/// The two words that move, the pool status and the bell, have a cache line each, so the
+/// scheduler's look at the bell on every pass and the callers' rings do not take the pool status's
 /// line, nor any other field's, from whoever reads it next. Everything else here is written
 /// once, so the lines it shares stay in every reader's cache.
 pub struct Shared<Req, Res> {
@@ -303,7 +303,7 @@ impl<Req, Res> Shared<Req, Res> {
     /// one load says so, of the line a taker moves. With no room, a pass could only attach
     /// the request in a group and leave the group waiting, if it is work the scheduler simply
     /// holds until a slot comes ([`waits_unseen`](Shared::waits_unseen)). Then the request
-    /// marks its rank in the ledger, as the scheduler marks the rank of a group it leaves
+    /// marks its rank in the pool status, as the scheduler marks the rank of a group it leaves
     /// waiting, and does not ring ([`acquire::push_quietly`]): whoever gives back a slot that
     /// lets the rank through rings, as for any marked rank, and the pass that brings pops
     /// the request, attaches it and sends it off, all in one.
@@ -795,7 +795,7 @@ impl<Req, Res> Pool<Req, Res> {
     /// to submit again keeps a clone of what it submits.
     ///
     /// With no room for it while the scheduler sleeps, a request the scheduler would only
-    /// hold until a slot comes back rings nobody: it marks its rank in the pool's ledger, as
+    /// hold until a slot comes back rings nobody: it marks its rank in the pool's pool status, as
     /// the scheduler marks the rank of a group it leaves waiting, and whoever gives back a slot
     /// that rank may take rings, as for any group the scheduler holds. That is interactive and
     /// critical work that shares nothing, or batches with no hold, under a driver, with no
@@ -876,7 +876,7 @@ impl<Req, Res> Pool<Req, Res> {
     /// [`Error`](crate::Error). The request takes its place in line here, not when
     /// it is first polled, so callers are served in the order they asked.
     ///
-    /// If the ledger admits `profile`'s priority under the policy's limit, and the scheduler
+    /// If the pool status admits `profile`'s priority under the policy's limit, and the scheduler
     /// holds no group waiting at that priority or above, the slot is taken here and then: one
     /// `fetch_add` and one `fetch_or`, with no request index, no queue and no wake, and the
     /// [`Acquire`] is ready at once. Otherwise the request goes to the scheduler, at its
@@ -895,7 +895,7 @@ impl<Req, Res> Pool<Req, Res> {
     /// too.
     ///
     /// The fast path does not jump groups the scheduler is holding at this priority or above:
-    /// the scheduler marks their ranks in the ledger before it leaves them waiting, in the
+    /// the scheduler marks their ranks in the pool status before it leaves them waiting, in the
     /// word the lease adds to. What it can pass is what the scheduler has not yet seen: a
     /// request pushed and not yet popped, for at most the scheduler's next pass; and a batch
     /// held back to grow, which the scheduler lets the queue behind pass too. An exclusive job
@@ -1148,7 +1148,7 @@ impl<Req, Res> Pool<Req, Res> {
     /// ## Panics
     ///
     /// Panics if `dispatch` names a group or slot index past the pool's, a slot of zero, or no
-    /// group and a leader that is no request of the pool's; a slot after the ledger has moved.
+    /// group and a leader that is no request of the pool's; a slot after the pool status has moved.
     pub fn complete(&self, dispatch: &Dispatch) {
         conclude(&self.shared, dispatch, 0, Notifier::Waits);
     }

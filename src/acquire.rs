@@ -1,8 +1,8 @@
 //! Leases: the caller runs its own work under a slot, with no runner between.
 //!
-//! [`Pool::acquire`](crate::Pool::acquire) asks for a slot at a [`Profile`]. If the ledger admits
+//! [`Pool::acquire`](crate::Pool::acquire) asks for a slot at a [`Profile`]. If the pool status admits
 //! the profile's priority and nothing at that priority or above is queued, the caller takes the
-//! slot there and then: one `fetch_add` on the ledger and one `fetch_or` on the slot arena, at
+//! slot there and then: one `fetch_add` on the pool status and one `fetch_or` on the slot arena, at
 //! the caller's home, on a line other threads seldom touch, with no load before either, no
 //! request index, no queue, no scheduler pass and no wake. That is the fast path. The
 //! [`Permit`] it gets gives the slot back when it drops: one `fetch_and` and one `fetch_sub`,
@@ -60,11 +60,11 @@
 //! scheduler cannot see either, and a batch the scheduler holds back to grow.
 //!
 //! No slot goes back unseen beside a waiter asleep, and no lock makes it so. The waiter
-//! writes itself in, and then looks at the pool by a move on the ledger that changes nothing
+//! writes itself in, and then looks at the pool by a move on the pool status that changes nothing
 //! ([`look`](crate::status::AtomicPoolStatus::look)), where a load would have no place among the
-//! ledger's moves. A slot given back before that move is in the word it returns: the waiter
+//! pool status's moves. A slot given back before that move is in the word it returns: the waiter
 //! takes itself back out and takes the slot. One given back after it acquires the waiter's
-//! word with the ledger's, and whoever gave it looks at the place again once the slot is
+//! word with the pool status's, and whoever gave it looks at the place again once the slot is
 //! back, finds the waiter, and rings ([`owed`]). A count the fast path took and gave back,
 //! turning its caller away, is a give-back too, and looks the same way.
 //!
@@ -717,7 +717,7 @@ impl PublishedPolicy {
     }
 }
 
-/// The fast path: a slot for `profile`, for work weighing `weight`, straight from the ledger, if
+/// The fast path: a slot for `profile`, for work weighing `weight`, straight from the pool status, if
 /// it admits the profile's priority with nothing queued at or above it, and a slot index: one
 /// `fetch_add` and one `fetch_or`, with no load before either. An exclusive job never takes it:
 /// the fence is the scheduler's to raise.
@@ -936,10 +936,10 @@ pub(crate) enum Wait {
 /// slot ahead of either. And only once a driver drives the pool: a scheduler passed by hand
 /// decides everything itself, pass by pass.
 ///
-/// It writes itself in, and then looks at the pool once more, by a move on the ledger
+/// It writes itself in, and then looks at the pool once more, by a move on the pool status
 /// ([`look`](crate::status::AtomicPoolStatus::look)) and not a load. A release before that move is
 /// in the word it returns: there is room, the waiter takes itself back out, and takes the
-/// slot as the fast path does. A release after it acquires the waiter's word with the ledger's,
+/// slot as the fast path does. A release after it acquires the waiter's word with the pool status's,
 /// and finds the waiter; see [`owed`]. So no slot goes back unseen beside a waiter asleep.
 /// A rank marked or a fence raised meanwhile is in the same word, and the waiter queues.
 #[inline]
@@ -1007,7 +1007,7 @@ pub(crate) enum Settled {
 }
 
 /// [`wait_as_sole_waiter`]'s writing in and its look, on the words they move: `word` goes in if the
-/// place is empty, and then the pool is looked at by a move on the ledger, so that every
+/// place is empty, and then the pool is looked at by a move on the pool status, so that every
 /// release is before the look, and in the word it returns, or after it, and finds the waiter.
 /// One compare-and-swap and one `fetch_or`, and one compare-and-swap more to take the word
 /// back out if the look says this is not a wait for one after all.
@@ -1099,7 +1099,7 @@ fn dispatch_direct_by<Req, Res>(
     weight: u16,
     runner: bool,
 ) -> Result<u16, bool> {
-    // A runner's work looks before it takes: one load of the ledger, and no take that would be
+    // A runner's work looks before it takes: one load of the pool status, and no take that would be
     // undone. With every slot busy a submission's add and undo cost it far more than the two
     // instructions, measured at 40 to 50 ns in 650 with four slots for sixteen tasks, and the
     // look takes most of that back for a few nanoseconds where there is room. A caller that
@@ -1598,7 +1598,7 @@ pub(crate) fn end_concluded<Req, Res>(
 /// waits for:
 ///
 /// - a raised fence: the scheduler waits on the drain, and on room for work the fence lets past;
-/// - a rank the scheduler has marked, whose ordinary take the ledger would admit with this slot
+/// - a rank the scheduler has marked, whose ordinary take the pool status would admit with this slot
 ///   and this weight back, under the limit the scheduler takes it under. A take is admitted
 ///   below its rank's limit whatever it weighs, so this is exact, with no word of what waits.
 ///
@@ -1608,10 +1608,10 @@ pub(crate) fn end_concluded<Req, Res>(
 /// finds no mark landed before that second look, which sees the slot. A give-back may also count
 /// another taker's add that is about to be undone, a lessee's or the scheduler's own, and find
 /// no room where the undo leaves some: whoever undoes acts on that as a releaser would, a lessee
-/// by this same test, and the scheduler by looking at the ledger once more before it sleeps.
+/// by this same test, and the scheduler by looking at the pool status once more before it sleeps.
 ///
 /// The limits are the ones the scheduler last published. It publishes new ones, then moves the
-/// ledger before it takes under them, so a give-back whose word comes after that move reads them;
+/// pool status before it takes under them, so a give-back whose word comes after that move reads them;
 /// one whose word came before is seen by the take. One load for each rank that waits, and only
 /// when something is marked or fenced.
 #[inline]
@@ -1657,7 +1657,7 @@ pub(crate) fn wanted_under(prior: PoolStatus, weight: u16, published: &Published
     })
 }
 
-/// The words a request goes to the scheduler by: its rings, its bell, and the ledger.
+/// The words a request goes to the scheduler by: its rings, its bell, and the pool status.
 #[derive(Clone, Copy)]
 pub(crate) struct Inbox<'a> {
     pub(crate) queue: &'a crate::queue::Queue,
@@ -1679,7 +1679,7 @@ pub(crate) struct Inbox<'a> {
 /// batch's word before it looks at its rings: a request that took a seat before that is in
 /// its ring by then.
 ///
-/// A request looks at the ledger only if the scheduler sleeps, by `bell`. Awake, it is
+/// A request looks at the pool status only if the scheduler sleeps, by `bell`. Awake, it is
 /// rung for nothing but a note to pass once more, which costs no wake; and the look would
 /// be one more visit to the line every taker moves, for every request that finds room.
 /// Nothing rests on what the bell said: a scheduler that wakes the next instant is the

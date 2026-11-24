@@ -613,7 +613,7 @@ impl AtomicPoolStatus {
         self.pool(self.word.load(Ordering::Acquire))
     }
 
-    /// The pool a word of this ledger's is.
+    /// The pool a word of this pool status's is.
     #[inline(always)]
     fn pool(&self, bits: u64) -> PoolStatus {
         PoolStatus {
@@ -851,7 +851,7 @@ mod loom_tests {
     }
 
     /// The scheduler, one pass at `priority` under `limit`: look, try to take a slot, and if it
-    /// cannot, mark the rank and look once more; if that fails too, ring itself if the ledger
+    /// cannot, mark the rank and look once more; if that fails too, ring itself if the pool status
     /// has room after all (its own add may have hidden a release's room), then park. `true` if
     /// it took the slot, and whether it parked.
     fn scheduler(

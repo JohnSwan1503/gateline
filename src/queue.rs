@@ -33,7 +33,7 @@
 //! ring: a producer the system takes off its processor between its ticket and its stores
 //! holds a ring's front, and everything pushed behind it, and what waits behind a trip that
 //! is over is every request finished since, each keeping its place in the table. Those go on
-//! a [`Pile`], which a thread joins by one compare-and-swap and the scheduler takes whole by
+//! a [`Stack`], which a thread joins by one compare-and-swap and the scheduler takes whole by
 //! one swap, so that no thread can hold another's up. It keeps no order, and what has ended
 //! needs none.
 //!
@@ -92,8 +92,8 @@ pub use bell::AtomicParkState;
 #[cfg(any(test, feature = "internals"))]
 pub use bell::ParkState;
 pub use pile::{
-    Pile,
-    Taker,
+    Stack,
+    StackConsumer,
 };
 pub use ring::{
     Head,

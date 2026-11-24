@@ -149,8 +149,8 @@ use crate::{
     queue::{
         AtomicParkState,
         Entry,
-        Pile,
         Queue,
+        Stack,
     },
     record::Records,
     request::State,
@@ -178,7 +178,7 @@ pub struct Shared<Req, Res> {
     pub(crate) ledger: AtomicPoolStatus,
     pub(crate) queue: Queue,
     /// What has ended, for the scheduler to retire; see [`Shared::retire`].
-    pub(crate) retired: Arc<Pile>,
+    pub(crate) retired: Arc<Stack>,
     pub(crate) bell: CachePadded<AtomicParkState>,
     pub(crate) epoch: Instant,
     /// The scheduler's limits and `accepts`, for leases taken without it.
@@ -252,7 +252,7 @@ impl<Req, Res> Shared<Req, Res> {
     /// Put `entry` on the pile of what has ended, for the scheduler to retire: a trip's index,
     /// or with [`DIRECT`] its leader's, and the marks that say whose word it is.
     ///
-    /// A [`Pile`] wants a place for each entry that nobody else puts at while the entry lies
+    /// A [`Stack`] wants a place for each entry that nobody else puts at while the entry lies
     /// there. There are three rows of them, a place for every index in each, and whoever puts
     /// at one is alone in it. The first row is a runner's, by the trip it completes: of all
     /// the completions of one trip only the first to record the trip over puts there, and the
@@ -280,7 +280,7 @@ impl<Req, Res> Shared<Req, Res> {
         // A trip index is at least as large as any request's: see `Pool::new`.
         let places = usize::from(self.trips.capacity()) + 1;
         self.retired
-            .put(row * places + usize::from(entry as u16), entry);
+            .push(row * places + usize::from(entry as u16), entry);
     }
 
     /// Queue the request at `index` for the scheduler, at `urgency`: one push and one ring.
@@ -610,7 +610,7 @@ impl<Req, Res> Pool<Req, Res> {
     pub fn new(slots: u16, requests: u16, policy: Policy) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
         let (queue, consumer) = Queue::new(2 * requests as usize);
         let trips = trips_for(requests, slots);
-        let (retired, retired_head) = Pile::new(3 * (usize::from(trips) + 1));
+        let (retired, retired_head) = Stack::new(3 * (usize::from(trips) + 1));
         let shared = Arc::new(Shared {
             requests: Records::new(requests),
             trips: Slab::new(trips, |_| AtomicTrip::new(Trip::new(Sharing::Unshared, 0))),

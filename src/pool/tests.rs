@@ -1267,7 +1267,7 @@ fn a_completion_caught_half_way_holds_up_no_other() {
     pool.complete(&dispatches[1]);
     pool.shared()
         .retired
-        .begin_put(usize::from(dispatches[0].group));
+        .begin_push(usize::from(dispatches[0].group));
     assert!(tick(&mut scheduler, now).is_empty());
     assert_eq!(done.state(), State::Done, "retired past the one caught");
     assert_eq!(caught.state(), State::Scheduled, "which is not over yet");

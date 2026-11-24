@@ -771,7 +771,7 @@ fn nothing_claimed(pool: &Pool<u64, u64>, requests: u16) -> bool {
 /// them, with the dispatch keeping each dispatch until the script completes it: under the
 /// driver whose callers dispatch for themselves, if `direct`, and under the task driver, which
 /// dispatches every dispatch from a tick, if not.
-fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
+fn followed_promoted_and_dropped(direct: bool) -> Vec<String> {
     block_on(async move {
         let (pool, scheduler) = Pool::<u64, u64>::new(2, 8, Policy::for_slots(2));
         let dispatched = Arc::new(std::sync::Mutex::new(VecDeque::new()));
@@ -865,8 +865,8 @@ fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
 /// sent is: the same responses, nothing dispatched twice, nothing kept.
 #[test]
 fn a_submission_its_caller_dispatched_reads_as_one_the_scheduler_sent() {
-    let sent = ridden_promoted_and_dropped(false);
-    let direct = ridden_promoted_and_dropped(true);
+    let sent = followed_promoted_and_dropped(false);
+    let direct = followed_promoted_and_dropped(true);
     assert_eq!(direct, sent);
     assert_eq!(
         sent.first().map(String::as_str),

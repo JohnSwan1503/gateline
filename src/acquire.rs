@@ -2669,7 +2669,7 @@ mod loom_tests {
 
         /// As `lease` does for a request that may wait alone: the fast path, and with no room
         /// the place for a waiter of one, or a push, which rings.
-        fn lease(&self) -> Acquired {
+        fn acquire(&self) -> Acquired {
             let limit = self.published.limit(I);
             let Err(undone) = self.status.take_fast(I, 1, limit) else {
                 return Acquired::Took;
@@ -2709,7 +2709,7 @@ mod loom_tests {
                 let words = Arc::clone(&words);
                 thread::spawn(move || words.give_back())
             };
-            let acquired = words.lease();
+            let acquired = words.acquire();
             let gave = holder.join().unwrap();
             let busy = words.status.load().busy();
             match (gave, acquired) {
@@ -2776,7 +2776,7 @@ mod loom_tests {
                     (true, !took && words.park_state.park())
                 })
             };
-            let acquired = words.lease();
+            let acquired = words.acquire();
             let gave = holder.join().unwrap();
             let (adopted, parked) = scheduler.join().unwrap();
             let busy = words.status.load().busy();
@@ -3017,7 +3017,7 @@ mod loom_tests {
                     false
                 })
             };
-            let acquired = words.lease();
+            let acquired = words.acquire();
             let gave = holder.join().unwrap();
             let other = rejected.join().unwrap();
             let busy = words.status.load().busy();

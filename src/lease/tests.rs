@@ -53,9 +53,9 @@ fn at(urgency: Priority) -> Profile {
 /// A pass, collecting what it dispatches. By a clock that stands still: deferred work is
 /// overdue when a test says so, not when the machine was slow.
 fn tick(scheduler: &mut Scheduler<P, A>) -> Vec<Dispatch> {
-    let mut departures = Vec::new();
-    scheduler.tick(still(), &mut |departure| departures.push(departure));
-    departures
+    let mut dispatches = Vec::new();
+    scheduler.tick(still(), &mut |dispatch| dispatches.push(dispatch));
+    dispatches
 }
 
 fn cx() -> Context<'static> {
@@ -194,13 +194,13 @@ fn a_lease_does_not_jump_a_trip_waiting_at_its_rank_or_above() {
     let critical = fast(&pool, at(Priority::Critical));
     assert_eq!(pool.status().busy(), 6);
     // The waiting trip goes first, then the interactive lease; deferred finds its six held.
-    let departures = tick(&mut scheduler);
-    assert_eq!(departures.len(), 1);
-    assert_eq!(departures[0].leader, ticket.index());
+    let dispatches = tick(&mut scheduler);
+    assert_eq!(dispatches.len(), 1);
+    assert_eq!(dispatches[0].leader, ticket.index());
     let lease = granted(&mut interactive);
     assert!(deferred.poll(&mut cx()).is_pending());
     assert_eq!(pool.status().queued(), queued_bit(Priority::Background));
-    pool.complete(&departures[0]);
+    pool.complete(&dispatches[0]);
     drop(critical);
     drop(lease);
     tick(&mut scheduler);
@@ -492,12 +492,12 @@ fn dispatched_requests_still_go_to_the_dispatch_closure() {
     let ticket = pool.submit(Submission::new(Profile::write(), "dispatched"));
     let mut leasing = queued(&pool, Profile::write());
     drop(held);
-    let departures = tick(&mut scheduler);
-    assert_eq!(departures.len(), 1, "only the submitted request");
-    assert_eq!(departures[0].leader, ticket.index());
-    assert_eq!(pool.payload(departures[0].leader), Some("dispatched"));
-    assert_eq!(pool.respond(departures[0].leader, 7), Ok(()));
-    pool.complete(&departures[0]);
+    let dispatches = tick(&mut scheduler);
+    assert_eq!(dispatches.len(), 1, "only the submitted request");
+    assert_eq!(dispatches[0].leader, ticket.index());
+    assert_eq!(pool.payload(dispatches[0].leader), Some("dispatched"));
+    assert_eq!(pool.respond(dispatches[0].leader, 7), Ok(()));
+    pool.complete(&dispatches[0]);
     let lease = granted(&mut leasing);
     tick(&mut scheduler);
     let mut ticket = ticket;

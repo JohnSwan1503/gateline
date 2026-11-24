@@ -65,16 +65,15 @@
 //! // Four slots. The scheduler runs on a thread of its own, and hands each piece of work it
 //! // has a slot for to a runner.
 //! let (send, work) = mpsc::channel();
-//! let (pool, scheduler) =
-//!     Pool::<String, usize>::builder(4).spawn_with(move |_pool, departure| {
-//!         let _ = send.send(departure);
-//!     });
+//! let (pool, scheduler) = Pool::<String, usize>::builder(4).spawn_with(move |_pool, dispatch| {
+//!     let _ = send.send(dispatch);
+//! });
 //! let runner = {
 //!     let pool = pool.clone();
 //!     thread::spawn(move || {
-//!         for departure in work {
+//!         for dispatch in work {
 //!             // The job holds the slot, and gives it back as it drops.
-//!             let job = pool.job(departure);
+//!             let job = pool.job(dispatch);
 //!             for member in job.members() {
 //!                 if let Some(text) = member.payload() {
 //!                     let _ = member.respond(text.len());

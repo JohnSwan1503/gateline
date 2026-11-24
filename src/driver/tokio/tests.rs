@@ -63,13 +63,13 @@ fn serve_with(policy: Policy) -> (Pool<u64, u64>, Handle) {
     let slots = policy.slot_limits[Priority::Interactive.index()];
     let (pool, scheduler) = Pool::new(slots, 64, policy);
     let runner = pool.clone();
-    let dispatch = move |departure| {
-        for member in runner.members(&departure) {
+    let dispatch = move |work| {
+        for member in runner.members(&work) {
             if let Some(payload) = runner.payload(member) {
                 let _ = runner.respond(member, payload * 2);
             }
         }
-        runner.complete(&departure);
+        runner.complete(&work);
     };
     let handle = if COMBINING.get() {
         spawn_combining(pool.clone(), scheduler, dispatch)
@@ -376,13 +376,13 @@ fn a_task_that_always_finds_work_still_leaves_the_runtime_to_its_other_tasks() {
             let mut fed: VecDeque<Ticket<'static, u64, u64>> = VecDeque::new();
             let handle = spawn(pool.clone(), scheduler, {
                 let feeding = Arc::clone(&feeding);
-                move |departure| {
-                    for member in pool.members(&departure) {
+                move |dispatch| {
+                    for member in pool.members(&dispatch) {
                         if let Some(payload) = pool.payload(member) {
                             let _ = pool.respond(member, payload * 2);
                         }
                     }
-                    pool.complete(&departure);
+                    pool.complete(&dispatch);
                     // Every trip brings another, so every pass sends one and every park
                     // finds the bell rung: the task never runs out of work.
                     if feeding.load(Ordering::Relaxed) {
@@ -506,7 +506,7 @@ fn two_callers_are_inside_the_dispatch_at_once() {
         let inside = Arc::new(AtomicUsize::new(0));
         let met = Arc::new(AtomicUsize::new(0));
         let (entered, both) = (Arc::clone(&inside), Arc::clone(&met));
-        let handle = spawn_combining(pool.clone(), scheduler, move |departure| {
+        let handle = spawn_combining(pool.clone(), scheduler, move |dispatch| {
             entered.fetch_add(1, Ordering::AcqRel);
             // Stay until the other caller is in here too, for as long as a test may take.
             let deadline = Instant::now() + Duration::from_secs(30);
@@ -516,9 +516,9 @@ fn two_callers_are_inside_the_dispatch_at_once() {
             if entered.load(Ordering::Acquire) == 2 {
                 both.fetch_add(1, Ordering::AcqRel);
             }
-            let payload = runner.payload(departure.leader).expect("its payload");
-            let _ = runner.respond(departure.leader, payload * 2);
-            runner.complete(&departure);
+            let payload = runner.payload(dispatch.leader).expect("its payload");
+            let _ = runner.respond(dispatch.leader, payload * 2);
+            runner.complete(&dispatch);
         });
         let callers: Vec<_> = (0..2u64)
             .map(|i| {
@@ -555,24 +555,24 @@ fn a_ride_of_a_submission_its_caller_dispatched_reads_its_answer() {
         );
         let kept = Arc::clone(&flown);
         // The dispatch keeps each departure for the test to complete when it likes.
-        let handle = spawn_combining(pool.clone(), scheduler, move |departure| {
-            kept.lock().unwrap().push_back(departure);
+        let handle = spawn_combining(pool.clone(), scheduler, move |dispatch| {
+            kept.lock().unwrap().push_back(dispatch);
         });
         // Ridden while it flies.
         let ticket = pool.submit(Submission::new(Profile::write(), 5));
         assert_eq!(pool.status().busy(), 1, "departed as it was submitted");
         let ride = pool.follow(&ticket);
         tokio::task::yield_now().await;
-        let departure = flown.lock().unwrap().pop_front().expect("dispatched");
-        let _ = runner.respond(departure.leader, 50);
-        runner.complete(&departure);
+        let dispatch = flown.lock().unwrap().pop_front().expect("dispatched");
+        let _ = runner.respond(dispatch.leader, 50);
+        runner.complete(&dispatch);
         assert_eq!(answer(ride.await), 50);
         assert_eq!(answer(ticket.await), 50);
         // Ridden after it ended, with no pass between.
         let ticket = pool.submit(Submission::new(Profile::write(), 6));
-        let departure = flown.lock().unwrap().pop_front().expect("dispatched");
-        let _ = runner.respond(departure.leader, 60);
-        runner.complete(&departure);
+        let dispatch = flown.lock().unwrap().pop_front().expect("dispatched");
+        let _ = runner.respond(dispatch.leader, 60);
+        runner.complete(&dispatch);
         assert_eq!(pool.status().busy(), 0, "ended alone");
         let ride = pool.follow(&ticket);
         assert_eq!(answer(ride.await), 60);
@@ -595,16 +595,16 @@ fn callers_dispatch_at_once_and_each_gets_its_answer() {
     runtime.block_on(async {
         let (pool, scheduler) = Pool::<u64, u64>::new(4, 64, Policy::for_slots(4));
         let runner = pool.clone();
-        let handle = spawn_combining(pool.clone(), scheduler, move |departure| {
+        let handle = spawn_combining(pool.clone(), scheduler, move |dispatch| {
             let pool = runner.clone();
             tokio::spawn(async move {
                 tokio::task::yield_now().await;
-                for member in pool.members(&departure) {
+                for member in pool.members(&dispatch) {
                     if let Some(payload) = pool.payload(member) {
                         let _ = pool.respond(member, payload * 2);
                     }
                 }
-                pool.complete(&departure);
+                pool.complete(&dispatch);
             });
         });
         let tasks: Vec<_> = (0..16u64)
@@ -651,7 +651,7 @@ fn tasks_that_share_slots(slots: u16, tasks: usize, combining: bool) -> (usize, 
         .expect("a runtime");
     runtime.block_on(async move {
         let (pool, scheduler) = Pool::<u64, u64>::new(slots, 64, Policy::for_slots(slots));
-        let dispatch = |departure| unreachable!("{departure:?}: leases are not dispatched");
+        let dispatch = |work| unreachable!("{work:?}: leases are not dispatched");
         let handle = if combining {
             spawn_combining(pool.clone(), scheduler, dispatch)
         } else {
@@ -772,20 +772,20 @@ fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
         let (pool, scheduler) = Pool::<u64, u64>::new(2, 8, Policy::for_slots(2));
         let flown = Arc::new(std::sync::Mutex::new(VecDeque::new()));
         let kept = Arc::clone(&flown);
-        let dispatch = move |departure| kept.lock().unwrap().push_back(departure);
+        let dispatch = move |work| kept.lock().unwrap().push_back(work);
         let handle = if direct {
             spawn_combining(pool.clone(), scheduler, dispatch)
         } else {
             spawn(pool.clone(), scheduler, dispatch)
         };
         let perform = |times: u64| {
-            let departure = flown.lock().unwrap().pop_front().expect("dispatched");
-            for member in pool.members(&departure) {
+            let work = flown.lock().unwrap().pop_front().expect("dispatched");
+            for member in pool.members(&work) {
                 if let Some(payload) = pool.payload(member) {
                     let _ = pool.respond(member, payload * times);
                 }
             }
-            pool.complete(&departure);
+            pool.complete(&work);
         };
         let pass = || tokio::task::yield_now();
         let mut read = Vec::new();
@@ -887,22 +887,22 @@ fn callers_that_dispatch_ride_promote_and_drop_at_once() {
         runtime.block_on(async move {
             let (pool, scheduler) = Pool::<u64, u64>::new(4, 64, Policy::for_slots(4));
             let runner = pool.clone();
-            let perform = |pool: &Pool<u64, u64>, departure: &Dispatch| {
-                for member in pool.members(departure) {
+            let perform = |pool: &Pool<u64, u64>, dispatch: &Dispatch| {
+                for member in pool.members(dispatch) {
                     if let Some(payload) = pool.payload(member) {
                         let _ = pool.respond(member, payload * 2);
                     }
                 }
-                pool.complete(departure);
+                pool.complete(dispatch);
             };
-            let handle = spawn_combining(pool.clone(), scheduler, move |departure| {
+            let handle = spawn_combining(pool.clone(), scheduler, move |dispatch| {
                 if inline {
-                    perform(&runner, &departure);
+                    perform(&runner, &dispatch);
                 } else {
                     let pool = runner.clone();
                     tokio::spawn(async move {
                         tokio::task::yield_now().await;
-                        perform(&pool, &departure);
+                        perform(&pool, &dispatch);
                     });
                 }
             });

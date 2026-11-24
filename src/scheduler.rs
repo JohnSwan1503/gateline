@@ -724,7 +724,7 @@ impl<P, A> Scheduler<P, A> {
         shared.trips.get(trip).depart(slot);
         shared.heads[usize::from(trip)]
             .store(u64::from(leader), core::sync::atomic::Ordering::Relaxed);
-        let departure = Dispatch {
+        let dispatch = Dispatch {
             group: trip,
             slot,
             leader,
@@ -743,7 +743,7 @@ impl<P, A> Scheduler<P, A> {
             departed: Some(shared.epoch),
             exclusive: false,
             leased: !runner,
-            sent: Some(departure),
+            sent: Some(dispatch),
             flight: false,
             runs: false,
             late: 0,
@@ -975,12 +975,12 @@ impl<P, A> Scheduler<P, A> {
         let Some(standing) = self.trips[trip as usize].as_ref() else {
             return false;
         };
-        let Some(mut departure) = standing.sent else {
+        let Some(mut dispatch) = standing.sent else {
             return false;
         };
         let (head, last) = (standing.leader, standing.last);
         // Riders that joined in flight are aboard too.
-        departure.last = last;
+        dispatch.last = last;
         let shared = &self.shared;
         let profile = shared.requests.get(head).word().load().profile();
         if (self.policy.on_leader_lost)(profile) == crate::policy::LeaderLost::Retry {
@@ -989,7 +989,7 @@ impl<P, A> Scheduler<P, A> {
                 let node = shared.requests.get(member);
                 // Read before the grant: a member that takes it and finishes may free the link.
                 let next = node.next();
-                if offer(node, &departure) {
+                if offer(node, &dispatch) {
                     probe!(WakeGrant);
                     node.wake();
                     return false;
@@ -1000,7 +1000,7 @@ impl<P, A> Scheduler<P, A> {
                 member = next;
             }
         }
-        complete(shared, &departure, Ringer::Waits);
+        complete(shared, &dispatch, Ringer::Waits);
         true
     }
 
@@ -1603,9 +1603,9 @@ impl<P, A> Scheduler<P, A> {
     /// is ended here, its slot given back, and whoever joined reads unanswered, as the
     /// members of a trip whose leader went before its grant do.
     #[inline(never)]
-    fn hand_flight(&mut self, departure: Dispatch, now: &mut Now<'_>) {
+    fn hand_flight(&mut self, dispatch: Dispatch, now: &mut Now<'_>) {
         probe!(Departed);
-        let (leader, trip) = (departure.leader, departure.group);
+        let (leader, trip) = (dispatch.leader, dispatch.group);
         self.trips[usize::from(trip)] = None;
         self.leading[usize::from(leader)] = 0;
         let shared = &self.shared;
@@ -1618,15 +1618,15 @@ impl<P, A> Scheduler<P, A> {
         shared.flights.depart(key, lease::stamp(now.nanos(shared)));
         if node
             .lease()
-            .grant_flight(departure.slot, leader, departure.bypass)
+            .grant_flight(dispatch.slot, leader, dispatch.bypass)
         {
             probe!(WakeGrant);
             node.wake();
             return;
         }
         let riders = shared.flights.end(key);
-        shared.slots.release(departure.slot);
-        if departure.bypass {
+        shared.slots.release(dispatch.slot);
+        if dispatch.bypass {
             shared.ledger.release_passing();
         } else {
             shared.ledger.release(weight);
@@ -1923,12 +1923,12 @@ impl<P, A> Scheduler<P, A> {
                     attempt = self.attempt(trip, urgency, fenced, now);
                 }
                 match attempt {
-                    Attempt::Sent(departure, Runs::Flight) => {
-                        self.hand_flight(departure, now);
+                    Attempt::Sent(work, Runs::Flight) => {
+                        self.hand_flight(work, now);
                         departed += 1;
                     }
-                    Attempt::Sent(departure, runs) => {
-                        hand_over(&self.shared, departure, runs == Runs::Caller, dispatch);
+                    Attempt::Sent(work, runs) => {
+                        hand_over(&self.shared, work, runs == Runs::Caller, dispatch);
                         departed += 1;
                     }
                     Attempt::TurnAway => self.turn_away(trip),
@@ -2070,9 +2070,9 @@ impl<P, A> Scheduler<P, A> {
         // Drained, out of patience, or held already and short of a slot index last time.
         self.shared.ledger.hold();
         match self.send(trip, now, true, false) {
-            Some((departure, runs)) => {
+            Some((work, runs)) => {
                 debug_assert!(runs != Runs::Flight, "no flight is exclusive");
-                hand_over(&self.shared, departure, runs == Runs::Caller, dispatch);
+                hand_over(&self.shared, work, runs == Runs::Caller, dispatch);
                 1
             }
             None => 0,
@@ -2174,7 +2174,7 @@ impl<P, A> Scheduler<P, A> {
         };
         match taken {
             Ok(passing) => match self.send(trip, now, false, passing) {
-                Some((departure, runs)) => Attempt::Sent(departure, runs),
+                Some((dispatch, runs)) => Attempt::Sent(dispatch, runs),
                 None => {
                     // No slot index after all: give the count back and wait.
                     if passing {
@@ -2252,7 +2252,7 @@ impl<P, A> Scheduler<P, A> {
         );
         self.shared.trips.get(trip).depart(slot);
         standing.departed = Some(departed);
-        let departure = Dispatch {
+        let dispatch = Dispatch {
             group: trip,
             slot,
             leader: standing.leader,
@@ -2260,8 +2260,8 @@ impl<P, A> Scheduler<P, A> {
             exclusive,
             bypass: passing,
         };
-        standing.sent = Some(departure);
-        Some((departure, runs))
+        standing.sent = Some(dispatch);
+        Some((dispatch, runs))
     }
 
     /// Opportunistic work that found no room: the trip is abandoned and each member taken
@@ -2294,23 +2294,23 @@ impl<P, A> Scheduler<P, A> {
 /// as a runner with nothing to do: the slot goes straight back.
 fn hand_over<P, A>(
     shared: &Shared<P, A>,
-    departure: Dispatch,
+    work: Dispatch,
     leased: bool,
     dispatch: &mut dyn FnMut(Dispatch),
 ) {
     probe!(Departed);
     if !leased {
-        dispatch(departure);
+        dispatch(work);
         return;
     }
     // The leader is on the trip and not finished, so its index is claimed and its lease word
     // is this claim's.
-    let node = shared.requests.get(departure.leader);
-    if node.lease().grant(&departure) {
+    let node = shared.requests.get(work.leader);
+    if node.lease().grant(&work) {
         probe!(WakeGrant);
         node.wake();
     } else {
-        complete(shared, &departure, Ringer::Waits);
+        complete(shared, &work, Ringer::Waits);
     }
 }
 

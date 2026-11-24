@@ -215,16 +215,16 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
     let stats = Arc::new(Stats::default());
     let handle = {
         let (runner, occupancy, stats) = (pool.clone(), Arc::clone(&occupancy), Arc::clone(&stats));
-        crate::driver::spawn(pool.clone(), scheduler, move |departure| {
-            occupancy.enter(departure.slot, departure.exclusive, departure.bypass);
-            for member in runner.members(&departure) {
+        crate::driver::spawn(pool.clone(), scheduler, move |dispatch| {
+            occupancy.enter(dispatch.slot, dispatch.exclusive, dispatch.bypass);
+            for member in runner.members(&dispatch) {
                 if let Some(payload) = runner.payload(member) {
                     let _ = runner.respond(member, payload + 1);
                 }
             }
-            occupancy.leave(departure.slot, departure.exclusive, departure.bypass);
+            occupancy.leave(dispatch.slot, dispatch.exclusive, dispatch.bypass);
             stats.dispatched.fetch_add(1, SeqCst);
-            runner.complete(&departure);
+            runner.complete(&dispatch);
         })
     };
     let urgencies = [
@@ -409,9 +409,9 @@ fn stress_many_seeds() {
 }
 
 fn tick(scheduler: &mut Scheduler<P, A>) -> Vec<Dispatch> {
-    let mut departures = Vec::new();
-    scheduler.tick(Instant::now(), &mut |departure| departures.push(departure));
-    departures
+    let mut dispatches = Vec::new();
+    scheduler.tick(Instant::now(), &mut |dispatch| dispatches.push(dispatch));
+    dispatches
 }
 
 fn cx() -> Context<'static> {
@@ -480,9 +480,9 @@ fn a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
     let (pool2, mut scheduler2) = Pool::<P, A>::new(2, 8, Policy::for_slots(2));
     let ticket = pool2.submit(Submission::new(exclusive_profile(Priority::Interactive), 1));
     core::mem::forget(ticket);
-    let departures = tick(&mut scheduler2);
-    assert_eq!(departures.len(), 1);
-    pool2.complete(&departures[0]);
+    let dispatches = tick(&mut scheduler2);
+    assert_eq!(dispatches.len(), 1);
+    pool2.complete(&dispatches[0]);
     tick(&mut scheduler2);
     assert_eq!(
         pool2.status().exclusive(),
@@ -505,8 +505,8 @@ fn the_onset_window_lets_fast_leases_pass_a_pushed_request() {
         drop(fast(&pool, Profile::write()));
     }
     let barging = fast(&pool, Profile::write());
-    let departures = tick(&mut scheduler);
-    assert!(departures.is_empty(), "the ticket finds the slot taken");
+    let dispatches = tick(&mut scheduler);
+    assert!(dispatches.is_empty(), "the ticket finds the slot taken");
     assert_eq!(
         pool.status().queued(),
         crate::ledger::queued_bit(Priority::Interactive)
@@ -516,9 +516,9 @@ fn the_onset_window_lets_fast_leases_pass_a_pushed_request() {
         "from now on, no passing"
     );
     drop(barging);
-    let departures = tick(&mut scheduler);
-    assert_eq!(departures.len(), 1);
-    pool.complete(&departures[0]);
+    let dispatches = tick(&mut scheduler);
+    assert_eq!(dispatches.len(), 1);
+    pool.complete(&dispatches[0]);
     tick(&mut scheduler);
     assert!(matches!(
         ticket.poll(&mut cx()),

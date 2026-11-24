@@ -465,18 +465,18 @@ impl<'a, P, A> Enter<'a, P, A> {
             unsafe { node.register(cx.waker()) };
             granted = node.lease().granted(index);
         }
-        if let Some(departure) = granted {
+        if let Some(dispatch) = granted {
             // The lead holds the request's claim from here.
             mem::forget(self.ticket.take());
             // A departure the caller formed itself has no trip, and nobody led it before.
-            let head = match departure.group {
+            let head = match dispatch.group {
                 0 => index,
                 trip => pool.shared().heads[usize::from(trip)]
                     .load(core::sync::atomic::Ordering::Relaxed) as u16,
             };
             return Poll::Ready(Entered::Leader(Leader {
                 pool,
-                dispatch: departure,
+                dispatch,
                 head,
                 finished: false,
             }));
@@ -534,13 +534,13 @@ impl<'a, P, A> Enter<'a, P, A> {
         if node.lease().is_direct() {
             // It led from the moment it entered, and never ran: lost, as a lead dropped is.
             node.word().cancel();
-            if let Some(departure) = node.lease().granted(index) {
-                end_direct(shared, &departure, false, true, Ringer::RunsOn);
+            if let Some(dispatch) = node.lease().granted(index) {
+                end_direct(shared, &dispatch, false, true, Ringer::RunsOn);
             }
             return;
         }
-        if let Some(departure) = give_up(shared, index) {
-            lost(shared, departure.group, Ringer::RunsOn);
+        if let Some(dispatch) = give_up(shared, index) {
+            lost(shared, dispatch.group, Ringer::RunsOn);
         }
     }
 }
@@ -1096,15 +1096,15 @@ mod tests {
         let cx = &mut Context::from_waker(Waker::noop());
         let mut submitted = pool.submit(read());
         let mut entered = pool.enter(read());
-        let mut departures = Vec::new();
-        scheduler.tick(Instant::now, &mut |departure| departures.push(departure));
-        assert_eq!(departures.len(), 1, "led by a submission: a runner's");
+        let mut dispatches = Vec::new();
+        scheduler.tick(Instant::now, &mut |dispatch| dispatches.push(dispatch));
+        assert_eq!(dispatches.len(), 1, "led by a submission: a runner's");
         assert!(poll(&mut entered).is_pending(), "aboard, and not leading");
-        let members: Vec<u16> = pool.members(&departures[0]).collect();
+        let members: Vec<u16> = pool.members(&dispatches[0]).collect();
         assert_eq!(members.len(), 2);
         assert_eq!(pool.payload(members[1]), Some(7), "the runner takes it");
-        assert_eq!(pool.respond(departures[0].leader, 8), Ok(()));
-        pool.complete(&departures[0]);
+        assert_eq!(pool.respond(dispatches[0].leader, 8), Ok(()));
+        pool.complete(&dispatches[0]);
         tick(&mut scheduler);
         let Poll::Ready(Entered::Done(answer)) = poll(&mut entered) else {
             panic!("it reads the runner's answer")
@@ -1317,16 +1317,16 @@ mod tests {
             );
             // A runner for what is submitted and leads a trip of its own: the key's answer.
             let run = pool.clone();
-            let dispatch = move |departure: crate::Dispatch| {
+            let dispatch = move |work: crate::Dispatch| {
                 let pool = run.clone();
                 tokio::spawn(async move {
                     tokio::task::yield_now().await;
-                    for member in pool.members(&departure) {
+                    for member in pool.members(&work) {
                         if let Some(key) = pool.payload(member) {
                             let _ = pool.respond(member, key * 10);
                         }
                     }
-                    pool.complete(&departure);
+                    pool.complete(&work);
                 });
             };
             let handle = if combining {

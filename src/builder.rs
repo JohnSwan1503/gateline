@@ -232,8 +232,8 @@ where
     ) -> (Pool<P, A>, driver::Handle) {
         let (pool, scheduler) = self.build();
         let handed = pool.clone();
-        let handle = driver::spawn(pool.clone(), scheduler, move |departure| {
-            dispatch(&handed, departure);
+        let handle = driver::spawn(pool.clone(), scheduler, move |work| {
+            dispatch(&handed, work);
         });
         (pool, handle)
     }
@@ -265,10 +265,10 @@ where
     /// };
     ///
     /// # tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
-    /// let (pool, scheduler) = Pool::<String, usize>::builder(8).spawn_tokio_with(|pool, departure| {
+    /// let (pool, scheduler) = Pool::<String, usize>::builder(8).spawn_tokio_with(|pool, dispatch| {
     ///     let pool = pool.clone();
     ///     tokio::spawn(async move {
-    ///         let job = pool.job(departure);
+    ///         let job = pool.job(dispatch);
     ///         for member in job.members() {
     ///             if let Some(text) = member.payload() {
     ///                 let _ = member.respond(text.len());
@@ -304,8 +304,8 @@ where
     ) -> (Pool<P, A>, driver::tokio::Handle) {
         let (pool, scheduler) = self.build();
         let handed = pool.clone();
-        let handle = driver::tokio::spawn(pool.clone(), scheduler, move |departure| {
-            dispatch(&handed, departure);
+        let handle = driver::tokio::spawn(pool.clone(), scheduler, move |work| {
+            dispatch(&handed, work);
         });
         (pool, handle)
     }
@@ -314,8 +314,8 @@ where
 /// What a pool with no runner does with submitted work: ends it at once, with no answer, so
 /// its caller reads [`Outcome::NoResponse`](crate::Outcome::NoResponse) and its slot goes
 /// back.
-fn answer_nothing<P, A>(pool: &Pool<P, A>, departure: Dispatch) {
-    pool.complete(&departure);
+fn answer_nothing<P, A>(pool: &Pool<P, A>, dispatch: Dispatch) {
+    pool.complete(&dispatch);
 }
 
 #[cfg(all(test, not(loom)))]
@@ -438,18 +438,18 @@ mod tests {
 
     #[test]
     fn a_dispatch_is_handed_the_pool_it_is_called_for() {
-        let (send, departures) = mpsc::channel();
-        let (pool, scheduler) = Pool::<u8, u8>::builder(2).spawn_with(move |pool, departure| {
-            let _ = send.send((pool.clone(), departure));
+        let (send, dispatches) = mpsc::channel();
+        let (pool, scheduler) = Pool::<u8, u8>::builder(2).spawn_with(move |pool, dispatch| {
+            let _ = send.send((pool.clone(), dispatch));
         });
         let runner = thread::spawn(move || {
-            for (pool, departure) in departures {
-                for member in pool.members(&departure) {
+            for (pool, dispatch) in dispatches {
+                for member in pool.members(&dispatch) {
                     if let Some(asked) = pool.payload(member) {
                         let _ = pool.respond(member, asked + 1);
                     }
                 }
-                pool.complete(&departure);
+                pool.complete(&dispatch);
             }
         });
         let ticket = pool.submit(Submission::new(Profile::write(), 7));
@@ -481,15 +481,15 @@ mod tests {
             scheduler.join().await.unwrap();
 
             let (pool, scheduler) =
-                Pool::<u8, u8>::builder(2).spawn_tokio_with(|pool, departure| {
+                Pool::<u8, u8>::builder(2).spawn_tokio_with(|pool, dispatch| {
                     let pool = pool.clone();
                     tokio::spawn(async move {
-                        for member in pool.members(&departure) {
+                        for member in pool.members(&dispatch) {
                             if let Some(asked) = pool.payload(member) {
                                 let _ = pool.respond(member, asked + 1);
                             }
                         }
-                        pool.complete(&departure);
+                        pool.complete(&dispatch);
                     });
                 });
             let ticket = pool.submit(Submission::new(Profile::write(), 7));

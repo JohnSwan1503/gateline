@@ -228,13 +228,13 @@ fn granted_as(word: u64, leader: u16) -> Option<Granted> {
 
 /// What the scheduler hands a caller that runs its own trip: a departure, less the leader,
 /// which is the caller's own request.
-fn encode(departure: &Dispatch) -> u64 {
+fn encode(dispatch: &Dispatch) -> u64 {
     GRANTED
-        | if departure.exclusive { EXCLUSIVE } else { 0 }
-        | if departure.bypass { PASSING } else { 0 }
-        | u64::from(departure.group) << 16
-        | u64::from(departure.slot) << 32
-        | u64::from(departure.last) << 48
+        | if dispatch.exclusive { EXCLUSIVE } else { 0 }
+        | if dispatch.bypass { PASSING } else { 0 }
+        | u64::from(dispatch.group) << 16
+        | u64::from(dispatch.slot) << 32
+        | u64::from(dispatch.last) << 48
 }
 
 /// The departure in `word`, led by `leader`, if `word` holds a grant.
@@ -293,8 +293,8 @@ impl AtomicLease {
     /// scheduler wakes it; `false` if it gave up first, and the scheduler completes the trip
     /// itself, since nobody else will.
     #[inline]
-    pub(crate) fn grant(&self, departure: &Dispatch) -> bool {
-        let prior = self.0.swap(encode(departure), Ordering::AcqRel);
+    pub(crate) fn grant(&self, dispatch: &Dispatch) -> bool {
+        let prior = self.0.swap(encode(dispatch), Ordering::AcqRel);
         debug_assert!(
             prior == WANTED || prior == BARE || prior == GONE,
             "granted once, to a lease"
@@ -432,15 +432,15 @@ impl AtomicLease {
     /// back in, marked over: for the caller that found it there as it gave up, and ends the
     /// flight itself. One store, by the one party the word then belongs to.
     #[inline]
-    pub(crate) fn restore_ended(&self, departure: &Dispatch) {
-        let passing = if departure.bypass { PASSING } else { 0 };
+    pub(crate) fn restore_ended(&self, dispatch: &Dispatch) {
+        let passing = if dispatch.bypass { PASSING } else { 0 };
         let word = GRANTED
             | DIRECT
             | FLIGHT
             | ENDED
             | passing
-            | u64::from(departure.slot) << 32
-            | u64::from(departure.leader) << 48;
+            | u64::from(dispatch.slot) << 32
+            | u64::from(dispatch.leader) << 48;
         self.0.store(word, Ordering::Release);
     }
 
@@ -1478,14 +1478,14 @@ pub(crate) fn answer(cell: &Node, rider: &Node, leader: u16) -> crate::readers::
 /// for an explicit ride of it, by its lease word, and then ends it, on a word put here.
 pub(crate) fn end_direct<P, A>(
     shared: &Shared<P, A>,
-    departure: &Dispatch,
+    dispatch: &Dispatch,
     runner: bool,
     lost: bool,
     ringer: Ringer,
 ) {
-    let node = shared.requests.get(departure.leader);
+    let node = shared.requests.get(dispatch.leader);
     if let Some(ended) = node.lease().conclude(runner) {
-        end_concluded(shared, departure, runner, lost, ringer, ended);
+        end_concluded(shared, dispatch, runner, lost, ringer, ended);
     }
 }
 
@@ -1494,13 +1494,13 @@ pub(crate) fn end_direct<P, A>(
 /// grant.
 pub(crate) fn end_concluded<P, A>(
     shared: &Shared<P, A>,
-    departure: &Dispatch,
+    dispatch: &Dispatch,
     runner: bool,
     lost: bool,
     ringer: Ringer,
     ended: Concluded,
 ) {
-    let leader = departure.leader;
+    let leader = dispatch.leader;
     let node = shared.requests.get(leader);
     let (key, weight) = (node.key(), node.weight());
     let mut riders = 0;
@@ -1537,14 +1537,14 @@ pub(crate) fn end_concluded<P, A>(
         return;
     }
     probe!(Direct);
-    let prior = if departure.bypass {
+    let prior = if dispatch.bypass {
         // Admitted past a raised fence, which the scheduler waits behind.
-        shared.slots.release(departure.slot);
+        shared.slots.release(dispatch.slot);
         shared.ledger.release_passing();
         shared.ring_as(ringer);
         None
     } else {
-        hand_back(shared, departure.slot, weight)
+        hand_back(shared, dispatch.slot, weight)
     };
     if riders != 0 {
         land(shared, leader, key, riders);
@@ -1705,10 +1705,10 @@ pub(crate) fn unmark(
 /// this instant is either passed over here, or finds the grant in its swap and reports the trip
 /// lost again, or left `GONE` first and the grant's swap finds it: the trip is some one
 /// caller's to lead, or nobody's, and never two's.
-pub(crate) fn offer(node: &Node, departure: &Dispatch) -> bool {
+pub(crate) fn offer(node: &Node, dispatch: &Dispatch) -> bool {
     node.lease().leased()
         && !node.word().load().history().cancelled()
-        && node.lease().grant(departure)
+        && node.lease().grant(dispatch)
 }
 
 /// The caller of the leased request at `index` gives it up before taking a grant: cancel it, so
@@ -1722,19 +1722,19 @@ pub(crate) fn give_up<P, A>(shared: &Shared<P, A>, index: u16) -> Option<Dispatc
     }
     node.word().cancel();
     let granted = node.lease().leave(index);
-    if let Some(departure) = granted
-        && departure.group == 0
+    if let Some(dispatch) = granted
+        && dispatch.group == 0
     {
         // The leader of its key's flight, granted its slot as it gave up. The swap that left
         // word took the grant, so the flight is this caller's to end, and lost: the grant
         // goes back in the word, over, for a scheduler that takes the flight on to read its
         // slot from, and the end leaves the request as a lead's does.
-        node.lease().restore_ended(&departure);
+        node.lease().restore_ended(&dispatch);
         let ended = Concluded {
             adopted: false,
             flight: true,
         };
-        end_concluded(shared, &departure, false, true, Ringer::RunsOn, ended);
+        end_concluded(shared, &dispatch, false, true, Ringer::RunsOn, ended);
         return None;
     }
     leave(shared, index);
@@ -1798,12 +1798,12 @@ impl<'a, P, A> Permit<'a, P, A> {
         }
     }
 
-    fn granted(shared: &'a Shared<P, A>, departure: Dispatch) -> Permit<'a, P, A> {
+    fn granted(shared: &'a Shared<P, A>, dispatch: Dispatch) -> Permit<'a, P, A> {
         Permit {
             shared,
-            slot: departure.slot,
+            slot: dispatch.slot,
             weight: 0,
-            granted: Some(departure),
+            granted: Some(dispatch),
         }
     }
 
@@ -1821,12 +1821,12 @@ impl<'a, P, A> Permit<'a, P, A> {
 
     #[cfg(test)]
     pub(crate) fn exclusive(&self) -> bool {
-        self.granted.is_some_and(|departure| departure.exclusive)
+        self.granted.is_some_and(|dispatch| dispatch.exclusive)
     }
 
     #[cfg(test)]
     pub(crate) fn bypass(&self) -> bool {
-        self.granted.is_some_and(|departure| departure.bypass)
+        self.granted.is_some_and(|dispatch| dispatch.bypass)
     }
 }
 
@@ -1835,12 +1835,12 @@ impl<P, A> Drop for Permit<'_, P, A> {
         let shared = self.shared;
         match self.granted {
             None => give_back(shared, self.slot, self.weight),
-            Some(departure) => {
+            Some(dispatch) => {
                 // Out of the request first: the trip stands until the scheduler retires it, so
                 // the index is not freed under the complete, and the finish then finds nobody
                 // reading and frees it without waking a caller that has moved on.
-                leave(shared, departure.leader);
-                complete(shared, &departure, Ringer::RunsOn);
+                leave(shared, dispatch.leader);
+                complete(shared, &dispatch, Ringer::RunsOn);
             }
         }
     }
@@ -2027,9 +2027,9 @@ impl<'a, P, A> Acquire<'a, P, A> {
         // SAFETY: the one poller of this index: the `Acquire` that claimed it, by `&mut self`.
         unsafe { node.register(cx.waker()) };
         match node.lease().taken(index) {
-            Some(Granted::Trip(departure)) => {
+            Some(Granted::Trip(dispatch)) => {
                 self.index = 0;
-                return Poll::Ready(Ok(Permit::granted(shared, departure)));
+                return Poll::Ready(Ok(Permit::granted(shared, dispatch)));
             }
             Some(Granted::Slot(slot)) => {
                 // Handed on by whoever gave it back, or over by the scheduler. No trip
@@ -2105,9 +2105,9 @@ impl<P, A> Drop for Acquire<'_, P, A> {
         }
         node.word().cancel();
         match node.lease().leave_as(index) {
-            Some(Granted::Trip(departure)) => {
+            Some(Granted::Trip(dispatch)) => {
                 leave(shared, index);
-                complete(shared, &departure, Ringer::RunsOn);
+                complete(shared, &dispatch, Ringer::RunsOn);
             }
             Some(Granted::Slot(slot)) => {
                 // No scheduler will finish a request it never seated.
@@ -2150,7 +2150,7 @@ mod loom_tests {
 
     use super::*;
 
-    fn departure() -> Dispatch {
+    fn dispatch() -> Dispatch {
         Dispatch {
             group: 3,
             slot: 2,
@@ -2240,18 +2240,18 @@ mod loom_tests {
                 found.is_some(),
                 "the scheduler found the caller there exactly if the caller found the grant"
             );
-            if let Some(departure) = found {
+            if let Some(dispatch) = found {
                 assert_eq!(
                     (
-                        departure.group,
-                        departure.slot,
-                        departure.leader,
-                        departure.bypass
+                        dispatch.group,
+                        dispatch.slot,
+                        dispatch.leader,
+                        dispatch.bypass
                     ),
                     (0, 2, 5, true),
                     "the grant whole"
                 );
-                word.restore_ended(&departure);
+                word.restore_ended(&dispatch);
                 assert_eq!(word.flown(), (2, true));
                 assert!(word.conclude(false).is_none(), "over: ended once");
             }
@@ -2400,13 +2400,13 @@ mod loom_tests {
             let scheduler = {
                 let (word, completed) = (Arc::clone(&word), Arc::clone(&completed));
                 thread::spawn(move || {
-                    if !word.grant(&departure()) {
+                    if !word.grant(&dispatch()) {
                         completed.fetch_add(1, Ordering::AcqRel);
                     }
                 })
             };
             if let Some(granted) = word.leave(5) {
-                assert_eq!(granted, departure(), "the whole departure");
+                assert_eq!(granted, dispatch(), "the whole departure");
                 completed.fetch_add(1, Ordering::AcqRel);
             }
             scheduler.join().unwrap();
@@ -2432,7 +2432,7 @@ mod loom_tests {
 
         /// The scheduler's walk over the members: the one that took the offer, if any did.
         fn offered(members: &[Node; 2]) -> Option<usize> {
-            members.iter().position(|node| offer(node, &departure()))
+            members.iter().position(|node| offer(node, &dispatch()))
         }
 
         loom::model(|| {
@@ -2453,7 +2453,7 @@ mod loom_tests {
                 // The first was offered the trip and found it as it left: lost again, and its
                 // to report. It is cancelled now, so the next offer passes it over.
                 (Some(0), Some(granted)) => {
-                    assert_eq!(granted, departure(), "the whole departure");
+                    assert_eq!(granted, dispatch(), "the whole departure");
                     offered(&members)
                 }
                 // Gone first, or passed over as cancelled: the first offer went on to the
@@ -2462,9 +2462,9 @@ mod loom_tests {
                 (took, Some(_)) => panic!("a grant found by a member offered nothing: {took:?}"),
             };
             assert_eq!(leads, Some(1), "the member that stayed leads");
-            assert_eq!(members[1].lease().granted(5), Some(departure()));
+            assert_eq!(members[1].lease().granted(5), Some(dispatch()));
             assert!(
-                !offer(&members[0], &departure()),
+                !offer(&members[0], &dispatch()),
                 "and the one that went is never offered it again"
             );
         });
@@ -2490,7 +2490,7 @@ mod loom_tests {
                     node.lease().leave(5).is_some()
                 })
             };
-            let took = offer(&node, &departure());
+            let took = offer(&node, &dispatch());
             let lost_again = caller.join().unwrap();
             assert_eq!(
                 took, lost_again,
@@ -2498,7 +2498,7 @@ mod loom_tests {
             );
             // The scheduler ends the trip when an offer finds nobody: the first, or the one
             // the report asks for.
-            assert!(!offer(&node, &departure()), "cancelled: passed over");
+            assert!(!offer(&node, &dispatch()), "cancelled: passed over");
         });
     }
 
@@ -2531,7 +2531,7 @@ mod loom_tests {
             let scheduler = {
                 let (word, waker) = (Arc::clone(&word), Arc::clone(&waker));
                 thread::spawn(move || {
-                    assert!(word.grant(&departure()));
+                    assert!(word.grant(&dispatch()));
                     waker.wake();
                 })
             };
@@ -2722,7 +2722,7 @@ mod loom_tests {
                         }
                     }
                     if took {
-                        assert!(words.lease.grant(&departure()), "its caller is there");
+                        assert!(words.lease.grant(&dispatch()), "its caller is there");
                     }
                     (true, !took && words.bell.park())
                 })

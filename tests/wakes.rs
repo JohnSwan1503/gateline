@@ -46,13 +46,13 @@ use gateline::{
 };
 
 /// Answer every member with its payload plus one, then complete.
-fn run(pool: &Pool<u64, u64>, departure: &Dispatch) {
-    for member in pool.members(departure) {
+fn run(pool: &Pool<u64, u64>, dispatch: &Dispatch) {
+    for member in pool.members(dispatch) {
         if let Some(payload) = pool.payload(member) {
             let _ = pool.respond(member, payload.wrapping_add(1));
         }
     }
-    pool.complete(departure);
+    pool.complete(dispatch);
 }
 
 /// A waker that unparks the thread that made it, and counts.
@@ -184,7 +184,7 @@ fn spinning_scheduler_parking_callers_lose_no_wake() {
         let (pool, tally, stop) = (&pool, &tally, &stop);
         scope.spawn(move || {
             while !stop.load(Ordering::Acquire) {
-                scheduler.tick(Instant::now, &mut |departure| run(pool, &departure));
+                scheduler.tick(Instant::now, &mut |dispatch| run(pool, &dispatch));
             }
         });
         let callers: Vec<_> = (0..8u64)
@@ -206,8 +206,8 @@ fn spinning_scheduler_parking_callers_lose_no_wake() {
 fn std_driver_parking_callers_lose_no_wake() {
     let (pool, scheduler) = Pool::<u64, u64>::new(4, 6, Policy::for_slots(4));
     let runner = pool.clone();
-    let handle = gateline::driver::spawn(pool.clone(), scheduler, move |departure| {
-        run(&runner, &departure)
+    let handle = gateline::driver::spawn(pool.clone(), scheduler, move |dispatch| {
+        run(&runner, &dispatch)
     });
     let tally = Tally::default();
     let iters = iters() / 2;
@@ -244,8 +244,8 @@ fn tokio_driver_tasks_lose_no_wake() {
     runtime.block_on(async {
         let (pool, scheduler) = Pool::<u64, u64>::new(4, 16, Policy::for_slots(4));
         let runner = pool.clone();
-        let handle = gateline::driver::tokio::spawn(pool.clone(), scheduler, move |departure| {
-            run(&runner, &departure)
+        let handle = gateline::driver::tokio::spawn(pool.clone(), scheduler, move |dispatch| {
+            run(&runner, &dispatch)
         });
         let tasks: Vec<_> = (0..64u64)
             .map(|id| {
@@ -307,8 +307,8 @@ fn tokio_driver_rung_by_plain_threads_at_once_loses_no_ring() {
     runtime.block_on(async {
         let (pool, scheduler) = Pool::<u64, u64>::new(2, 64, Policy::for_slots(2));
         let runner = pool.clone();
-        let handle = gateline::driver::tokio::spawn(pool.clone(), scheduler, move |departure| {
-            run(&runner, &departure)
+        let handle = gateline::driver::tokio::spawn(pool.clone(), scheduler, move |dispatch| {
+            run(&runner, &dispatch)
         });
         let callers: Vec<_> = (0..4u64)
             .map(|id| {
@@ -385,7 +385,7 @@ fn cross_claim_race_check() {
         let (pool, stop) = (&pool, &stop);
         scope.spawn(move || {
             while !stop.load(Ordering::Acquire) {
-                scheduler.tick(Instant::now, &mut |departure| run(pool, &departure));
+                scheduler.tick(Instant::now, &mut |dispatch| run(pool, &dispatch));
                 thread::yield_now();
             }
         });
@@ -444,8 +444,8 @@ fn promote_after_a_finish_is_a_no_op() {
         Profile::write().with_priority(Priority::Background),
         1,
     ));
-    scheduler.tick(now, &mut |departure| run(&pool, &departure));
-    scheduler.tick(now, &mut |departure| run(&pool, &departure));
+    scheduler.tick(now, &mut |dispatch| run(&pool, &dispatch));
+    scheduler.tick(now, &mut |dispatch| run(&pool, &dispatch));
     assert!(matches!(
         ticket.poll(&mut Context::from_waker(Waker::noop())),
         Poll::Ready(Outcome::Done(_))

@@ -611,7 +611,7 @@ pub(crate) struct PublishedPolicy {
     limits: [AtomicU64; 4],
     /// `Policy::accepts`, as a pointer.
     accepts: AtomicPtr<()>,
-    /// Does the policy let a rider of every urgency join a group in flight, for some while?
+    /// Does the policy let a follower of every urgency join a group in flight, for some while?
     /// Only then may work that is ridden depart without the scheduler: whoever asks for the
     /// same while it flies can still join it.
     coalesces_in_flight: AtomicBool,
@@ -666,7 +666,7 @@ impl PublishedPolicy {
     }
 
     /// What a flight goes by besides: each urgency's ride window, in nanoseconds, and with
-    /// them whether the policy lets riders of every urgency join in flight at all. Stored as
+    /// them whether the policy lets followers of every urgency join in flight at all. Stored as
     /// the limits are.
     pub(crate) fn publish_coalesce_windows(&self, windows: [u64; 4]) {
         for (stored, window) in self.windows.iter().zip(windows) {
@@ -1153,7 +1153,7 @@ const TRIES: usize = 16;
 /// batch forms before its group departs, among requests the scheduler attaches together, and
 /// work that batches and does not ride is the scheduler's whatever flies for its key, as
 /// the scheduler itself joins no such request to a flight. Only once a driver has handed the
-/// pool its clock, and only while the policy lets a rider of every urgency join a group in
+/// pool its clock, and only while the policy lets a follower of every urgency join a group in
 /// flight for some while.
 #[inline]
 pub(crate) fn enter_flight<Req, Res>(
@@ -1211,7 +1211,7 @@ fn enter_flight_by<Req, Res>(
     // The clock is read once, for the first flight that asks it: a later look in this call
     // goes by the same moment, as every request a pass attaches goes by the pass's one read.
     let mut now = None;
-    // Attached as a rider of no group while it tries to join, and as it was before it leaves
+    // Attached as a follower of no group while it tries to join, and as it was before it leaves
     // here any other way: nobody reads the word of a request that is on no list.
     let mut attached = false;
     let detach = |attached: bool| {
@@ -1454,7 +1454,7 @@ pub(crate) fn finish_flight<Req, Res>(shared: &Shared<Req, Res>, leader: u16, ke
         if own != key && own != 0 {
             send_one_on(shared, follower);
         } else {
-            // Read before the finish, which may free the rider's index for a claimer.
+            // Read before the finish, which may free the follower's index for a claimer.
             let rode = if own == 0 { node.leader() } else { 0 };
             let readers = share_response(cell, node, leader);
             if rode != 0 {
@@ -1472,17 +1472,17 @@ pub(crate) fn finish_flight<Req, Res>(shared: &Shared<Req, Res>, leader: u16, ke
     }
 }
 
-/// The request at `rider` reads the answer in the cell of the request at `cell`, which is
+/// The request at `follower` reads the answer in the cell of the request at `cell`, which is
 /// `leader`, and is finished: one more reader of that cell, then whose cell it is, then the
 /// finish, in that order, which is the order its caller's poll leans on. Returns the
-/// rider's reader word as the finish found it: deserted, and the request is the caller's
+/// follower's reader word as the finish found it: deserted, and the request is the caller's
 /// to release; otherwise its caller is there to be woken.
 ///
-/// By whoever holds the leader's request claimed and has the rider to itself: the party that
-/// closed the list the rider was on.
+/// By whoever holds the leader's request claimed and has the follower to itself: the party that
+/// closed the list the follower was on.
 #[inline]
 pub(crate) fn share_response(cell: &Node, follower: &Node, leader: u16) -> crate::readers::Readers {
-    // SAFETY: for the rider's one claim through its leader, which it has not had: it read
+    // SAFETY: for the follower's one claim through its leader, which it has not had: it read
     // its own cell until now. Made under a claim on the leader's request.
     unsafe { cell.readers().add_unchecked() };
     follower.set_leader(leader);
@@ -2308,9 +2308,9 @@ mod loom_tests {
     /// before the finish its caller's poll goes by; so a caller that sees it finished reads
     /// the leader's cell under a claim, and takes that claim over for its answer. Each of
     /// the two requests is freed exactly once, by whoever is last out, and the leader's
-    /// never before the rider is done with its cell.
+    /// never before the follower is done with its cell.
     #[test]
-    fn loom_a_rider_reads_its_leaders_cell_under_a_claim_and_each_is_freed_once() {
+    fn loom_a_follower_reads_its_leaders_cell_under_a_claim_and_each_is_freed_once() {
         use crate::{
             node::Submission,
             profile::Profile,
@@ -2319,7 +2319,7 @@ mod loom_tests {
         loom::model(|| {
             let nodes: Arc<[Node; 2]> = Arc::new([Node::new(), Node::new()]);
             let asked = Submission::new(Profile::read(), ());
-            // The leader's lead holds its claim; the rider's ticket holds its own.
+            // The leader's lead holds its claim; the follower's ticket holds its own.
             nodes[0].reset_as(&asked, 0, true);
             nodes[1].reset_as(&asked, 0, true);
             let freed = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
@@ -2370,7 +2370,7 @@ mod loom_tests {
                     }
                 })
             };
-            // The rider's caller: it polls, and reads if it finds the request finished; or,
+            // The follower's caller: it polls, and reads if it finds the request finished; or,
             // in the other half of the runs loom makes, it gives up without a poll.
             let polled = nodes[1].readers().load().finished;
             if polled {
@@ -2383,7 +2383,7 @@ mod loom_tests {
             }
             use loom::sync::atomic::Ordering::Relaxed;
             assert_eq!(freed[0].load(Relaxed), 1, "the leader's index, once");
-            assert_eq!(freed[1].load(Relaxed), 1, "the rider's index, once");
+            assert_eq!(freed[1].load(Relaxed), 1, "the follower's index, once");
         });
     }
 
@@ -2391,7 +2391,7 @@ mod loom_tests {
     /// out of the request frees it, its caller or the party that finishes it, and the
     /// leader's cell is left once on its account either way.
     #[test]
-    fn loom_a_rider_that_gives_up_as_its_flight_ends_is_freed_once() {
+    fn loom_a_follower_that_gives_up_as_its_flight_ends_is_freed_once() {
         use loom::sync::atomic::Ordering::Relaxed;
 
         use crate::{
@@ -2405,7 +2405,7 @@ mod loom_tests {
             nodes[0].reset_as(&asked, 0, true);
             nodes[1].reset_as(&asked, 0, true);
             let freed = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
-            // `pool::release`, of the rider: out of its leader's cell, if it reads one.
+            // `pool::release`, of the follower: out of its leader's cell, if it reads one.
             fn release(nodes: &[Node; 2], freed: &[AtomicUsize; 2]) {
                 freed[1].fetch_add(1, Relaxed);
                 if nodes[1].leader() != 0 && nodes[0].readers().leave_frees() {
@@ -2430,7 +2430,7 @@ mod loom_tests {
             }
             leader.join().unwrap();
             assert_eq!(freed[0].load(Relaxed), 1, "the leader's index, once");
-            assert_eq!(freed[1].load(Relaxed), 1, "the rider's index, once");
+            assert_eq!(freed[1].load(Relaxed), 1, "the follower's index, once");
         });
     }
 

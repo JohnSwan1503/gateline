@@ -363,7 +363,7 @@ fn aborted_sharing_gives_back(combining: bool) {
                 })
                 .collect();
             // Long enough for some to lead, some to ride and some to wait, then gone: leaders
-            // with riders aboard among them, whose groups the rest must lead or leave.
+            // with followers aboard among them, whose groups the rest must lead or leave.
             tokio::time::sleep(Duration::from_micros(200 + 150 * u64::from(round))).await;
             for task in &tasks {
                 task.abort();

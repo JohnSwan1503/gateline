@@ -8,15 +8,15 @@
 //! A pass is: [`AtomicParkState::begin_tick`](crate::queue::AtomicParkState::begin_tick), then retire the groups runners
 //! have completed, then admit what callers have pushed, then send what can go.
 //!
-//! Retiring a group finishes its members, in order, the leader first. A rider reads its
+//! Retiring a group finishes its members, in order, the leader first. A follower reads its
 //! leader's answer in place, as one more reader of the leader's cell, counted on the leader
-//! when the rider joined; the cell lives while any reader count holds it, whatever the order
+//! when the follower joined; the cell lives while any reader count holds it, whatever the order
 //! of finishing, so the plain order asks nothing special of the common solo group.
 //!
 //! Admitting a request means attaching it to a group, but for a lease that is all that waits,
 //! which gets a slot with no group or waits where a give-back finds it; see `settle_sole`. If
 //! a request's key names an open group that admits its kind, it joins, riding if the work is
-//! identical or batching if it is merely to the same group, and is a rider or member of that
+//! identical or batching if it is merely to the same group, and is a follower or member of that
 //! group. Otherwise it leads a new group, which waits for a slot in the order it came, by
 //! urgency. A promotion is a request pushed again into a
 //! higher ring: when it comes round, its group moves up. An explicit ride, from
@@ -158,7 +158,7 @@ pub struct Dispatch {
     /// The request that leads it, and the first of its members.
     pub leader: u16,
     /// The last request aboard when it departed. The members are the leader, then each one
-    /// that joined after it, to here. A rider that joins in flight joins after this one and is
+    /// that joined after it, to here. A follower that joins in flight joins after this one and is
     /// not among them: it reads the leader's answer, in the leader's cell.
     pub last: u16,
     /// The exclusive job. It holds the fence until completed.
@@ -766,8 +766,8 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// a hold on the key in the scheduler's name, taken before the slot was freed: so no
     /// flight for the key has begun since, the moment this one left is still in the slot,
     /// and the group is named for the key under that hold, as any group the scheduler leads
-    /// for a key is. Each request on the list is attached to the group as a rider, as the
-    /// scheduler attaches any rider: one more reader of the leader's cell, whose answer it
+    /// for a key is. Each request on the list is attached to the group as a follower, as the
+    /// scheduler attaches any follower: one more reader of the leader's cell, whose answer it
     /// reads, and a link from the member before. One whose key is not the leader's, two
     /// keys with one tag, is sent back to be attached afresh.
     #[cold]
@@ -984,7 +984,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             return false;
         };
         let (head, last) = (info.leader, info.last);
-        // Riders that joined in flight are aboard too.
+        // Followers that joined in flight are aboard too.
         dispatch.last = last;
         let shared = &self.shared;
         let profile = shared.requests.get(head).word().load().profile();
@@ -1423,7 +1423,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// for a slot of the pool? Work that rides and does not batch, that the scheduler would
     /// simply hold until a slot came: interactive or critical, not exclusive. Under a
     /// driver, whose clock the callers that join a flight read, and a policy that lets a
-    /// rider of every urgency join a group in flight. What `acquire::fly` asks of a caller.
+    /// follower of every urgency join a group in flight. What `acquire::fly` asks of a caller.
     fn leads_flights(&self, profile: crate::profile::Profile) -> bool {
         // The clock first: a scheduler passed by hand has none, and asks nothing more.
         self.shared.clock.get().is_some()
@@ -1504,7 +1504,7 @@ impl<Req, Res> Scheduler<Req, Res> {
 
     /// The request at `index`, which the scheduler is attaching under the hold whose word is
     /// `seen`, finds a flight in its key's slot. If the flight is one it may ride, it is
-    /// joined to it as its own caller would have joined it: attached as a rider of no group,
+    /// joined to it as its own caller would have joined it: attached as a follower of no group,
     /// linked, and swapped onto the flight's list, to be answered and woken by whoever ends
     /// the flight. `true` if the request is decided, joined or refused. `false` if the
     /// flight is not its to ride, or ended first, and the request leads a group instead.
@@ -1671,7 +1671,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         let cap = cap.min(node.max_batch_size());
         let weight_cap = info.weight_cap.min(node.max_batch_weight());
         for kind in [Sharing::Coalesce, Sharing::Batch] {
-            // A rider adds no weight: no work is done for it. So a group weighs what its
+            // A follower adds no weight: no work is done for it. So a group weighs what its
             // leader and its batch do, which is settled when it departs, and the weight its
             // completion gives back is the weight its dispatch took.
             let (weight, most) = if kind == Sharing::Batch {
@@ -1753,8 +1753,8 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// Seat an explicit ride of `target`, whose cell it already reads. First the ride is
     /// followed to the cell `target` reads, if that is another's; see `resolve_target`. Then it goes by
     /// the request whose cell it reads now. If that request is attached, its group stands: the
-    /// ride joins it as a rider, with no ticket in the group word, no weight and no window, to
-    /// be finished with it, and moves it up to its own urgency if that is higher, as a rider
+    /// ride joins it as a follower, with no ticket in the group word, no weight and no window, to
+    /// be finished with it, and moves it up to its own urgency if that is higher, as a follower
     /// by key does. If it is done, its answer is in the cell already: the ride is attached to
     /// the group it took, long since retired, and finished at once, so it reads done. If it
     /// was refused, it has no answer to read, and the ride is refused, as it is for a cancel
@@ -2266,7 +2266,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             (true, false) => RunBy::Caller,
             (false, false) => RunBy::Runner,
         };
-        // A group still open to riders as it leaves may take one by its key at any moment,
+        // A group still open to followers as it leaves may take one by its key at any moment,
         // and the scheduler finishes its members as it always has.
         info.runs = runs == RunBy::Runner
             && self.spare
@@ -2397,7 +2397,7 @@ fn attach_word<Req, Res>(
 }
 
 /// `index`, an explicit ride the scheduler has come to, reads `target`'s cell. If `target` has
-/// no answer of its own, a rider or a request off a group, and reads another's cell, move the
+/// no answer of its own, a follower or a request off a group, and reads another's cell, move the
 /// ride's claim there: one add, one store, one leave, and no loop. Returns the word and state
 /// of the request whose cell the ride reads now. Done before the ride is attached or finished,
 /// so a caller that reads the ride in a group, or finished, reads the new leader.
@@ -2407,7 +2407,7 @@ fn attach_word<Req, Res>(
 /// `attach`.
 ///
 /// So one step is enough: a target is decided before any ride of it is followed past it. A
-/// target attached as a rider was followed in turn, or joined by key, so its leader owns its
+/// target attached as a follower was followed in turn, or joined by key, so its leader owns its
 /// answer and reads its own cell; a target refused was followed before it was. A ride of a
 /// ride is one link from a cell however it was taken. `release` walks any chain in a loop.
 ///
@@ -2415,7 +2415,7 @@ fn attach_word<Req, Res>(
 /// what the target reads, refused, and keeps its claim on the target, given back as it was
 /// taken, once. Only a ride is marked, as it is refused, and a ride is decided before it can
 /// read refused, so the mark is that claim's. A mark left by an index's claim before is read
-/// only of a keyed rider its group turned away, whose leader was turned away with it, so
+/// only of a keyed follower its group turned away, whose leader was turned away with it, so
 /// following it reads refused all the same. A target refused for a cancel only, dropped
 /// before it was popped, is followed, as it would have been attached.
 ///

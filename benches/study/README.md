@@ -489,7 +489,7 @@ What the pool decides is what it decided, with these exceptions:
 Thirty-three mutants of the protocol are each caught, by a loom model or a test: the list
 is not in the tree. Two survived at first and were real. An end that left the moment of
 dispatch standing let a caller join the next flight in the slot by the last one's moment,
-which is why a waiting flight says so in the word. And a rider finished before its claim
+which is why a waiting flight says so in the word. And a follower finished before its claim
 on the leader's cell was counted, which no caller could reach and the model now asserts.
 
 ### A leader that waits alone
@@ -617,7 +617,7 @@ lane: the runner's end and that boarding each move the word once, so one sees th
 Loom has it: `loom_a_rider_that_boards_as_its_trip_ends_is_seen_by_one_side`.
 
 Whom the runner finishes is the pool's own record of the group as it left, never the
-members a `Dispatch` names, which safe code can make up. A group still open to riders as
+members a `Dispatch` names, which safe code can make up. A group still open to followers as
 it leaves, which may take one by its key at any moment, is the scheduler's to finish, as
 before; so the `pairs` rows under `submit` do not move. A group whose members are gone
 stands until a pass retires it while their indices lead groups again, so a pool keeps a

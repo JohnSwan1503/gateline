@@ -106,7 +106,7 @@ impl<Req, Res: fmt::Debug> fmt::Debug for Entered<'_, Req, Res> {
 }
 
 /// The leader's hold on its group: the slot, and the members aboard. The leader runs the work,
-/// puts a [`respond`](Leader::respond) for the group's riders or one for each
+/// puts a [`respond`](Leader::respond) for the group's followers or one for each
 /// [`member`](Leader::members) of a batch, and calls [`finish`](Leader::finish), which completes
 /// the group.
 ///
@@ -119,7 +119,7 @@ pub struct Leader<'a, Req, Res> {
     pool: &'a Pool<Req, Res>,
     /// The group as granted. Its `leader` is this caller's own request.
     dispatch: Dispatch,
-    /// The group's first member, whose cell its riders read. This caller's own request unless
+    /// The group's first member, whose cell its followers read. This caller's own request unless
     /// the group was led before.
     head: u16,
     finished: bool,
@@ -139,7 +139,7 @@ impl<Req, Res> Leader<'_, Req, Res> {
 
     /// The members aboard, the first first, in the order they joined, this caller's own
     /// request among them. A member whose caller has gone is still aboard: its work was asked
-    /// for, and a rider may be reading its answer.
+    /// for, and a follower may be reading its answer.
     pub fn members(&self) -> impl Iterator<Item = Member<'_, Req, Res>> + '_ {
         let pool = self.pool;
         pool.members(&Dispatch {
@@ -150,7 +150,7 @@ impl<Req, Res> Leader<'_, Req, Res> {
     }
 
     /// What this caller itself asked for, lent; see [`Member::payload`]. For work every member
-    /// asked for alike, as riders of one read did, it is all a leader needs.
+    /// asked for alike, as followers of one read did, it is all a leader needs.
     pub fn payload(&self) -> Option<&Req>
     where
         Req: Sync,
@@ -160,7 +160,7 @@ impl<Req, Res> Leader<'_, Req, Res> {
         unsafe { self.pool.shared().requests.payload(self.index()).lend() }
     }
 
-    /// The answer the group's riders read, in the first member's cell: for a ride, every member's
+    /// The answer the group's followers read, in the first member's cell: for a ride, every member's
     /// answer. `Err` hands it back if one is there already, as when a leader before this one
     /// answered and then went away.
     pub fn respond(&self, response: Res) -> Result<(), Res> {
@@ -285,7 +285,7 @@ impl<'l, Req, Res> Member<'l, Req, Res> {
     }
 
     /// The answer for this member alone: for a batch, where each member reads its own. `Err`
-    /// hands it back if one is there already. A rider reads the group's
+    /// hands it back if one is there already. A follower reads the group's
     /// [`respond`](Leader::respond) instead, and one put here for it is never read.
     pub fn respond(&self, response: Res) -> Result<(), Res> {
         self.pool.respond(self.index, response)
@@ -819,7 +819,7 @@ mod tests {
         let mut a = pool.enter(read());
         let mut b = pool.enter(read());
         tick(&mut scheduler);
-        assert!(poll(&mut b).is_pending(), "a rider waits for its leader");
+        assert!(poll(&mut b).is_pending(), "a follower waits for its leader");
         let leader = lead(&mut a);
         assert_eq!(leader.members().count(), 2);
         assert_eq!(leader.payload(), Some(&7), "lent, not taken");
@@ -827,7 +827,7 @@ mod tests {
         leader.finish();
         tick(&mut scheduler);
         let Poll::Ready(Entered::Done(response)) = poll(&mut b) else {
-            panic!("the rider reads the leader's answer")
+            panic!("the follower reads the leader's answer")
         };
         assert_eq!(*response, 8);
         drop(response);
@@ -854,7 +854,7 @@ mod tests {
         second.finish();
         tick(&mut scheduler);
         let Poll::Ready(Entered::Done(response)) = poll(&mut c) else {
-            panic!("the last rider reads the second leader's answer")
+            panic!("the last follower reads the second leader's answer")
         };
         assert_eq!(*response, 9);
         drop(response);
@@ -968,7 +968,7 @@ mod tests {
         let mut b = pool.enter(read());
         tick(&mut scheduler);
         let first = lead(&mut a);
-        let follower = first.members().nth(1).expect("the rider is aboard");
+        let follower = first.members().nth(1).expect("the follower is aboard");
         // Anyone with the pool may ask for a payload by index. Taken before it is lent, it is
         // gone, and there is nothing to lend.
         assert_eq!(pool.payload(follower.index()), Some(7));
@@ -1013,9 +1013,9 @@ mod tests {
         else {
             panic!("leads")
         };
-        let follower = leader.members().nth(1).expect("the rider is aboard");
+        let follower = leader.members().nth(1).expect("the follower is aboard");
         let lent = follower.payload().expect("lent");
-        // The rider's caller goes: nobody reads its request now, and its finish would free it.
+        // The follower's caller goes: nobody reads its request now, and its finish would free it.
         drop(b);
         // A slot held and never given back, for the made-up complete to give back, so that the
         // counts come out even and only the completion itself is wrong.
@@ -1777,7 +1777,7 @@ mod direct_tests {
         let mut a = pool.enter(read());
         let leader = lead(&mut a);
         let mut b = pool.enter(read());
-        assert!(poll(&mut b).is_pending(), "a rider waits for its leader");
+        assert!(poll(&mut b).is_pending(), "a follower waits for its leader");
         assert_eq!(pool.status().busy(), 1, "and it took no slot of its own");
         assert_eq!(slot(&pool, 7), (true, true, 0), "on the flight's list");
         assert_eq!(
@@ -1800,7 +1800,7 @@ mod direct_tests {
     }
 
     /// A batch's members each read an answer of their own, so work that batches and does not
-    /// ride is no rider of a flight, whatever flies for its key: by the callers' own path
+    /// ride is no follower of a flight, whatever flies for its key: by the callers' own path
     /// as by the scheduler's. It once joined the flight there, and read the leader's answer
     /// as its own.
     #[test]
@@ -1868,7 +1868,7 @@ mod direct_tests {
     }
 
     #[test]
-    fn a_rider_that_gives_up_is_passed_over_as_the_flight_ends() {
+    fn a_follower_that_gives_up_is_passed_over_as_the_flight_ends() {
         let (pool, mut scheduler) = pool(2, Policy::for_slots(2));
         let mut a = pool.enter(read());
         let leader = lead(&mut a);
@@ -1892,7 +1892,7 @@ mod direct_tests {
     }
 
     #[test]
-    fn a_flight_lost_with_a_rider_aboard_is_led_by_the_rider() {
+    fn a_flight_lost_with_a_follower_aboard_is_led_by_the_follower() {
         let (pool, mut scheduler) = pool(2, Policy::for_slots(2));
         let mut a = pool.enter(read());
         let first = lead(&mut a);
@@ -2484,7 +2484,7 @@ mod direct_tests {
     }
 
     #[test]
-    fn a_waiting_leader_that_gives_up_before_it_is_attached_leaves_its_riders_to_lead() {
+    fn a_waiting_leader_that_gives_up_before_it_is_attached_leaves_its_followers_to_lead() {
         let (pool, mut scheduler) = pool(1, Policy::for_slots(1));
         let mut a = pool.enter(Submission::new(Profile::read(), 1).with_key(1));
         let first = lead(&mut a);
@@ -2508,7 +2508,7 @@ mod direct_tests {
     }
 
     #[test]
-    fn a_waiting_leader_that_gives_up_once_attached_leaves_its_riders_unanswered() {
+    fn a_waiting_leader_that_gives_up_once_attached_leaves_its_followers_unanswered() {
         let (pool, mut scheduler) = pool(1, Policy::for_slots(1));
         let mut a = pool.enter(Submission::new(Profile::read(), 1).with_key(1));
         let first = lead(&mut a);

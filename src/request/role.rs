@@ -3,7 +3,7 @@ use crate::bitfield::{
     thermometer,
 };
 
-/// How a request sits in its group. The bits nest: a member is a rider with an answer of its
+/// How a request sits in its group. The bits nest: a member is a follower with an answer of its
 /// own, and a leader is a member who took the slot, so like [`Priority`](crate::profile::Priority) this is a thermometer
 /// code, and [`Role::in_group`], [`Role::own_response`] and [`Role::leads`] are each one bit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

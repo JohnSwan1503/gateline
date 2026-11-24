@@ -1181,7 +1181,7 @@ fn dispatch_pairs(tasks: u64, slots: u16, combining: bool) -> Round {
             let pool = run.clone();
             tokio::spawn(async move {
                 yield_now().await;
-                // One answer, in the leader's cell, which its riders read.
+                // One answer, in the leader's cell, which its followers read.
                 if let Some(key) = pool.payload(dispatch.leader) {
                     let _ = pool.respond(dispatch.leader, key);
                 }

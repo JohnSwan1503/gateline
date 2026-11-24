@@ -1,5 +1,5 @@
 //! Every payload and answer the pool is handed is dropped exactly once: across solo requests,
-//! unanswered ones, keyed riders, an explicit ride, a cancellation, and a ticket that is
+//! unanswered ones, keyed followers, an explicit ride, a cancellation, and a ticket that is
 //! forgotten (its cells must go with the pool), for a plain answer, an over-aligned answer, and
 //! ZSTs. Meant for Miri, which also checks alignment of the in-place references and leaks.
 use std::{
@@ -134,7 +134,7 @@ fn scenario<Res: MakeAns>() {
             for d in deps {
                 for m in pool.members(&d) {
                     if m != d.leader || m == forgotten_index {
-                        continue; // riders' and the forgotten one's payloads stay in their cells
+                        continue; // followers' and the forgotten one's payloads stay in their cells
                     }
                     let p = pool.payload(m).expect("the leader's payload");
                     if m != b_index {
@@ -166,7 +166,7 @@ fn scenario<Res: MakeAns>() {
             panic!("lead answered")
         };
         let Outcome::Done(ans_r) = poll_now(&mut follower) else {
-            panic!("rider answered")
+            panic!("follower answered")
         };
         assert!(std::ptr::eq(&*ans_l, &*ans_r));
         assert_eq!(ans_r.value(), 103);

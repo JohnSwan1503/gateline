@@ -34,7 +34,7 @@
 //! it, and a release from then on rings if it would let that rank's take through; the mark is
 //! cleared once nothing at that rank waits.
 //! An exclusive group instead raises the fence and goes when the ordinary count has drained,
-//! which the pool status tells the scheduler on its next pass, or when the policy's patience for
+//! which the pool status tells the scheduler on its next pass, or when the policy's starvation timeout for
 //! the drain runs out, beside whatever is still busy; brief critical work may pass the fence
 //! meanwhile. A batch with room is held back for the policy's hold to let it grow, and the
 //! queue behind it is not. Best-effort work that finds no room is rejected rather than queued:
@@ -67,7 +67,7 @@
 //!   hold, and given a group, to be led again or ended as the policy says; see `adopt_lost`.
 //!
 //! Time is the pass's to read, not the caller's: a pass reads its [`Clock`] at most once, and
-//! only for a decision that needs it. Background work's patience and a batch's hold count from
+//! only for a decision that needs it. Background work's starvation timeout and a batch's hold count from
 //! the pass that attaches the group's leader, which stamps the group only if one of them will be
 //! asked of it: a background group, or a batch while the policy holds batches. A group that becomes
 //! background by a promotion is stamped by the pass that moves it, unless it was already. So
@@ -168,7 +168,7 @@ pub struct Dispatch {
 }
 
 /// What a pass did, and when the scheduler next has something timed to do: a batch hold
-/// expiring, background work running out of patience, a fence running out of patience. A
+/// expiring, background work running out of starvation timeout, a fence running out of starvation timeout. A
 /// driver sleeps until `next` or the next ring, whichever comes first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tick {
@@ -181,7 +181,7 @@ pub struct Tick {
 /// Where a pass gets the time. The core reads no clock of its own: a driver hands one to
 /// [`Scheduler::tick`]. An [`Instant`] is a clock stopped there. A function, such as
 /// `Instant::now`, is read at most once a pass, and only if the pass has something timed to
-/// decide: a ride window, a batch hold, background work's patience, or the fence's. Unkeyed,
+/// decide: a ride window, a batch hold, background work's starvation timeout, or the fence's. Unkeyed,
 /// undeferred, unheld work, and an idle pass, read nothing.
 ///
 /// Those two are the only clocks: the trait is sealed, so it names what `tick` accepts and
@@ -278,7 +278,7 @@ struct GroupInfo {
     last: u16,
     priority: Priority,
     /// When the pass that attached the leader read its clock, in nanoseconds since the pool
-    /// began, for a group that something counts time from: background work, whose patience runs
+    /// began, for a group that something counts time from: background work, whose starvation timeout runs
     /// from here, and a batch while the policy holds batches, whose hold does. A group that
     /// becomes background later is stamped then. `None` for any other group, which is attached with
     /// no clock read and is never asked.
@@ -329,7 +329,7 @@ enum Attempt {
 
 impl GroupInfo {
     /// The group moves up to `priority`, from below it. Work that becomes background, as only
-    /// best-effort work can, counts its patience from here, unless it was timed already.
+    /// best-effort work can, counts its starvation timeout from here, unless it was timed already.
     fn move_up<Req, Res>(
         &mut self,
         priority: Priority,
@@ -469,8 +469,8 @@ impl<Req, Res> Scheduler<Req, Res> {
     }
 
     /// One pass: look, retire, admit, depart. `next` is the soonest moment something changes
-    /// with no ring to say so: a batch hold expiring, background work running out of patience,
-    /// an exclusive job running out of patience for the drain.
+    /// with no ring to say so: a batch hold expiring, background work running out of starvation timeout,
+    /// an exclusive job running out of starvation timeout for the drain.
     ///
     /// The time comes from `clock`: an [`Instant`], or a function such as `Instant::now` that
     /// the pass reads only if it has something timed to decide; see [`Clock`].
@@ -566,8 +566,8 @@ impl<Req, Res> Scheduler<Req, Res> {
     }
 
     /// Could a pass ever name a time to pass again? Only if the policy times something: a
-    /// batch hold, background work's patience, or the fence's, short enough to name a moment;
-    /// a hold or a patience as long as `Duration::MAX` never runs out. A driver with no timer
+    /// batch hold, background work's starvation timeout, or the fence's, short enough to name a moment;
+    /// a hold or a starvation timeout as long as `Duration::MAX` never runs out. A driver with no timer
     /// of its own may ask before it relies on not needing one.
     #[cfg(feature = "tokio")]
     pub(crate) fn times_anything(&self) -> bool {
@@ -1295,7 +1295,7 @@ impl<Req, Res> Scheduler<Req, Res> {
 
     /// Seat a waiting request that rides nothing: join an open group for its key, or lead a
     /// new one. A cancelled request, or one the policy will not take, is rejected. A new group
-    /// is stamped with the pass's time if anything will count from it: its patience, if it is
+    /// is stamped with the pass's time if anything will count from it: its starvation timeout, if it is
     /// background, or its hold, if it is a batch and the policy holds batches. Nothing else
     /// reads the clock here.
     fn join_or_lead(&mut self, index: u16, word: Request, now: &mut Now<'_>) {
@@ -1989,7 +1989,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                 self.shared.park_state.notify();
             }
         }
-        // Background work still waiting after all that: when its patience runs out is timed.
+        // Background work still waiting after all that: when its starvation timeout runs out is timed.
         if let Some(since) = self.oldest_background() {
             let deadline = since.saturating_add(starvation_timeout);
             if now.nanos(&self.shared) < deadline {
@@ -2073,9 +2073,9 @@ impl<Req, Res> Scheduler<Req, Res> {
     }
 
     /// Send the exclusive group that holds the fence, if it has not departed, once the
-    /// ordinary count has drained or the policy's patience for the drain has run out, in
+    /// ordinary count has drained or the policy's starvation timeout for the drain has run out, in
     /// which case it goes beside the stragglers. Returns how many departed, and notes the
-    /// patience deadline in `next` while it waits.
+    /// starvation deadline in `next` while it waits.
     fn drive_exclusive(
         &mut self,
         now: &mut Now<'_>,
@@ -2099,7 +2099,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             sooner(next, draining_since.checked_add(self.policy.drain_timeout));
             return 0;
         }
-        // Drained, out of patience, or held already and short of a slot index last time.
+        // Drained, out of starvation timeout, or held already and short of a slot index last time.
         self.shared.status.hold_exclusive();
         match self.start_group(group, now, true, false) {
             Some((work, runs)) => {
@@ -2224,7 +2224,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
-    /// When the background group at the front of its queue began to count its patience, in
+    /// When the background group at the front of its queue began to count its starvation timeout, in
     /// nanoseconds since the pool began, dropping stale entries ahead of it. Every background group
     /// is stamped, as it is attached or as it becomes background, so `None` is an empty queue.
     fn oldest_background(&mut self) -> Option<u64> {

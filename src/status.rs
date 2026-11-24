@@ -53,7 +53,7 @@
 //! An exclusive job raises the fence. From then on no ordinary take succeeds, work the policy
 //! lets past takes a passing slot instead, and the ordinary count drains. A release under a
 //! raised fence reads that in the word it returns, and rings the scheduler, which holds the
-//! fence and sends the job once the count is zero or the policy's patience for the drain runs
+//! fence and sends the job once the count is zero or the policy's starvation timeout for the drain runs
 //! out. The job holds the fence while it runs, and its completion lowers it.
 //!
 //! ## The floor

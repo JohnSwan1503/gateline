@@ -6,7 +6,7 @@
 //! queue, a single-flight group and a batcher:
 //!
 //! - **Priority.** The most urgent work goes first, each priority has its share of the slots, and
-//!   background work is not starved: past the policy's patience it goes ahead of interactive work.
+//!   background work is not starved: past the policy's starvation timeout it goes ahead of interactive work.
 //! - **Weight.** Work may weigh more than one, and each priority stops being admitted at its
 //!   weight mark, so a few heavy jobs do not count the same as a few light ones.
 //! - **Sharing.** Identical requests, by key, ride one group and read one answer, in place and
@@ -106,7 +106,7 @@
 //!   core itself never sleeps, spawns or reads a clock it was not handed; see
 //!   [`Scheduler::tick`].
 //! - [`profile`] is the vocabulary work is described in, and [`Policy`] the knobs the scheduler
-//!   decides by: slots and weight by priority, patience, the ride window, the batch hold, the
+//!   decides by: slots and weight by priority, starvation timeout, the ride window, the batch hold, the
 //!   fence.
 //!
 //! ## What it costs

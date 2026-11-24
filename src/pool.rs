@@ -240,7 +240,7 @@ impl<Req, Res> Shared<Req, Res> {
     }
 
     /// The moment `nanos` nanoseconds after the pool began, if an `Instant` can hold it.
-    /// `u64::MAX` is never: it is where a duration of `Duration::MAX`, a patience that never
+    /// `u64::MAX` is never: it is where a duration of `Duration::MAX`, a starvation timeout that never
     /// runs out, saturates to, so it names no moment for a driver to wake at.
     pub(crate) fn at(&self, nanos: u64) -> Option<Instant> {
         if nanos == u64::MAX {
@@ -786,7 +786,7 @@ impl<Req, Res> Pool<Req, Res> {
     }
 
     /// Submit a request. One arena claim, a few stores, one handoff, one push, at most one
-    /// ring. No clock: background work's patience and a batch's hold count from the pass that
+    /// ring. No clock: background work's starvation timeout and a batch's hold count from the pass that
     /// admits the request, which reads the time only for those.
     ///
     /// Await the [`Ticket`] for the request's [`Outcome`]. If the pool has no room for

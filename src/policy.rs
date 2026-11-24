@@ -71,7 +71,7 @@ pub struct Policy {
 impl Policy {
     /// Sensible knobs for a pool of `slots` slots: best-effort work may hold half of them,
     /// background three quarters, interactive and critical all, and never none; no weight marks;
-    /// a tenth of a second of patience; a millisecond's ride window; no batch hold; one slot
+    /// a tenth of a second of starvation timeout; a millisecond's ride window; no batch hold; one slot
     /// beside an exclusive job, which waits for the drain for ever.
     pub const fn for_slots(slots: u16) -> Policy {
         Policy {

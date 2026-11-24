@@ -226,5 +226,5 @@ fn a_warm_pool_allocates_nothing_per_lease_taken_at_once_or_granted() {
         Tally::ZERO,
         "nothing per lease granted"
     );
-    assert_eq!(pool.ledger(), Ledger::new(4));
+    assert_eq!(pool.status(), PoolStatus::new(4));
 }

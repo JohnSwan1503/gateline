@@ -206,11 +206,11 @@ mod tests {
         assert_eq!(members[0].payload(), None, "taken once");
         assert_eq!(members[0].respond(text.len()), Ok(()));
         assert_eq!(members[0].respond(0), Err(0), "answered once");
-        assert_eq!(pool.ledger().busy(), 1, "held while the job lives");
+        assert_eq!(pool.status().busy(), 1, "held while the job lives");
         assert!(ticket.poll(&mut cx()).is_pending());
         drop(members);
         drop(job);
-        assert_eq!(pool.ledger().busy(), 0, "the slot is back");
+        assert_eq!(pool.status().busy(), 0, "the slot is back");
         pass(&mut scheduler);
         let Poll::Ready(Outcome::Done(answer)) = ticket.poll(&mut cx()) else {
             panic!("answered")
@@ -272,7 +272,7 @@ mod tests {
             panic!("the work failed");
         }));
         assert!(ran.is_err());
-        assert_eq!(pool.ledger().busy(), 0, "the slot came back as it unwound");
+        assert_eq!(pool.status().busy(), 0, "the slot came back as it unwound");
         pass(&mut scheduler);
         assert_eq!(ticket.poll(&mut cx()), Poll::Ready(Outcome::NoResponse));
         // And the pool goes on.

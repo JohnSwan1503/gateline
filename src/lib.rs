@@ -189,8 +189,8 @@ pub use lease::{
 };
 pub use ledger::{
     ExclusiveState,
-    Ledger,
     Limit,
+    PoolStatus,
 };
 pub use node::Submission;
 pub use policy::{

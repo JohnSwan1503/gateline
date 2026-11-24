@@ -29,7 +29,7 @@ use crate::{
     Submission,
     ledger::{
         ExclusiveState,
-        Ledger,
+        PoolStatus,
     },
     profile::{
         Hold,
@@ -332,13 +332,13 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
     });
     // Quiescent: the driver retires what callers completed and clears its marks.
     let deadline = Instant::now() + HANG;
-    while pool.ledger() != Ledger::new(slots)
+    while pool.status() != PoolStatus::new(slots)
         || (1..=requests).any(|index| pool.shared().requests.is_claimed(index))
     {
         assert!(
             Instant::now() < deadline,
             "never settled: {:?}, requests claimed {:?}",
-            pool.ledger(),
+            pool.status(),
             (1..=requests)
                 .filter(|&index| pool.shared().requests.is_claimed(index))
                 .collect::<Vec<_>>()
@@ -349,8 +349,8 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
     handle.join().unwrap();
     assert!((1..=slots).all(|slot| !pool.shared().slots.is_claimed(slot)));
     assert_eq!(
-        pool.ledger(),
-        Ledger::new(slots),
+        pool.status(),
+        PoolStatus::new(slots),
         "counts, fence and marks all back"
     );
     assert_eq!(
@@ -437,16 +437,16 @@ fn an_exclusive_leasing_dropped_while_draining_lowers_the_fence() {
     let mut job = pool.acquire(exclusive_profile(Priority::Interactive));
     assert!(job.poll(&mut cx()).is_pending());
     assert!(pass(&mut scheduler).is_empty());
-    assert_eq!(pool.ledger().exclusive(), ExclusiveState::Draining);
+    assert_eq!(pool.status().exclusive(), ExclusiveState::Draining);
     drop(job);
     drop(held);
     assert!(
         pass(&mut scheduler).is_empty(),
         "granted to nobody: completed by the scheduler"
     );
-    assert_eq!(pool.ledger().exclusive(), ExclusiveState::Open, "lowered");
+    assert_eq!(pool.status().exclusive(), ExclusiveState::Open, "lowered");
     pass(&mut scheduler);
-    assert_eq!(pool.ledger(), Ledger::new(2));
+    assert_eq!(pool.status(), PoolStatus::new(2));
     let again = fast(&pool, Profile::write());
     drop(again);
     assert!((1..=8).all(|index| !pool.shared().requests.is_claimed(index)));
@@ -465,7 +465,7 @@ fn a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
         pass(&mut scheduler).is_empty(),
         "granted, to a caller that will never poll"
     );
-    assert_eq!(pool.ledger().exclusive(), ExclusiveState::Held);
+    assert_eq!(pool.status().exclusive(), ExclusiveState::Held);
     let mut next = pool.acquire(Profile::write());
     assert!(next.poll(&mut cx()).is_pending());
     for _ in 0..3 {
@@ -475,7 +475,7 @@ fn a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
         next.poll(&mut cx()).is_pending(),
         "never granted: the fence is held"
     );
-    assert_eq!(pool.ledger().exclusive(), ExclusiveState::Held);
+    assert_eq!(pool.status().exclusive(), ExclusiveState::Held);
     // Compare: a forgotten ticket for a dispatched exclusive job.
     let (pool2, mut scheduler2) = Pool::<P, A>::new(2, 8, Policy::for_slots(2));
     let ticket = pool2.submit(Submission::new(exclusive_profile(Priority::Interactive), 1));
@@ -485,7 +485,7 @@ fn a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
     pool2.complete(&departures[0]);
     pass(&mut scheduler2);
     assert_eq!(
-        pool2.ledger().exclusive(),
+        pool2.status().exclusive(),
         ExclusiveState::Open,
         "the runner lowered it"
     );
@@ -508,7 +508,7 @@ fn the_onset_window_lets_fast_leases_pass_a_pushed_request() {
     let departures = pass(&mut scheduler);
     assert!(departures.is_empty(), "the ticket finds the slot taken");
     assert_eq!(
-        pool.ledger().queued(),
+        pool.status().queued(),
         crate::ledger::queued_bit(Priority::Interactive)
     );
     assert!(
@@ -761,7 +761,7 @@ fn cost_while_a_lower_rank_waits(waiting: bool, n: u32) -> (Duration, usize, u32
             let mut leasing = pool.acquire(Profile::write().with_priority(Priority::Background));
             assert!(leasing.poll(&mut cx()).is_pending());
             let deadline = Instant::now() + Duration::from_secs(5);
-            while pool.ledger().queued() == 0 {
+            while pool.status().queued() == 0 {
                 assert!(Instant::now() < deadline);
                 thread::yield_now();
             }

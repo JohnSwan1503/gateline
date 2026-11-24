@@ -13,7 +13,7 @@ const I: Priority = Priority::Interactive;
 /// The weight lane, full.
 const WEIGHT_ALL: u32 = (1 << WEIGHT_BITS) - 1;
 
-fn pools() -> impl Iterator<Item = Ledger> {
+fn pools() -> impl Iterator<Item = PoolStatus> {
     Priority::ALL.into_iter().flat_map(|floor| {
         ExclusiveState::ALL.into_iter().flat_map(move |fence| {
             [
@@ -24,18 +24,18 @@ fn pools() -> impl Iterator<Item = Ledger> {
                 (u16::MAX, u8::MAX, u16::MAX),
             ]
             .into_iter()
-            .map(move |(busy, passing, slots)| Ledger::of(busy, passing, floor, fence, slots))
+            .map(move |(busy, passing, slots)| PoolStatus::of(busy, passing, floor, fence, slots))
         })
     })
 }
 
 #[test]
 fn the_word_is_one_word_and_the_slots_sit_beside_it() {
-    assert_eq!(size_of::<Ledger>(), 16);
+    assert_eq!(size_of::<PoolStatus>(), 16);
     // The word alone on its line, and the slots on the next.
-    assert_eq!(align_of::<AtomicLedger>(), Line::<()>::SIZE);
-    assert_eq!(size_of::<AtomicLedger>(), 2 * Line::<()>::SIZE);
-    let pool = AtomicLedger::new(Ledger::new(8));
+    assert_eq!(align_of::<AtomicPoolStatus>(), Line::<()>::SIZE);
+    assert_eq!(size_of::<AtomicPoolStatus>(), 2 * Line::<()>::SIZE);
+    let pool = AtomicPoolStatus::new(PoolStatus::new(8));
     let (word, slots) = (&raw const pool.word, &raw const pool.slots);
     assert!(word.addr().abs_diff(slots.addr()) >= Line::<()>::SIZE);
 }
@@ -68,7 +68,7 @@ fn fence_is_a_thermometer_within_one_fence() {
 
 #[test]
 fn new_is_empty_open_and_admits_everything() {
-    let pool = Ledger::new(8);
+    let pool = PoolStatus::new(8);
     assert_eq!((pool.busy(), pool.bypass(), pool.slots()), (0, 0, 8));
     assert_eq!(pool.weight(), 0);
     assert_eq!(pool.floor(), Priority::BestEffort);
@@ -84,7 +84,7 @@ fn new_is_empty_open_and_admits_everything() {
 
 #[test]
 fn admits_checks_floor_fence_limit_and_room() {
-    let pool = Ledger::new(4).floor_raised(Priority::Background);
+    let pool = PoolStatus::new(4).floor_raised(Priority::Background);
     assert!(
         !pool.admits(Priority::BestEffort, Limit::slots(4)),
         "below the floor"
@@ -113,7 +113,7 @@ fn admits_checks_floor_fence_limit_and_room() {
     );
     assert_eq!(pool.taken(1).taken(1).taken(1).bypass_taken().free(), 0);
     assert_eq!(
-        Ledger::of(9, 0, I, ExclusiveState::Open, 8).free(),
+        PoolStatus::of(9, 0, I, ExclusiveState::Open, 8).free(),
         0,
         "over for a moment"
     );
@@ -139,7 +139,7 @@ fn admits_checks_floor_fence_limit_and_room() {
 
 #[test]
 fn value_moves_match_the_atomic_ones() {
-    let pool = Ledger::new(4);
+    let pool = PoolStatus::new(4);
     assert_eq!(pool.taken(1).busy(), 1);
     assert_eq!(pool.taken(1).released(1), pool);
     assert_eq!(pool.bypass_taken().bypass(), 1);
@@ -184,7 +184,7 @@ fn every_pool_has_a_word_of_its_own_and_reads_back() {
     let mut seen = HashSet::new();
     let mut count = 0;
     for pool in pools() {
-        let atomic = AtomicLedger::new(pool);
+        let atomic = AtomicPoolStatus::new(pool);
         assert_eq!(atomic.load(), pool);
         assert_eq!(atomic.pool(pool.to_bits()), pool);
         // The slot count is no part of the word, so it tells two pools apart beside it.
@@ -202,7 +202,7 @@ fn every_pool_has_a_word_of_its_own_and_reads_back() {
 /// still reads as a pool.
 #[test]
 fn every_word_is_a_pool() {
-    let pool = AtomicLedger::new(Ledger::new(8));
+    let pool = AtomicPoolStatus::new(PoolStatus::new(8));
     for (bits, floor) in [
         (0b000, Priority::BestEffort),
         (0b001, Priority::Background),
@@ -240,7 +240,7 @@ fn every_word_is_a_pool() {
 
 #[test]
 fn lanes_sit_where_the_docs_say() {
-    let pool = Ledger::new(8);
+    let pool = PoolStatus::new(8);
     assert_eq!(pool.to_bits(), 0, "an empty, open pool is zero");
     assert_eq!(pool.taken(0).to_bits(), busy_lane(1));
     assert_eq!(pool.taken(5).to_bits(), busy_lane(1) | weight_lane(5));
@@ -251,7 +251,7 @@ fn lanes_sit_where_the_docs_say() {
         fence_lane(ExclusiveState::Draining)
     );
     assert_eq!(
-        Ledger::of(3, 2, Priority::Critical, ExclusiveState::Held, 8)
+        PoolStatus::of(3, 2, Priority::Critical, ExclusiveState::Held, 8)
             .with_queued(0b1010)
             .with_weight(9)
             .to_bits(),
@@ -281,12 +281,12 @@ fn a_carry_or_a_borrow_stays_among_the_counts() {
         for fence in ExclusiveState::ALL {
             for queued in [0, 0b1111] {
                 let of = |busy, passing, weight| {
-                    Ledger::of(busy, passing, floor, fence, 8)
+                    PoolStatus::of(busy, passing, floor, fence, 8)
                         .with_queued(queued)
                         .with_weight(weight)
                 };
-                let after = |pool: Ledger, add: bool, lane: u64| {
-                    let pool = AtomicLedger::new(pool);
+                let after = |pool: PoolStatus, add: bool, lane: u64| {
+                    let pool = AtomicPoolStatus::new(pool);
                     if add {
                         pool.word.fetch_add(lane, Ordering::AcqRel);
                     } else {
@@ -326,7 +326,7 @@ fn a_carry_or_a_borrow_stays_among_the_counts() {
 
 #[test]
 fn take_is_turned_away_at_the_load_or_undone_after_the_add() {
-    let pool = AtomicLedger::new(Ledger::new(8));
+    let pool = AtomicPoolStatus::new(PoolStatus::new(8));
     assert_eq!(pool.take(I, 1, Limit::slots(2)).map(|p| p.busy()), Ok(0));
     assert_eq!(pool.take(I, 1, Limit::slots(2)).map(|p| p.busy()), Ok(1));
     let refused = pool.take(I, 1, Limit::slots(2)).expect_err("at the limit");
@@ -335,7 +335,7 @@ fn take_is_turned_away_at_the_load_or_undone_after_the_add() {
 
     // A rival lands between a taker's load and its add: the add comes back over the limit
     // and is undone.
-    let pool = AtomicLedger::new(Ledger::new(8));
+    let pool = AtomicPoolStatus::new(PoolStatus::new(8));
     pool.take(I, 1, Limit::slots(2)).unwrap();
     let seen = pool.load();
     assert!(seen.admits(I, Limit::slots(2)), "what the taker saw");
@@ -356,7 +356,7 @@ fn take_is_turned_away_at_the_load_or_undone_after_the_add() {
 
 #[test]
 fn the_release_that_drains_a_raised_fence_knows_it() {
-    let pool = AtomicLedger::new(Ledger::new(4));
+    let pool = AtomicPoolStatus::new(PoolStatus::new(4));
     pool.take(I, 1, Limit::slots(4)).unwrap();
     pool.take(I, 1, Limit::slots(4)).unwrap();
     assert_eq!(
@@ -383,14 +383,14 @@ fn the_release_that_drains_a_raised_fence_knows_it() {
     );
     assert_eq!(pool.release_passing().bypass(), 1);
     assert_eq!(pool.lower().exclusive(), ExclusiveState::Held);
-    assert_eq!(pool.load(), Ledger::new(4));
+    assert_eq!(pool.load(), PoolStatus::new(4));
     assert!(
         pool.take(Priority::BestEffort, 1, Limit::slots(4)).is_ok(),
         "open again"
     );
     assert!(pool.take_bypass(1).is_err(), "nothing to pass while open");
 
-    let empty = AtomicLedger::new(Ledger::new(4));
+    let empty = AtomicPoolStatus::new(PoolStatus::new(4));
     assert_eq!(
         empty.raise().busy(),
         0,
@@ -400,7 +400,7 @@ fn the_release_that_drains_a_raised_fence_knows_it() {
 
 #[test]
 fn the_floor_moves_both_ways_and_stays_an_urgency() {
-    let pool = AtomicLedger::new(Ledger::new(4));
+    let pool = AtomicPoolStatus::new(PoolStatus::new(4));
     assert_eq!(
         pool.raise_floor(Priority::Background).floor(),
         Priority::BestEffort
@@ -421,10 +421,10 @@ fn the_floor_moves_both_ways_and_stays_an_urgency() {
     assert_eq!(pool.load().busy(), 1, "the rest of the word is kept");
     for a in Priority::ALL {
         for b in Priority::ALL {
-            let pool = AtomicLedger::new(Ledger::new(1).floor_raised(a));
+            let pool = AtomicPoolStatus::new(PoolStatus::new(1).floor_raised(a));
             pool.raise_floor(b);
             assert_eq!(pool.load().floor(), a.max(b), "OR is max");
-            let pool = AtomicLedger::new(Ledger::new(1).floor_raised(a));
+            let pool = AtomicPoolStatus::new(PoolStatus::new(1).floor_raised(a));
             pool.lower_floor(b);
             assert_eq!(pool.load().floor(), a.min(b), "AND is min");
         }
@@ -436,7 +436,7 @@ fn concurrent_takes_never_hold_more_than_the_limit() {
     const LIMIT: u16 = 4;
     let (rounds, takes) = if cfg!(miri) { (2, 50) } else { (20, 500) };
     for _ in 0..rounds {
-        let pool = Arc::new(AtomicLedger::new(Ledger::new(8)));
+        let pool = Arc::new(AtomicPoolStatus::new(PoolStatus::new(8)));
         let holding = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let taken: usize = (0..8)
@@ -467,7 +467,7 @@ fn concurrent_takes_never_hold_more_than_the_limit() {
             peak.load(Ordering::Acquire) <= LIMIT as usize,
             "never over the limit"
         );
-        assert_eq!(pool.load(), Ledger::new(8), "everything given back");
+        assert_eq!(pool.load(), PoolStatus::new(8), "everything given back");
     }
 }
 
@@ -475,45 +475,45 @@ fn concurrent_takes_never_hold_more_than_the_limit() {
 #[cfg(debug_assertions)] // only a debug assertion catches it
 #[should_panic(expected = "released a slot nobody held")]
 fn release_without_take_is_a_bug() {
-    AtomicLedger::new(Ledger::new(1)).release(0);
+    AtomicPoolStatus::new(PoolStatus::new(1)).release(0);
 }
 
 /// The same bug in a build with no debug assertions to catch it: a wrong count, and a valid word.
 #[test]
 #[cfg(not(debug_assertions))] // a debug assertion catches it first
 fn a_release_nobody_holds_leaves_a_wrong_count_and_a_valid_word() {
-    let raised = Ledger::new(8).floor_raised(I).draining();
-    let pool = AtomicLedger::new(raised);
+    let raised = PoolStatus::new(8).floor_raised(I).draining();
+    let pool = AtomicPoolStatus::new(raised);
     assert_eq!(pool.release(0), raised, "returns what it replaced");
     assert_eq!(
         pool.load(),
-        Ledger::of(u16::MAX, u8::MAX, I, ExclusiveState::Draining, 8).with_weight(WEIGHT_ALL)
+        PoolStatus::of(u16::MAX, u8::MAX, I, ExclusiveState::Draining, 8).with_weight(WEIGHT_ALL)
     );
-    let pool = AtomicLedger::new(raised);
+    let pool = AtomicPoolStatus::new(raised);
     assert_eq!(pool.release_passing(), raised);
     assert_eq!(
         pool.load(),
-        Ledger::of(0, u8::MAX, I, ExclusiveState::Draining, 8).with_weight(WEIGHT_ALL)
+        PoolStatus::of(0, u8::MAX, I, ExclusiveState::Draining, 8).with_weight(WEIGHT_ALL)
     );
 }
 
 #[test]
 fn debug_shows_the_pool_not_the_word() {
-    let pool = AtomicLedger::new(Ledger::new(4));
-    assert_eq!(format!("{pool:?}"), format!("{:?}", Ledger::new(4)));
+    let pool = AtomicPoolStatus::new(PoolStatus::new(4));
+    assert_eq!(format!("{pool:?}"), format!("{:?}", PoolStatus::new(4)));
 }
 
 #[test]
 fn the_queue_lane_sits_above_the_floor_and_each_moves_alone() {
     for floor in Priority::ALL {
         for queued in 0..16u8 {
-            let pool = Ledger::new(8).floor_raised(floor).with_queued(queued);
+            let pool = PoolStatus::new(8).floor_raised(floor).with_queued(queued);
             assert_eq!((pool.floor(), pool.queued()), (floor, queued));
             assert_eq!(
                 pool.to_bits(),
                 u64::from(floor.discriminant()) | u64::from(queued) << 3
             );
-            let atomic = AtomicLedger::new(pool);
+            let atomic = AtomicPoolStatus::new(pool);
             atomic.raise_floor(Priority::Critical);
             assert_eq!(
                 atomic.load().queued(),
@@ -545,7 +545,7 @@ fn the_queue_lane_sits_above_the_floor_and_each_moves_alone() {
 
 #[test]
 fn a_lease_is_admitted_only_with_nothing_queued_at_or_above_it() {
-    let pool = Ledger::new(8);
+    let pool = PoolStatus::new(8);
     for urgency in Priority::ALL {
         assert!(
             pool.admits_lease(urgency, Limit::slots(8)),
@@ -591,7 +591,7 @@ fn a_lease_is_admitted_only_with_nothing_queued_at_or_above_it() {
         "at the limit"
     );
 
-    let atomic = AtomicLedger::new(Ledger::new(2));
+    let atomic = AtomicPoolStatus::new(PoolStatus::new(2));
     assert_eq!(atomic.lease(I, 1, Limit::slots(2)).map(|p| p.busy()), Ok(0));
     atomic.queue(queued_bit(I));
     let undone = atomic
@@ -621,7 +621,7 @@ fn a_lease_is_admitted_only_with_nothing_queued_at_or_above_it() {
 
 #[test]
 fn a_release_is_awaited_while_trips_are_queued_or_a_fence_drains() {
-    let pool = Ledger::new(4).taken(1);
+    let pool = PoolStatus::new(4).taken(1);
     assert!(!pool.awaited(), "nobody waits on it");
     assert!(pool.with_queued(queued_bit(Priority::BestEffort)).awaited());
     assert!(
@@ -632,7 +632,7 @@ fn a_release_is_awaited_while_trips_are_queued_or_a_fence_drains() {
 
     // A lease's add that comes back turned away is undone, and the undo says whether it was
     // awaited: the scheduler may have been turned away by the add.
-    let atomic = AtomicLedger::new(Ledger::new(2).taken(1));
+    let atomic = AtomicPoolStatus::new(PoolStatus::new(2).taken(1));
     let seen = atomic.load();
     assert!(seen.admits_lease(I, Limit::slots(2)), "what the lessee saw");
     atomic.queue(queued_bit(I));
@@ -667,7 +667,7 @@ fn no_mark_is_above_the_highest() {
     // Admitted below the highest mark, the heaviest trip there is leaves the lane half empty.
     let most = Limit::WEIGHT_MAX - 1 + u32::from(u16::MAX);
     assert!(most < WEIGHT_ALL / 2 + u32::from(u16::MAX) + 1);
-    let pool = Ledger::new(u16::MAX).with_weight(Limit::WEIGHT_MAX - 1);
+    let pool = PoolStatus::new(u16::MAX).with_weight(Limit::WEIGHT_MAX - 1);
     assert!(pool.admits(I, Limit::slots(u16::MAX)), "below every mark");
     assert_eq!(pool.taken(u16::MAX).weight(), most, "and counted whole");
     assert!(
@@ -678,7 +678,7 @@ fn no_mark_is_above_the_highest() {
 
 #[test]
 fn work_is_admitted_while_the_weight_in_flight_is_below_its_mark() {
-    let pool = Ledger::new(8);
+    let pool = PoolStatus::new(8);
     let marked = Limit::new(8, 10);
     assert!(pool.admits(I, marked));
     assert!(!pool.admits(I, Limit::new(8, 0)), "a mark of none");
@@ -697,7 +697,7 @@ fn work_is_admitted_while_the_weight_in_flight_is_below_its_mark() {
     assert!(pool.taken(9).admits_lease(I, marked));
 
     // What is admitted is not weighed against the mark: it goes whole, and the next waits.
-    let atomic = AtomicLedger::new(pool);
+    let atomic = AtomicPoolStatus::new(pool);
     assert_eq!(atomic.take(I, 25, marked).map(|p| p.weight()), Ok(0));
     assert_eq!(atomic.load().weight(), 25);
     let refused = atomic.take(I, 1, marked).expect_err("over the mark");
@@ -734,7 +734,7 @@ fn concurrent_weighted_takes_stay_within_a_trip_of_the_mark() {
     const HEAVIEST: u16 = 7;
     let (rounds, takes) = if cfg!(miri) { (2, 50) } else { (20, 500) };
     for _ in 0..rounds {
-        let pool = Arc::new(AtomicLedger::new(Ledger::new(8)));
+        let pool = Arc::new(AtomicPoolStatus::new(PoolStatus::new(8)));
         let carried = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let taken: usize = (1..=HEAVIEST)
@@ -766,6 +766,6 @@ fn concurrent_weighted_takes_stay_within_a_trip_of_the_mark() {
             peak.load(Ordering::Acquire) < MARK as usize + usize::from(HEAVIEST),
             "never a whole trip over the mark"
         );
-        assert_eq!(pool.load(), Ledger::new(8), "everything given back");
+        assert_eq!(pool.load(), PoolStatus::new(8), "everything given back");
     }
 }

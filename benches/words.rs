@@ -48,17 +48,17 @@ use std::{
 use gateline::{
     Dispatch,
     Entered,
-    Ledger,
     Limit,
     Policy,
     Pool,
+    PoolStatus,
     Scheduler,
     State,
     Submission,
     Ticket,
     internals::{
         Arena,
-        AtomicLedger,
+        AtomicPoolStatus,
         AtomicRequest,
         AtomicTrip,
         Pile,
@@ -1130,7 +1130,7 @@ fn main() {
         "AtomicLedger::take + release",
         ITERS,
         &threads,
-        || AtomicLedger::new(Ledger::new(u16::MAX)),
+        || AtomicPoolStatus::new(PoolStatus::new(u16::MAX)),
         nothing,
         |pool, _| {
             if pool
@@ -1145,7 +1145,7 @@ fn main() {
         "AtomicLedger::lease + release (weighed, under a mark)",
         ITERS,
         &threads,
-        || AtomicLedger::new(Ledger::new(u16::MAX)),
+        || AtomicPoolStatus::new(PoolStatus::new(u16::MAX)),
         nothing,
         |pool, _| {
             if pool
@@ -1160,7 +1160,7 @@ fn main() {
         "AtomicLedger::load + admits (turned away)",
         ITERS,
         &threads,
-        || AtomicLedger::new(Ledger::new(8).draining()),
+        || AtomicPoolStatus::new(PoolStatus::new(8).draining()),
         nothing,
         |pool, _| {
             black_box(pool.load().admits(Priority::Interactive, Limit::slots(8)));

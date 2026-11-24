@@ -145,7 +145,7 @@ fn scenario<A: MakeAns>() {
                 pool.complete(&d);
                 ran += 1;
             }
-            if ran >= 4 && pool.ledger().busy() == 0 && scheduler.waiting() == 0 {
+            if ran >= 4 && pool.status().busy() == 0 && scheduler.waiting() == 0 {
                 // one more pass to retire and finish
                 scheduler.tick(now, &mut |_| panic!("nothing left to depart"));
                 break;

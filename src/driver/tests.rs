@@ -77,7 +77,7 @@ fn a_driver_serves_callers_until_stopped() {
     }
     handle.stop();
     handle.join().unwrap();
-    assert_eq!(pool.ledger().busy(), 0);
+    assert_eq!(pool.status().busy(), 0);
 }
 
 #[test]
@@ -106,7 +106,7 @@ fn callers_on_many_threads_share_one_driver() {
     });
     handle.stop();
     handle.join().unwrap();
-    assert_eq!(pool.ledger().busy(), 0);
+    assert_eq!(pool.status().busy(), 0);
 }
 
 #[test]

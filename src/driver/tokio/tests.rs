@@ -131,7 +131,7 @@ fn awaited_tickets_resolve_to_their_answers() {
         }
         handle.stop();
         handle.join().await.unwrap();
-        assert_eq!(pool.ledger().busy(), 0);
+        assert_eq!(pool.status().busy(), 0);
     });
 }
 
@@ -161,7 +161,7 @@ fn tasks_submit_at_once_and_each_gets_its_answer() {
         }
         handle.stop();
         handle.join().await.unwrap();
-        assert_eq!(pool.ledger().busy(), 0);
+        assert_eq!(pool.status().busy(), 0);
     });
 }
 
@@ -186,7 +186,7 @@ fn callers_on_plain_threads_wake_the_task() {
         }
         handle.stop();
         handle.join().await.unwrap();
-        assert_eq!(pool.ledger().busy(), 0);
+        assert_eq!(pool.status().busy(), 0);
     });
 }
 
@@ -348,7 +348,7 @@ fn a_flood_from_other_threads_leaves_a_current_thread_runtime_to_its_other_tasks
             }
             handle.stop();
             handle.join().await.unwrap();
-            assert_eq!(pool.ledger().busy(), 0);
+            assert_eq!(pool.status().busy(), 0);
         })
     });
 }
@@ -404,7 +404,7 @@ fn a_task_that_always_finds_work_still_leaves_the_runtime_to_its_other_tasks() {
             drop(first);
             handle.stop();
             handle.join().await.unwrap();
-            assert_eq!(pool.ledger().busy(), 0);
+            assert_eq!(pool.status().busy(), 0);
         })
     });
 }
@@ -479,7 +479,7 @@ fn a_submission_with_nothing_to_decide_is_dispatched_by_its_caller() {
         for i in 0..4u64 {
             let mut ticket = pool.submit(Submission::new(Profile::write(), i));
             assert_eq!(
-                pool.ledger().busy(),
+                pool.status().busy(),
                 0,
                 "run, and its slot back, before it returned"
             );
@@ -490,7 +490,7 @@ fn a_submission_with_nothing_to_decide_is_dispatched_by_its_caller() {
         }
         handle.stop();
         handle.join().await.unwrap();
-        assert_eq!(pool.ledger().busy(), 0);
+        assert_eq!(pool.status().busy(), 0);
     });
 }
 
@@ -539,7 +539,7 @@ fn two_callers_are_inside_the_dispatch_at_once() {
         assert_eq!(met.load(Ordering::Acquire), 2, "each saw the other inside");
         handle.stop();
         handle.join().await.unwrap();
-        assert_eq!(pool.ledger().busy(), 0);
+        assert_eq!(pool.status().busy(), 0);
     });
 }
 
@@ -560,7 +560,7 @@ fn a_ride_of_a_submission_its_caller_dispatched_reads_its_answer() {
         });
         // Ridden while it flies.
         let ticket = pool.submit(Submission::new(Profile::write(), 5));
-        assert_eq!(pool.ledger().busy(), 1, "departed as it was submitted");
+        assert_eq!(pool.status().busy(), 1, "departed as it was submitted");
         let ride = pool.follow(&ticket);
         tokio::task::yield_now().await;
         let departure = flown.lock().unwrap().pop_front().expect("dispatched");
@@ -573,13 +573,13 @@ fn a_ride_of_a_submission_its_caller_dispatched_reads_its_answer() {
         let departure = flown.lock().unwrap().pop_front().expect("dispatched");
         let _ = runner.respond(departure.leader, 60);
         runner.complete(&departure);
-        assert_eq!(pool.ledger().busy(), 0, "ended alone");
+        assert_eq!(pool.status().busy(), 0, "ended alone");
         let ride = pool.follow(&ticket);
         assert_eq!(answer(ride.await), 60);
         assert_eq!(answer(ticket.await), 60);
         handle.stop();
         handle.join().await.unwrap();
-        assert_eq!(pool.ledger().busy(), 0);
+        assert_eq!(pool.status().busy(), 0);
     });
 }
 
@@ -633,7 +633,7 @@ fn callers_dispatch_at_once_and_each_gets_its_answer() {
         }
         handle.stop();
         handle.join().await.unwrap();
-        assert_eq!(pool.ledger().busy(), 0);
+        assert_eq!(pool.status().busy(), 0);
     });
 }
 
@@ -706,11 +706,12 @@ fn tasks_that_share_slots(slots: u16, tasks: usize, combining: bool) -> (usize, 
         }
         // A granted lease is completed by its caller and retired on a pass after that.
         let deadline = Instant::now() + Duration::from_secs(30);
-        while pool.ledger() != crate::ledger::Ledger::new(slots) || !nothing_claimed(&pool, 64) {
+        while pool.status() != crate::ledger::PoolStatus::new(slots) || !nothing_claimed(&pool, 64)
+        {
             assert!(
                 Instant::now() < deadline,
                 "never settled: {:?}",
-                pool.ledger()
+                pool.status()
             );
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -808,7 +809,7 @@ fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
         pass().await;
         perform(10);
         pass().await;
-        read.push(format!("dropped: busy {}", pool.ledger().busy()));
+        read.push(format!("dropped: busy {}", pool.status().busy()));
 
         // Ridden, and the ticket dropped before the ride is seated, and after.
         for seated_first in [false, true] {
@@ -850,7 +851,7 @@ fn ridden_promoted_and_dropped(direct: bool) -> Vec<String> {
         pass().await;
         handle.stop();
         handle.join().await.unwrap();
-        assert_eq!(pool.ledger().busy(), 0, "every slot back");
+        assert_eq!(pool.status().busy(), 0, "every slot back");
         assert!(nothing_claimed(&pool, 8), "and every request index");
         read
     })
@@ -957,14 +958,14 @@ fn callers_that_dispatch_ride_promote_and_drop_at_once() {
             }
             // Runners of tickets nobody waited for may still be at work.
             let deadline = Instant::now() + Duration::from_secs(30);
-            while (pool.ledger().busy() != 0 || !nothing_claimed(&pool, 64))
+            while (pool.status().busy() != 0 || !nothing_claimed(&pool, 64))
                 && Instant::now() < deadline
             {
                 tokio::task::yield_now().await;
             }
             handle.stop();
             handle.join().await.unwrap();
-            assert_eq!(pool.ledger().busy(), 0, "every slot back");
+            assert_eq!(pool.status().busy(), 0, "every slot back");
             assert!(nothing_claimed(&pool, 64), "and every request index");
         });
     }

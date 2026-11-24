@@ -133,9 +133,9 @@ use crate::{
         Terms,
     },
     ledger::{
-        AtomicLedger,
+        AtomicPoolStatus,
         ExclusiveState,
-        Ledger,
+        PoolStatus,
     },
     line::Line,
     node::Submission,
@@ -175,7 +175,7 @@ pub struct Shared<P, A> {
     pub(crate) requests: Records<P, A>,
     pub(crate) trips: Arena<AtomicTrip>,
     pub(crate) slots: Arena<()>,
-    pub(crate) ledger: AtomicLedger,
+    pub(crate) ledger: AtomicPoolStatus,
     pub(crate) queue: Queue,
     /// What has ended, for the scheduler to retire; see [`Shared::retire`].
     pub(crate) retired: Arc<Pile>,
@@ -393,7 +393,7 @@ impl<P, A> Shared<P, A> {
     /// goes to the scheduler behind it.
     #[cold]
     #[inline(never)]
-    fn waits_unseen(&self, seen: Ledger, profile: Profile, key: u64) -> bool {
+    fn waits_unseen(&self, seen: PoolStatus, profile: Profile, key: u64) -> bool {
         let shares = key != 0 && profile.sharing() != Sharing::Unshared;
         profile.priority() >= Priority::Interactive
             && !matches!(profile.access(), Access::Exclusive)
@@ -617,7 +617,7 @@ impl<P, A> Pool<P, A> {
             // Spread over up to sixteen lines, so the threads that lease slots without the
             // scheduler each claim and release on a line of their own.
             slots: Arena::spread(slots, usize::from(slots).div_ceil(16), |_| ()),
-            ledger: AtomicLedger::new(Ledger::new(slots)),
+            ledger: AtomicPoolStatus::new(PoolStatus::new(slots)),
             queue,
             retired,
             bell: Line(AtomicBell::new()),
@@ -979,7 +979,7 @@ impl<P, A> Pool<P, A> {
     /// let Poll::Ready(Ok(heavy)) = pool.acquire_weighted(Profile::write(), 12).poll(&mut cx) else {
     ///     panic!("nothing was in flight")
     /// };
-    /// assert_eq!(pool.ledger().weight(), 12);
+    /// assert_eq!(pool.status().weight(), 12);
     ///
     /// // Three slots are free, but the weight in flight is over the mark: the next one waits.
     /// let mut next = pool.acquire(Profile::write());
@@ -987,7 +987,7 @@ impl<P, A> Pool<P, A> {
     /// drop(next);
     ///
     /// drop(heavy);
-    /// assert_eq!(pool.ledger().weight(), 0);
+    /// assert_eq!(pool.status().weight(), 0);
     /// assert!(pool.acquire(Profile::write()).poll(&mut cx).is_ready());
     /// ```
     pub fn acquire_weighted(&self, profile: Profile, weight: u16) -> Acquire<'_, P, A> {
@@ -1149,7 +1149,7 @@ impl<P, A> Pool<P, A> {
     }
 
     /// The pool as it stands: how many slots are busy, the floor, the fence. One load.
-    pub fn ledger(&self) -> Ledger {
+    pub fn status(&self) -> PoolStatus {
         self.shared.ledger.load()
     }
 
@@ -1160,14 +1160,14 @@ impl<P, A> Pool<P, A> {
     /// floor to come down, and the trips behind them at their urgency wait with them;
     /// opportunistic work is turned away, as it is whenever it finds no room. Critical work is
     /// never below the floor, and what already holds a slot keeps it.
-    pub fn raise_floor(&self, floor: Priority) -> Ledger {
+    pub fn raise_floor(&self, floor: Priority) -> PoolStatus {
         self.shared.ledger.raise_floor(floor)
     }
 
     /// Let work back in: admit everything at least as urgent as `floor` from now on. One
     /// `fetch_and`, which never raises the floor, and one ring, so the scheduler sends what
     /// waited. Returns the pool as it was.
-    pub fn lower_floor(&self, floor: Priority) -> Ledger {
+    pub fn lower_floor(&self, floor: Priority) -> PoolStatus {
         let prior = self.shared.ledger.lower_floor(floor);
         self.shared.ring();
         prior

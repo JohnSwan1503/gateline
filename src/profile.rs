@@ -38,7 +38,7 @@
 //! Access, hold and sharing are fixed for the life of a request. Priority only rises, by one
 //! `fetch_or` on the request word that holds the profile.
 
-mod effect;
+mod access;
 mod hold;
 mod priority;
 mod sharing;
@@ -48,7 +48,7 @@ mod tests;
 
 use core::hint::cold_path;
 
-pub use effect::Access;
+pub use access::Access;
 pub use hold::Hold;
 pub use priority::Priority;
 pub use sharing::Sharing;

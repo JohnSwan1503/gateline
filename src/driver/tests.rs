@@ -141,7 +141,7 @@ fn an_idle_driver_parks_and_a_stop_wakes_it() {
 /// finds it parked wakes it, and that ring stamps `rung_at` first, so a request across which
 /// the stamp moved had one.
 fn woken_across(pool: &Pool<u64, u64>, handle: &Handle, requests: u64) -> u64 {
-    let stamp = || handle.control.rung_at.load(Ordering::Relaxed);
+    let stamp = || handle.control.notified_at.load(Ordering::Relaxed);
     let (mut woken, mut last) = (0, stamp());
     for i in 0..requests {
         let mut ticket = pool.submit(Submission::new(Profile::write(), i));

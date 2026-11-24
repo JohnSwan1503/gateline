@@ -70,7 +70,7 @@ struct Control {
     /// When the last ring that had to unpark the thread came, in nanoseconds since `epoch`:
     /// stamped by that producer just before its unpark, so the thread learns the gap it slept
     /// through without its own wake-up time in it.
-    rung_at: AtomicU64,
+    notified_at: AtomicU64,
     epoch: Instant,
 }
 
@@ -101,7 +101,7 @@ where
     let control = Arc::new(Control {
         stop: AtomicBool::new(false),
         ceiling: AtomicU64::new(nanos(Spin::CEILING)),
-        rung_at: AtomicU64::new(0),
+        notified_at: AtomicU64::new(0),
         epoch: Instant::now(),
     });
     let ready = Arc::new(Barrier::new(2));
@@ -122,7 +122,7 @@ where
         // Only the ring that found the thread parked comes here, and it is about to make a
         // futex call: one clock read and one store beside it are nothing.
         stamp
-            .rung_at
+            .notified_at
             .store(stamp.since_epoch(Instant::now()), Ordering::Relaxed);
         wake.unpark();
     });
@@ -139,8 +139,8 @@ fn serve<Req, Res>(
 ) {
     let mut spin = Spin::new();
     loop {
-        let passed = scheduler.tick(Instant::now, &mut dispatch);
-        if control.stop.load(Ordering::Acquire) && passed.dispatched == 0 {
+        let tick = scheduler.tick(Instant::now, &mut dispatch);
+        if control.stop.load(Ordering::Acquire) && tick.dispatched == 0 {
             return;
         }
         if scheduler.notified() {
@@ -149,11 +149,11 @@ fn serve<Req, Res>(
         }
         let ceiling = Duration::from_nanos(control.ceiling.load(Ordering::Relaxed));
         let idle = Instant::now();
-        if spin.wait(&scheduler, &control.stop, ceiling, idle, passed.wake_at) {
+        if spin.wait(&scheduler, &control.stop, ceiling, idle, tick.wake_at) {
             continue;
         }
         if scheduler.try_park() {
-            match passed.wake_at {
+            match tick.wake_at {
                 Some(deadline) => {
                     thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
                 }
@@ -162,10 +162,10 @@ fn serve<Req, Res>(
             // The gap the spin would have had to cover: up to the ring that woke the thread,
             // if one did since it went idle; otherwise, a deadline, a stop or a spurious wake,
             // the whole wait, which is longer.
-            let rung = control.rung_at.load(Ordering::Relaxed);
+            let notified_at = control.notified_at.load(Ordering::Relaxed);
             let idle_at = control.since_epoch(idle);
-            let gap = if rung >= idle_at {
-                Duration::from_nanos(rung - idle_at)
+            let gap = if notified_at >= idle_at {
+                Duration::from_nanos(notified_at - idle_at)
             } else {
                 idle.elapsed()
             };
@@ -368,22 +368,22 @@ mod loom_tests {
     /// could not tell.
     fn a_ring_alone_wakes_the_task(register_first: bool) {
         loom::model(move || {
-            let bell = Shared::new(AtomicParkState::new());
+            let park_state = Shared::new(AtomicParkState::new());
             let slot = Shared::new(SharedWaker::new());
             let pushed = Shared::new(loom::sync::atomic::AtomicUsize::new(0));
             let counter = Arc::new(Counter(AtomicUsize::new(0)));
             let waker = Waker::from(Arc::clone(&counter));
-            bell.begin_tick();
+            park_state.begin_tick();
             let producers: Vec<_> = (0..2)
                 .map(|_| {
-                    let (bell, slot, pushed) = (
-                        Shared::clone(&bell),
+                    let (park_state, slot, pushed) = (
+                        Shared::clone(&park_state),
                         Shared::clone(&slot),
                         Shared::clone(&pushed),
                     );
                     thread::spawn(move || {
                         pushed.fetch_add(1, Ordering::Release);
-                        if bell.notify() {
+                        if park_state.notify() {
                             slot.wake();
                         }
                     })
@@ -393,9 +393,9 @@ mod loom_tests {
             let seen = pushed.load(Ordering::Acquire);
             let slept = if register_first {
                 slot.register(&waker);
-                bell.park()
+                park_state.park()
             } else {
-                let slept = bell.park();
+                let slept = park_state.park();
                 slot.register(&waker);
                 slept
             };
@@ -424,17 +424,17 @@ mod loom_tests {
     #[test]
     fn loom_a_waiting_task_is_woken_by_a_ring_or_a_stop() {
         loom::model(|| {
-            let bell = Shared::new(AtomicParkState::new());
+            let park_state = Shared::new(AtomicParkState::new());
             let slot = Shared::new(SharedWaker::new());
             let stop = Shared::new(AtomicBool::new(false));
             let counter = Arc::new(Counter(AtomicUsize::new(0)));
             let waker = Waker::from(Arc::clone(&counter));
             // The task has passed: it looked, and found nothing more to do.
-            bell.begin_tick();
+            park_state.begin_tick();
             let producer = {
-                let (bell, slot) = (Shared::clone(&bell), Shared::clone(&slot));
+                let (park_state, slot) = (Shared::clone(&park_state), Shared::clone(&slot));
                 thread::spawn(move || {
-                    if bell.notify() {
+                    if park_state.notify() {
                         slot.wake();
                     }
                 })
@@ -447,7 +447,7 @@ mod loom_tests {
                 })
             };
             slot.register(&waker);
-            let slept = !stop.load(Ordering::Acquire) && bell.park();
+            let slept = !stop.load(Ordering::Acquire) && park_state.park();
             producer.join().unwrap();
             host.join().unwrap();
             let woken = counter.0.load(Ordering::Acquire);
@@ -502,7 +502,7 @@ mod loom_combining {
     struct Host {
         /// The scheduler: what its last pass saw of `pushed`.
         seen: Mutex<usize>,
-        bell: AtomicParkState,
+        park_state: AtomicParkState,
         waker: SharedWaker,
         pushed: AtomicUsize,
     }
@@ -510,7 +510,7 @@ mod loom_combining {
     impl Host {
         /// A pass, by whoever holds the lock: look, then take what was pushed.
         fn tick(&self, seen: &mut usize) {
-            self.bell.begin_tick();
+            self.park_state.begin_tick();
             *seen = self.pushed.load(Ordering::Acquire);
         }
 
@@ -518,7 +518,7 @@ mod loom_combining {
         /// to spend.
         fn produce(&self, passes: usize) {
             self.pushed.fetch_add(1, Ordering::Release);
-            if !self.bell.notify() {
+            if !self.park_state.notify() {
                 return;
             }
             let Ok(mut seen) = self.seen.try_lock() else {
@@ -527,11 +527,11 @@ mod loom_combining {
             };
             for _ in 0..passes {
                 self.tick(&mut seen);
-                if self.bell.park() {
+                if self.park_state.park() {
                     return;
                 }
             }
-            self.bell.notify();
+            self.park_state.notify();
             drop(seen);
             self.waker.wake();
         }
@@ -542,7 +542,7 @@ mod loom_combining {
             self.tick(&mut self.seen.lock().unwrap());
             self.waker.register(waker);
             let _held = self.seen.lock().unwrap();
-            self.bell.park()
+            self.park_state.park()
         }
     }
 
@@ -554,7 +554,7 @@ mod loom_combining {
         loom::model(move || {
             let host = Arc::new(Host {
                 seen: Mutex::new(0),
-                bell: AtomicParkState::new(),
+                park_state: AtomicParkState::new(),
                 waker: SharedWaker::new(),
                 pushed: AtomicUsize::new(0),
             });
@@ -577,7 +577,7 @@ mod loom_combining {
                 && (!woken || {
                     host.waker.register(&waker);
                     let _held = host.seen.lock().unwrap();
-                    host.bell.park()
+                    host.park_state.park()
                 });
             let seen = *host.seen.lock().unwrap();
             assert!(
@@ -585,19 +585,19 @@ mod loom_combining {
                 "asleep, woken {woken}, and the last pass saw {seen} of 2 pushes"
             );
             assert!(
-                !asleep || host.bell.is_parked(),
+                !asleep || host.park_state.is_parked(),
                 "asleep, and the bell does not say so"
             );
         });
     }
 
     #[test]
-    fn loom_a_ringer_with_one_pass_strands_no_push() {
+    fn loom_a_notifier_with_one_pass_strands_no_push() {
         model(1);
     }
 
     #[test]
-    fn loom_a_ringer_with_two_passes_strands_no_push() {
+    fn loom_a_notifier_with_two_passes_strands_no_push() {
         model(2);
     }
 }

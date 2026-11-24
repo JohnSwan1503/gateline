@@ -27,11 +27,11 @@ pub enum Event {
     /// A pass made by a caller in the driver's place.
     TickCaller,
     Retired,
-    Admitted,
-    Departed,
-    Ring,
+    Attached,
+    Dispatched,
+    Notify,
     /// A ring that found the bell parked.
-    RingParked,
+    NotifyParked,
     /// A wake of the driver's task.
     DriverWake,
     /// A wake of the driver's task that was polled on another thread.
@@ -42,8 +42,8 @@ pub enum Event {
     WakeFinish,
     /// A caller's waker woken by the scheduler: a grant.
     WakeGrant,
-    LeaseFast,
-    LeaseQueued,
+    AcquireFast,
+    AcquireQueued,
     /// A caller found the scheduler's seat taken, and woke the task instead.
     CombineBusy,
     /// A request decided on its caller's own thread, with no pass.
@@ -65,17 +65,17 @@ pub const NAMES: [&str; EVENTS] = [
     "tick_driver",
     "tick_caller",
     "retired",
-    "admitted",
-    "departed",
-    "ring",
-    "ring_parked",
+    "attached",
+    "dispatched",
+    "notify",
+    "notify_parked",
     "driver_wake",
     "driver_wake_crossed",
     "driver_resumed",
     "wake_finish",
     "wake_grant",
-    "lease_fast",
-    "lease_queued",
+    "acquire_fast",
+    "acquire_queued",
     "combine_busy",
     "direct",
     "adopted",

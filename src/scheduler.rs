@@ -497,7 +497,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                 Event,
                 local,
             };
-            || local(Event::Retired) + local(Event::Admitted) + local(Event::Departed)
+            || local(Event::Retired) + local(Event::Attached) + local(Event::Dispatched)
         };
         #[cfg(probe)]
         let before = did();
@@ -1221,7 +1221,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// Seat one popped entry, act on its promotion, or skip it as stale.
     #[inline]
     fn attach_entry(&mut self, priority: Priority, entry: Entry, now: &mut Now<'_>) {
-        probe!(Admitted);
+        probe!(Attached);
         let index = entry.index;
         let Some((word, state)) = self.shared.requests.get(index).state_for(entry.generation)
         else {
@@ -1626,7 +1626,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// members of a trip whose leader went before its grant do.
     #[inline(never)]
     fn hand_flight(&mut self, dispatch: Dispatch, now: &mut Now<'_>) {
-        probe!(Departed);
+        probe!(Dispatched);
         let (leader, group) = (dispatch.leader, dispatch.group);
         self.groups[usize::from(group)] = None;
         self.leading[usize::from(leader)] = 0;
@@ -2332,7 +2332,7 @@ fn hand_over<Req, Res>(
     caller_runs: bool,
     dispatch: &mut dyn FnMut(Dispatch),
 ) {
-    probe!(Departed);
+    probe!(Dispatched);
     if !caller_runs {
         dispatch(work);
         return;

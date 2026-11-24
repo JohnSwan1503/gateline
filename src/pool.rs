@@ -124,7 +124,7 @@ use std::{
 };
 
 use crate::{
-    arena::Arena,
+    arena::Slab,
     enter::Enter,
     flights::Flights,
     lease::{
@@ -137,7 +137,7 @@ use crate::{
         ExclusiveState,
         PoolStatus,
     },
-    line::Line,
+    line::CachePadded,
     node::Submission,
     policy::Policy,
     profile::{
@@ -173,13 +173,13 @@ use crate::{
 pub struct Shared<Req, Res> {
     /// Each request index's node, answer cell and payload cell, on a line of their own.
     pub(crate) requests: Records<Req, Res>,
-    pub(crate) trips: Arena<AtomicTrip>,
-    pub(crate) slots: Arena<()>,
+    pub(crate) trips: Slab<AtomicTrip>,
+    pub(crate) slots: Slab<()>,
     pub(crate) ledger: AtomicPoolStatus,
     pub(crate) queue: Queue,
     /// What has ended, for the scheduler to retire; see [`Shared::retire`].
     pub(crate) retired: Arc<Pile>,
-    pub(crate) bell: Line<AtomicBell>,
+    pub(crate) bell: CachePadded<AtomicBell>,
     pub(crate) epoch: Instant,
     /// The scheduler's limits and `accepts`, for leases taken without it.
     pub(crate) terms: Terms,
@@ -194,14 +194,14 @@ pub struct Shared<Req, Res> {
     /// The lease that waits alone, if one does; see [`lease`]. A line of its
     /// own: it moves at every handover when two callers share a slot, and whoever gives a
     /// slot back reads it, so it must not ride on a line that moves for other reasons.
-    pub(crate) alone: Line<lease::Alone>,
+    pub(crate) alone: CachePadded<lease::Alone>,
     /// Did the scheduler's last pass leave the pool with no room for interactive work? A
     /// hint, for a submission to go by before it looks at anything that moves
     /// ([`Shared::push_submitted`]): the scheduler stores it when it changes, as a pass
     /// ends, and a submission that reads it wrong only rings where it need not have, or
     /// looks where it need not have. A line of its own, so that a pool that fills and
     /// empties takes no line from whoever reads the terms.
-    pub(crate) tight: Line<core::sync::atomic::AtomicBool>,
+    pub(crate) tight: CachePadded<core::sync::atomic::AtomicBool>,
     wake: OnceLock<Box<dyn Fn(Ringer) + Send + Sync>>,
     /// A driver's dispatch, for a thread that submits to call itself; see
     /// [`Pool::on_direct`].
@@ -613,22 +613,22 @@ impl<Req, Res> Pool<Req, Res> {
         let (retired, retired_head) = Pile::new(3 * (usize::from(trips) + 1));
         let shared = Arc::new(Shared {
             requests: Records::new(requests),
-            trips: Arena::new(trips, |_| AtomicTrip::new(Trip::new(Sharing::Unshared, 0))),
+            trips: Slab::new(trips, |_| AtomicTrip::new(Trip::new(Sharing::Unshared, 0))),
             // Spread over up to sixteen lines, so the threads that lease slots without the
             // scheduler each claim and release on a line of their own.
-            slots: Arena::spread(slots, usize::from(slots).div_ceil(16), |_| ()),
+            slots: Slab::spread(slots, usize::from(slots).div_ceil(16), |_| ()),
             ledger: AtomicPoolStatus::new(PoolStatus::new(slots)),
             queue,
             retired,
-            bell: Line(AtomicBell::new()),
+            bell: CachePadded(AtomicBell::new()),
             epoch: Instant::now(),
             terms: Terms::new(policy.every_limit(), policy.accepts),
             heads: (0..=trips)
                 .map(|_| core::sync::atomic::AtomicU64::new(0))
                 .collect(),
             flights: Flights::for_requests(requests),
-            alone: Line(lease::Alone::new()),
-            tight: Line(core::sync::atomic::AtomicBool::new(false)),
+            alone: CachePadded(lease::Alone::new()),
+            tight: CachePadded(core::sync::atomic::AtomicBool::new(false)),
             wake: OnceLock::new(),
             direct: OnceLock::new(),
             clock: OnceLock::new(),

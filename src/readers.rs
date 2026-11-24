@@ -158,7 +158,7 @@ impl AtomicReaders {
     pub fn add(&self) -> Readers {
         let prior = Readers::from_bits(self.0.fetch_add(ONE, Ordering::AcqRel));
         if prior.count >= LIMIT {
-            self.turn_away();
+            self.overflow();
         }
         prior
     }
@@ -183,7 +183,7 @@ impl AtomicReaders {
     /// one test and one branch never taken.
     #[cold]
     #[inline(never)]
-    fn turn_away(&self) -> ! {
+    fn overflow(&self) -> ! {
         self.0.fetch_sub(ONE, Ordering::AcqRel);
         panic!("too many readers of one answer");
     }

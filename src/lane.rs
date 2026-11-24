@@ -6,7 +6,7 @@
 //! write out what every lane has, and check at compile time what each one claims.
 
 /// What every lane has: its variants in the order declared, its bits, and the way back from
-/// bits. `lane!(Fence { Open, Raised, Held })`, after the `#[repr(u8)]` enum itself.
+/// bits. `lane!(ExclusiveState { Open, Draining, Held })`, after the `#[repr(u8)]` enum itself.
 macro_rules! lane {
     ($name:ident { $($variant:ident),+ $(,)? }) => {
         impl $name {

@@ -103,7 +103,7 @@ use crate::{
         offer,
     },
     ledger::{
-        Fence,
+        ExclusiveState,
         Limit,
         queued_bit,
     },
@@ -164,7 +164,7 @@ pub struct Dispatch {
     /// The exclusive job. It holds the fence until completed.
     pub exclusive: bool,
     /// Admitted past a raised fence, in a passing slot.
-    pub passing: bool,
+    pub bypass: bool,
 }
 
 /// What a pass did, and when the scheduler next has something timed to do: a batch hold
@@ -567,7 +567,7 @@ impl<P, A> Scheduler<P, A> {
         let ends = |duration: Duration| nanos(duration) != u64::MAX;
         (policy.batch_hold != Duration::ZERO && ends(policy.batch_hold))
             || ends(policy.patience)
-            || policy.fence_patience != Duration::MAX
+            || policy.drain_timeout != Duration::MAX
     }
 
     /// Trips waiting for a slot, stale entries included.
@@ -727,7 +727,7 @@ impl<P, A> Scheduler<P, A> {
             leader,
             last: leader,
             exclusive: false,
-            passing: false,
+            bypass: false,
         };
         self.trips[usize::from(trip)] = Some(Standing {
             key: 0,
@@ -823,7 +823,7 @@ impl<P, A> Scheduler<P, A> {
                 leader,
                 last: leader,
                 exclusive: false,
-                passing,
+                bypass: passing,
             }),
             flight: false,
             runs: false,
@@ -1615,7 +1615,7 @@ impl<P, A> Scheduler<P, A> {
         shared.flights.depart(key, lease::stamp(now.nanos(shared)));
         if node
             .lease()
-            .grant_flight(departure.slot, leader, departure.passing)
+            .grant_flight(departure.slot, leader, departure.bypass)
         {
             probe!(WakeGrant);
             node.wake();
@@ -1623,7 +1623,7 @@ impl<P, A> Scheduler<P, A> {
         }
         let riders = shared.flights.end(key);
         shared.slots.release(departure.slot);
-        if departure.passing {
+        if departure.bypass {
             shared.ledger.release_passing();
         } else {
             shared.ledger.release(weight);
@@ -1842,7 +1842,7 @@ impl<P, A> Scheduler<P, A> {
         let mut departed = 0;
         let mut next = None;
         departed += self.drive_exclusive(now, dispatch, &mut next);
-        let mut fenced = self.shared.ledger.load().fence() != Fence::Open;
+        let mut fenced = self.shared.ledger.load().exclusive() != ExclusiveState::Open;
         let patience = nanos(self.policy.patience);
         let overdue = self
             .oldest_deferred()
@@ -2057,11 +2057,11 @@ impl<P, A> Scheduler<P, A> {
             return 0;
         }
         let ledger = self.shared.ledger.load();
-        if ledger.fence() == Fence::Raised
+        if ledger.exclusive() == ExclusiveState::Draining
             && ledger.busy() != 0
-            && now.get().saturating_duration_since(raised) < self.policy.fence_patience
+            && now.get().saturating_duration_since(raised) < self.policy.drain_timeout
         {
-            sooner(next, raised.checked_add(self.policy.fence_patience));
+            sooner(next, raised.checked_add(self.policy.drain_timeout));
             return 0;
         }
         // Drained, out of patience, or held already and short of a slot index last time.
@@ -2153,10 +2153,10 @@ impl<P, A> Scheduler<P, A> {
         // Settled: only this thread adds weight to a trip, and none once it departs.
         let weight = self.shared.trips.get(trip).load().weight();
         let taken: Result<bool, ()> = if fenced {
-            if self.policy.passes_fence(profile) {
+            if self.policy.bypasses_exclusive(profile) {
                 self.shared
                     .ledger
-                    .take_bypass(self.policy.beside)
+                    .take_bypass(self.policy.bypass_slots)
                     .map(|_| true)
                     .map_err(|_| ())
             } else {
@@ -2255,7 +2255,7 @@ impl<P, A> Scheduler<P, A> {
             leader: standing.leader,
             last: standing.last,
             exclusive,
-            passing,
+            bypass: passing,
         };
         standing.sent = Some(departure);
         Some((departure, runs))

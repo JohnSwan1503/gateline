@@ -73,7 +73,7 @@ use crate::{
 ///     // A batch waits up to a millisecond for more to join it.
 ///     .batch_hold(Duration::from_millis(1))
 ///     // Two slots, not one, for urgent work while an exclusive job has the pool.
-///     .policy(|policy| policy.beside = 2)
+///     .policy(|policy| policy.bypass_slots = 2)
 ///     .build();
 /// assert_eq!(scheduler.policy().limits, [4, 6, 8, 8]);
 /// assert_eq!(pool.ledger().slots(), 8);
@@ -402,7 +402,7 @@ mod tests {
             .coalesce_window(Duration::from_millis(3))
             .batch_hold(Duration::from_millis(5))
             .policy(|policy| {
-                policy.beside = 2;
+                policy.bypass_slots = 2;
                 policy.on_lost = |_| Lost::Unanswered;
             })
             .build();
@@ -412,7 +412,7 @@ mod tests {
         assert_eq!(policy.patience, Duration::from_millis(7));
         assert_eq!(policy.coalesce_window, [Duration::from_millis(3); 4]);
         assert_eq!(policy.batch_hold, Duration::from_millis(5));
-        assert_eq!(policy.beside, 2);
+        assert_eq!(policy.bypass_slots, 2);
         assert_eq!((policy.on_lost)(Profile::read()), Lost::Unanswered);
     }
 

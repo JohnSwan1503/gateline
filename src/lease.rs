@@ -231,7 +231,7 @@ fn granted_as(word: u64, leader: u16) -> Option<Granted> {
 fn encode(departure: &Dispatch) -> u64 {
     GRANTED
         | if departure.exclusive { EXCLUSIVE } else { 0 }
-        | if departure.passing { PASSING } else { 0 }
+        | if departure.bypass { PASSING } else { 0 }
         | u64::from(departure.group) << 16
         | u64::from(departure.slot) << 32
         | u64::from(departure.last) << 48
@@ -245,7 +245,7 @@ fn decode(word: u64, leader: u16) -> Option<Dispatch> {
         leader,
         last: (word >> 48) as u16,
         exclusive: word & EXCLUSIVE != 0,
-        passing: word & PASSING != 0,
+        bypass: word & PASSING != 0,
     })
 }
 
@@ -433,7 +433,7 @@ impl AtomicLease {
     /// flight itself. One store, by the one party the word then belongs to.
     #[inline]
     pub(crate) fn restore_ended(&self, departure: &Dispatch) {
-        let passing = if departure.passing { PASSING } else { 0 };
+        let passing = if departure.bypass { PASSING } else { 0 };
         let word = GRANTED
             | DIRECT
             | FLIGHT
@@ -1537,7 +1537,7 @@ pub(crate) fn end_concluded<P, A>(
         return;
     }
     probe!(Direct);
-    let prior = if departure.passing {
+    let prior = if departure.bypass {
         // Admitted past a raised fence, which the scheduler waits behind.
         shared.slots.release(departure.slot);
         shared.ledger.release_passing();
@@ -1614,7 +1614,7 @@ fn owed_by(alone: &Alone, terms: &Terms, prior: Ledger, weight: u16) -> bool {
 /// slot and the weight would let through under the limit `terms` holds for it.
 #[inline]
 pub(crate) fn wanted_under(prior: Ledger, weight: u16, terms: &Terms) -> bool {
-    if prior.fence().raised() {
+    if prior.exclusive().is_active() {
         return true;
     }
     let (queued, after) = (prior.queued(), prior.released(weight));
@@ -1676,7 +1676,7 @@ pub(crate) fn push_quietly(
 #[inline]
 fn waits_marked(ledger: &AtomicLedger, urgency: Priority, limit: Limit) -> bool {
     let prior = ledger.queue(queued_bit(urgency));
-    !prior.fence().raised() && !prior.admits(urgency, limit)
+    !prior.exclusive().is_active() && !prior.admits(urgency, limit)
 }
 
 /// The scheduler clears `stale`, the marks of ranks it holds nothing at: `true` if it must
@@ -1825,8 +1825,8 @@ impl<'a, P, A> Permit<'a, P, A> {
     }
 
     #[cfg(test)]
-    pub(crate) fn passing(&self) -> bool {
-        self.granted.is_some_and(|departure| departure.passing)
+    pub(crate) fn bypass(&self) -> bool {
+        self.granted.is_some_and(|departure| departure.bypass)
     }
 }
 
@@ -2157,7 +2157,7 @@ mod loom_tests {
             leader: 5,
             last: 5,
             exclusive: false,
-            passing: true,
+            bypass: true,
         }
     }
 
@@ -2246,7 +2246,7 @@ mod loom_tests {
                         departure.group,
                         departure.slot,
                         departure.leader,
-                        departure.passing
+                        departure.bypass
                     ),
                     (0, 2, 5, true),
                     "the grant whole"

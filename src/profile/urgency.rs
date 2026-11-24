@@ -35,7 +35,7 @@ pub enum Priority {
     /// It never queues behind user work, or a busy pool would look like a dead one. Brief
     /// critical work also goes past a fence while the pool drains for an exclusive job, as far
     /// as the policy makes room beside that job; see
-    /// [`Policy::passes_fence`](crate::Policy::passes_fence).
+    /// [`Policy::bypasses_exclusive`](crate::Policy::bypasses_exclusive).
     Critical = 0b111,
 }
 

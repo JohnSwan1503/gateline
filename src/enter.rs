@@ -1036,7 +1036,7 @@ mod tests {
             leader: leader.index(),
             last: rider.index(),
             exclusive: false,
-            passing: false,
+            bypass: false,
         });
         scheduler.tick(Instant::now, &mut |_| unreachable!());
         assert!(

@@ -15,7 +15,7 @@ const WEIGHT_ALL: u32 = (1 << WEIGHT_BITS) - 1;
 
 fn pools() -> impl Iterator<Item = Ledger> {
     Priority::ALL.into_iter().flat_map(|floor| {
-        Fence::ALL.into_iter().flat_map(move |fence| {
+        ExclusiveState::ALL.into_iter().flat_map(move |fence| {
             [
                 (0, 0, 0),
                 (1, 0, 8),
@@ -42,44 +42,44 @@ fn the_word_is_one_word_and_the_slots_sit_beside_it() {
 
 #[test]
 fn fence_is_a_thermometer_within_one_fence() {
-    for fence in Fence::ALL.iter() {
+    for fence in ExclusiveState::ALL.iter() {
         assert_eq!(
-            Fence::try_from_discriminant(fence.discriminant()),
+            ExclusiveState::try_from_discriminant(fence.discriminant()),
             Some(*fence)
         );
     }
-    for a in Fence::ALL {
-        for b in Fence::ALL {
+    for a in ExclusiveState::ALL {
+        for b in ExclusiveState::ALL {
             assert_eq!(
-                Fence::try_from_discriminant(a.discriminant() | b.discriminant()),
+                ExclusiveState::try_from_discriminant(a.discriminant() | b.discriminant()),
                 Some(a.max(b))
             );
         }
     }
     assert_eq!(
-        Fence::try_from_discriminant(0b10),
+        ExclusiveState::try_from_discriminant(0b10),
         None,
         "held without raised"
     );
-    assert!(!Fence::Open.raised() && !Fence::Open.held());
-    assert!(Fence::Raised.raised() && !Fence::Raised.held());
-    assert!(Fence::Held.raised() && Fence::Held.held());
+    assert!(!ExclusiveState::Open.is_active() && !ExclusiveState::Open.is_held());
+    assert!(ExclusiveState::Draining.is_active() && !ExclusiveState::Draining.is_held());
+    assert!(ExclusiveState::Held.is_active() && ExclusiveState::Held.is_held());
 }
 
 #[test]
 fn new_is_empty_open_and_admits_everything() {
     let pool = Ledger::new(8);
-    assert_eq!((pool.busy(), pool.passing(), pool.slots()), (0, 0, 8));
+    assert_eq!((pool.busy(), pool.bypass(), pool.slots()), (0, 0, 8));
     assert_eq!(pool.weight(), 0);
     assert_eq!(pool.floor(), Priority::BestEffort);
-    assert_eq!(pool.fence(), Fence::Open);
+    assert_eq!(pool.exclusive(), ExclusiveState::Open);
     assert_eq!(pool.free(), 8);
     for urgency in Priority::ALL {
         assert!(pool.admits(urgency, Limit::slots(8)), "{urgency:?}");
         assert!(!pool.admits(urgency, Limit::slots(0)), "a limit of none");
     }
-    assert!(!pool.admits_past(8), "nothing to pass while open");
-    assert!(!pool.last_out());
+    assert!(!pool.admits_bypass(8), "nothing to pass while open");
+    assert!(!pool.drained());
 }
 
 #[test]
@@ -107,31 +107,34 @@ fn admits_checks_floor_fence_limit_and_room() {
             .taken(1)
             .taken(1)
             .taken(1)
-            .passed()
+            .bypass_taken()
             .admits(I, Limit::slots(8)),
         "no slot free"
     );
-    assert_eq!(pool.taken(1).taken(1).taken(1).passed().free(), 0);
+    assert_eq!(pool.taken(1).taken(1).taken(1).bypass_taken().free(), 0);
     assert_eq!(
-        Ledger::of(9, 0, I, Fence::Open, 8).free(),
+        Ledger::of(9, 0, I, ExclusiveState::Open, 8).free(),
         0,
         "over for a moment"
     );
-    let fenced = pool.taken(1).raised();
+    let fenced = pool.taken(1).draining();
     assert!(
         !fenced.admits(Priority::Critical, Limit::slots(4)),
         "fenced"
     );
-    assert!(fenced.admits_past(1));
+    assert!(fenced.admits_bypass(1));
     assert!(
-        !fenced.passed().admits_past(1),
+        !fenced.bypass_taken().admits_bypass(1),
         "beside-room is the policy's"
     );
-    assert!(fenced.held().admits_past(1), "while the job runs too");
-    assert!(fenced.last_out(), "one busy, fence raised");
-    assert!(!fenced.taken(1).last_out());
-    assert!(!fenced.released(1).last_out());
-    assert!(!pool.taken(1).last_out(), "no fence, no one to start");
+    assert!(
+        fenced.exclusive_held().admits_bypass(1),
+        "while the job runs too"
+    );
+    assert!(fenced.drained(), "one busy, fence raised");
+    assert!(!fenced.taken(1).drained());
+    assert!(!fenced.released(1).drained());
+    assert!(!pool.taken(1).drained(), "no fence, no one to start");
 }
 
 #[test]
@@ -139,8 +142,8 @@ fn value_moves_match_the_atomic_ones() {
     let pool = Ledger::new(4);
     assert_eq!(pool.taken(1).busy(), 1);
     assert_eq!(pool.taken(1).released(1), pool);
-    assert_eq!(pool.passed().passing(), 1);
-    assert_eq!(pool.passed().passing_released(), pool);
+    assert_eq!(pool.bypass_taken().bypass(), 1);
+    assert_eq!(pool.bypass_taken().bypass_released(), pool);
     assert_eq!(pool.floor_raised(I).floor(), I);
     assert_eq!(
         pool.floor_raised(I)
@@ -160,14 +163,20 @@ fn value_moves_match_the_atomic_ones() {
         Priority::BestEffort,
         "never raises"
     );
-    assert_eq!(pool.raised().fence(), Fence::Raised);
-    assert_eq!(pool.raised().held().fence(), Fence::Held);
+    assert_eq!(pool.draining().exclusive(), ExclusiveState::Draining);
     assert_eq!(
-        pool.raised().held().raised().fence(),
-        Fence::Held,
+        pool.draining().exclusive_held().exclusive(),
+        ExclusiveState::Held
+    );
+    assert_eq!(
+        pool.draining().exclusive_held().draining().exclusive(),
+        ExclusiveState::Held,
         "raising held is held"
     );
-    assert_eq!(pool.held().lowered().fence(), Fence::Open);
+    assert_eq!(
+        pool.exclusive_held().opened().exclusive(),
+        ExclusiveState::Open
+    );
 }
 
 #[test]
@@ -207,21 +216,25 @@ fn every_word_is_a_pool() {
         assert_eq!(pool.pool(bits).floor(), floor, "{bits:#05b}");
     }
     for (bits, fence) in [
-        (0b00, Fence::Open),
-        (0b01, Fence::Raised),
-        (0b10, Fence::Held),
-        (0b11, Fence::Held),
+        (0b00, ExclusiveState::Open),
+        (0b01, ExclusiveState::Draining),
+        (0b10, ExclusiveState::Held),
+        (0b11, ExclusiveState::Held),
     ] {
-        assert_eq!(pool.pool(bits << FENCE_SHIFT).fence(), fence, "{bits:#04b}");
+        assert_eq!(
+            pool.pool(bits << FENCE_SHIFT).exclusive(),
+            fence,
+            "{bits:#04b}"
+        );
     }
     let full = pool.pool(u64::MAX);
     assert_eq!(
-        (full.busy(), full.passing(), full.weight(), full.queued()),
+        (full.busy(), full.bypass(), full.weight(), full.queued()),
         (u16::MAX, u8::MAX, WEIGHT_ALL, 0b1111)
     );
     assert_eq!(
-        (full.floor(), full.fence()),
-        (Priority::Critical, Fence::Held)
+        (full.floor(), full.exclusive()),
+        (Priority::Critical, ExclusiveState::Held)
     );
 }
 
@@ -231,24 +244,27 @@ fn lanes_sit_where_the_docs_say() {
     assert_eq!(pool.to_bits(), 0, "an empty, open pool is zero");
     assert_eq!(pool.taken(0).to_bits(), busy_lane(1));
     assert_eq!(pool.taken(5).to_bits(), busy_lane(1) | weight_lane(5));
-    assert_eq!(pool.passed().to_bits(), passing_lane(1));
+    assert_eq!(pool.bypass_taken().to_bits(), passing_lane(1));
     assert_eq!(pool.floor_raised(I).to_bits(), floor_lane(I));
-    assert_eq!(pool.raised().to_bits(), fence_lane(Fence::Raised));
     assert_eq!(
-        Ledger::of(3, 2, Priority::Critical, Fence::Held, 8)
+        pool.draining().to_bits(),
+        fence_lane(ExclusiveState::Draining)
+    );
+    assert_eq!(
+        Ledger::of(3, 2, Priority::Critical, ExclusiveState::Held, 8)
             .with_queued(0b1010)
             .with_weight(9)
             .to_bits(),
         busy_lane(3)
             | passing_lane(2)
             | floor_lane(Priority::Critical)
-            | fence_lane(Fence::Held)
+            | fence_lane(ExclusiveState::Held)
             | queue_lane(0b1010)
             | weight_lane(9)
     );
     assert_eq!(floor_lane(Priority::Critical), 0b111, "bits 0..3");
     assert_eq!(queue_lane(0b1111), 0b1111 << 3, "bits 3..7");
-    assert_eq!(fence_lane(Fence::Held), 0b11 << 7, "bits 7..9");
+    assert_eq!(fence_lane(ExclusiveState::Held), 0b11 << 7, "bits 7..9");
     assert_eq!(busy_lane(1), 1 << 9);
     assert_eq!(passing_lane(1), 1 << 25);
     assert_eq!(passing_lane(u8::MAX) + passing_lane(1), weight_lane(1));
@@ -262,7 +278,7 @@ fn lanes_sit_where_the_docs_say() {
 #[test]
 fn a_carry_or_a_borrow_stays_among_the_counts() {
     for floor in Priority::ALL {
-        for fence in Fence::ALL {
+        for fence in ExclusiveState::ALL {
             for queued in [0, 0b1111] {
                 let of = |busy, passing, weight| {
                     Ledger::of(busy, passing, floor, fence, 8)
@@ -344,29 +360,29 @@ fn the_release_that_drains_a_raised_fence_knows_it() {
     pool.take(I, 1, Limit::slots(4)).unwrap();
     pool.take(I, 1, Limit::slots(4)).unwrap();
     assert_eq!(
-        pool.raise().fence(),
-        Fence::Open,
+        pool.raise().exclusive(),
+        ExclusiveState::Open,
         "returns what it replaced"
     );
-    assert_eq!(pool.load().fence(), Fence::Raised);
+    assert_eq!(pool.load().exclusive(), ExclusiveState::Draining);
     assert!(
         pool.take(Priority::Critical, 1, Limit::slots(4)).is_err(),
         "fenced, even for critical"
     );
-    assert!(!pool.release(1).last_out(), "one still in");
+    assert!(!pool.release(1).drained(), "one still in");
     assert!(
-        pool.release(1).last_out(),
+        pool.release(1).drained(),
         "this one starts the exclusive job"
     );
-    assert_eq!(pool.hold().fence(), Fence::Raised);
-    assert_eq!(pool.load().fence(), Fence::Held);
-    assert_eq!(pool.take_bypass(1).map(|p| p.passing()), Ok(0));
+    assert_eq!(pool.hold().exclusive(), ExclusiveState::Draining);
+    assert_eq!(pool.load().exclusive(), ExclusiveState::Held);
+    assert_eq!(pool.take_bypass(1).map(|p| p.bypass()), Ok(0));
     assert!(
         pool.take_bypass(1).is_err(),
         "only as much beside it as the policy allows"
     );
-    assert_eq!(pool.release_passing().passing(), 1);
-    assert_eq!(pool.lower().fence(), Fence::Held);
+    assert_eq!(pool.release_passing().bypass(), 1);
+    assert_eq!(pool.lower().exclusive(), ExclusiveState::Held);
     assert_eq!(pool.load(), Ledger::new(4));
     assert!(
         pool.take(Priority::BestEffort, 1, Limit::slots(4)).is_ok(),
@@ -466,18 +482,18 @@ fn release_without_take_is_a_bug() {
 #[test]
 #[cfg(not(debug_assertions))] // a debug assertion catches it first
 fn a_release_nobody_holds_leaves_a_wrong_count_and_a_valid_word() {
-    let raised = Ledger::new(8).floor_raised(I).raised();
+    let raised = Ledger::new(8).floor_raised(I).draining();
     let pool = AtomicLedger::new(raised);
     assert_eq!(pool.release(0), raised, "returns what it replaced");
     assert_eq!(
         pool.load(),
-        Ledger::of(u16::MAX, u8::MAX, I, Fence::Raised, 8).with_weight(WEIGHT_ALL)
+        Ledger::of(u16::MAX, u8::MAX, I, ExclusiveState::Draining, 8).with_weight(WEIGHT_ALL)
     );
     let pool = AtomicLedger::new(raised);
     assert_eq!(pool.release_passing(), raised);
     assert_eq!(
         pool.load(),
-        Ledger::of(0, u8::MAX, I, Fence::Raised, 8).with_weight(WEIGHT_ALL)
+        Ledger::of(0, u8::MAX, I, ExclusiveState::Draining, 8).with_weight(WEIGHT_ALL)
     );
 }
 
@@ -560,7 +576,7 @@ fn a_lease_is_admitted_only_with_nothing_queued_at_or_above_it() {
     );
     assert!(
         !pool
-            .raised()
+            .draining()
             .admits_lease(Priority::Critical, Limit::slots(8)),
         "fenced"
     );
@@ -609,10 +625,10 @@ fn a_release_is_awaited_while_trips_are_queued_or_a_fence_drains() {
     assert!(!pool.awaited(), "nobody waits on it");
     assert!(pool.with_queued(queued_bit(Priority::BestEffort)).awaited());
     assert!(
-        pool.raised().awaited(),
+        pool.draining().awaited(),
         "an exclusive job waits for the drain"
     );
-    assert!(pool.raised().held().awaited());
+    assert!(pool.draining().exclusive_held().awaited());
 
     // A lease's add that comes back turned away is undone, and the undo says whether it was
     // awaited: the scheduler may have been turned away by the add.

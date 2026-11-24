@@ -134,7 +134,7 @@ use crate::{
     },
     ledger::{
         AtomicLedger,
-        Fence,
+        ExclusiveState,
         Ledger,
     },
     line::Line,
@@ -398,7 +398,7 @@ impl<P, A> Shared<P, A> {
         profile.priority() >= Priority::Interactive
             && !matches!(profile.access(), Access::Exclusive)
             && !(shares && (profile.sharing() != Sharing::Batch || self.terms.holds()))
-            && seen.fence() == Fence::Open
+            && seen.exclusive() == ExclusiveState::Open
             && self.clock.get().is_some()
             && self.terms.may_take(profile)
     }
@@ -846,7 +846,7 @@ impl<P, A> Pool<P, A> {
                         leader: index,
                         last: index,
                         exclusive: false,
-                        passing: false,
+                        bypass: false,
                     });
                     return Ticket::live(self, index);
                 }
@@ -1257,7 +1257,7 @@ fn conclude<P, A>(shared: &Shared<P, A>, departure: &Dispatch, side: u32, ringer
     shared.slots.release(departure.slot);
     if departure.exclusive {
         shared.ledger.lower();
-    } else if departure.passing {
+    } else if departure.bypass {
         shared.ledger.release_passing();
     } else {
         shared.ledger.release(prior.weight());
@@ -1357,7 +1357,7 @@ fn finish_sent<P, A>(
     let owed = if departure.exclusive {
         shared.ledger.lower();
         true
-    } else if departure.passing {
+    } else if departure.bypass {
         shared.ledger.release_passing();
         true
     } else {

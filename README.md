@@ -120,10 +120,10 @@ fn main() {
     runtime.block_on(async {
         // Eight slots. The scheduler is one task, and calls this with each piece of
         // submitted work once it has a slot for it. A runner does the work as a job.
-        let (users, scheduler) = Pool::builder(8).spawn_tokio_with(|users: &Users, departure| {
+        let (users, scheduler) = Pool::builder(8).spawn_tokio_with(|users: &Users, dispatch| {
             let users = users.clone();
             tokio::spawn(async move {
-                let job = users.job(departure);
+                let job = users.job(dispatch);
                 for member in job.members() {
                     if let Some(user) = member.payload() {
                         let _ = member.respond(name_len(user));

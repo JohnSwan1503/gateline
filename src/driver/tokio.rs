@@ -203,7 +203,7 @@ where
     let passes = Arc::clone(&dispatch);
     let seat = Arc::new(Mutex::new(Some(Own {
         scheduler,
-        dispatch: move |departure| passes(departure),
+        dispatch: move |work| passes(work),
     })));
     let (ring, ringers) = (Arc::clone(&wake), Arc::clone(&seat));
     pool.hand_clock(Instant::now);
@@ -214,7 +214,7 @@ where
     });
     // A caller that forms its own departure dispatches it too, with no lock: the scheduler
     // has no part in it.
-    pool.on_direct(move |departure| dispatch(departure));
+    pool.on_direct(move |work| dispatch(work));
     let task = tokio::spawn(serve(Shared(seat), Arc::clone(&wake), timer));
     Handle { wake, task }
 }

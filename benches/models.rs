@@ -956,23 +956,23 @@ fn dispatch_with(tasks: u64, slots: u16, combining: bool, runner: Runner) -> Rou
     runtime().block_on(async {
         let (pool, scheduler) = Pool::<u64, u64>::new(slots, 256, Policy::for_slots(slots));
         let run = pool.clone();
-        let perform = |pool: &Pool<u64, u64>, departure: &Dispatch| {
-            for member in pool.members(departure) {
+        let perform = |pool: &Pool<u64, u64>, dispatch: &Dispatch| {
+            for member in pool.members(dispatch) {
                 if let Some(payload) = pool.payload(member) {
                     let _ = pool.respond(member, payload);
                 }
             }
-            pool.complete(departure);
+            pool.complete(dispatch);
         };
         let mut kept: Vec<mpsc::UnboundedSender<Dispatch>> = Vec::new();
         if let Runner::Kept = runner {
             for _ in 0..usize::from(slots).min(workers()) {
-                let (send, mut departures) = mpsc::unbounded_channel::<Dispatch>();
+                let (send, mut dispatches) = mpsc::unbounded_channel::<Dispatch>();
                 let pool = pool.clone();
                 tokio::spawn(async move {
-                    while let Some(departure) = departures.recv().await {
+                    while let Some(dispatch) = dispatches.recv().await {
                         yield_now().await;
-                        perform(&pool, &departure);
+                        perform(&pool, &dispatch);
                     }
                 });
                 kept.push(send);
@@ -983,18 +983,18 @@ fn dispatch_with(tasks: u64, slots: u16, combining: bool, runner: Runner) -> Rou
             combining,
             pool.clone(),
             scheduler,
-            move |departure| match runner {
+            move |dispatch| match runner {
                 Runner::Spawned => {
                     let pool = run.clone();
                     tokio::spawn(async move {
                         yield_now().await;
-                        perform(&pool, &departure);
+                        perform(&pool, &dispatch);
                     });
                 }
-                Runner::Inline => perform(&run, &departure),
+                Runner::Inline => perform(&run, &dispatch),
                 Runner::Kept => {
                     let turn = turn.fetch_add(1, Ordering::Relaxed) % kept.len();
-                    let _ = kept[turn].send(departure);
+                    let _ = kept[turn].send(dispatch);
                 }
             },
         );
@@ -1170,16 +1170,16 @@ fn dispatch_pairs(tasks: u64, slots: u16, combining: bool) -> Round {
         let run = pool.clone();
         let ran = Ran::default();
         let trips = ran.clone();
-        let handle = drive(combining, pool.clone(), scheduler, move |departure| {
+        let handle = drive(combining, pool.clone(), scheduler, move |dispatch| {
             trips.add(1);
             let pool = run.clone();
             tokio::spawn(async move {
                 yield_now().await;
                 // One answer, in the leader's cell, which its riders read.
-                if let Some(key) = pool.payload(departure.leader) {
-                    let _ = pool.respond(departure.leader, key);
+                if let Some(key) = pool.payload(dispatch.leader) {
+                    let _ = pool.respond(dispatch.leader, key);
                 }
-                pool.complete(&departure);
+                pool.complete(&dispatch);
             });
         });
         let round = timed(tasks, |task| {
@@ -1248,18 +1248,18 @@ fn batch_with(tasks: u64, slots: u16, combining: bool, full: bool) -> Round {
         let run = pool.clone();
         let ran = Ran::default();
         let trips = ran.clone();
-        let handle = drive(combining, pool.clone(), scheduler, move |departure| {
+        let handle = drive(combining, pool.clone(), scheduler, move |dispatch| {
             trips.add(1);
             let pool = run.clone();
             tokio::spawn(async move {
                 // The one read, for everyone aboard.
                 yield_now().await;
-                for member in pool.members(&departure) {
+                for member in pool.members(&dispatch) {
                     if let Some(id) = pool.payload(member) {
                         let _ = pool.respond(member, id);
                     }
                 }
-                pool.complete(&departure);
+                pool.complete(&dispatch);
             });
         });
         let round = timed(tasks, |task| {

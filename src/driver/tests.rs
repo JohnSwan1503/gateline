@@ -25,13 +25,13 @@ use crate::{
 fn serve(slots: u16) -> (Pool<u64, u64>, Handle) {
     let (pool, scheduler) = Pool::new(slots, 64, Policy::for_slots(slots));
     let runner = pool.clone();
-    let handle = spawn(pool.clone(), scheduler, move |departure| {
-        for member in runner.members(&departure) {
+    let handle = spawn(pool.clone(), scheduler, move |dispatch| {
+        for member in runner.members(&dispatch) {
             if let Some(payload) = runner.payload(member) {
                 let _ = runner.respond(member, payload * 2);
             }
         }
-        runner.complete(&departure);
+        runner.complete(&dispatch);
     });
     (pool, handle)
 }

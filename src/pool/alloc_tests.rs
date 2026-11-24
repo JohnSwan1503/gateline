@@ -106,7 +106,7 @@ type A = u32;
 /// the drop of the ticket, which frees the index.
 fn solo(pool: &Pool<P, A>, scheduler: &mut Scheduler<P, A>, now: Instant) {
     let ticket = pool.submit(Submission::new(Profile::write(), "solo"));
-    scheduler.tick(now, &mut |departure| pool.complete(&departure));
+    scheduler.tick(now, &mut |dispatch| pool.complete(&dispatch));
     scheduler.tick(now, &mut |_| unreachable!("nothing else waits"));
     assert_eq!(ticket.state(), State::Done);
     drop(ticket);
@@ -117,9 +117,9 @@ fn solo(pool: &Pool<P, A>, scheduler: &mut Scheduler<P, A>, now: Instant) {
 fn ride(pool: &Pool<P, A>, scheduler: &mut Scheduler<P, A>, now: Instant) {
     let read = Submission::new(Profile::read(), "ride").with_key(7);
     let tickets = [(); 3].map(|()| pool.submit(read));
-    scheduler.tick(now, &mut |departure| {
-        assert_eq!(pool.members(&departure).count(), 3);
-        pool.complete(&departure);
+    scheduler.tick(now, &mut |dispatch| {
+        assert_eq!(pool.members(&dispatch).count(), 3);
+        pool.complete(&dispatch);
     });
     scheduler.tick(now, &mut |_| unreachable!("nothing else waits"));
     assert!(tickets.iter().all(|ticket| ticket.state() == State::Done));

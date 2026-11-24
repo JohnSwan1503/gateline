@@ -36,11 +36,11 @@ impl<P, A> Pool<P, A> {
     /// // The scheduler is passed by hand here, and hands the one departure to this thread.
     /// let (pool, mut scheduler) = Pool::<String, usize>::builder(8).build();
     /// let mut ticket = pool.submit(Submission::new(Profile::write(), "hello".to_string()));
-    /// let mut departures = Vec::new();
-    /// scheduler.tick(Instant::now(), &mut |departure| departures.push(departure));
+    /// let mut dispatches = Vec::new();
+    /// scheduler.tick(Instant::now(), &mut |dispatch| dispatches.push(dispatch));
     ///
     /// // The runner: what each request asked for, and an answer for each.
-    /// let job = pool.job(departures[0]);
+    /// let job = pool.job(dispatches[0]);
     /// for member in job.members() {
     ///     if let Some(text) = member.payload() {
     ///         let _ = member.respond(text.len());
@@ -59,10 +59,10 @@ impl<P, A> Pool<P, A> {
     ///
     /// Under a driver the dispatch closure is handed each departure, and passes it to
     /// whatever makes the job of it; [`Builder::spawn_tokio_with`](crate::Builder) has that.
-    pub fn job(&self, departure: Dispatch) -> Job<'_, P, A> {
+    pub fn job(&self, dispatch: Dispatch) -> Job<'_, P, A> {
         Job {
             pool: self,
-            dispatch: departure,
+            dispatch,
         }
     }
 }
@@ -182,9 +182,9 @@ mod tests {
 
     /// One pass, and the departures it sent.
     fn tick(scheduler: &mut Scheduler<P, A>) -> Vec<Dispatch> {
-        let mut departures = Vec::new();
-        scheduler.tick(Instant::now(), &mut |departure| departures.push(departure));
-        departures
+        let mut dispatches = Vec::new();
+        scheduler.tick(Instant::now(), &mut |dispatch| dispatches.push(dispatch));
+        dispatches
     }
 
     fn cx() -> Context<'static> {
@@ -195,10 +195,10 @@ mod tests {
     fn a_job_answers_its_member_and_gives_the_slot_back_as_it_drops() {
         let (pool, mut scheduler) = Pool::<P, A>::new(1, 8, Policy::for_slots(1));
         let mut ticket = pool.submit(Submission::new(Profile::write(), "hello"));
-        let departures = tick(&mut scheduler);
-        let job = pool.job(departures[0]);
+        let dispatches = tick(&mut scheduler);
+        let job = pool.job(dispatches[0]);
         assert_eq!(job.slot(), 1);
-        assert_eq!(job.dispatch(), &departures[0]);
+        assert_eq!(job.dispatch(), &dispatches[0]);
         let members: Vec<_> = job.members().collect();
         assert_eq!(members.len(), 1);
         assert_eq!(members[0].index(), ticket.index());
@@ -232,9 +232,9 @@ mod tests {
         assert!(tick(&mut scheduler).is_empty());
         drop(pool.job(first[0]));
         assert_eq!(held.poll(&mut cx()), Poll::Ready(Outcome::NoResponse));
-        let departures = tick(&mut scheduler);
-        assert_eq!(departures.len(), 1, "one batch");
-        let job = pool.job(departures[0]);
+        let dispatches = tick(&mut scheduler);
+        assert_eq!(dispatches.len(), 1, "one batch");
+        let job = pool.job(dispatches[0]);
         let asked: Vec<_> = job
             .members()
             .filter_map(|member| Some((member.payload()?, member)))
@@ -264,9 +264,9 @@ mod tests {
     fn a_runner_that_panics_holds_no_slot_and_leaves_nobody_waiting() {
         let (pool, mut scheduler) = Pool::<P, A>::new(1, 8, Policy::for_slots(1));
         let mut ticket = pool.submit(Submission::new(Profile::write(), "hello"));
-        let departures = tick(&mut scheduler);
+        let dispatches = tick(&mut scheduler);
         let ran = catch_unwind(AssertUnwindSafe(|| {
-            let job = pool.job(departures[0]);
+            let job = pool.job(dispatches[0]);
             let member = job.members().next().expect("the one aboard");
             let _text = member.payload();
             panic!("the work failed");
@@ -277,8 +277,8 @@ mod tests {
         assert_eq!(ticket.poll(&mut cx()), Poll::Ready(Outcome::NoResponse));
         // And the pool goes on.
         let mut next = pool.submit(Submission::new(Profile::write(), "next"));
-        let departures = tick(&mut scheduler);
-        let job = pool.job(departures[0]);
+        let dispatches = tick(&mut scheduler);
+        let job = pool.job(dispatches[0]);
         for member in job.members() {
             member.respond(1).unwrap();
         }

@@ -87,10 +87,10 @@ fn main() {
             .batch_linger(Duration::from_millis(1))
             // The pool calls this with each batch, once it has a slot. It starts a task
             // that runs the one query and gives every lookup its own row.
-            .spawn_tokio_with(move |users: &Users, departure| {
+            .spawn_tokio_with(move |users: &Users, dispatch| {
                 let (users, database) = (users.clone(), queried.clone());
                 tokio::spawn(async move {
-                    let batch = users.job(departure);
+                    let batch = users.job(dispatch);
                     // Each lookup aboard, with the id it asked for.
                     let lookups: Vec<_> = batch
                         .members()

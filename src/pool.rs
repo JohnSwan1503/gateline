@@ -66,17 +66,17 @@
 //! let mut b = pool.submit(Submission::new(Profile::read(), "row 7").with_key(7));
 //!
 //! // The scheduler's pass seats both on one trip and sends it.
-//! let mut departures = Vec::new();
-//! scheduler.tick(Instant::now(), &mut |departure| departures.push(departure));
-//! assert_eq!(departures.len(), 1);
-//! let members: Vec<u16> = pool.members(&departures[0]).collect();
+//! let mut dispatches = Vec::new();
+//! scheduler.tick(Instant::now(), &mut |dispatch| dispatches.push(dispatch));
+//! assert_eq!(dispatches.len(), 1);
+//! let members: Vec<u16> = pool.members(&dispatches[0]).collect();
 //! assert_eq!(members, [a.index(), b.index()]);
 //!
 //! // The runner takes the leader's payload, performs the trip, answers, and says so.
-//! let leader = departures[0].leader;
+//! let leader = dispatches[0].leader;
 //! assert_eq!(pool.payload(leader), Some("row 7"));
 //! assert_eq!(pool.respond(leader, 42), Ok(()));
-//! pool.complete(&departures[0]);
+//! pool.complete(&dispatches[0]);
 //!
 //! // The next pass finishes both callers; the rider reads the leader's answer in place.
 //! scheduler.tick(Instant::now(), &mut |_| unreachable!());
@@ -1099,9 +1099,9 @@ impl<P, A> Pool<P, A> {
     /// finished, so none is released and every link holds; after it, the members may be
     /// finished and their indices claimed again. A rider that joins in flight is linked after
     /// [`Dispatch::last`], where the walk stops.
-    pub fn members(&self, departure: &Dispatch) -> impl Iterator<Item = u16> + use<'_, P, A> {
-        let (requests, last) = (&self.shared.requests, departure.last);
-        iter::successors(Some(departure.leader), move |&member| {
+    pub fn members(&self, dispatch: &Dispatch) -> impl Iterator<Item = u16> + use<'_, P, A> {
+        let (requests, last) = (&self.shared.requests, dispatch.last);
+        iter::successors(Some(dispatch.leader), move |&member| {
             (member != last).then(|| requests.get(member).next())
         })
     }
@@ -1144,8 +1144,8 @@ impl<P, A> Pool<P, A> {
     ///
     /// Panics if `departure` names a trip or slot index past the pool's, a slot of zero, or no
     /// trip and a leader that is no request of the pool's; a slot after the ledger has moved.
-    pub fn complete(&self, departure: &Dispatch) {
-        conclude(&self.shared, departure, 0, Ringer::Waits);
+    pub fn complete(&self, dispatch: &Dispatch) {
+        conclude(&self.shared, dispatch, 0, Ringer::Waits);
     }
 
     /// The pool as it stands: how many slots are busy, the floor, the fence. One load.
@@ -1219,8 +1219,8 @@ pub(crate) fn lost<P, A>(shared: &Shared<P, A>, trip: u16, ringer: Ringer) {
 /// count admits finds an index, as a lease taken without the scheduler counts on. An ordinary
 /// slot goes back with the weight it was taken with, the trip's, which the word its finish
 /// returns still holds: nothing adds weight to a trip once it has departed.
-pub(crate) fn complete<P, A>(shared: &Shared<P, A>, departure: &Dispatch, ringer: Ringer) {
-    conclude(shared, departure, LED, ringer);
+pub(crate) fn complete<P, A>(shared: &Shared<P, A>, dispatch: &Dispatch, ringer: Ringer) {
+    conclude(shared, dispatch, LED, ringer);
 }
 
 /// What [`complete`] and a runner's [`Pool::complete`] both do, with the mark that says which
@@ -1229,13 +1229,13 @@ pub(crate) fn complete<P, A>(shared: &Shared<P, A>, departure: &Dispatch, ringer
 /// A runner finishes the members it was sent with itself, and wakes them, if nobody can
 /// still board the trip by its key: [`finish_sent`]. Then the scheduler has only the trip to
 /// retire, whenever it next passes, and is rung only for what cannot wait for that.
-fn conclude<P, A>(shared: &Shared<P, A>, departure: &Dispatch, side: u32, ringer: Ringer) {
-    if departure.group == 0 {
+fn conclude<P, A>(shared: &Shared<P, A>, dispatch: &Dispatch, side: u32, ringer: Ringer) {
+    if dispatch.group == 0 {
         // A departure its caller formed, with no trip: its lease word says who ends it.
-        lease::end_direct(shared, departure, side != LED, false, ringer);
+        lease::end_direct(shared, dispatch, side != LED, false, ringer);
         return;
     }
-    let trip = shared.trips.get(departure.group);
+    let trip = shared.trips.get(dispatch.group);
     trip.close();
     let (prior, late) = trip.end();
     if side != LED && prior.progress().over() {
@@ -1248,21 +1248,21 @@ fn conclude<P, A>(shared: &Shared<P, A>, departure: &Dispatch, side: u32, ringer
     if side != LED && prior.progress().departed() {
         // Read after the moves above found the trip departed, so it is this trip's.
         let sent =
-            shared.heads[usize::from(departure.group)].load(core::sync::atomic::Ordering::Relaxed);
+            shared.heads[usize::from(dispatch.group)].load(core::sync::atomic::Ordering::Relaxed);
         if sent & RUNS != 0 {
-            finish_sent(shared, departure, sent, prior.weight(), late, ringer);
+            finish_sent(shared, dispatch, sent, prior.weight(), late, ringer);
             return;
         }
     }
-    shared.slots.release(departure.slot);
-    if departure.exclusive {
+    shared.slots.release(dispatch.slot);
+    if dispatch.exclusive {
         shared.ledger.lower();
-    } else if departure.bypass {
+    } else if dispatch.bypass {
         shared.ledger.release_passing();
     } else {
         shared.ledger.release(prior.weight());
     }
-    shared.retire(u32::from(departure.group) | side);
+    shared.retire(u32::from(dispatch.group) | side);
     shared.ring_as(ringer);
 }
 
@@ -1324,7 +1324,7 @@ const WAKES: usize = 16;
 #[inline]
 fn finish_sent<P, A>(
     shared: &Shared<P, A>,
-    departure: &Dispatch,
+    dispatch: &Dispatch,
     sent: u64,
     weight: u16,
     late: bool,
@@ -1352,12 +1352,12 @@ fn finish_sent<P, A>(
         }
         member = next;
     }
-    shared.retire(u32::from(departure.group) | DONE);
-    shared.slots.release(departure.slot);
-    let owed = if departure.exclusive {
+    shared.retire(u32::from(dispatch.group) | DONE);
+    shared.slots.release(dispatch.slot);
+    let owed = if dispatch.exclusive {
         shared.ledger.lower();
         true
-    } else if departure.bypass {
+    } else if dispatch.bypass {
         shared.ledger.release_passing();
         true
     } else {

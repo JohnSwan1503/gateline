@@ -385,9 +385,9 @@ fn measure_pool(threads: &[usize]) -> Vec<Row> {
             let (before, spans): (Tally, Vec<(Instant, Instant)>) = thread::scope(|scope| {
                 scope.spawn(move || {
                     while remaining.load(Ordering::Acquire) > 0 {
-                        scheduler.tick(Instant::now(), &mut |departure| done.push(departure));
-                        for departure in done.drain(..) {
-                            pool.complete(&departure);
+                        scheduler.tick(Instant::now(), &mut |dispatch| done.push(dispatch));
+                        for dispatch in done.drain(..) {
+                            pool.complete(&dispatch);
                         }
                     }
                 });
@@ -483,9 +483,9 @@ fn measure_pool_woken(threads: &[usize]) -> Vec<Row> {
             let (before, spans): (Tally, Vec<(Instant, Instant)>) = thread::scope(|scope| {
                 scope.spawn(move || {
                     while remaining.load(Ordering::Acquire) > 0 {
-                        scheduler.tick(Instant::now(), &mut |departure| done.push(departure));
-                        for departure in done.drain(..) {
-                            pool.complete(&departure);
+                        scheduler.tick(Instant::now(), &mut |dispatch| done.push(dispatch));
+                        for dispatch in done.drain(..) {
+                            pool.complete(&dispatch);
                         }
                     }
                 });
@@ -567,12 +567,12 @@ const RIDES: usize = 64;
 /// Pass, complete what departed, and pass again, until a pass sends nothing.
 fn settle(pool: &Pool<(), ()>, scheduler: &mut Scheduler<(), ()>, done: &mut Vec<Dispatch>) {
     loop {
-        scheduler.tick(Instant::now, &mut |departure| done.push(departure));
+        scheduler.tick(Instant::now, &mut |dispatch| done.push(dispatch));
         if done.is_empty() {
             return;
         }
-        for departure in done.drain(..) {
-            pool.complete(&departure);
+        for dispatch in done.drain(..) {
+            pool.complete(&dispatch);
         }
     }
 }
@@ -600,7 +600,7 @@ fn rides_in_flight<'p>(
     done: &mut Vec<Dispatch>,
 ) {
     let target = pool.submit(Submission::new(Profile::read(), ()));
-    scheduler.tick(Instant::now, &mut |departure| done.push(departure));
+    scheduler.tick(Instant::now, &mut |dispatch| done.push(dispatch));
     tickets.extend((0..RIDES).map(|_| pool.follow(&target)));
     settle(pool, scheduler, done);
     tickets.clear();

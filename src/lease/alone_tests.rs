@@ -52,8 +52,8 @@ fn pool_of(slots: u16, requests: u16) -> (Pool<P, A>, Scheduler<P, A>) {
 /// A pass, and the park a driver follows it with. If the pass rang for itself, the park
 /// fails and the scheduler stays awake, as a driver's would, to pass again.
 fn tick(scheduler: &mut Scheduler<P, A>) {
-    scheduler.tick(Instant::now(), &mut |departure| {
-        panic!("{departure:?}: leases are not dispatched")
+    scheduler.tick(Instant::now(), &mut |dispatch| {
+        panic!("{dispatch:?}: leases are not dispatched")
     });
     scheduler.park();
 }
@@ -480,13 +480,13 @@ fn room_that_came_as_a_flights_leader_wrote_itself_in_sends_the_flight_off() {
         "at a moment"
     );
     // Its caller finds the departure granted, and ends it as one it formed.
-    let departure = shared
+    let dispatch = shared
         .requests
         .get(index)
         .lease()
         .granted(index)
         .expect("it leads");
-    end_direct(shared, &departure, false, false, Ringer::RunsOn);
+    end_direct(shared, &dispatch, false, false, Ringer::RunsOn);
     assert!(shared.flights.look(7).free());
     assert!(nothing_claimed(&pool));
     assert_eq!(pool.status(), crate::ledger::PoolStatus::new(1));
@@ -1119,13 +1119,13 @@ fn a_leader_that_comes_to_rest_under_a_flight_moved_up_rings_to_be_seated() {
 
     drop(held);
     tick(&mut scheduler);
-    let departure = shared
+    let dispatch = shared
         .requests
         .get(index)
         .lease()
         .granted(index)
         .expect("it leads");
-    end_direct(shared, &departure, false, false, Ringer::RunsOn);
+    end_direct(shared, &dispatch, false, false, Ringer::RunsOn);
     assert!(shared.flights.look(7).free());
     tick(&mut scheduler);
     assert!(nothing_claimed(&pool));

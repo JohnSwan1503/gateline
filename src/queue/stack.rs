@@ -72,7 +72,7 @@ impl Stack {
     }
 
     /// Put `value` on, at `place`. Nobody else puts at `place` until the consumer has popped this
-    /// value: two puts at one place lose whatever lay under the first, or tie the pile in a
+    /// value: two puts at one place lose whatever lay under the first, or tie the stack in a
     /// loop.
     ///
     /// A value put on an empty stack is in the top word whole, and its place is neither
@@ -163,15 +163,15 @@ impl Stack {
 }
 
 impl StackConsumer {
-    /// Take the stack, whole: what is on it is this consumer's to [`pop`](StackConsumer::pop), and the
-    /// stack is empty for whoever puts next. It does nothing while values of the last stack it
+    /// Take the stack, whole: what is on it is this consumer's to [`pop`](StackConsumer::pop), and
+    /// the stack is empty for whoever puts next. It does nothing while values of the last stack it
     /// took are left.
     #[inline]
     pub fn take_all(&mut self) {
         let stack = &*self.stack;
-        // A look before the swap: a tick with nothing to retire leaves the line as it is.
-        // Only a look: whoever puts rings the bell after, and the tick looked at the bell
-        // before, so what this misses is rung for.
+        // A look before the swap: a tick with nothing to retire leaves the line as it is. Only a
+        // look: whoever puts notifies the scheduler after, and the tick looked at the park state
+        // before, so the scheduler is notified for what this misses.
         if self.rest == 0 && stack.top.load(Ordering::Relaxed) != 0 {
             self.rest = stack.top.swap(0, Ordering::Acquire);
         }
@@ -270,7 +270,7 @@ mod tests {
         assert_eq!(consumer.pop(), None);
     }
 
-    /// What a [`Ring`](crate::queue::Ring) cannot do: a producer there that has its ticket
+    /// What a [`Ring`](crate::queue::Ring) cannot do: a producer there that has its position
     /// and has not published holds the front, and everything pushed behind it.
     #[test]
     fn a_put_caught_half_way_holds_up_nothing() {

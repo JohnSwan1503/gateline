@@ -9,13 +9,13 @@
 //! Nothing bounds it but this. A clone of a response or another poll of a ticket is one more
 //! reader, and a reader forgotten never leaves, so a caller can count as high as it likes at no
 //! cost in memory; and if the count came round to one, the word would say last out with a live
-//! answer in the cell. So [`add`] looks at the word its `fetch_add` returns, as `Arc::clone`
+//! response in the cell. So [`add`] looks at the word its `fetch_add` returns, as `Arc::clone`
 //! does. At 2^30 it takes the reader back and panics, on the thread that asked. That is half the
 //! field, and the half above it is the margin for adds that have counted and not yet taken
 //! themselves back: one per thread, and no machine has 2^30 threads.
 //!
-//! The field is thirty-one bits because a limit a real fan-out can reach is no use: 32,768 followers
-//! each holding a response is 65,536 readers, with nothing forgotten.
+//! The field is thirty-one bits because a limit a real fan-out can reach is no use: 32,768
+//! followers each holding a response is 65,536 readers, with nothing forgotten.
 //!
 //! Only a clone, a poll or a [`Pool::follow`] looks for the limit. The scheduler's adds do not:
 //! a panic there would take the pool down. Each of them is for a request index that takes a
@@ -87,7 +87,7 @@ impl Readers {
     }
 }
 
-/// The fields do not overlap, and a word round-groups at both ends.
+/// The fields do not overlap, and a word comes back from its bits unchanged at both ends.
 const _: () = {
     assert!(FINISHED < ONE, "finished sits below the count");
     let full = Readers::from_bits(
@@ -229,7 +229,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_word_round_groups_through_its_bits() {
+    fn the_word_round_trips_through_its_bits() {
         for count in [0, 1, 2, LIMIT, u32::MAX >> 1] {
             for finished in [false, true] {
                 let readers = Readers { count, finished };

@@ -1,11 +1,11 @@
 //! The tokio driver: the scheduler as one task on the runtime.
 //!
-//! The task does what the thread driver does, with the sleep swapped out. Between ticks it
-//! waits on the pool's own waker slot, a `SharedWaker`: it registers its waker, then parks
-//! the bell, so the producer whose ring finds the bell parked wakes it, a `fetch_or` and a
-//! `fetch_and` and the waker's wake, from any thread, so callers on plain threads and runners
-//! on other runtimes wake it just the same. When the scheduler has something timed to do it
-//! waits on one reusable [`Sleep`] as well. The task never blocks and never performs a group:
+//! The task does what the thread driver does, with the sleep swapped out. Between ticks it waits
+//! on the pool's own waker slot, a `SharedWaker`: it registers its waker, then parks the
+//! scheduler, so the producer whose notification finds the scheduler parked wakes it, a `fetch_or`
+//! and a `fetch_and` and the waker's wake, from any thread, so callers on plain threads and
+//! runners on other runtimes wake it just the same. When the scheduler has something timed to do
+//! it waits on one reusable [`Sleep`] as well. The task never blocks and never performs a group:
 //! the dispatch closure runs inside it, and should hand the dispatch on (a channel send,
 //! `tokio::spawn`) and return.
 //!
@@ -17,11 +17,11 @@
 //!
 //! ## Combining
 //!
-//! [`spawn_combining`] lets the caller whose ring finds the scheduler asleep do the
+//! [`spawn_combining`] lets the caller whose notification finds the scheduler asleep do the
 //! scheduler's work itself, there and then, rather than wake the task and wait for it: a tick
 //! or a few on the caller's own thread, after which it puts the scheduler back to sleep and
 //! carries on. A request that would have cost a wake of the task and a wake back costs neither.
-//! Only that one ring does it. While the task is awake nobody else ticks, so under load the
+//! Only that one notification does it. While the task is awake nobody else ticks, so under load the
 //! scheduler is one task, as it is without combining, and nobody queues for it.
 //!
 //! Under it a submission that leaves nothing to decide makes no tick at all: with room, and
@@ -33,15 +33,15 @@
 //! One that finds the last still waking the caller of the same index waits for nobody: it
 //! leaves word for that one to wake again, and goes; see `UniqueWaker`.
 //!
-//! And only a caller that would wait anyway: one that submits, rides, promotes, queues for a
-//! lease or enters, and a runner that completes a group and returns. A caller with work of its
-//! own to get on with, one giving a lease back or finishing a group it led, wakes the task and
-//! goes: dropping a lease never runs anybody else's tick.
+//! And only a caller that would wait anyway: one that submits, follows, promotes, queues for a
+//! permit or enters, and a runner that completes a group and returns. A caller with work of its
+//! own to get on with, one giving a permit back or finishing a group it led, wakes the task and
+//! goes: dropping a permit never runs anybody else's tick.
 //!
 //! Tokio's timer ticks once a millisecond, and a deadline resolves to the tick after it. So a
-//! batch hold or a starvation timeout under a millisecond lands on the next tick, up to a millisecond
-//! late. If that matters, the `tokio-hrtime` crate's sleep can stand in for [`Sleep`]; the
-//! loop does not care what it awaits.
+//! batch linger or a starvation timeout under a millisecond lands on the next tick, up to a
+//! millisecond late. If that matters, the `tokio-hrtime` crate's sleep can stand in for [`Sleep`];
+//! the loop does not care what it awaits.
 
 #[cfg(test)]
 mod tests;
@@ -89,19 +89,19 @@ use crate::{
 /// The units of cooperative budget tokio gives a task each time it polls it.
 const BUDGET: usize = 128;
 
-/// The task's stop flag and the waker its ring wakes, under one `Arc`. Many wake it, each
-/// producer whose ring finds the bell parked and the host's stop, at once if they like: so a
-/// [`SharedWaker`], whose wakes take the waker out before they wake it, not the request
-/// slots' [`UniqueWaker`](crate::waker::UniqueWaker), which wakes in place and is held
-/// while it does.
+/// The task's stop flag and the waker its notification wakes, under one `Arc`. Many wake it, each
+/// producer whose notification finds the scheduler parked and the host's stop, at once if they
+/// like: so a [`SharedWaker`], whose wakes take the waker out before they wake it, not the request
+/// slots' [`UniqueWaker`](crate::waker::UniqueWaker), which wakes in place and is held while it
+/// does.
 struct Wake {
     stop: AtomicBool,
     waker: SharedWaker,
 }
 
-/// Held by the task: when it ends, however it ends (a stop, an abort, its runtime shutting
-/// down), it takes its waker back out of the slot. The pool keeps the ring, and the ring keeps
-/// the slot, as long as the pool lives; a waker left in it would keep the finished task's
+/// Held by the task: when it ends, however it ends (a stop, an abort, its runtime shutting down),
+/// it takes its waker back out of the slot. The pool keeps what its notification calls, and that
+/// keeps the slot, as long as the pool lives; a waker left in it would keep the finished task's
 /// memory, and the runtime's handle, alive that long too.
 struct Unregister<'a>(&'a SharedWaker);
 
@@ -124,18 +124,19 @@ pub struct Handle {
 /// Spawn a task on the current runtime that drives `scheduler` until told to
 /// [`stop`](Handle::stop). Call it from inside the runtime, as `tokio::spawn` requires.
 ///
-/// The task ticks, then waits if the scheduler says it may: for the next ring, or for the
-/// deadline the tick named, whichever comes first. The pool's ring is wired before the task
-/// exists, so no ring is lost. Keep a clone of `pool` to submit with; this one is only used to
-/// wire the ring.
+/// The task ticks, then waits if the scheduler says it may: for the next notification, or for the
+/// deadline the tick named, whichever comes first. The pool's notification is wired before the
+/// task exists, so no notification is lost. Keep a clone of `pool` to submit with; this one is
+/// only used to wire the notification.
 ///
 /// `dispatch` runs in the task, and nowhere else.
 ///
 /// ## Panics
 ///
-/// Here and now, rather than at the first deadline, if the scheduler's policy times anything
-/// (a batch hold, background work's starvation timeout, the fence's: every policy but one with no hold and
-/// both patiences `Duration::MAX`) and the runtime has no timer: build it with `enable_time`.
+/// Here and now, rather than at the first deadline, if the scheduler's policy times anything (a
+/// batch linger, background work's starvation timeout, the drain timeout: every policy but one
+/// with no linger and both timeouts `Duration::MAX`) and the runtime has no timer: build it with
+/// `enable_time`.
 pub fn spawn<Req, Res>(
     pool: Pool<Req, Res>,
     scheduler: Scheduler<Req, Res>,
@@ -157,8 +158,8 @@ where
     Handle { wake, task }
 }
 
-/// As [`spawn`], and the caller whose ring finds the scheduler asleep passes in its place; see
-/// [combining](self#combining).
+/// As [`spawn`], and the caller whose notification finds the scheduler asleep ticks in its place;
+/// see [combining](self#combining).
 ///
 /// So `dispatch` runs in the task, or on a thread that submits or completes a group, and on
 /// several of them at once: a caller whose submission leaves nothing to decide calls it with
@@ -184,7 +185,7 @@ where
 ///
 /// A tick a caller runs spends none of the task's cooperative budget, and the task may wait
 /// for a caller to finish a tick, a few at most, before its own. When the task ends it takes
-/// the scheduler with it, and no caller passes after that.
+/// the scheduler with it, and no caller ticks after that.
 ///
 /// ## Panics
 ///
@@ -242,22 +243,22 @@ fn wake_driver(waker: &SharedWaker) {
     waker.wake();
 }
 
-/// The most passes a ringer runs before it hands back to the task, so a caller is kept from
+/// The most ticks a notifier runs before it hands back to the task, so a caller is kept from
 /// its own work for a bounded time however fast others push.
 const COMBINE: usize = 4;
 
-/// A ring found the scheduler parked, so this thread owns its wake, and spends it here: it
-/// passes in the task's place. After a tick it parks the bell again, as the task would have,
-/// and if that holds, the task sleeps on and the next ring to find the bell parked does the
-/// same. If the park fails, something rang during the tick, and it passes again.
+/// A notification found the scheduler parked, so this thread owns its wake, and spends it here: it
+/// ticks in the task's place. After a tick it parks the scheduler again, as the task would have,
+/// and if that holds, the task sleeps on and the next notification to find the scheduler parked
+/// does the same. If the park fails, a notification came during the tick, and it ticks again.
 ///
-/// It hands back to the task, by waking it, in three cases. The task holds the lock: it is on
-/// its way to sleep or already up, and either way this ring found the bell parked and owes
-/// the wake. A tick named a deadline: the task holds the timer. Or the ticks are spent. In
-/// the last two the ticks here have looked at the bell, so it is rung again first: a task
-/// woken to a quiet bell would park at once and pass nothing.
+/// It hands back to the task, by waking it, in three cases. The task holds the lock: it is on its
+/// way to sleep or already up, and either way this notification found the scheduler parked and
+/// owes the wake. A tick named a deadline: the task holds the timer. Or the ticks are spent. In
+/// the last two the ticks here have looked at the park state, so the scheduler is notified again
+/// first: a task woken to an idle park state would park at once and not tick.
 ///
-/// Once the task has ended there is no scheduler to pass with, and nobody to wake.
+/// Once the task has ended there is no scheduler to tick with, and nobody to wake.
 fn combine<Req, Res, D>(access: &Mutex<Option<Own<Req, Res, D>>>, waker: &SharedWaker)
 where
     D: FnMut(Dispatch),
@@ -294,24 +295,24 @@ struct Own<Req, Res, D> {
     dispatch: D,
 }
 
-/// The same behind a lock, for a driver whose ringers may pass. Held by the task, which
+/// The same behind a lock, for a driver whose notifiers may tick. Held by the task, which
 /// empties it as it ends.
 struct Shared<Req, Res, D>(Arc<Mutex<Option<Own<Req, Res, D>>>>);
 
 impl<Req, Res, D> Drop for Shared<Req, Res, D> {
-    /// The pool keeps its ring as long as it lives, the ring keeps this lock, and the scheduler
-    /// behind the lock keeps the pool: left there, neither would ever be freed, nor anything a
-    /// request still held. So the task takes the scheduler out when it ends, however it ends,
-    /// as it takes its waker out of the slot. A ringer that comes after finds nothing to pass
-    /// with.
+    /// The pool keeps what its notification calls as long as it lives, that keeps this lock, and
+    /// the scheduler behind the lock keeps the pool: left there, neither would ever be freed, nor
+    /// anything a request still held. So the task takes the scheduler out when it ends, however it
+    /// ends, as it takes its waker out of the slot. A notifier that comes after finds nothing to
+    /// tick with.
     fn drop(&mut self) {
-        // Whatever state a tick that panicked left it in: it is dropped, not passed with.
+        // Whatever state a tick that panicked left it in: it is dropped, not ticked with.
         let own = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
         drop(own);
     }
 }
 
-/// Where the task finds its scheduler: its own, or one it shares with ringers. The task's loop
+/// Where the task finds its scheduler: its own, or one it shares with notifiers. The task's loop
 /// is the same either way, and the one that shares nothing takes no lock.
 trait SchedulerAccess<Req, Res> {
     fn with<R>(
@@ -348,14 +349,14 @@ impl<Req, Res, D: FnMut(Dispatch)> SchedulerAccess<Req, Res> for Shared<Req, Res
     }
 }
 
-/// The loop. A tick, then a wait if nothing rang during it, until a tick after `stop` sends
+/// The loop. A tick, then a wait if no notification came during it, until a tick after `stop` sends
 /// nothing. The tick reads the clock only if it has something timed to decide.
 ///
-/// The wait registers the task's waker before it parks the bell, and looks at the stop flag
-/// between the two. A producer whose ring finds the bell parked parked it after the waker was
-/// in, so its wake finds the waker, or crosses the registration and has the registrar wake
-/// itself; a ring before the park makes the park fail and the task tick again. A stop stores
-/// its flag, then wakes, so the wait either sees the flag or is woken.
+/// The wait registers the task's waker before it parks the scheduler, and looks at the stop flag
+/// between the two. A producer whose notification finds the scheduler parked finds it parked after
+/// the waker was in, so its wake finds the waker, or crosses the registration and has the
+/// registrar wake itself; a notification before the park makes the park fail and the task tick
+/// again. A stop stores its flag, then wakes, so the wait either sees the flag or is woken.
 async fn serve<Req, Res>(
     mut access: impl SchedulerAccess<Req, Res>,
     wake: Arc<Wake>,
@@ -381,7 +382,7 @@ async fn serve<Req, Res>(
             consume_budget().await;
         }
         if notified {
-            // Rung during the tick, by a caller or by a runner's complete: tick again, with
+            // Notified during the tick, by a caller or by a runner's complete: tick again, with
             // no need to register or park first.
             continue;
         }

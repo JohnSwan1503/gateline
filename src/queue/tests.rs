@@ -16,7 +16,7 @@ fn entry(index: u16) -> Entry {
 }
 
 #[test]
-fn an_entry_round_groups_through_its_bits_with_the_index_in_the_low_half() {
+fn an_entry_round_trips_through_its_bits_with_the_index_in_the_low_half() {
     for index in [0, 1, 7, 0x8000, u16::MAX] {
         for generation in [0, 1, 0x8000, u16::MAX] {
             let entry = Entry { index, generation };
@@ -71,9 +71,9 @@ fn ring_wraps_round_for_many_laps() {
 }
 
 #[test]
-fn a_ticket_taken_but_not_published_holds_the_front() {
+fn a_position_claimed_but_not_published_holds_the_front() {
     let (ring, mut head) = Ring::new(4);
-    // A producer that has its ticket but has not written yet.
+    // A producer that has its position but has not written yet.
     let ticket = ring.claim_position();
     ring.push(2);
     assert_eq!(ring.len(), 2);
@@ -185,7 +185,7 @@ fn the_consumer_is_one_handle_that_moves() {
 }
 
 #[test]
-fn bell_is_closed_under_or() {
+fn park_state_is_closed_under_or() {
     for state in ParkState::ALL {
         assert_eq!(ParkState::from_bits(state.discriminant()), state);
     }
@@ -208,20 +208,23 @@ fn bell_is_closed_under_or() {
 }
 
 #[test]
-fn bell_wakes_once_per_idle_period_and_never_loses_a_ring() {
+fn park_state_wakes_once_per_idle_period_and_never_loses_a_notification() {
     let park_state = AtomicParkState::new();
     assert_eq!(park_state.load(), ParkState::Idle);
     assert!(!park_state.notify(), "nobody asleep");
     assert_eq!(park_state.load(), ParkState::Notified);
-    assert!(!park_state.park(), "rung since the last look: do not sleep");
+    assert!(
+        !park_state.park(),
+        "notified since the last look: do not sleep"
+    );
     assert_eq!(
         park_state.load(),
         ParkState::Idle,
-        "and the bell is quiet again"
+        "and the park state is idle again"
     );
 
     assert_eq!(park_state.begin_tick(), ParkState::Idle);
-    assert!(park_state.park(), "quiet since the look: sleep");
+    assert!(park_state.park(), "idle since the look: sleep");
     assert_eq!(park_state.load(), ParkState::Parked);
     assert!(park_state.is_parked());
     assert!(park_state.notify(), "the first producer wakes it");
@@ -241,7 +244,7 @@ fn bell_wakes_once_per_idle_period_and_never_loses_a_ring() {
 }
 
 #[test]
-fn bell_hands_off_between_real_threads() {
+fn park_state_hands_off_between_real_threads() {
     for _ in 0..if cfg!(miri) { 5 } else { 50 } {
         let park_state = Arc::new(AtomicParkState::new());
         let (queue, mut consumer) = Queue::new(64);

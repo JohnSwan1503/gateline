@@ -41,13 +41,13 @@ use crate::{
 pub struct Submission<Req> {
     /// How the work behaves.
     pub profile: Profile,
-    /// What it may share a group with. For riding, the same key is the same work; for
+    /// What it may share a group with. For coalescing, the same key is the same work; for
     /// batching, the same key is the same group. Zero means nothing, and shares nothing.
     pub key: u64,
     /// How heavy it is, in whatever unit the caller counts in: what it adds to the weight in
-    /// flight while its group holds a slot, which the policy's weight marks are read against,
+    /// flight while its group holds a slot, which the policy's weight limits are read against,
     /// and to the weight of a batch it joins. A follower adds nothing: it reads its leader's
-    /// answer and no work is done for it.
+    /// response and no work is done for it.
     pub weight: u16,
     /// The most members this caller will share a group with, itself included. A group's cap is
     /// the least any member asked for.
@@ -76,12 +76,12 @@ impl<Req> Submission<Req> {
     /// Keyed to `key`: it may share a group with whatever else carries the key, as its
     /// profile's [`Sharing`](crate::profile::Sharing) allows. Zero is no key.
     ///
-    /// The key is all the pool knows of what the work is. Two requests whose keys are equal
-    /// are the same work to it, whatever they carry: one may ride the other's group and read
-    /// its response. Keys are compared whole, so two that differ never share. A key that is a
-    /// number already, a row's id, is exact. One made by hashing something longer is as
-    /// distinct as the hash, and a hash that someone outside can predict lets them aim two
-    /// requests at one response; [`with_hashed_key`](Submission::with_hashed_key) hashes under a key of the
+    /// The key is all the pool knows of what the work is. Two requests whose keys are equal are
+    /// the same work to it, whatever they carry: one may share the other's group and read its
+    /// response. Keys are compared whole, so two that differ never share. A key that is a number
+    /// already, a row's id, is exact. One made by hashing something longer is as distinct as the
+    /// hash, and a hash that someone outside can predict lets them aim two requests at one
+    /// response; [`with_hashed_key`](Submission::with_hashed_key) hashes under a key of the
     /// process's own.
     // Not `const`: moving the payload out of `self` leaves a remainder whose drop a const fn
     // may not evaluate, since `Req` may have one.
@@ -128,10 +128,11 @@ impl<Req> Submission<Req> {
         }
     }
 
-    /// Batched only into a group that weighs at most `max_batch_weight` with this request aboard: a
-    /// cap on a batch by what it carries, as [`with_max_batch_size`](Submission::with_max_batch_size)
-    /// is by how many. The request's own weight is not held to it: heavier than the cap, it
-    /// leads a group nothing else is batched into.
+    /// Batched only into a group that weighs at most `max_batch_weight` with this request in it: a
+    /// cap on a batch by what it carries, as
+    /// [`with_max_batch_size`](Submission::with_max_batch_size) is by how many. The request's own
+    /// weight is not held to it: heavier than the cap, it leads a group nothing else is batched
+    /// into.
     pub fn with_max_batch_weight(self, max_batch_weight: u16) -> Submission<Req> {
         Submission {
             max_batch_weight,
@@ -152,7 +153,7 @@ fn hashed<K: Hash + ?Sized>(key: &K) -> u64 {
 }
 
 /// A request's place in the slab: the word, the submission, whom to wake, who reads its
-/// answer, whose response it reads, which member follows it in its group, and which claim of the
+/// response, whose response it reads, which member follows it in its group, and which claim of the
 /// index it is. It heads the request's record, the line it shares with the request's response
 /// and payload cells; see `record`.
 ///
@@ -177,9 +178,9 @@ pub struct Node {
     /// Who still reads the response cell, and whether the scheduler is done with the request.
     readers: AtomicReaders,
     /// For a follower, the request whose cell holds its response; zero for anyone else. Set by the
-    /// scheduler as it attaches a follower or follows a ride, or by
+    /// scheduler as it attaches a follower or resolves a follower's target, or by
     /// [`Pool::follow`](crate::pool::Pool::follow) before the index is published, which is how the
-    /// scheduler tells a ride from a keyed request. Through `sync`, so loom checks it against
+    /// scheduler tells a follower from a keyed request. Through `sync`, so loom checks it against
     /// the reader word.
     leader: sync::AtomicU16,
     /// The member that joined the request's group after it, or zero if none has, so a group's
@@ -281,22 +282,22 @@ impl Node {
     /// word, the two of [`Node::state`], and the generation again.
     ///
     /// An entry can outlive its request. One stuck behind a ring slot whose producer had not
-    /// published is popped a tick late, by when its request may be finished, its index freed
-    /// and claimed again, and the claimer part way through [`Node::reset`]. The first look at
-    /// the generation rejects an entry whose request is long gone, before anything else is
-    /// read; the second, one whose index was claimed again while this read. A claimer moves
-    /// the generation on before it stores the reader word, and stores that with `Release`, so a
-    /// state read from a claimer's reader word is followed by a load that finds the claimer's
-    /// generation. A state read from the request's own reader word stays the request's: if it says
-    /// finished, the scheduler leaves the request be, and if not, nothing can free the index
-    /// while the scheduler acts on it, since only the scheduler finishes a request that was
-    /// pushed to it. But for a lease it does not attach, which it hands a slot with no group or
-    /// leaves to wait alone: that one is its caller's to finish from that moment, and the
-    /// scheduler has done with it by then, its one entry popped; see `acquire::hand_slot`.
-    /// One whose caller formed its dispatch itself was never pushed; see
-    /// `acquire::dispatch_direct`. A promotion of it is, and that entry finds it in group zero,
-    /// which is no group, or in the group the scheduler gave it, already departed, or finished:
-    /// the scheduler does nothing to it in any of them.
+    /// published is popped a tick late, by when its request may be finished, its index freed and
+    /// claimed again, and the claimer part way through [`Node::reset`]. The first look at the
+    /// generation rejects an entry whose request is long gone, before anything else is read; the
+    /// second, one whose index was claimed again while this read. A claimer moves the generation
+    /// on before it stores the reader word, and stores that with `Release`, so a state read from a
+    /// claimer's reader word is followed by a load that finds the claimer's generation. A state
+    /// read from the request's own reader word stays the request's: if it says finished, the
+    /// scheduler leaves the request be, and if not, nothing can free the index while the scheduler
+    /// acts on it, since only the scheduler finishes a request that was pushed to it. But for an
+    /// acquire it does not attach, which it hands a slot with no group or leaves to wait as the
+    /// sole waiter: that one is its caller's to finish from that moment, and the scheduler has
+    /// done with it by then, its one entry popped; see `acquire::hand_slot`. One whose caller
+    /// formed its dispatch itself was never pushed; see `acquire::dispatch_direct`. A promotion of
+    /// it is, and that entry finds it in group zero, which is no group, or in the group the
+    /// scheduler gave it, already started, or finished: the scheduler does nothing to it in any of
+    /// them.
     ///
     /// The generation is sixteen bits, so an entry that outlives 65,536 claims of its index passes
     /// both looks and reads the claimer's request as its own. The claimer stores the reader
@@ -305,12 +306,12 @@ impl Node {
     /// is read before it, though, so it can be the claim before's: the claimer's state paired
     /// with the claim before's word. The scheduler then acts on the claimer's request from the
     /// wrong word, perhaps before its payload is in, and the request's own entry finds it
-    /// attached or rejected. From the wrong word it can skip the seat, if the word's priority is
+    /// attached or rejected. From the wrong word it can skip the attach, if the word's priority is
     /// above the entry's ring, which leaves it to the request's own entry; reject it spuriously,
     /// if the word is cancelled or its profile is one the policy will not take; fail
     /// `attach_word`, if the word is in a group, which rejects it too; or attach it, the swap
     /// retrying from the claimer's word, in a group shaped by the wrong profile. Logic only:
-    /// the reader count moves only by a claim the request then holds, as for any seat, and
+    /// the reader count moves only by a claim the request then holds, as for any attach, and
     /// is given back once.
     #[inline]
     pub fn state_for(&self, generation: u16) -> Option<(Request, State)> {
@@ -427,7 +428,7 @@ impl Node {
         self.leader.load(Ordering::Relaxed)
     }
 
-    /// This request reads `leader`'s answer. By whoever just added a reader to `leader`.
+    /// This request reads `leader`'s response. By whoever just added a reader to `leader`.
     #[inline]
     pub fn set_leader(&self, leader: u16) {
         self.leader.store(leader, Ordering::Relaxed);
@@ -495,7 +496,7 @@ mod loom_tests {
 
     /// The same, 65,535 claims later, so the claimer's generation is the late entry's again: a
     /// waiting request read through it is the claimer's, leader and link too, never the old
-    /// claim's ride and group.
+    /// claim's leader and group.
     #[test]
     fn loom_a_generation_come_round_reads_the_claimer_whole() {
         loom::model(|| {

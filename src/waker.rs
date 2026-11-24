@@ -8,7 +8,7 @@
 //! Finishers may overlap, and none waits for another: a wake that finds one still at the slot
 //! leaves word for it, a third bit, and goes, and the one at the slot wakes again before it
 //! lets go; see [`UniqueWaker`]. The tokio driver's slot is the other kind, a `SharedWaker`,
-//! the protocol `futures` uses: every producer whose ring finds the scheduler parked wakes
+//! the protocol `futures` uses: every producer whose notification finds the scheduler parked wakes
 //! it, and the host that stops it, and each wake takes the waker out and wakes it after
 //! letting go of the slot, so the slot is held for two instructions and a wake with nobody
 //! registered wakes nobody.
@@ -76,8 +76,8 @@ or_closed!(WakerState);
 /// it is to everyone else.
 const AGAIN: u8 = 0b100;
 
-/// One poller, and finishers that may overlap. [`wake`] is one `fetch_or` and one swap
-/// around a `wake_by_ref` of the waker in the slot, which stays there. [`register`] reads the slot, and if
+/// One poller, and finishers that may overlap. [`wake`] is one `fetch_or` and one swap around a
+/// `wake_by_ref` of the waker in the slot, which stays there. [`register`] reads the slot, and if
 /// the waker in it wakes the same task, as `Waker::will_wake` says, it is done: no atomic at all.
 /// Otherwise it clones the new waker, takes the slot with one compare-and-swap in and one out, and
 /// drops the old waker once it is out. Neither loops. The protocol for a registration that writes
@@ -88,9 +88,9 @@ const AGAIN: u8 = 0b100;
 /// whoever [`take`]s the waker for good, under `Waking`, once no poller is left; the finisher
 /// only reads it, under `Waking`, and two reads do not race. Nothing in the state byte orders
 /// that read after the last write, though, so whoever hands the slot from one poller, or one
-/// consumer, to the next must: that is why [`register`] and [`take`] are `unsafe`. In the pool the
-/// slab does it: a request index is freed with a release and claimed with an acquire, and a
-/// ticket polls with `&mut self`.
+/// caller of `take`, to the next must: that is why [`register`] and [`take`] are `unsafe`. In
+/// the pool the slab does it: a request index is freed with a release and claimed with an
+/// acquire, and a ticket polls with `&mut self`.
 ///
 /// No wake is lost between a registration and the poller's read of whatever the wake is for: a
 /// registration that writes is ordered against the wake by the bits, and one that does not leaves
@@ -422,7 +422,7 @@ impl UniqueWaker {
 /// there is kept, and a wake that crosses the registration is done by the registrar. It is the
 /// protocol `futures` uses.
 ///
-/// For the tokio driver, whose wakers are every producer whose ring finds the scheduler
+/// For the tokio driver, whose wakers are every producer whose notification finds the scheduler
 /// parked, and the host that stops it.
 #[cfg(any(feature = "tokio", test))]
 pub(crate) struct SharedWaker(WakerSlot);
@@ -486,7 +486,7 @@ impl SharedWaker {
     }
 }
 
-/// A finisher's hold on the slot. Let go with [`let_go`](Hold::let_go); dropped only by a
+/// A finisher's hold on the slot. Let go with [`let_go`](WakeGuard::let_go); dropped only by a
 /// waker's wake that panics.
 struct WakeGuard<'a>(&'a AtomicU8);
 
@@ -564,7 +564,7 @@ mod tests {
     }
 
     #[test]
-    fn attendance_is_closed_under_or() {
+    fn waker_state_is_closed_under_or() {
         for state in WakerState::ALL {
             assert_eq!(WakerState::from_bits(state.discriminant()), state);
         }

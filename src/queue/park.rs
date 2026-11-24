@@ -10,20 +10,20 @@ use crate::{
 };
 
 /// How producers wake the one scheduler without a lock and without a lost wakeup. Two bits:
-/// parked, set by the scheduler just before it sleeps, and rung, set by a producer just after
+/// parked, set by the scheduler just before it sleeps, and notified, set by a producer just after
 /// it pushes. Every combination is a state, so the field is closed under OR, and within one
 /// tick each bit goes on once, so recording either is a `fetch_or`. Like
 /// [`History`](crate::request::History), the enum is the state and [`AtomicParkState`] moves it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum ParkState {
-    /// The scheduler is awake, and nothing has rung since it last looked.
+    /// The scheduler is awake, and nothing has notified it since it last looked.
     Idle = 0b00,
-    /// The scheduler is asleep, or about to be, and nothing has rung since it last looked.
+    /// The scheduler is asleep, or about to be, and nothing has notified it since it last looked.
     Parked = 0b01,
-    /// A producer rang since the scheduler last looked. It is awake and will see.
+    /// A producer notified the scheduler since it last looked. It is awake and will see.
     Notified = 0b10,
-    /// A producer rang a parked scheduler: a wake is on its way.
+    /// A producer notified a parked scheduler: a wake is on its way.
     Woken = 0b11,
 }
 
@@ -73,12 +73,12 @@ const _: () = {
     }
 };
 
-/// The scheduler's tick is [`begin_tick`], which makes the bell quiet, then drain every ring,
-/// then [`park`], which sleeps only if nothing rang since the look. A producer pushes, then
-/// calls [`notify`]. The producer whose ring finds the bell parked and not yet rung is the one that
-/// wakes the scheduler; every other producer in that idle period sees it rung already and does
-/// nothing. The actual sleep and wake are the caller's: `thread::park` and `unpark`, or
-/// whatever the runtime offers.
+/// The scheduler's tick is [`begin_tick`], which makes the park state idle, then drain every ring,
+/// then [`park`], which sleeps only if nothing notified it since the look. A producer pushes, then
+/// calls [`notify`]. The producer whose notification finds the scheduler parked and not yet
+/// notified is the one that wakes the scheduler; every other producer in that idle period sees it
+/// notified already and does nothing. The actual sleep and wake are the caller's: `thread::park`
+/// and `unpark`, or whatever the runtime offers.
 ///
 /// [`begin_tick`]: AtomicParkState::begin_tick
 /// [`park`]: AtomicParkState::park
@@ -92,7 +92,7 @@ const _: () = {
 ///
 /// let park_state = AtomicParkState::new();
 ///
-/// // A producer pushes and rings while the scheduler is busy elsewhere.
+/// // A producer pushes and notifies while the scheduler is busy elsewhere.
 /// assert!(
 ///     !park_state.notify(),
 ///     "not asleep: it will see the push on its next look"
@@ -101,13 +101,13 @@ const _: () = {
 ///
 /// // The scheduler looks, finds nothing more to do, and sleeps.
 /// park_state.begin_tick();
-/// assert!(park_state.park(), "nothing rang since it looked");
+/// assert!(park_state.park(), "nothing notified it since it looked");
 /// assert_eq!(park_state.load(), ParkState::Parked);
 /// assert!(park_state.notify(), "the first producer after that wakes it");
 /// assert!(!park_state.notify(), "the second does not");
 /// assert_eq!(park_state.load(), ParkState::Woken);
 ///
-/// // Awake, it looks again, and a producer rings between that look and its park.
+/// // Awake, it looks again, and a producer notifies between that look and its park.
 /// park_state.begin_tick();
 /// assert!(!park_state.notify());
 /// assert!(!park_state.park(), "so it must look again instead of sleeping");
@@ -124,8 +124,8 @@ impl AtomicParkState {
         ParkState::from_bits(self.0.load(Ordering::Acquire))
     }
 
-    /// A producer rings after pushing. One `fetch_or`. `true` means the scheduler was parked
-    /// and nobody had rung since: the caller wakes it.
+    /// A producer notifies after pushing. One `fetch_or`. `true` means the scheduler was parked
+    /// and nobody had notified it since: the caller wakes it.
     #[inline]
     pub fn notify(&self) -> bool {
         let prior = ParkState::from_bits(
@@ -136,8 +136,8 @@ impl AtomicParkState {
     }
 
     /// The scheduler, having drained everything since its last look, is about to sleep. One
-    /// `fetch_or`. `true` means it may; `false` means a producer rang since the look, the bell
-    /// is quiet again, and the scheduler should look again.
+    /// `fetch_or`. `true` means it may; `false` means a producer notified it since the look, the
+    /// park state is idle again, and the scheduler should look again.
     #[inline]
     pub fn park(&self) -> bool {
         let prior = ParkState::from_bits(
@@ -152,8 +152,8 @@ impl AtomicParkState {
         }
     }
 
-    /// The scheduler is awake and about to look at the rings: whatever rang before now, it
-    /// will see. One `swap`. Returns the state as it was.
+    /// The scheduler is awake and about to look at the rings: whatever it was notified of before
+    /// now, it will see. One `swap`. Returns the state as it was.
     #[inline]
     pub fn begin_tick(&self) -> ParkState {
         ParkState::from_bits(
@@ -167,8 +167,8 @@ impl AtomicParkState {
         self.load().parked()
     }
 
-    /// Is the scheduler asleep, or about to be, with nothing rung since it last looked? One
-    /// load and no write. Then no tick is under way, and every push that rang before this
+    /// Is the scheduler asleep, or about to be, with no notification since it last looked? One
+    /// load and no write. Then no tick is under way, and every push that notified it before this
     /// was there for a tick that is over: the rings hold only what is being pushed now, or
     /// what stands behind a push not yet finished.
     #[inline]
@@ -199,8 +199,8 @@ mod loom_tests {
 
     use super::*;
 
-    /// Two producers push and ring while the scheduler looks once and parks. If it parked
-    /// having missed a push, some ring must have found it parked.
+    /// Two producers push and notify while the scheduler looks once and parks. If it parked
+    /// having missed a push, some notification must have found it parked.
     #[test]
     fn loom_no_wakeup_is_lost() {
         loom::model(|| {

@@ -7,19 +7,19 @@
 //!
 //! Every party touches all three at its turn. The caller writes the node and puts the payload
 //! at submit, then reads the node and the response at its last poll, clears both cells and frees
-//! the index. The scheduler reads and attaches the node as it admits the request, and finishes
+//! the index. The scheduler reads and writes the node as it attaches the request, and finishes
 //! and wakes it as it retires the group. The runner takes the payload and puts the response in
 //! between. In a slab of nodes and one of each cell, packed side by side, every turn would
 //! move three lines, each of which also held other requests' state. Together, a turn moves
 //! one.
 //!
-//! ## Big payloads and answers
+//! ## Big payloads and responses
 //!
 //! The node comes first and each cell's state comes before its value, so the response cell's
 //! state sits right after the node. On a 64-bit target the node is 64 bytes: half of a
 //! 128-byte line, which the response cell's state then shares with it for any response aligned to
-//! 64 bytes or less, and the whole of a 64-byte line, where the cells start the next. An
-//! answer aligned more strictly than the line starts its cell, state and all, on a later one,
+//! 64 bytes or less, and the whole of a 64-byte line, where the cells start the next. A
+//! response aligned more strictly than the line starts its cell, state and all, on a later one,
 //! and the record pads to its alignment: a response aligned to 256 puts the cell at byte 256 and
 //! makes the record 1,024 bytes. A payload or a response too big to share the first line spills
 //! onto the lines after it, which only that value's giver and consumer touch. The payload cell's
@@ -30,9 +30,9 @@
 //! The record is padded to whole lines, so an index costs the node, the two cells and the
 //! padding to the next line boundary, plus its bit of the claim bitmap, a line per 64 indices.
 //! On a 64-bit target with 128-byte lines that is one line, 128 bytes, while the two cells fit
-//! the 64 bytes the node leaves: a `u64` payload and a `u64` answer (16 each), or two
+//! the 64 bytes the node leaves: a `u64` payload and a `u64` response (16 each), or two
 //! `String`s (32 each), which fill it. A byte more is a line more: a 48-byte payload and a
-//! `u64` answer make a record of 136 bytes, which costs 256.
+//! `u64` response make a record of 136 bytes, which costs 256.
 
 use crate::{
     cache_padded::CachePadded,
@@ -145,7 +145,7 @@ impl<Req, Res> Records<Req, Res> {
 }
 
 /// The node is half a 128-byte line at most, so it leaves the other half to the cells, and a
-/// `u64` payload and a `u64` answer, the common small case, fit 128 bytes with it: on every
+/// `u64` payload and a `u64` response, the common small case, fit 128 bytes with it: on every
 /// target. Where the line is that long or longer, that record is one line; where it is shorter
 /// (64 bytes on most other targets, 32 on small ARM and MIPS), the record spans the lines its
 /// size asks and still shares none of them, which the build does not pin. Loom's atomics are

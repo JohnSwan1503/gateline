@@ -53,7 +53,7 @@ fn block_on_untimed<F: Future>(future: F) -> F::Output {
 }
 
 /// A pool of `slots` slots driven by a task. Its runner responds to each member with twice its
-/// payload and completes the group the moment it departs.
+/// payload and completes the group the moment it starts.
 fn serve(slots: u16) -> (Pool<u64, u64>, Handle) {
     serve_with(Policy::for_slots(slots))
 }
@@ -80,20 +80,20 @@ fn serve_with(policy: Policy) -> (Pool<u64, u64>, Handle) {
 }
 
 thread_local! {
-    /// Whether `serve` on this thread starts the driver whose ringers tick in its place.
+    /// Whether `serve` on this thread starts the driver whose notifiers tick in its place.
     static COMBINING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Every test here that `serve` drives, again with ringers that tick in the task's place:
+/// Every test here that `serve` drives, again with notifiers that tick in the task's place:
 /// what holds of the one driver holds of the other.
 #[test]
-fn the_same_holds_when_ringers_tick_in_the_tasks_place() {
+fn the_same_holds_when_notifiers_tick_in_the_tasks_place() {
     COMBINING.set(true);
     awaited_tickets_resolve_to_their_responses();
     tasks_submit_at_once_and_each_gets_its_response();
     callers_on_plain_threads_wake_the_task();
     an_idle_task_parks_and_a_stop_wakes_it();
-    a_held_batch_departs_when_the_timer_says_its_hold_is_up();
+    a_lingering_batch_starts_when_the_timer_says_its_linger_is_up();
     a_runtime_without_a_timer_drives_a_policy_that_times_nothing();
     a_task_that_ends_leaves_no_waker_behind();
     a_flood_from_other_threads_leaves_a_current_thread_runtime_to_its_other_tasks();
@@ -143,7 +143,7 @@ fn tasks_submit_at_once_and_each_gets_its_response() {
             .map(|task| {
                 let pool = pool.clone();
                 tokio::spawn(async move {
-                    // Identical reads ride one another, so a read's payload is its key.
+                    // Identical reads coalesce, so a read's payload is its key.
                     let tickets: Vec<Ticket<'_, u64, u64>> = (0..5u64)
                         .map(|i| {
                             let key = task % 3 + i;
@@ -203,8 +203,9 @@ fn an_idle_task_parks_and_a_stop_wakes_it() {
     });
 }
 
-/// The pool keeps its ring, and the ring the task's waker slot, for as long as the pool lives.
-/// A task that has ended, stopped or aborted, leaves no waker in it to keep the task alive.
+/// The pool keeps what its notification calls, and that keeps the task's waker slot, for as long
+/// as the pool lives. A task that has ended, stopped or aborted, leaves no waker in it to keep the
+/// task alive.
 #[test]
 fn a_task_that_ends_leaves_no_waker_behind() {
     block_on(async {
@@ -238,10 +239,10 @@ fn a_task_that_ends_leaves_no_waker_behind() {
     });
 }
 
-/// The pool keeps its ring for as long as it lives, and under the driver whose ringers tick,
-/// the ring keeps the lock the scheduler sits behind. The scheduler keeps the pool. So a task
-/// that ends takes its scheduler with it, however it ends: stopped, aborted, or dropped with
-/// its runtime. A pool whose handles are gone is then freed, and what it kept is dropped,
+/// The pool keeps what its notification calls for as long as it lives, and under the driver whose
+/// notifiers tick, that keeps the lock the scheduler sits behind. The scheduler keeps the pool. So
+/// a task that ends takes its scheduler with it, however it ends: stopped, aborted, or dropped
+/// with its runtime. A pool whose handles are gone is then freed, and what it kept is dropped,
 /// which under that driver is the dispatch.
 #[test]
 fn a_task_that_ends_leaves_nothing_that_keeps_the_pool() {
@@ -265,7 +266,7 @@ fn a_task_that_ends_leaves_nothing_that_keeps_the_pool() {
                 } else {
                     spawn(pool.clone(), scheduler, dispatch)
                 };
-                // A lease that waits: something for the task, or a ringer, to have passed for.
+                // An acquire that waits: something for the task, or a notifier, to have ticked for.
                 let held = pool.acquire(Profile::write()).await;
                 let waited = pool.acquire(Profile::write());
                 drop(held);
@@ -334,7 +335,7 @@ fn a_flood_from_other_threads_leaves_a_current_thread_runtime_to_its_other_tasks
                     })
                 })
                 .collect();
-            // The flood is under way, so every tick finds work and every park finds a ring.
+            // The flood is under way, so every tick finds work and every park finds a notification.
             thread::sleep(Duration::from_millis(20));
             let other = tokio::spawn(async {
                 for _ in 0..TURNS {
@@ -384,7 +385,7 @@ fn a_task_that_always_finds_work_still_leaves_the_runtime_to_its_other_tasks() {
                     }
                     pool.complete(&dispatch);
                     // Every group brings another, so every tick sends one and every park
-                    // finds the bell rung: the task never runs out of work.
+                    // finds the scheduler notified: the task never runs out of work.
                     if feeding.load(Ordering::Relaxed) {
                         fed.push_back(pool.submit(Submission::new(Profile::write(), 1)));
                         while fed.len() > 4 {
@@ -438,7 +439,7 @@ fn a_runtime_without_a_timer_is_rejected_at_spawn_if_the_policy_times_anything()
 }
 
 #[test]
-fn a_held_batch_departs_when_the_timer_says_its_hold_is_up() {
+fn a_lingering_batch_starts_when_the_timer_says_its_linger_is_up() {
     block_on(async {
         let linger = Duration::from_millis(20);
         let mut policy = Policy::for_slots(2);
@@ -454,7 +455,7 @@ fn a_held_batch_departs_when_the_timer_says_its_hold_is_up() {
             );
             assert_eq!(response(ticket.await), 2 * (21 + round));
             let waited = started.elapsed();
-            assert!(waited >= linger, "held for its hold: {waited:?}");
+            assert!(waited >= linger, "lingered for its linger: {waited:?}");
             assert!(
                 waited < Duration::from_secs(2),
                 "and sent when it was up: {waited:?}"
@@ -465,7 +466,7 @@ fn a_held_batch_departs_when_the_timer_says_its_hold_is_up() {
     });
 }
 
-/// Under the driver whose ringers tick in its place, a submission that leaves nothing to
+/// Under the driver whose notifiers tick in its place, a submission that leaves nothing to
 /// decide is dispatched on the thread that submits, with no tick: a dispatch that responds and
 /// completes has done both by the time `submit` returns, on a runtime whose one thread has
 /// not polled the task since it was spawned.
@@ -484,7 +485,7 @@ fn a_submission_with_nothing_to_decide_is_dispatched_by_its_caller() {
                 "run, and its slot back, before it returned"
             );
             let Poll::Ready(outcome) = ticket.poll(&mut cx) else {
-                panic!("answered already")
+                panic!("has its response already")
             };
             assert_eq!(response(outcome), 2 * i);
         }
@@ -527,7 +528,7 @@ fn two_callers_are_inside_the_dispatch_at_once() {
                     let mut ticket = pool.submit(Submission::new(Profile::write(), i));
                     let mut cx = Context::from_waker(Waker::noop());
                     let Poll::Ready(outcome) = ticket.poll(&mut cx) else {
-                        panic!("dispatched and answered before `submit` returned")
+                        panic!("dispatched and responded to before `submit` returned")
                     };
                     assert_eq!(response(outcome), 2 * i);
                 })
@@ -543,10 +544,10 @@ fn two_callers_are_inside_the_dispatch_at_once() {
     });
 }
 
-/// A ride of a submission its caller dispatched itself: the scheduler adopts the dispatch, if
-/// it still flies, and the ride reads its response either way.
+/// A follower of a submission its caller dispatched itself: the scheduler adopts the dispatch, if
+/// it is still in flight, and the follower reads its response either way.
 #[test]
-fn a_ride_of_a_submission_its_caller_dispatched_reads_its_response() {
+fn a_follower_of_a_submission_its_caller_dispatched_reads_its_response() {
     block_on(async {
         let (pool, scheduler) = Pool::<u64, u64>::new(2, 8, Policy::for_slots(2));
         let (runner, dispatched) = (
@@ -558,9 +559,9 @@ fn a_ride_of_a_submission_its_caller_dispatched_reads_its_response() {
         let handle = spawn_combining(pool.clone(), scheduler, move |dispatch| {
             kept.lock().unwrap().push_back(dispatch);
         });
-        // Ridden while it flies.
+        // Followed while it is in flight.
         let ticket = pool.submit(Submission::new(Profile::write(), 5));
-        assert_eq!(pool.status().busy(), 1, "departed as it was submitted");
+        assert_eq!(pool.status().busy(), 1, "dispatched as it was submitted");
         let follower = pool.follow(&ticket);
         tokio::task::yield_now().await;
         let dispatch = dispatched.lock().unwrap().pop_front().expect("dispatched");
@@ -568,7 +569,7 @@ fn a_ride_of_a_submission_its_caller_dispatched_reads_its_response() {
         runner.complete(&dispatch);
         assert_eq!(response(follower.await), 50);
         assert_eq!(response(ticket.await), 50);
-        // Ridden after it ended, with no tick between.
+        // Followed after it ended, with no tick between.
         let ticket = pool.submit(Submission::new(Profile::write(), 6));
         let dispatch = dispatched.lock().unwrap().pop_front().expect("dispatched");
         let _ = runner.respond(dispatch.leader, 60);
@@ -638,8 +639,8 @@ fn callers_dispatch_at_once_and_each_gets_its_response() {
 }
 
 /// Tasks on four workers share fewer slots, each holding one across a yield, as the
-/// benchmark's rows do, and some give up a lease they have polled once. Returns how many
-/// leases that had to wait were handed their slot by whoever gave it back, and how many the
+/// benchmark's rows do, and some give up an acquire they have polled once. Returns how many
+/// acquires that had to wait were handed their slot by whoever gave it back, and how many the
 /// scheduler granted. Never more holders than slots, and nothing left behind: no slot, no
 /// request, no waiter's word.
 fn tasks_that_share_slots(slots: u16, tasks: usize, combining: bool) -> (usize, usize) {
@@ -651,7 +652,7 @@ fn tasks_that_share_slots(slots: u16, tasks: usize, combining: bool) -> (usize, 
         .expect("a runtime");
     runtime.block_on(async move {
         let (pool, scheduler) = Pool::<u64, u64>::new(slots, 64, Policy::for_slots(slots));
-        let dispatch = |work| unreachable!("{work:?}: leases are not dispatched");
+        let dispatch = |work| unreachable!("{work:?}: acquires are not dispatched");
         let handle = if combining {
             spawn_combining(pool.clone(), scheduler, dispatch)
         } else {
@@ -701,10 +702,10 @@ fn tasks_that_share_slots(slots: u16, tasks: usize, combining: bool) -> (usize, 
         for join in joins {
             tokio::time::timeout(Duration::from_secs(120), join)
                 .await
-                .expect("every lease is granted in the end")
+                .expect("every acquire is granted in the end")
                 .unwrap();
         }
-        // A granted lease is completed by its caller and retired on a tick after that.
+        // A granted permit is completed by its caller and retired on a tick after that.
         let deadline = Instant::now() + Duration::from_secs(30);
         while pool.status() != crate::status::PoolStatus::new(slots) || !nothing_claimed(&pool, 64)
         {
@@ -724,7 +725,7 @@ fn tasks_that_share_slots(slots: u16, tasks: usize, combining: bool) -> (usize, 
         assert_eq!(
             pool.shared().sole_waiter.waiter(),
             0,
-            "nobody left waiting alone"
+            "nobody left waiting as the sole waiter"
         );
         (
             handed.load(Ordering::Relaxed),
@@ -733,8 +734,8 @@ fn tasks_that_share_slots(slots: u16, tasks: usize, combining: bool) -> (usize, 
     })
 }
 
-/// Two tasks and one slot: the one that waits is alone, the driver sleeps, and whoever gives
-/// the slot back hands it on, with no tick. Under each driver.
+/// Two tasks and one slot: the one that waits is the sole waiter, the driver sleeps, and whoever
+/// gives the slot back hands it on, with no tick. Under each driver.
 #[test]
 fn two_tasks_hand_one_slot_to_each_other() {
     for combining in [false, true] {
@@ -747,10 +748,10 @@ fn two_tasks_hand_one_slot_to_each_other() {
     }
 }
 
-/// More tasks than one can wait alone behind: the scheduler orders them, and takes the one
-/// that waited alone with the rest. Under each driver.
+/// More tasks than one can wait as the sole waiter behind: the scheduler orders them, and takes
+/// the one that waited as the sole waiter with the rest. Under each driver.
 #[test]
-fn many_tasks_share_few_slots_with_one_or_none_waiting_alone() {
+fn many_tasks_share_few_slots_with_one_or_none_waiting_as_the_sole_waiter() {
     for combining in [false, true] {
         for (slots, tasks) in [(1, 3), (2, 3), (2, 6)] {
             let (handed, granted) = tasks_that_share_slots(slots, tasks, combining);
@@ -767,7 +768,7 @@ fn nothing_claimed(pool: &Pool<u64, u64>, requests: u16) -> bool {
     (1..=requests).all(|index| !pool.shared().requests.is_claimed(index))
 }
 
-/// What a ticket, a ride of it and a promotion of it come to, in the order a caller made
+/// What a ticket, a follower of it and a promotion of it come to, in the order a caller made
 /// them, with the dispatch keeping each dispatch until the script completes it: under the
 /// driver whose callers dispatch for themselves, if `direct`, and under the task driver, which
 /// dispatches every dispatch from a tick, if not.
@@ -794,7 +795,7 @@ fn followed_promoted_and_dropped(direct: bool) -> Vec<String> {
         let tick = || tokio::task::yield_now();
         let mut read = Vec::new();
 
-        // Promoted while it flies, and again once it is over.
+        // Promoted while it is in flight, and again once it is over.
         let ticket = pool.submit(Submission::new(Profile::write(), 1));
         tick().await;
         ticket.promote(Priority::Critical);
@@ -806,7 +807,7 @@ fn followed_promoted_and_dropped(direct: bool) -> Vec<String> {
         tick().await;
         read.push(format!("promoted: {:?}", ticket.await));
 
-        // Dropped while it flies: the runner performs it all the same.
+        // Dropped while it is in flight: the runner performs it all the same.
         let ticket = pool.submit(Submission::new(Profile::write(), 2));
         tick().await;
         drop(ticket);
@@ -815,7 +816,7 @@ fn followed_promoted_and_dropped(direct: bool) -> Vec<String> {
         tick().await;
         read.push(format!("dropped: busy {}", pool.status().busy()));
 
-        // Ridden, and the ticket dropped before the ride is attached, and after.
+        // Followed, and the ticket dropped before the follower is attached, and after.
         for attached_first in [false, true] {
             let ticket = pool.submit(Submission::new(Profile::write(), 3));
             tick().await;
@@ -827,10 +828,13 @@ fn followed_promoted_and_dropped(direct: bool) -> Vec<String> {
             tick().await;
             perform(10);
             tick().await;
-            read.push(format!("ride of a dropped ticket: {:?}", follower.await));
+            read.push(format!(
+                "follower of a dropped ticket: {:?}",
+                follower.await
+            ));
         }
 
-        // Ridden, and the ride dropped while it flies.
+        // Followed, and the follower dropped while it is in flight.
         let ticket = pool.submit(Submission::new(Profile::write(), 4));
         tick().await;
         let follower = pool.follow(&ticket);
@@ -838,9 +842,9 @@ fn followed_promoted_and_dropped(direct: bool) -> Vec<String> {
         drop(follower);
         tick().await;
         perform(10);
-        read.push(format!("ride dropped: {:?}", ticket.await));
+        read.push(format!("follower dropped: {:?}", ticket.await));
 
-        // A ride of a ride, the first made before the dispatch ends and the second after.
+        // A follower of a follower, the first made before the dispatch ends and the second after.
         let ticket = pool.submit(Submission::new(Profile::write(), 5));
         tick().await;
         let follower = pool.follow(&ticket);
@@ -848,8 +852,8 @@ fn followed_promoted_and_dropped(direct: bool) -> Vec<String> {
         perform(10);
         tick().await;
         let again = pool.follow(&follower);
-        read.push(format!("a ride's ride: {:?}", again.await));
-        read.push(format!("the ride: {:?}", follower.await));
+        read.push(format!("a follower's follower: {:?}", again.await));
+        read.push(format!("the follower: {:?}", follower.await));
         read.push(format!("the ticket: {:?}", ticket.await));
 
         tick().await;
@@ -861,7 +865,7 @@ fn followed_promoted_and_dropped(direct: bool) -> Vec<String> {
     })
 }
 
-/// A submission its caller dispatched is ridden, promoted and dropped as one the scheduler
+/// A submission its caller dispatched is followed, promoted and dropped as one the scheduler
 /// sent is: the same responses, nothing dispatched twice, nothing kept.
 #[test]
 fn a_submission_its_caller_dispatched_reads_as_one_the_scheduler_sent() {
@@ -875,13 +879,13 @@ fn a_submission_its_caller_dispatched_reads_as_one_the_scheduler_sent() {
     );
 }
 
-/// Callers on every worker submit, ride, promote and drop at once, under the driver whose
+/// Callers on every worker submit, follow, promote and drop at once, under the driver whose
 /// callers dispatch for themselves, with a runner spawned for each dispatch and with a
 /// dispatch that performs it there and then, on whichever thread called: every ticket still
 /// held reads its own response, nobody is left waiting, and every slot and request index comes
 /// back.
 #[test]
-fn callers_that_dispatch_ride_promote_and_drop_at_once() {
+fn callers_that_dispatch_follow_promote_and_drop_at_once() {
     for inline in [false, true] {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
@@ -928,7 +932,7 @@ fn callers_that_dispatch_ride_promote_and_drop_at_once() {
                                 0 => assert_eq!(response(ticket.await), 2 * payload),
                                 1 => {
                                     let follower = pool.follow(&ticket);
-                                    // A ride of index zero is one the pool had no room for.
+                                    // A follower of index zero is one the pool had no room for.
                                     if follower.index() != 0 {
                                         assert_eq!(response(follower.await), 2 * payload);
                                     }

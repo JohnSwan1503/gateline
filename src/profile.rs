@@ -40,8 +40,8 @@
 
 mod effect;
 mod hold;
+mod priority;
 mod sharing;
-mod urgency;
 
 #[cfg(test)]
 mod tests;
@@ -50,8 +50,8 @@ use core::hint::cold_path;
 
 pub use effect::Access;
 pub use hold::Hold;
+pub use priority::Priority;
 pub use sharing::Sharing;
-pub use urgency::Priority;
 
 /// What a request does with a slot, and how urgently it wants one. Four bytes: effect, hold,
 /// sharing, urgency, in that order in memory, so [`Profile::to_bits`] is free and a request

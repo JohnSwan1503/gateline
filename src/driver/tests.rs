@@ -52,7 +52,7 @@ fn settled<'a>(ticket: &mut Ticket<'a, u64, u64>) -> Outcome<'a, u64, u64> {
 /// The answer in `outcome`, by value; a panic if there is none.
 fn answer(outcome: Outcome<'_, u64, u64>) -> u64 {
     match outcome {
-        Outcome::Done(answer) => *answer,
+        Outcome::Done(response) => *response,
         other => panic!("{other:?}: no answer"),
     }
 }

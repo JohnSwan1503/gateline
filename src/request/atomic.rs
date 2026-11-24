@@ -21,14 +21,14 @@ use crate::{
     },
 };
 
-/// A request that can change while others read it. Every lane moves by one instruction, and
+/// A request that can change while others read it. Every field moves by one instruction, and
 /// every word ever stored is a valid request.
 ///
-/// The profile lane only rises in priority: [`promote`] is one `fetch_or`. The history lane only
+/// The profile field only rises in priority: [`promote`] is one `fetch_or`. The history field only
 /// records: [`cancel`] is one `fetch_or`. The seat is written once, by [`attach`], which is one
 /// compare-and-swap against the word the scheduler decided from, and cleared at most once,
 /// by [`detach`], which is one `fetch_and`. All of these commute or fail cleanly, and because
-/// every lane moves a bounded number of times a loop over the word retries a bounded number
+/// every field moves a bounded number of times a loop over the word retries a bounded number
 /// of times. Finishing is not a move of this word: it is one `fetch_or` on the
 /// [reader word](crate::readers::AtomicReaders).
 ///
@@ -56,7 +56,7 @@ impl AtomicRequest {
     }
 }
 
-// Profile lane
+// Profile field
 impl AtomicRequest {
     /// Raise priority to at least `priority`. One `fetch_or`; never lowers. Returns the request
     /// as it was.
@@ -69,7 +69,7 @@ impl AtomicRequest {
     }
 }
 
-// History lane
+// History field
 impl AtomicRequest {
     /// Nobody wants the answer any more. One `fetch_or`.
     ///
@@ -84,7 +84,7 @@ impl AtomicRequest {
     }
 }
 
-// Seat lane
+// Seat field
 impl AtomicRequest {
     /// Seat the request on `group` as `role`, if it is still exactly `waiting`. One
     /// compare-and-swap.
@@ -106,7 +106,7 @@ impl AtomicRequest {
     ///
     /// For the scheduler, when a group is abandoned before it departs: the request sits
     /// nowhere again, and the finish that follows reads as a refusal rather than as done.
-    /// Nothing else moves the seat lane, so this commutes with every other operation.
+    /// Nothing else moves the seat field, so this commutes with every other operation.
     #[inline]
     pub fn detach(&self) -> Request {
         Self::decode(self.0.fetch_and(!attachment_field(), Ordering::AcqRel))
@@ -132,8 +132,8 @@ impl AtomicRequest {
     fn decode(bits: u64) -> Request {
         // SAFETY: the word was written by `new` or `reset` from a `Request`, then only ever had
         // priority bits or the cancelled bit OR'd in, the role and group cleared together, or a
-        // whole `Request` swapped in. The profile lane stays a profile, since priority is a
-        // thermometer code and no sharing needs it; the history lane is closed under OR, and the
+        // whole `Request` swapped in. The profile field stays a profile, since priority is a
+        // thermometer code and no sharing needs it; the history field is closed under OR, and the
         // seat is only ever swapped in whole or cleared whole, and no role with group zero is a
         // request.
         unsafe { Request::from_bits_unchecked(bits) }

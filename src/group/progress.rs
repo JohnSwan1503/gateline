@@ -4,8 +4,8 @@ use crate::bitfield::{
 };
 
 /// What has happened to the group that cannot unhappen: it departed, which is to say took a
-/// slot, and it is over. Each recorded at most once and never erased, so the lane only ever
-/// gains bits and recording one is a `fetch_or`. Every combination is a progress, so the lane
+/// slot, and it is over. Each recorded at most once and never erased, so the field only ever
+/// gains bits and recording one is a `fetch_or`. Every combination is a progress, so the field
 /// is closed under OR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -39,5 +39,5 @@ impl Progress {
     }
 }
 
-// Recording is OR: the lane is closed under it, which is what lets a record be one `fetch_or`.
+// Recording is OR: the field is closed under it, which is what lets a record be one `fetch_or`.
 or_closed!(Progress);

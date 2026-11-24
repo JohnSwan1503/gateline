@@ -342,10 +342,10 @@ fn a_batch_grows_to_the_least_weight_any_member_will_carry() {
     assert_eq!(pool.status().weight(), 26);
 }
 
-/// The weight lane of a group is sixteen bits, and a batch stops short of it: before, two
-/// members of forty thousand carried into the slot lane beside it.
+/// The weight field of a group is sixteen bits, and a batch stops short of it: before, two
+/// members of forty thousand carried into the slot field beside it.
 #[test]
-fn a_batch_never_outgrows_its_weight_lane() {
+fn a_batch_never_outgrows_its_weight_field() {
     let (pool, mut scheduler) = with_weight_limits([u32::MAX; 4]);
     let write = Submission::new(Profile::write_batched(), "work").with_key(9);
     let _tickets: Vec<_> = [40_000, 25_535, 1, u16::MAX]

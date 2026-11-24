@@ -15,7 +15,7 @@ use crate::{
     },
 };
 
-/// Whose the cell is right now. A state machine rather than a bit lane: every move is one
+/// Whose the cell is right now. A state machine rather than a bit field: every move is one
 /// compare-and-swap that only the party in turn can win.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]

@@ -943,9 +943,9 @@ fn a_word_read_before_a_waiter_left_claims_nobody_who_came_after() {
     drop((held, scheduler, second));
 }
 
-/// The lanes of the word hold what they are given, whole, with every lane full.
+/// The fields of the word hold what they are given, whole, with every field full.
 #[test]
-fn the_waiters_word_keeps_each_lane_whole() {
+fn the_waiters_word_keeps_each_field_whole() {
     let cases = [
         (u16::MAX, Priority::Critical, u16::MAX, u16::MAX),
         (1, Priority::BestEffort, 0, 0),

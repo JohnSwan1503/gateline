@@ -11,7 +11,7 @@ use crate::{
 
 /// How producers wake the one scheduler without a lock and without a lost wakeup. Two bits:
 /// parked, set by the scheduler just before it sleeps, and rung, set by a producer just after
-/// it pushes. Every combination is a state, so the lane is closed under OR, and within one
+/// it pushes. Every combination is a state, so the field is closed under OR, and within one
 /// pass each bit goes on once, so recording either is a `fetch_or`. Like
 /// [`History`](crate::request::History), the enum is the state and [`AtomicParkState`] moves it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -58,7 +58,7 @@ impl ParkState {
     }
 }
 
-// Recording is OR: the lane is closed under it, which is what lets a record be one `fetch_or`.
+// Recording is OR: the field is closed under it, which is what lets a record be one `fetch_or`.
 or_closed!(ParkState);
 
 const _: () = {

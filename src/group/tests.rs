@@ -138,7 +138,7 @@ fn bits_round_group_every_group() {
 }
 
 #[test]
-fn lanes_sit_where_the_docs_say() {
+fn fields_sit_where_the_docs_say() {
     let group = Group::new(Sharing::Any, 2);
     let bits = group.to_bits();
     assert_eq!(group.with_member().to_bits(), bits + members_field(1));

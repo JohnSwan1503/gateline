@@ -28,7 +28,7 @@ use crate::{
 };
 
 /// Who is at the slot. Two bits: registering, the poller is writing its waker; waking, the
-/// finisher is taking it. Every combination is a state, so the lane is closed under OR, and
+/// finisher is taking it. Every combination is a state, so the field is closed under OR, and
 /// `Crossed` is the one that matters: a wake arrived while a registration was under way, so
 /// the registrar, who holds the slot, wakes the waker itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,10 +64,10 @@ impl WakerState {
     }
 }
 
-// Recording is OR: the lane is closed under it.
+// Recording is OR: the field is closed under it.
 or_closed!(WakerState);
 
-/// Word left for the finisher at the slot: wake again. A third bit, beside the lane's two and
+/// Word left for the finisher at the slot: wake again. A third bit, beside the field's two and
 /// never without `Waking`. A wake that finds another finisher holding the slot sets it, by a
 /// compare-and-swap from `Waking` alone, which lands only while the slot is still held; and
 /// whoever holds the slot clears it as it lets go, in the same instruction: a wake, which

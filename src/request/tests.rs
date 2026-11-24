@@ -198,7 +198,7 @@ fn bits_round_group_every_request() {
 }
 
 #[test]
-fn lanes_sit_where_the_docs_say() {
+fn fields_sit_where_the_docs_say() {
     let waiting = Request::new(COMMIT);
     assert_eq!(waiting.to_bits(), profile_field(COMMIT.to_bits()));
     assert_eq!(
@@ -250,7 +250,7 @@ fn from_bits_rejects_junk() {
 }
 
 #[test]
-fn profile_lane_moves_without_touching_the_seat() {
+fn profile_field_moves_without_touching_the_seat() {
     let request = AtomicRequest::new(Request::new(COMMIT).attached(Role::Member, 42));
     assert_eq!(request.promote(Priority::Interactive).profile(), COMMIT);
     let now = request.load();
@@ -329,7 +329,7 @@ fn detach_clears_the_seat_in_one_move_and_leaves_a_valid_word() {
 }
 
 #[test]
-fn monotone_lanes_bound_the_retries() {
+fn monotone_fields_bound_the_retries() {
     for _ in 0..if cfg!(miri) { 5 } else { 50 } {
         let request = Arc::new(AtomicRequest::new(Request::new(COMMIT)));
         let movers: Vec<_> = [

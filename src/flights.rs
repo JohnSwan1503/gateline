@@ -9,7 +9,7 @@
 //! of slots, a key's slot picked by a hash of the key.
 //!
 //! ```text
-//! bits    lane      moves
+//! bits    field      moves
 //!  0..16  leader    the request leading the flight kept here, or zero; set by a
 //!                   compare-and-swap from a word of zero, its caller's, or from the
 //!                   scheduler's one hold by the scheduler; cleared with the list as the
@@ -65,10 +65,10 @@
 //!
 //! ## A batch that boards
 //!
-//! A slot with no flight in it has its leader's lane at zero, and the scheduler, which holds
+//! A slot with no flight in it has its leader's field at zero, and the scheduler, which holds
 //! the key of every group it has open, may say more there of one such group: a batch it is
-//! holding back to grow. The lane of the latest joiner then counts the seats the batch has
-//! left, in its low byte, with the batch's cap in its high byte; the lane of the priority a
+//! holding back to grow. The field of the latest joiner then counts the seats the batch has
+//! left, in its low byte, with the batch's cap in its high byte; the field of the priority a
 //! flight waits at says the batch's; and the tag is its key's.
 //!
 //! A pass could do nothing for a request that joins such a batch but seat it. So the
@@ -205,7 +205,7 @@ impl FlightView {
     }
 }
 
-/// Where a boarding batch's cap begins: the high byte of the latest joiner's lane.
+/// Where a boarding batch's cap begins: the high byte of the latest joiner's field.
 const CAP_SHIFT: u32 = TOP_SHIFT + 8;
 /// A batch with no cap, as its cap and as its seats, which then never run out.
 const PLENTY: u8 = u8::MAX;

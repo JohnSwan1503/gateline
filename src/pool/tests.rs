@@ -2016,7 +2016,7 @@ fn a_request_at_the_limit_turns_readers_away_and_carries_on() {
 #[test]
 #[cfg(not(debug_assertions))] // a debug assertion catches it first
 fn a_second_complete_is_nothing_and_a_made_up_one_is_wrong_counts_and_nothing_worse() {
-    /// The pool status's weight lane, full: thirty-one bits.
+    /// The pool status's weight field, full: thirty-one bits.
     const WEIGHT_ALL: u32 = (1 << 31) - 1;
     let best_effort = Priority::BestEffort;
     let now = Instant::now();

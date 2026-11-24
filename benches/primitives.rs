@@ -8,7 +8,7 @@
 //! `ns/op` is what one thread spends per operation, and for loads it is throughput, not
 //! latency, since independent loads overlap; `Mops/s` is what the word sustains in total.
 //! `allocs/op` and `bytes/op` are what the whole process allocated during the median round's
-//! span, by every thread, per operation: the lane rows should read zero, and the pool rows
+//! span, by every thread, per operation: the field rows should read zero, and the pool rows
 //! are what one request costs the scheduler thread.
 
 use std::{
@@ -1007,7 +1007,7 @@ fn main() {
     threads.retain(|&t| t <= cpus);
     threads.sort_unstable();
     threads.dedup();
-    // Joins hand out tickets in a sixteen-bit lane; keep a round under it.
+    // Joins hand out tickets in a sixteen-bit field; keep a round under it.
     let group_iters = (60_000 / cpus.max(8)).max(1);
 
     let mut rows = Vec::new();

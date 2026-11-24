@@ -1158,7 +1158,7 @@ fn fly_by<P, A>(
     // own, and a flight has one answer for everyone on it.
     if !shared.terms.rides()
         || !sharing.coalesces()
-        || node.batch_max() != u16::MAX
+        || node.max_batch_size() != u16::MAX
         || matches!(profile.access(), Access::Exclusive)
     {
         return Err(());

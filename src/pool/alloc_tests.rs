@@ -115,7 +115,7 @@ fn solo(pool: &Pool<P, A>, scheduler: &mut Scheduler<P, A>, now: Instant) {
 /// Three identical keyed reads, start to finish, on this thread: the first leads a trip and
 /// the other two ride it, which the dispatch checks before completing it as `solo` does.
 fn ride(pool: &Pool<P, A>, scheduler: &mut Scheduler<P, A>, now: Instant) {
-    let read = Submission::new(Profile::read(), "ride").keyed(7);
+    let read = Submission::new(Profile::read(), "ride").with_key(7);
     let tickets = [(); 3].map(|()| pool.submit(read));
     scheduler.tick(now, &mut |departure| {
         assert_eq!(pool.members(&departure).count(), 3);

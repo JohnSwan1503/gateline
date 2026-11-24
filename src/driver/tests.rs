@@ -70,7 +70,7 @@ fn a_driver_serves_callers_until_stopped() {
     let (pool, handle) = serve(2);
     // Identical reads ride one another and share one answer, so a read's payload is its key.
     let mut tickets: Vec<Ticket<'_, u64, u64>> = (0..20u64)
-        .map(|i| pool.submit(Submission::new(Profile::read(), i % 4).keyed(i % 4)))
+        .map(|i| pool.submit(Submission::new(Profile::read(), i % 4).with_key(i % 4)))
         .collect();
     for (i, ticket) in tickets.iter_mut().enumerate() {
         assert_eq!(answer(settled(ticket)), 2 * (i as u64 % 4));
@@ -90,12 +90,15 @@ fn callers_on_many_threads_share_one_driver() {
                 for i in 0..if cfg!(miri) { 6u64 } else { 50 } {
                     // Identical reads ride one another, so a read's payload is its key.
                     let (payload, submission) = if i % 2 == 0 {
-                        (i % 4, Submission::new(Profile::read(), i % 4).keyed(i % 4))
+                        (
+                            i % 4,
+                            Submission::new(Profile::read(), i % 4).with_key(i % 4),
+                        )
                     } else {
                         let payload = caller * 1000 + i;
                         (
                             payload,
-                            Submission::new(Profile::write(), payload).keyed(caller),
+                            Submission::new(Profile::write(), payload).with_key(caller),
                         )
                     };
                     let mut ticket = pool.submit(submission);

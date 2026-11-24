@@ -119,7 +119,7 @@ impl Database {
 
     /// A read: callers asking the same query at the same moment share one run of it.
     async fn read(&self, sql: &str) -> Result<String, Unavailable> {
-        let asked = Submission::new(Profile::read(), ()).keyed_by(sql);
+        let asked = Submission::new(Profile::read(), ()).with_hashed_key(sql);
         // Whoever asks first runs the query, on the connection of the slot it is given.
         let rows = self.pool.share(asked, |slot| self.run(slot, sql)).await?;
         Ok(rows)

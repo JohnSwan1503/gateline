@@ -463,7 +463,7 @@ fn room_that_came_as_a_flights_leader_wrote_itself_in_sends_the_flight_off() {
     shared
         .requests
         .get(index)
-        .reset_as(&Submission::new(profile, ()).keyed(7), 0, true);
+        .reset_as(&Submission::new(profile, ()).with_key(7), 0, true);
     assert!(shared.flights.claim(7, index).is_ok());
     assert_eq!(
         wait_or_land(shared, index, profile, 7, 1, false, Instant::now),
@@ -1094,7 +1094,7 @@ fn a_leader_that_comes_to_rest_under_a_flight_moved_up_rings_to_be_seated() {
     shared
         .requests
         .get(index)
-        .reset_as(&Submission::new(profile, ()).keyed(7), 0, true);
+        .reset_as(&Submission::new(profile, ()).with_key(7), 0, true);
     assert!(shared.flights.claim(7, index).is_ok());
     shared.flights.wait(7, profile.priority().index() as u8);
     shared.requests.get(index).lease().wait_flight();

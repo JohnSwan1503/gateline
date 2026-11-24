@@ -89,7 +89,8 @@ fn threaded_keyed_riders_read_in_place() {
                     for i in 0..ROUNDS {
                         let key = (i + t) % 2 + 1;
                         let mut ticket = loop {
-                            let t = pool.submit(Submission::new(Profile::read(), key).keyed(key));
+                            let t =
+                                pool.submit(Submission::new(Profile::read(), key).with_key(key));
                             if t.index() != 0 {
                                 break t;
                             }

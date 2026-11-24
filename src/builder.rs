@@ -147,7 +147,7 @@ impl<P, A> Builder<P, A> {
 
     /// Let work at `urgency` in only while the work that holds slots weighs less than
     /// `weight` in all, by the weights its callers gave it
-    /// ([`Submission::weighing`](crate::Submission::weighing),
+    /// ([`Submission::with_weight`](crate::Submission::with_weight),
     /// [`Pool::acquire_weighted`]). The work let in is not itself counted against the limit, so
     /// the total can pass it by one piece of work.
     ///

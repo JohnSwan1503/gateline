@@ -54,7 +54,7 @@ fn cx() -> Context<'static> {
 }
 
 fn work(weight: u16) -> Submission<P> {
-    Submission::new(Profile::write(), "work").weighing(weight)
+    Submission::new(Profile::write(), "work").with_weight(weight)
 }
 
 fn at(urgency: Priority) -> Profile {
@@ -165,7 +165,8 @@ fn each_urgency_goes_by_its_own_mark() {
 
     // Thirty-six is over interactive work's mark too. Critical work has none.
     let next = pool.submit(work(1));
-    let critical = pool.submit(Submission::new(at(Priority::Critical), "work").weighing(u16::MAX));
+    let critical =
+        pool.submit(Submission::new(at(Priority::Critical), "work").with_weight(u16::MAX));
     let departures = tick(&mut scheduler);
     assert_eq!(departures.len(), 1);
     assert_eq!(departures[0].leader, critical.index());
@@ -255,14 +256,14 @@ fn a_fast_path_turned_away_by_the_weight_leaves_none_behind() {
 #[test]
 fn a_batch_weighs_what_its_members_do_and_riders_weigh_nothing() {
     let (pool, mut scheduler) = marked([u32::MAX; 4]);
-    let write = Submission::new(Profile::write_batched(), "work").keyed(9);
+    let write = Submission::new(Profile::write_batched(), "work").with_key(9);
     let _batch: Vec<_> = [3, 4, 5]
         .into_iter()
-        .map(|weight| pool.submit(write.weighing(weight)))
+        .map(|weight| pool.submit(write.with_weight(weight)))
         .collect();
     let read = Submission::new(Profile::read(), "work")
-        .keyed(7)
-        .weighing(6);
+        .with_key(7)
+        .with_weight(6);
     let _riders: Vec<_> = (0..3).map(|_| pool.submit(read)).collect();
     let departures = tick(&mut scheduler);
     assert_eq!(departures.len(), 2);
@@ -291,16 +292,16 @@ fn a_batch_weighs_what_its_members_do_and_riders_weigh_nothing() {
 #[test]
 fn a_batch_grows_to_the_least_weight_any_member_will_carry() {
     let (pool, mut scheduler) = marked([u32::MAX; 4]);
-    let write = Submission::new(Profile::write_batched(), "work").keyed(9);
+    let write = Submission::new(Profile::write_batched(), "work").with_key(9);
     let tickets: Vec<_> = [
-        write.weighing(4),
-        write.weighing(4).carrying_at_most(10),
+        write.with_weight(4),
+        write.with_weight(4).with_max_batch_weight(10),
         // Would make twelve: over what the second member will carry. It leads the next trip.
-        write.weighing(4),
-        write.weighing(4),
+        write.with_weight(4),
+        write.with_weight(4),
         // Heavier than its own cap: it travels with nothing else.
-        write.weighing(9).carrying_at_most(5),
-        write.weighing(1),
+        write.with_weight(9).with_max_batch_weight(5),
+        write.with_weight(1),
     ]
     .into_iter()
     .map(|submission| pool.submit(submission))
@@ -339,10 +340,10 @@ fn a_batch_grows_to_the_least_weight_any_member_will_carry() {
 #[test]
 fn a_batch_never_outgrows_its_weight_lane() {
     let (pool, mut scheduler) = marked([u32::MAX; 4]);
-    let write = Submission::new(Profile::write_batched(), "work").keyed(9);
+    let write = Submission::new(Profile::write_batched(), "work").with_key(9);
     let _tickets: Vec<_> = [40_000, 25_535, 1, u16::MAX]
         .into_iter()
-        .map(|weight| pool.submit(write.weighing(weight)))
+        .map(|weight| pool.submit(write.with_weight(weight)))
         .collect();
     let departures = tick(&mut scheduler);
     let weights: Vec<u16> = departures
@@ -367,8 +368,8 @@ fn a_batch_full_by_weight_is_not_held_back_to_grow() {
     let (pool, mut scheduler) = marked([u32::MAX; 4]);
     scheduler.policy_mut().batch_linger = Duration::from_secs(1);
     let write = Submission::new(Profile::write_batched(), "work");
-    let full = pool.submit(write.keyed(1).weighing(8).carrying_at_most(8));
-    let room = pool.submit(write.keyed(2).weighing(7).carrying_at_most(8));
+    let full = pool.submit(write.with_key(1).with_weight(8).with_max_batch_weight(8));
+    let room = pool.submit(write.with_key(2).with_weight(7).with_max_batch_weight(8));
     let departures = tick(&mut scheduler);
     assert_eq!(
         departures.len(),
@@ -394,12 +395,12 @@ fn what_passes_a_fence_and_the_job_behind_it_move_no_weight() {
         Sharing::Unshared,
         Priority::Interactive,
     );
-    let _job = pool.submit(Submission::new(exclusive, "job").weighing(500));
+    let _job = pool.submit(Submission::new(exclusive, "job").with_weight(500));
     assert!(
         tick(&mut scheduler).is_empty(),
         "the fence is up, and drains"
     );
-    let _probe = pool.submit(Submission::new(at(Priority::Critical), "probe").weighing(700));
+    let _probe = pool.submit(Submission::new(at(Priority::Critical), "probe").with_weight(700));
     let passing = tick(&mut scheduler);
     assert_eq!(passing.len(), 1, "the probe passes the fence");
     assert!(passing[0].bypass);
@@ -430,9 +431,9 @@ fn work_a_caller_leads_is_weighed_as_it_is_for_a_runner() {
             _ => None,
         }
     }
-    let write = Submission::new(Profile::write_batched(), "work").keyed(9);
-    let mut a = pool.enter(write.weighing(6));
-    let mut b = pool.enter(write.weighing(5));
+    let write = Submission::new(Profile::write_batched(), "work").with_key(9);
+    let mut a = pool.enter(write.with_weight(6));
+    let mut b = pool.enter(write.with_weight(5));
     let mut c = pool.enter(work(1));
     tick(&mut scheduler);
     let lead = poll(&mut a).expect("the first leads the batch");

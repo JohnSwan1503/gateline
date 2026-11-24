@@ -51,10 +51,10 @@ pub struct Submission<P> {
     pub weight: u16,
     /// The most members this caller will share a trip with, itself included. A trip's cap is
     /// the least any member asked for.
-    pub batch_max: u16,
+    pub max_batch_size: u16,
     /// The most a trip this caller is batched into may weigh, itself included. A trip's cap is
     /// the least any member asked for.
-    pub weight_max: u16,
+    pub max_batch_weight: u16,
     /// What the runner takes, by the request's index, to perform the work.
     pub payload: P,
 }
@@ -67,8 +67,8 @@ impl<P> Submission<P> {
             profile,
             key: 0,
             weight: 1,
-            batch_max: u16::MAX,
-            weight_max: u16::MAX,
+            max_batch_size: u16::MAX,
+            max_batch_weight: u16::MAX,
             payload,
         }
     }
@@ -81,15 +81,15 @@ impl<P> Submission<P> {
     /// its answer. Keys are compared whole, so two that differ never share. A key that is a
     /// number already, a row's id, is exact. One made by hashing something longer is as
     /// distinct as the hash, and a hash that someone outside can predict lets them aim two
-    /// requests at one answer; [`keyed_by`](Submission::keyed_by) hashes under a key of the
+    /// requests at one answer; [`with_hashed_key`](Submission::with_hashed_key) hashes under a key of the
     /// process's own.
     // Not `const`: moving the payload out of `self` leaves a remainder whose drop a const fn
     // may not evaluate, since `P` may have one.
-    pub fn keyed(self, key: u64) -> Submission<P> {
+    pub fn with_key(self, key: u64) -> Submission<P> {
         Submission { key, ..self }
     }
 
-    /// Keyed by `key` itself: [`keyed`](Submission::keyed) with what it hashes to, for a key
+    /// Keyed by `key` itself: [`with_key`](Submission::with_key) with what it hashes to, for a key
     /// that is not a number already, a path, or a tenant and a row.
     ///
     /// The hash is the one a `HashMap` uses, under a key drawn at random once a process. So
@@ -97,7 +97,7 @@ impl<P> Submission<P> {
     /// choose keys that collide. Two different keys in flight together share an answer only
     /// if all sixty-four bits of their hashes agree: once in 2^64 for a pair. Work that cannot
     /// have that is named by a number with no hash between, through
-    /// [`keyed`](Submission::keyed).
+    /// [`with_key`](Submission::with_key).
     ///
     /// ```
     /// use gateline::{
@@ -105,37 +105,43 @@ impl<P> Submission<P> {
     ///     profile::Profile,
     /// };
     ///
-    /// let read = |path: &str| Submission::new(Profile::read(), ()).keyed_by(path);
+    /// let read = |path: &str| Submission::new(Profile::read(), ()).with_hashed_key(path);
     /// assert_eq!(read("users/7").key, read("users/7").key);
     /// assert_ne!(read("users/7").key, read("users/8").key);
     /// // Never zero, which is no key.
     /// assert_ne!(read("").key, 0);
     /// ```
-    pub fn keyed_by<K: Hash + ?Sized>(self, key: &K) -> Submission<P> {
-        self.keyed(hashed(key))
+    pub fn with_hashed_key<K: Hash + ?Sized>(self, key: &K) -> Submission<P> {
+        self.with_key(hashed(key))
     }
 
     /// Weighing `weight` rather than one.
-    pub fn weighing(self, weight: u16) -> Submission<P> {
+    pub fn with_weight(self, weight: u16) -> Submission<P> {
         Submission { weight, ..self }
     }
 
     /// Batched only into a trip of at most `batch_max` members, this request among them.
-    pub fn sharing_at_most(self, batch_max: u16) -> Submission<P> {
-        Submission { batch_max, ..self }
+    pub fn with_max_batch_size(self, batch_max: u16) -> Submission<P> {
+        Submission {
+            max_batch_size: batch_max,
+            ..self
+        }
     }
 
     /// Batched only into a trip that weighs at most `weight_max` with this request aboard: a
-    /// cap on a batch by what it carries, as [`sharing_at_most`](Submission::sharing_at_most)
+    /// cap on a batch by what it carries, as [`with_max_batch_size`](Submission::with_max_batch_size)
     /// is by how many. The request's own weight is not held to it: heavier than the cap, it
     /// leads a trip nothing else is batched into.
-    pub fn carrying_at_most(self, weight_max: u16) -> Submission<P> {
-        Submission { weight_max, ..self }
+    pub fn with_max_batch_weight(self, weight_max: u16) -> Submission<P> {
+        Submission {
+            max_batch_weight: weight_max,
+            ..self
+        }
     }
 }
 
 /// What `key` hashes to under the process's own hasher, the one every
-/// [`Submission::keyed_by`] goes through, so equal keys agree whichever thread hashes them.
+/// [`Submission::with_hashed_key`] goes through, so equal keys agree whichever thread hashes them.
 /// Never zero, which is no key.
 fn hashed<K: Hash + ?Sized>(key: &K) -> u64 {
     static HASHER: OnceLock<RandomState> = OnceLock::new();
@@ -236,9 +242,9 @@ impl Node {
         self.key.store(submission.key, Ordering::Relaxed);
         self.weight.store(submission.weight, Ordering::Relaxed);
         self.batch_max
-            .store(submission.batch_max, Ordering::Relaxed);
+            .store(submission.max_batch_size, Ordering::Relaxed);
         self.weight_max
-            .store(submission.weight_max, Ordering::Relaxed);
+            .store(submission.max_batch_weight, Ordering::Relaxed);
         self.leader.store(leader, Ordering::Relaxed);
         self.next.store(0, Ordering::Relaxed);
         self.lease.reset(leased);
@@ -322,12 +328,12 @@ impl Node {
     }
 
     #[inline]
-    pub fn batch_max(&self) -> u16 {
+    pub fn max_batch_size(&self) -> u16 {
         self.batch_max.load(Ordering::Relaxed)
     }
 
     #[inline]
-    pub fn weight_max(&self) -> u16 {
+    pub fn max_batch_weight(&self) -> u16 {
         self.weight_max.load(Ordering::Relaxed)
     }
 

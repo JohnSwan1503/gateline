@@ -39,8 +39,8 @@ pub enum Sharing {
     /// answer. A batch forms while waiting for a slot, never joins one in flight, may be held
     /// back briefly to let it grow ([`Policy::batch_linger`](crate::Policy::batch_linger)), and
     /// never holds more members, or more weight, than any member asked for
-    /// ([`Submission::sharing_at_most`](crate::Submission::sharing_at_most),
-    /// [`Submission::carrying_at_most`](crate::Submission::carrying_at_most)). A batchable
+    /// ([`Submission::with_max_batch_size`](crate::Submission::with_max_batch_size),
+    /// [`Submission::with_max_batch_weight`](crate::Submission::with_max_batch_weight)). A batchable
     /// request submitted without a key shares nothing: it goes as a trip of its own.
     Batch = 0b10,
     /// Whichever of the two the pool can arrange: ride an identical request already in flight

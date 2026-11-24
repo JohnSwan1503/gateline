@@ -3,7 +3,7 @@
 //! The core is sans-io. It never sleeps, never spawns, and never reads a clock it was not
 //! handed. [`Scheduler::tick`] does one round of work by the clock it is given, read only if
 //! the pass has something timed to decide, and says when it next has something timed to do;
-//! [`Scheduler::park`] says whether the thread may sleep; [`Pool::on_ring`] is how a producer
+//! [`Scheduler::park`] says whether the thread may sleep; [`Pool::on_notify`] is how a producer
 //! wakes it. A driver is the thin loop around those three: it decides when to call `tick` and
 //! how to wait, and nothing else. Both drivers hand `tick` the function `Instant::now`, so an
 //! idle pass, or one that admits and sends unkeyed, untimed work, reads no clock.
@@ -118,7 +118,7 @@ where
     let wake = thread.thread().clone();
     let stamp = Arc::clone(&control);
     pool.hand_clock(Instant::now);
-    pool.on_ring(move || {
+    pool.on_notify(move || {
         // Only the ring that found the thread parked comes here, and it is about to make a
         // futex call: one clock read and one store beside it are nothing.
         stamp

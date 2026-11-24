@@ -194,15 +194,18 @@ fn a_give_back_rings_only_when_it_brings_the_weight_under_a_waiting_ranks_mark()
 
     drop(two);
     assert!(
-        !pool.bell().is_notified(),
+        !pool.park_state().is_notified(),
         "seven in flight: nothing deferred work can use"
     );
     // An interactive lease is not held back by the mark below it, nor by deferred work's weight
     // mark; its give-back leaves seven again.
     drop(fast(&pool, Profile::write(), 50));
-    assert!(!pool.bell().is_notified());
+    assert!(!pool.park_state().is_notified());
     drop(three);
-    assert!(pool.bell().is_notified(), "four in flight: under the mark");
+    assert!(
+        pool.park_state().is_notified(),
+        "four in flight: under the mark"
+    );
     tick(&mut scheduler);
     let lease = granted(&mut deferred);
     assert!(lease.queued());
@@ -268,10 +271,10 @@ fn a_batch_weighs_what_its_members_do_and_riders_weigh_nothing() {
     let dispatches = tick(&mut scheduler);
     assert_eq!(dispatches.len(), 2);
     assert_eq!(pool.members(&dispatches[0]).count(), 3);
-    assert_eq!(pool.trip(dispatches[0].group).weight(), 12, "3 + 4 + 5");
+    assert_eq!(pool.group(dispatches[0].group).weight(), 12, "3 + 4 + 5");
     assert_eq!(pool.members(&dispatches[1]).count(), 3);
     assert_eq!(
-        pool.trip(dispatches[1].group).weight(),
+        pool.group(dispatches[1].group).weight(),
         6,
         "the leader's: no work is done for a rider"
     );
@@ -281,7 +284,7 @@ fn a_batch_weighs_what_its_members_do_and_riders_weigh_nothing() {
     let _late = pool.submit(read);
     assert!(tick(&mut scheduler).is_empty());
     assert_eq!(
-        pool.trip(dispatches[1].group).member_count(),
+        pool.group(dispatches[1].group).member_count(),
         4,
         "it joined"
     );
@@ -316,7 +319,7 @@ fn a_batch_grows_to_the_least_weight_any_member_will_carry() {
         .map(|dispatch| {
             (
                 pool.members(dispatch).count(),
-                pool.trip(dispatch.group).weight(),
+                pool.group(dispatch.group).weight(),
             )
         })
         .collect();
@@ -352,7 +355,7 @@ fn a_batch_never_outgrows_its_weight_lane() {
     let dispatches = tick(&mut scheduler);
     let weights: Vec<u16> = dispatches
         .iter()
-        .map(|dispatch| pool.trip(dispatch.group).weight())
+        .map(|dispatch| pool.group(dispatch.group).weight())
         .collect();
     assert_eq!(
         weights,
@@ -360,7 +363,7 @@ fn a_batch_never_outgrows_its_weight_lane() {
         "full to the unit, and no further"
     );
     for dispatch in &dispatches {
-        assert_eq!(pool.trip(dispatch.group).slot(), dispatch.slot);
+        assert_eq!(pool.group(dispatch.group).slot(), dispatch.slot);
         pool.complete(dispatch);
     }
     tick(&mut scheduler);

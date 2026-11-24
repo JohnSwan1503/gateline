@@ -59,7 +59,7 @@ fn answer(outcome: Outcome<'_, u64, u64>) -> u64 {
 
 fn wait_until_parked(pool: &Pool<u64, u64>) {
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !pool.bell().is_parked() {
+    while !pool.park_state().is_parked() {
         assert!(Instant::now() < deadline, "the driver never parked");
         thread::yield_now();
     }
@@ -127,7 +127,7 @@ fn an_idle_driver_parks_and_a_stop_wakes_it() {
     let (pool, handle) = serve(1);
     wait_until_parked(&pool);
     thread::sleep(Duration::from_millis(5));
-    assert!(pool.bell().is_parked(), "still asleep: nothing to do");
+    assert!(pool.park_state().is_parked(), "still asleep: nothing to do");
     let asked = Instant::now();
     handle.stop();
     handle.join().unwrap();
@@ -252,7 +252,7 @@ fn a_stop_ends_a_long_spin_at_once() {
     drop(ticket);
     thread::sleep(Duration::from_millis(100));
     assert!(
-        !pool.bell().is_parked(),
+        !pool.park_state().is_parked(),
         "spinning still, 100 ms into a spin of 600"
     );
     let asked = Instant::now();

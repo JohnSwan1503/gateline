@@ -195,7 +195,7 @@ fn an_idle_task_parks_and_a_stop_wakes_it() {
     block_on(async {
         let (pool, handle) = serve(1);
         tokio::time::sleep(Duration::from_millis(5)).await;
-        assert!(pool.bell().is_parked(), "nothing to do: it sleeps");
+        assert!(pool.park_state().is_parked(), "nothing to do: it sleeps");
         let asked = Instant::now();
         handle.stop();
         handle.join().await.unwrap();
@@ -212,7 +212,7 @@ fn a_task_that_ends_leaves_no_waker_behind() {
         let wake = Arc::clone(&handle.wake);
         tokio::time::sleep(Duration::from_millis(5)).await;
         assert!(
-            pool.bell().is_parked(),
+            pool.park_state().is_parked(),
             "waiting, with its waker in the slot"
         );
         handle.stop();
@@ -226,7 +226,7 @@ fn a_task_that_ends_leaves_no_waker_behind() {
         let wake = Arc::clone(&handle.wake);
         tokio::time::sleep(Duration::from_millis(5)).await;
         assert!(
-            pool.bell().is_parked(),
+            pool.park_state().is_parked(),
             "waiting, with its waker in the slot"
         );
         handle.task.abort();
@@ -721,7 +721,11 @@ fn tasks_that_share_slots(slots: u16, tasks: usize, combining: bool) -> (usize, 
             peak.load(Ordering::Acquire) <= usize::from(slots),
             "never over"
         );
-        assert_eq!(pool.shared().alone.waiter(), 0, "nobody left waiting alone");
+        assert_eq!(
+            pool.shared().sole_waiter.waiter(),
+            0,
+            "nobody left waiting alone"
+        );
         (
             handed.load(Ordering::Relaxed),
             granted.load(Ordering::Relaxed),

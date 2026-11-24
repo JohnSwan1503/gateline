@@ -542,7 +542,7 @@ fn opportunistic_work_is_refused_while_a_lessees_add_is_in_flight() {
     // The lessee's add, not yet undone (emulated by an add that stays, for this one pass).
     let in_flight =
         pool.shared()
-            .ledger
+            .status
             .take(Priority::Critical, 1, crate::ledger::Limit::slots(u16::MAX));
     assert!(in_flight.is_ok());
     assert!(tick(&mut scheduler).is_empty());
@@ -551,7 +551,7 @@ fn opportunistic_work_is_refused_while_a_lessees_add_is_in_flight() {
         "refused for a count held across both looks"
     );
     // The undo.
-    let undone = pool.shared().ledger.release(1);
+    let undone = pool.shared().status.release(1);
     assert!(!undone.awaited(), "and nobody is told: nothing waits");
     drop(held);
 }
@@ -752,7 +752,7 @@ fn cost_while_a_lower_rank_waits(waiting: bool, n: u32) -> (Duration, usize, u32
                 })
             };
             let wake = thread.thread().clone();
-            pool.on_ring(move || wake.unpark());
+            pool.on_notify(move || wake.unpark());
             ready.wait();
             thread
         };

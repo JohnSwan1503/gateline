@@ -8,7 +8,7 @@ use crate::{
 };
 
 impl<Req, Res> Pool<Req, Res> {
-    /// The work `dispatch` names, for the runner that performs it: what each request aboard
+    /// The work `dispatch` names, for the runner that performs it: what each of its requests
     /// asked for, somewhere to put each one's response, and the slot, which goes back when the
     /// [`Job`] is dropped. Once for each dispatch the dispatch closure is handed.
     ///
@@ -33,7 +33,7 @@ impl<Req, Res> Pool<Req, Res> {
     ///     profile::Profile,
     /// };
     ///
-    /// // The scheduler is passed by hand here, and hands the one dispatch to this thread.
+    /// // The scheduler is ticked by hand here, and hands the one dispatch to this thread.
     /// let (pool, mut scheduler) = Pool::<String, usize>::builder(8).build();
     /// let mut ticket = pool.submit(Submission::new(Profile::write(), "hello".to_string()));
     /// let mut dispatches = Vec::new();
@@ -46,15 +46,15 @@ impl<Req, Res> Pool<Req, Res> {
     ///         let _ = member.respond(text.len());
     ///     }
     /// }
-    /// // Everyone aboard is told, and the slot goes back.
+    /// // Everyone who joined is told, and the slot goes back.
     /// drop(job);
     ///
     /// scheduler.tick(Instant::now(), &mut |_| unreachable!());
     /// let mut cx = Context::from_waker(Waker::noop());
-    /// let Poll::Ready(Outcome::Done(answer)) = ticket.poll(&mut cx) else {
-    ///     panic!("answered")
+    /// let Poll::Ready(Outcome::Done(response)) = ticket.poll(&mut cx) else {
+    ///     panic!("responded to")
     /// };
-    /// assert_eq!(*answer, 5);
+    /// assert_eq!(*response, 5);
     /// ```
     ///
     /// Under a driver the dispatch closure is handed each dispatch, and passes it to
@@ -70,7 +70,7 @@ impl<Req, Res> Pool<Req, Res> {
 /// Work a runner was handed, and holds a slot for: one request, or several that share the
 /// slot as a batch. From [`Pool::job`].
 ///
-/// The runner reads what each [member](Job::members) asked for, does the work, and answers
+/// The runner reads what each [member](Job::members) asked for, does the work, and responds to
 /// them. Dropping the job ends it: every member reads its response, or
 /// [`Outcome::NoResponse`](crate::Outcome::NoResponse) if it was given none, and the slot
 /// goes back to the pool. That happens however the runner leaves, so work that panics or
@@ -78,7 +78,7 @@ impl<Req, Res> Pool<Req, Res> {
 ///
 /// It borrows the pool, as a [`Ticket`](crate::Ticket) does. A task that owns a handle to the
 /// pool can hold a job across its awaits.
-#[must_use = "dropping a job ends it at once: whoever it has not answered reads unanswered"]
+#[must_use = "dropping a job ends it at once: whoever it has not responded to reads no response"]
 pub struct Job<'a, Req, Res> {
     pool: &'a Pool<Req, Res>,
     dispatch: Dispatch,
@@ -96,8 +96,8 @@ impl<Req, Res> Job<'_, Req, Res> {
         &self.dispatch
     }
 
-    /// The requests aboard, in the order they joined. One, for work that shares nothing; each
-    /// request of a batch; and for identical requests that ride together, each of them,
+    /// The job's requests, in the order they joined. One, for work that shares nothing; each
+    /// request of a batch; and for identical requests that coalesce, each of them,
     /// though only the first's response is read: the rest read that one.
     pub fn members(&self) -> impl Iterator<Item = JobMember<'_, Req, Res>> + '_ {
         let pool = self.pool;
@@ -134,7 +134,7 @@ impl<Req, Res> JobMember<'_, Req, Res> {
     }
 
     /// What the request asked for, taken out to work on: `None` the second time, and for a
-    /// [ride](Pool::follow), which carries nothing.
+    /// [follower](Pool::follow), which carries nothing.
     pub fn payload(&self) -> Option<Req> {
         self.pool.payload(self.index)
     }
@@ -192,7 +192,7 @@ mod tests {
     }
 
     #[test]
-    fn a_job_answers_its_member_and_gives_the_slot_back_as_it_drops() {
+    fn a_job_responds_to_its_member_and_gives_the_slot_back_as_it_drops() {
         let (pool, mut scheduler) = Pool::<Req, Res>::new(1, 8, Policy::for_slots(1));
         let mut ticket = pool.submit(Submission::new(Profile::write(), "hello"));
         let dispatches = tick(&mut scheduler);
@@ -205,7 +205,7 @@ mod tests {
         let text = members[0].payload().expect("what it asked for");
         assert_eq!(members[0].payload(), None, "taken once");
         assert_eq!(members[0].respond(text.len()), Ok(()));
-        assert_eq!(members[0].respond(0), Err(0), "answered once");
+        assert_eq!(members[0].respond(0), Err(0), "responded to once");
         assert_eq!(pool.status().busy(), 1, "held while the job lives");
         assert!(ticket.poll(&mut cx()).is_pending());
         drop(members);
@@ -213,7 +213,7 @@ mod tests {
         assert_eq!(pool.status().busy(), 0, "the slot is back");
         tick(&mut scheduler);
         let Poll::Ready(Outcome::Done(response)) = ticket.poll(&mut cx()) else {
-            panic!("answered")
+            panic!("responded to")
         };
         assert_eq!(*response, 5);
     }
@@ -241,7 +241,7 @@ mod tests {
             .collect();
         assert_eq!(asked.len(), 3);
         for (text, member) in &asked {
-            // The last is left unanswered.
+            // The last is left with no response.
             if text.len() < 3 {
                 member.respond(text.len()).unwrap();
             }
@@ -267,7 +267,7 @@ mod tests {
         let dispatches = tick(&mut scheduler);
         let ran = catch_unwind(AssertUnwindSafe(|| {
             let job = pool.job(dispatches[0]);
-            let member = job.members().next().expect("the one aboard");
+            let member = job.members().next().expect("the one member");
             let _text = member.payload();
             panic!("the work failed");
         }));

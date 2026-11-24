@@ -1,20 +1,19 @@
 //! The pool: what callers hold, what runners call back, and what the scheduler shares with
 //! them.
 //!
-//! A caller [`submit`]s a payload and gets a [`Ticket`]. That is one slab claim, a few
-//! relaxed stores, one handoff, one push and one ring, and no reference count and no clock:
-//! wait-free. A request that finds no room while the scheduler sleeps rings nobody: it marks
-//! its rank, and whoever gives back a slot that rank may take rings for it; see `submit`. The
-//! scheduler thread forms groups and takes slots, and hands each group to a runner
-//! as a [`Dispatch`]. Under a driver that lets a caller call its dispatch, a submission that
-//! shares nothing and finds room, with nothing waiting at its priority or above, skips the push
-//! and the tick: its caller takes the slot and hands the dispatch over itself; see `submit`.
-//! The runner walks its [`members`], takes each one's [`payload`], performs the
-//! group, puts a [`respond`] for each, and calls [`complete`], which finishes and wakes the
-//! members it was sent with, gives the slot back and puts the group where the scheduler
-//! retires it, and rings only if something waits for the slot: wait-free too. The caller
-//! polls the ticket, which registers a
-//! waker and reads the word, until it reads done or rejected, and gets its response as an
+//! A caller [`submit`]s a payload and gets a [`Ticket`]. That is one slab claim, a few relaxed
+//! stores, one handoff, one push and one notification, and no reference count and no clock:
+//! wait-free. A request that finds no room while the scheduler sleeps notifies nobody: it marks its
+//! rank, and whoever gives back a slot that rank may take notifies the scheduler for it; see
+//! `submit`. The scheduler thread forms groups and takes slots, and hands each group to a runner as
+//! a [`Dispatch`]. Under a driver that lets a caller call its dispatch, a submission that shares
+//! nothing and finds room, with nothing waiting at its priority or above, skips the push and the
+//! tick: its caller takes the slot and hands the dispatch over itself; see `submit`. The runner
+//! walks its [`members`], takes each one's [`payload`], performs the group, [`respond`]s to each,
+//! and calls [`complete`], which finishes and wakes the members it was sent with, gives the slot
+//! back and puts the group where the scheduler retires it, and notifies the scheduler only if
+//! something waits for the slot: wait-free too. The caller polls the ticket, which registers a
+//! waker and reads the word, until it reads done or rejected, and gets its response as a
 //! [`Response`]: a reference into the cell, which stays put. A follower reads its leader's cell the
 //! same way, so a response is never copied and `Res` need not be `Clone`; it must be `Sync`, since
 //! readers on different threads hold a reference to it each, at once. Dropping a ticket
@@ -61,7 +60,7 @@
 //!
 //! let (pool, mut scheduler) = Pool::<&str, u32>::new(4, 64, Policy::for_slots(4));
 //!
-//! // Two callers submit identical reads; the second rides the first.
+//! // Two callers submit identical reads; the second follows the first.
 //! let mut a = pool.submit(Submission::new(Profile::read(), "row 7").with_key(7));
 //! let mut b = pool.submit(Submission::new(Profile::read(), "row 7").with_key(7));
 //!
@@ -72,7 +71,7 @@
 //! let members: Vec<u16> = pool.members(&dispatches[0]).collect();
 //! assert_eq!(members, [a.index(), b.index()]);
 //!
-//! // The runner takes the leader's payload, performs the group, answers, and says so.
+//! // The runner takes the leader's payload, performs the group, responds, and says so.
 //! let leader = dispatches[0].leader;
 //! assert_eq!(pool.payload(leader), Some("row 7"));
 //! assert_eq!(pool.respond(leader, 42), Ok(()));
@@ -81,14 +80,17 @@
 //! // The next tick finishes both callers; the follower reads the leader's response in place.
 //! scheduler.tick(Instant::now(), &mut |_| unreachable!());
 //! let mut cx = Context::from_waker(Waker::noop());
-//! let Poll::Ready(Outcome::Done(answer)) = a.poll(&mut cx) else {
-//!     panic!("answered")
+//! let Poll::Ready(Outcome::Done(response)) = a.poll(&mut cx) else {
+//!     panic!("responded to")
 //! };
 //! let Poll::Ready(Outcome::Done(shared)) = b.poll(&mut cx) else {
 //!     panic!("the follower too")
 //! };
-//! assert_eq!((*answer, *shared), (42, 42));
-//! assert!(std::ptr::eq(&*answer, &*shared), "one value, read by both");
+//! assert_eq!((*response, *shared), (42, 42));
+//! assert!(
+//!     std::ptr::eq(&*response, &*shared),
+//!     "one value, read by both"
+//! );
 //! ```
 
 #[cfg(test)]
@@ -166,10 +168,10 @@ use crate::{
 
 /// What every party holds a reference to.
 ///
-/// The two words that move, the pool status and the bell, have a cache line each, so the
-/// scheduler's look at the bell on every tick and the callers' rings do not take the pool status's
-/// line, nor any other field's, from whoever reads it next. Everything else here is written
-/// once, so the lines it shares stay in every reader's cache.
+/// The two words that move, the pool status and the park state, have a cache line each, so the
+/// scheduler's look at the park state on every tick and the callers' notifications do not take the
+/// pool status's line, nor any other field's, from whoever reads it next. Everything else here is
+/// written once, so the lines it shares stay in every reader's cache.
 pub struct Shared<Req, Res> {
     /// Each request index's node, response cell and payload cell, on a line of their own.
     pub(crate) requests: Records<Req, Res>,
@@ -181,26 +183,26 @@ pub struct Shared<Req, Res> {
     pub(crate) retired: Arc<Stack>,
     pub(crate) park_state: CachePadded<AtomicParkState>,
     pub(crate) epoch: Instant,
-    /// The scheduler's limits and `accepts`, for leases taken without it.
+    /// The scheduler's limits and `accepts`, for permits taken without it.
     pub(crate) published: PublishedPolicy,
-    /// By group index: the first member of the group as it departed, whose cell its followers
+    /// By group index: the first member of the group as it started, whose cell its followers
     /// read; the last; and whether it went to a runner that finishes them itself
     /// ([`sent_with`]). Written by the scheduler before the group's word says it has
-    /// departed, so whoever moves that word and finds it departed reads this group's.
+    /// started, so whoever moves that word and finds it started reads this group's.
     pub(crate) heads: Box<[core::sync::atomic::AtomicU64]>,
     /// The keys in flight in groups no scheduler formed, and who joined each; see
     /// [`flights`](crate::flights).
     pub(crate) flights: Flights,
-    /// The lease that waits alone, if one does; see [`lease`]. A line of its
+    /// The acquire that waits as the sole waiter, if one does; see [`acquire`]. A line of its
     /// own: it moves at every handover when two callers share a slot, and whoever gives a
     /// slot back reads it, so it must not ride on a line that moves for other reasons.
     pub(crate) sole_waiter: CachePadded<acquire::SoleWaiter>,
-    /// Did the scheduler's last tick leave the pool with no room for interactive work? A
-    /// hint, for a submission to go by before it looks at anything that moves
-    /// ([`Shared::push_submitted`]): the scheduler stores it when it changes, as a tick
-    /// ends, and a submission that reads it wrong only rings where it need not have, or
-    /// looks where it need not have. A line of its own, so that a pool that fills and
-    /// empties takes no line from whoever reads the terms.
+    /// Did the scheduler's last tick leave the pool with no room for interactive work? A hint, for
+    /// a submission to go by before it looks at anything that moves ([`Shared::push_submitted`]):
+    /// the scheduler stores it when it changes, as a tick ends, and a submission that reads it
+    /// wrong only notifies the scheduler where it need not have, or looks where it need not have. A
+    /// line of its own, so that a pool that fills and empties takes no line from whoever reads the
+    /// published policy.
     pub(crate) tight: CachePadded<core::sync::atomic::AtomicBool>,
     wake: OnceLock<Box<dyn Fn(Notifier) + Send + Sync>>,
     /// A driver's dispatch, for a thread that submits to call itself; see
@@ -220,15 +222,15 @@ pub(crate) struct RequestMeta {
     max_batch_weight: u16,
 }
 
-/// What the thread that rings does next, for a driver that would have it do the scheduler's
-/// work: worth it for a ringer that only waits for what it rang for, not for one with work of
-/// its own to get on with.
+/// What the thread that notifies the scheduler does next, for a driver that would have it do the
+/// scheduler's work: worth it for a notifier that only waits for what it notified for, not for one
+/// with work of its own to get on with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Notifier {
-    /// The ringer waits next: a submission, a ride, a promotion, a queued lease or an entry,
-    /// whose caller awaits what it rang for; or a runner, which returns.
+    /// The notifier waits next: a submission, a follower, a promotion, a queued acquire or an
+    /// entry, whose caller awaits what it notified for; or a runner, which returns.
     Waits,
-    /// The ringer runs on: a caller that gives a lease back, or finishes or loses a group it
+    /// The notifier runs on: a caller that gives a permit back, or finishes or loses a group it
     /// led.
     RunsOn,
 }
@@ -239,9 +241,9 @@ impl<Req, Res> Shared<Req, Res> {
         now.saturating_duration_since(self.epoch).as_nanos() as u64
     }
 
-    /// The moment `nanos` nanoseconds after the pool began, if an `Instant` can hold it.
-    /// `u64::MAX` is never: it is where a duration of `Duration::MAX`, a starvation timeout that never
-    /// runs out, saturates to, so it names no moment for a driver to wake at.
+    /// The moment `nanos` nanoseconds after the pool began, if an `Instant` can hold it. `u64::MAX`
+    /// is never: it is where a duration of `Duration::MAX`, a starvation timeout that never runs
+    /// out, saturates to, so it names no moment for a driver to wake at.
     pub(crate) fn at(&self, nanos: u64) -> Option<Instant> {
         if nanos == u64::MAX {
             return None;
@@ -253,16 +255,16 @@ impl<Req, Res> Shared<Req, Res> {
     /// or with [`DIRECT`] its leader's, and the marks that say whose word it is.
     ///
     /// A [`Stack`] wants a place for each entry that nobody else puts at while the entry lies
-    /// there. There are three rows of them, a place for every index in each, and whoever puts
-    /// at one is alone in it. The first row is a runner's, by the group it completes: of all
-    /// the completions of one group only the first to record the group over puts there, and the
-    /// scheduler has popped it before the index names another group. The second is a leader's,
-    /// by the group it ends or leaves, [`LED`] or [`LEADER_LOST`]: a group has one leader at a time,
-    /// and the next is given the lead by the tick that popped the last one's entry. The third
-    /// is for a dispatch its caller formed, by its leader: its grant word lets one side end
-    /// it, once. So a runner's `complete` of a dispatch it was never handed, which safe code
-    /// can write, lands in the first row whatever group it names, and never under a leader's
-    /// own entry for that group.
+    /// there. There are three rows of them, a place for every index in each, and whoever puts at
+    /// one is alone in it. The first row is a runner's, by the group it completes: of all the
+    /// completions of one group only the first to record the group over puts there, and the
+    /// scheduler has popped it before the index names another group. The second is a leader's, by
+    /// the group it ends or leaves, [`LED`] or [`LEADER_LOST`]: a group has one leader at a time,
+    /// and the next is given the lead by the tick that popped the last one's entry. The third is
+    /// for a dispatch its caller formed, by its leader: its grant word lets one side end it, once.
+    /// So a runner's `complete` of a dispatch it was never handed, which safe code can write, lands
+    /// in the first row whatever group it names, and never under a leader's own entry for that
+    /// group.
     ///
     /// Inlined where it is called: left to the compiler, an entry that leads at once and ends
     /// read 86.3 ns against 84.7 before there was a stack, and 84.9 with this, in builds with
@@ -283,8 +285,9 @@ impl<Req, Res> Shared<Req, Res> {
             .push(row * places + usize::from(entry as u16), entry);
     }
 
-    /// Queue the request at `index` for the scheduler, at `priority`: one push and one ring.
-    /// By whoever holds the index, whose reset wrote the generation the entry carries.
+    /// Queue the request at `index` for the scheduler, at `priority`: one push and one
+    /// notification. By whoever holds the index, whose reset wrote the generation the entry
+    /// carries.
     #[inline]
     pub(crate) fn push(&self, index: u16, priority: Priority) {
         let entry = Entry {
@@ -295,36 +298,37 @@ impl<Req, Res> Shared<Req, Res> {
         self.notify();
     }
 
-    /// Queue the submission at `index` for the scheduler: one push, and one ring unless the
+    /// Queue the submission at `index` for the scheduler: one push, and one notification unless the
     /// scheduler has nothing to decide for it until a slot comes back. By whoever holds
     /// the index.
     ///
-    /// With room for its priority the scheduler has a dispatch to make, and is rung for it:
-    /// one load says so, of the line a consumer moves. With no room, a tick could only attach
-    /// the request in a group and leave the group waiting, if it is work the scheduler simply
-    /// holds until a slot comes ([`waits_unseen`](Shared::waits_unseen)). Then the request
-    /// marks its rank in the pool status, as the scheduler marks the rank of a group it leaves
-    /// waiting, and does not ring ([`acquire::push_quietly`]): whoever gives back a slot that
-    /// lets the rank through rings, as for any marked rank, and the tick that brings pops
-    /// the request, attaches it and sends it off, all in one.
+    /// With room for its priority the scheduler has a dispatch to make, and is notified for it: one
+    /// load says so, of the line every take moves. With no room, a tick could only attach the
+    /// request to a group and leave the group waiting, if it is work the scheduler simply holds
+    /// until a slot comes ([`waits_unseen`](Shared::waits_unseen)). Then the request marks its rank
+    /// in the pool status, as the scheduler marks the rank of a group it leaves waiting, and does
+    /// not notify the scheduler ([`acquire::push_quietly`]): whoever gives back a slot that lets
+    /// the rank through notifies it, as for any marked rank, and the tick that notification brings
+    /// pops the request, attaches it and sends it off, all in one.
     ///
-    /// And a request that batches, while the policy holds batches back to grow, has
-    /// nothing to ring for if a batch boards for its key with a seat to spare
-    /// ([`joined_open_batch`](Shared::joined_open_batch)): the tick that sends the batch off attaches it first.
+    /// And a request that batches, while the policy lets batches linger to grow, has nothing to
+    /// notify the scheduler for if a batch is open for its key with a place to spare
+    /// ([`joined_open_batch`](Shared::joined_open_batch)): the tick that sends the batch off
+    /// attaches it first.
     #[inline]
     pub(crate) fn push_submitted(&self, index: u16, asked: &RequestMeta, owed: bool) {
         let (profile, key) = (asked.profile, asked.key);
         let priority = profile.priority();
-        // Whether a batch may board for it: the policy holds batches, and the scheduler's
-        // last tick left one that boards, for some key.
+        // Whether a batch may be open for it: the policy lets batches linger, and the scheduler's
+        // last tick left one open, for some key.
         let batches = key != 0
             && profile.sharing() == Sharing::Batch
             && self.published.lingers()
             && self.published.open_batches();
-        // A take this caller undid owes the scheduler a ring, which only a push that rings
-        // settles. And a pool the last tick left with room has a dispatch to make, as far
-        // as anyone can say without looking: push and ring, and read no word that moves.
-        // Unless a batch boards: a batch is held back to grow while there is room.
+        // A take this caller undid owes the scheduler a notification, which only a push that
+        // notifies settles. And a pool the last tick left with room has a dispatch to make, as far
+        // as anyone can say without looking: push and notify, and read no word that moves. Unless a
+        // batch is open: a batch lingers to grow while there is room.
         if owed || (!batches && !self.tight.load(core::sync::atomic::Ordering::Relaxed)) {
             self.push(index, priority);
             return;
@@ -351,15 +355,15 @@ impl<Req, Res> Shared<Req, Res> {
         }
     }
 
-    /// Does the request `asked` describes, pushed a moment ago, have a seat in a batch that
-    /// boards for its key, with more seats left? Then the scheduler would only attach it on
-    /// that batch, which it holds back to grow, and nobody need ring.
+    /// Does the request `asked` describes, pushed a moment ago, have a place in an open batch
+    /// for its key, with more places left? Then the scheduler would only attach it to
+    /// that batch, which it lets linger to grow, and nobody need notify the scheduler.
     ///
     /// Only work the scheduler would simply attach: work the policy takes, that is not
     /// exclusive, and that caps the batch's weight no further than the batch is capped,
     /// which the word does not say. The word says the rest
     /// ([`Flights::join_batch`](crate::flights::Flights::join_batch)). And only under a
-    /// driver, whose tick comes when the batch's hold is up.
+    /// driver, whose tick comes when the batch's linger is up.
     #[cold]
     #[inline(never)]
     fn joined_open_batch(&self, asked: &RequestMeta) -> bool {
@@ -379,18 +383,18 @@ impl<Req, Res> Shared<Req, Res> {
     /// May a submission of `profile` and `key` that found no room, in the pool `seen`, wait
     /// for a slot without the scheduler having seen it?
     ///
-    /// Only work the scheduler would do nothing for but hold it until a slot comes, so that
-    /// a tick now and a tick then decide the same: interactive or critical, since background
-    /// work is timed and best-effort work with no room is rejected; not exclusive,
-    /// which raises the fence as it is attached; work the policy takes, since a rejection is
-    /// owed at once; nothing that rides, which may join a group in flight and be answered
-    /// by it; and nothing that batches while the policy holds batches to grow, since the
-    /// hold counts from the tick that attaches the first of them. Only under a driver: a
-    /// scheduler passed by hand hears of everything. And only with no fence, which the
-    /// scheduler decides what passes.
+    /// Only work the scheduler would do nothing for but hold it until a slot comes, so that a tick
+    /// now and a tick then decide the same: interactive or critical, since background work is timed
+    /// and best-effort work with no room is rejected; not exclusive, which starts the drain as it
+    /// is attached; work the policy takes, since a rejection is owed at once; nothing that
+    /// coalesces, which may join a group in flight and have its response from it; and nothing that
+    /// batches while the policy lets batches linger to grow, since the linger counts from the tick
+    /// that attaches the first of them. Only under a driver: a scheduler ticked by hand hears of
+    /// everything. And only with the exclusive state open: what bypasses it is the scheduler's to
+    /// decide.
     ///
     /// The order the scheduler attaches in is the order of the rings, as before. And nothing
-    /// passes the request meanwhile that would not have: a lease finds the rank marked, and
+    /// passes the request meanwhile that would not have: an acquire finds the rank marked, and
     /// goes to the scheduler behind it.
     #[cold]
     #[inline(never)]
@@ -404,14 +408,14 @@ impl<Req, Res> Shared<Req, Res> {
             && self.published.accepts(profile)
     }
 
-    /// Ring the bell, and wake the scheduler if this ring is the one that should: the one that
+    /// Notify the scheduler, and wake it if this notification is the one that should: the one that
     /// finds it parked. What waking it means is the driver's to say; see [`Pool::on_notify`].
     #[inline]
     pub(crate) fn notify(&self) {
         self.notify_as(Notifier::Waits);
     }
 
-    /// [`notify`](Shared::notify), saying what the ringer does next.
+    /// [`notify`](Shared::notify), saying what the notifier does next.
     #[inline]
     pub(crate) fn notify_as(&self, notifier: Notifier) {
         probe!(Notify);
@@ -430,12 +434,12 @@ pub struct Pool<Req = (), Res = ()> {
     shared: Arc<Shared<Req, Res>>,
 }
 
-/// Why the pool gave a caller nothing: what a lease resolves to in place of a slot
+/// Why the pool gave a caller nothing: what an acquire resolves to in place of a slot
 /// ([`Pool::acquire`]), and shared work in place of its response ([`Pool::share`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    /// No slot was free, and the pool had no room for another request to wait for one: the
-    /// moment to shed load, or to ask again later. [`Builder::max_requests`](crate::Builder::max_requests)
+    /// No slot was free, and the pool had no room for another request to wait for one: the moment
+    /// to shed load, or to ask again later. [`Builder::max_requests`](crate::Builder::max_requests)
     /// sets the room.
     Full,
     /// The pool will not give this work a slot: best-effort work that found none free,
@@ -459,7 +463,7 @@ impl std::error::Error for Error {}
 pub enum Outcome<'a, Req, Res> {
     /// The group ran, and this is the response, read in place.
     Done(Response<'a, Req, Res>),
-    /// The group ran, and the runner answered nothing for this request.
+    /// The group ran, and the runner gave no response for this request.
     NoResponse,
     /// Rejected before any group.
     Rejected,
@@ -473,8 +477,8 @@ impl<'a, Req, Res> Clone for Outcome<'a, Req, Res> {
     ///
     /// ## Panics
     ///
-    /// Panics if the response has 2^30 readers already: answers handed out and not dropped,
-    /// tickets and rides.
+    /// Panics if the response has 2^30 readers already: responses handed out and not dropped,
+    /// tickets and followers.
     fn clone(&self) -> Outcome<'a, Req, Res> {
         match self {
             Outcome::Done(response) => Outcome::Done(response.clone()),
@@ -598,16 +602,15 @@ impl<Req, Res> Clone for Pool<Req, Res> {
 }
 
 impl<Req, Res> Pool<Req, Res> {
-    /// A pool of `slots` slots with room for `requests` requests in flight at once, and the
+    /// A pool of `slots` slots with at most `requests` requests in flight at once, and the
     /// scheduler to drive it.
     ///
     /// Everything the pool will ever use is allocated here. A request is in flight from its
-    /// submission until it is finished and its ticket and every response read from it are
-    /// dropped; a ride is one, and so is a lease or an entry that waits for the scheduler. With
-    /// `requests` of them in flight, the next is told the pool is full the first time it is
-    /// polled: [`Outcome::Full`] for a submission or a ride,
-    /// [`Entered::Full`](crate::Entered::Full) for an entry, and
-    /// [`Error::Full`](crate::Error::Full) for a lease.
+    /// submission until it is finished and its ticket and every response read from it are dropped;
+    /// a follower is one, and so is an acquire or an entry that waits for the scheduler. With
+    /// `requests` of them in flight, the next is told the pool is full the first time it is polled:
+    /// [`Outcome::Full`] for a submission or a follower, [`Entered::Full`](crate::Entered::Full)
+    /// for an entry, and [`Error::Full`](crate::Error::Full) for an acquire.
     pub fn new(slots: u16, requests: u16, policy: Policy) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
         let (queue, consumer) = Queue::new(2 * requests as usize);
         let groups = groups_for(requests, slots);
@@ -617,7 +620,7 @@ impl<Req, Res> Pool<Req, Res> {
             groups: Slab::new(groups, |_| {
                 AtomicGroup::new(Group::new(Sharing::Unshared, 0))
             }),
-            // Spread over up to sixteen lines, so the threads that lease slots without the
+            // Spread over up to sixteen lines, so the threads that acquire slots without the
             // scheduler each claim and release on a line of their own.
             slots: Slab::spread(slots, usize::from(slots).div_ceil(16), |_| ()),
             status: AtomicPoolStatus::new(PoolStatus::new(slots)),
@@ -646,33 +649,32 @@ impl<Req, Res> Pool<Req, Res> {
         (Pool { shared }, scheduler)
     }
 
-    /// Submit work the callers run themselves, with no runner between. Await what this
-    /// returns for the caller's [`Entered`](crate::Entered); if the pool has no room for another
-    /// request in flight that is [`Entered::Full`](crate::Entered::Full), the first time it is
-    /// polled, and the payload is dropped here. The request is attached
-    /// as any other is, by its key: the first caller for a key leads the group, and its
-    /// [`Enter`] resolves to an [`Entered::Leader`](crate::Entered::Leader), holding the slot. It runs
-    /// the work for everyone aboard, puts their responses, and finishes. The rest resolve to
-    /// their responses, read in place, as a [`Ticket`] does.
+    /// Submit work the callers run themselves, with no runner between. Await what this returns for
+    /// the caller's [`Entered`](crate::Entered); if the pool has no room for another request in
+    /// flight that is [`Entered::Full`](crate::Entered::Full), the first time it is polled, and the
+    /// payload is dropped here. The request is attached as any other is, by its key: the first
+    /// caller for a key leads the group, and its [`Enter`] resolves to an
+    /// [`Entered::Leader`](crate::Entered::Leader), holding the slot. It runs the work for everyone
+    /// who joined, puts their responses, and finishes. The rest resolve to their responses, read in
+    /// place, as a [`Ticket`] does.
     ///
     /// A request entered and one submitted may share a group. Whoever leads it runs it: the
     /// caller, if the leader was entered, and the dispatch closure's runner if it was
     /// submitted, in which case an entered member resolves to its response like any other.
     ///
-    /// Under a driver, the first caller for a key takes its slot itself, as a
-    /// [lease](Pool::acquire) does, and leads at once, with no tick and no wake. A caller
-    /// that comes for the key while that work flies, within the policy's
-    /// [ride window](Policy::coalesce_window), joins it there, and the leader responds and wakes
-    /// it as it finishes, again with no tick; so such a leader finds itself alone among its
-    /// [`members`](crate::Leader::members). With no room, a leader waits for its slot as any
-    /// request does, and whoever comes for its key meanwhile joins it. Work that batches
-    /// always waits for the scheduler, which is the one that gathers a batch; so does work
-    /// that caps what it shares a group with, and keyed work under a policy with a ride
-    /// window of zero.
+    /// Under a driver, the first caller for a key takes its slot itself, as an
+    /// [acquire](Pool::acquire) does, and leads at once, with no tick and no wake. A caller that
+    /// comes for the key while that work is in flight, within the policy's
+    /// [coalesce window](Policy::coalesce_window), joins it there, and the leader responds to it
+    /// and wakes it as it finishes, again with no tick; so such a leader finds itself alone among
+    /// its [`members`](crate::Leader::members). With no room, a leader waits for its slot as any
+    /// request does, and whoever comes for its key meanwhile joins it. Work that batches always
+    /// waits for the scheduler, which is the one that gathers a batch; so does work that caps what
+    /// it shares a group with, and keyed work under a policy with a coalesce window of zero.
     ///
     /// A leader that goes away before finishing loses the group, and the policy's
-    /// [`on_leader_lost`](Policy::on_leader_lost) says whether the next entered member leads it or it ends
-    /// unanswered.
+    /// [`on_leader_lost`](Policy::on_leader_lost) says whether the next entered member leads it or
+    /// it ends with no response.
     ///
     /// ```
     /// use std::{
@@ -695,7 +697,7 @@ impl<Req, Res> Pool<Req, Res> {
     /// let (pool, mut scheduler) = Pool::<&str, usize>::new(1, 8, Policy::for_slots(1));
     /// let mut cx = Context::from_waker(Waker::noop());
     ///
-    /// // Two callers want the same row. The first leads; the second rides.
+    /// // Two callers want the same row. The first leads; the second follows.
     /// let read = || Submission::new(Profile::read(), "row 7").with_key(7);
     /// let mut first = pool.enter(read());
     /// let mut second = pool.enter(read());
@@ -703,23 +705,23 @@ impl<Req, Res> Pool<Req, Res> {
     ///     unreachable!("nothing is dispatched")
     /// });
     ///
-    /// let Poll::Ready(Entered::Leader(lead)) = first.poll(&mut cx) else {
+    /// let Poll::Ready(Entered::Leader(leader)) = first.poll(&mut cx) else {
     ///     panic!("the first caller leads")
     /// };
     /// assert!(second.poll(&mut cx).is_pending());
     ///
     /// // The leader does the work once, under the slot, in its own task.
-    /// assert_eq!(lead.members().count(), 2);
-    /// let row = lead.payload().expect("what it asked for, lent");
-    /// lead.respond(row.len()).unwrap();
-    /// lead.finish();
+    /// assert_eq!(leader.members().count(), 2);
+    /// let row = leader.payload().expect("what it asked for, lent");
+    /// leader.respond(row.len()).unwrap();
+    /// leader.finish();
     ///
     /// // The follower reads the leader's response in place.
     /// scheduler.tick(Instant::now(), &mut |_| unreachable!());
-    /// let Poll::Ready(Entered::Done(answer)) = second.poll(&mut cx) else {
-    ///     panic!("answered")
+    /// let Poll::Ready(Entered::Done(response)) = second.poll(&mut cx) else {
+    ///     panic!("responded to")
     /// };
-    /// assert_eq!(*answer, 5);
+    /// assert_eq!(*response, 5);
     /// ```
     pub fn enter(&self, submission: Submission<Req>) -> Enter<'_, Req, Res> {
         let shared = &*self.shared;
@@ -733,7 +735,7 @@ impl<Req, Res> Pool<Req, Res> {
         // SAFETY: the claimer of an index is its payload cell's one giver.
         let put = unsafe { record.payload.put_owned(submission.payload) };
         debug_assert!(put.is_ok(), "empty, and nobody else has the index");
-        // Work that rides by its key takes its place in the key's flight: it leads it, or
+        // Work that coalesces by its key takes its place in the key's flight: it leads it, or
         // joins the one in the air, and the scheduler hears of it only if it must wait for a
         // slot; see `enter_flight`. Work that shares nothing leads at once with room and nothing
         // waiting at its priority or above; see `dispatch_direct`.
@@ -741,7 +743,8 @@ impl<Req, Res> Pool<Req, Res> {
         let settled = if acquire::shares(profile, key) {
             acquire::enter_flight(shared, index, profile, key, weight)
         } else {
-            // What an undone take owes is rung for by the push below, which always rings.
+            // The scheduler is notified for what an undone take owes by the push below, which
+            // always notifies.
             acquire::dispatch_direct(shared, index, profile, weight, false)
                 .map(drop)
                 .map_err(drop)
@@ -753,26 +756,26 @@ impl<Req, Res> Pool<Req, Res> {
     }
 
     /// How to wake the scheduler when it is parked. Set once, before anything is submitted;
-    /// `thread::unpark` on the scheduler's handle, say. It runs on the thread whose ring found
-    /// the scheduler parked: a caller's, a runner's, or a lease's as it is given back.
+    /// `thread::unpark` on the scheduler's handle, say. It runs on the thread whose notification
+    /// found the scheduler parked: a caller's, a runner's, or a permit's as it is given back.
     pub fn on_notify(&self, wake: impl Fn() + Send + Sync + 'static) {
         let _ = self.shared.wake.set(Box::new(move |_| wake()));
     }
 
     /// As [`on_notify`](Pool::on_notify), for a driver that wakes the scheduler differently by
-    /// what the ringer does next.
+    /// what the notifier does next.
     #[cfg(feature = "tokio")]
     pub(crate) fn on_notify_as(&self, wake: impl Fn(Notifier) + Send + Sync + 'static) {
         let _ = self.shared.wake.set(Box::new(wake));
     }
 
-    /// The clock the driver ticks by: handing it over lets callers form dispatches of their
-    /// own, with no tick, and join one another's; see
-    /// [`dispatch_direct`](crate::acquire::dispatch_direct) and [`enter_flight`](crate::acquire::enter_flight). A
-    /// flight notes when it left by this clock, a caller that joins it reads this clock, and
-    /// the scheduler reads the note by the one its ticks are given, so they must be one
-    /// clock. Set once, by a driver, before anything is submitted. A scheduler nobody has
-    /// handed a clock for decides everything in its ticks.
+    /// The clock the driver ticks by: handing it over lets callers form dispatches of their own,
+    /// with no tick, and join one another's; see
+    /// [`dispatch_direct`](crate::acquire::dispatch_direct) and
+    /// [`enter_flight`](crate::acquire::enter_flight). A flight notes when it left by this clock, a
+    /// caller that joins it reads this clock, and the scheduler reads the note by the one its ticks
+    /// are given, so they must be one clock. Set once, by a driver, before anything is submitted. A
+    /// scheduler nobody has handed a clock for decides everything in its ticks.
     pub(crate) fn hand_clock(&self, clock: fn() -> Instant) {
         let _ = self.shared.clock.set(clock);
     }
@@ -786,31 +789,31 @@ impl<Req, Res> Pool<Req, Res> {
     }
 
     /// Submit a request. One slab claim, a few stores, one handoff, one push, at most one
-    /// ring. No clock: background work's starvation timeout and a batch's hold count from the tick that
-    /// admits the request, which reads the time only for those.
+    /// notification. No clock: background work's starvation timeout and a batch's linger count from
+    /// the tick that attaches the request, which reads the time only for those.
     ///
     /// Await the [`Ticket`] for the request's [`Outcome`]. If the pool has no room for
     /// another request in flight, the payload is dropped here, the ticket holds no request,
     /// and it resolves to [`Outcome::Full`] the first time it is polled. A caller that means
     /// to submit again keeps a clone of what it submits.
     ///
-    /// With no room for it while the scheduler sleeps, a request the scheduler would only
-    /// hold until a slot comes back rings nobody: it marks its rank in the pool's pool status, as
-    /// the scheduler marks the rank of a group it leaves waiting, and whoever gives back a slot
-    /// that rank may take rings, as for any group the scheduler holds. That is interactive and
-    /// critical work that shares nothing, or batches with no hold, under a driver, with no
-    /// fence up; anything else rings, and so does any request when the scheduler's last tick
-    /// left room.
+    /// With no room for it while the scheduler sleeps, a request the scheduler would only hold
+    /// until a slot comes back notifies nobody: it marks its rank in the pool status, as the
+    /// scheduler marks the rank of a group it leaves waiting, and whoever gives back a slot that
+    /// rank may take notifies the scheduler, as for any group the scheduler holds. That is
+    /// interactive and critical work that shares nothing, or batches with no linger, under a
+    /// driver, with the exclusive state open; anything else notifies the scheduler, and so does any
+    /// request when the scheduler's last tick left room.
     ///
-    /// And while the scheduler holds a batch back to grow, a request it would only attach on
-    /// that batch takes a seat in the batch's key's word, by one compare-and-swap, and rings
-    /// nobody: the tick that sends the batch off, when its hold is up, attaches it first. The
-    /// last seat rings, since a full batch goes at once. That is a batch whose weight is not
+    /// And while the scheduler lets a batch linger to grow, a request it would only attach to that
+    /// batch takes a place in the batch's key's word, by one compare-and-swap, and notifies nobody:
+    /// the tick that sends the batch off, when its linger is up, attaches it first. The last place
+    /// notifies the scheduler, since a full batch goes at once. That is a batch whose weight is not
     /// capped, under a driver, for work the policy takes and that is not exclusive.
     ///
     /// Under a driver whose dispatch a caller may call, the tokio driver's `spawn_combining`,
-    /// a submission that shares nothing departs here and now if there is room and nothing
-    /// waits at its priority or above: the caller takes the slot, as a [lease](Pool::acquire)
+    /// a submission that shares nothing is dispatched here and now if there is room and nothing
+    /// waits at its priority or above: the caller takes the slot, as an [acquire](Pool::acquire)
     /// does, and calls the dispatch itself, with no push, no tick and no wake, whoever else
     /// is calling it. Its [`Dispatch`] names no group, and its runner's
     /// [`complete`](Pool::complete) gives the slot back and finishes the request there and
@@ -836,7 +839,7 @@ impl<Req, Res> Pool<Req, Res> {
         let put = unsafe { record.payload.put_owned(submission.payload) };
         debug_assert!(put.is_ok(), "empty, and nobody else has the index");
         // Work that shares nothing, with room and nothing waiting at its priority or above,
-        // departs here and now, if the driver lets its dispatch run on this thread; see
+        // is dispatched here and now, if the driver lets its dispatch run on this thread; see
         // `dispatch_direct`.
         let profile = submission.profile;
         let mut owed = false;
@@ -872,7 +875,7 @@ impl<Req, Res> Pool<Req, Res> {
     }
 
     /// A slot to run work under in the caller itself, with no runner between. Await what
-    /// this returns for the [`Permit`](crate::Permit), or for why there is none: a
+    /// this returns for the [`Permit`](crate::Permit), or for why there is none: an
     /// [`Error`](crate::Error). The request takes its place in line here, not when
     /// it is first polled, so callers are served in the order they asked.
     ///
@@ -889,26 +892,27 @@ impl<Req, Res> Pool<Req, Res> {
     /// sleeps with nothing to order, interactive or critical work that finds no room waits
     /// in a place of its own, and whoever next gives a slot back hands it that slot, count
     /// and all, if the scheduler would have: no tick, and no wake but the caller's. A second
-    /// waiter puts both in the scheduler's hands, in the order they came. And a lease the
+    /// waiter puts both in the scheduler's hands, in the order they came. And an acquire the
     /// scheduler finds to be all that waits, it treats the same: a slot at once if there is
     /// one, with no group to retire, or that place to wait in. Either needs a request index
     /// too.
     ///
-    /// The fast path does not jump groups the scheduler is holding at this priority or above:
-    /// the scheduler marks their ranks in the pool status before it leaves them waiting, in the
-    /// word the lease adds to. What it can pass is what the scheduler has not yet seen: a
-    /// request pushed and not yet popped, for at most the scheduler's next tick; and a batch
-    /// held back to grow, which the scheduler lets the queue behind tick too. An exclusive job
-    /// never takes the fast path, and nothing does while the fence is up. A lease that waits
-    /// alone ticks less: it takes that place only once the scheduler has seen everything
-    /// that rang for it, and gives it up to the scheduler when anything more is pushed: at
-    /// the push's ring, or at the next slot given back, which finds the rank the push marked.
+    /// The fast path does not jump groups the scheduler is holding at this priority or above: the
+    /// scheduler marks their ranks in the pool status before it leaves them waiting, in the word
+    /// the acquire adds to. What it can pass is what the scheduler has not yet seen: a request
+    /// pushed and not yet popped, for at most the scheduler's next tick; and a batch that lingers
+    /// to grow, which the scheduler lets the queue behind pass too. An exclusive job never takes
+    /// the fast path, and nothing does while the exclusive state is active. An acquire that waits
+    /// as the sole waiter passes less: it takes that place only once the scheduler has seen
+    /// everything that notified it, and gives it up to the scheduler when anything more is pushed:
+    /// at the push's notification, or at the next slot given back, which finds the rank the push
+    /// marked.
     ///
     /// The fast path goes by the policy as of the scheduler's last tick: a change through
     /// [`Scheduler::policy_mut`] reaches it at the next tick, which a parked scheduler makes
-    /// only when something rings or its deadline comes.
+    /// only when something notifies it or its deadline comes.
     ///
-    /// A lease shares nothing: it carries no key, so it rides and batches with nothing, and
+    /// An acquire shares nothing: it carries no key, so it coalesces and batches with nothing, and
     /// the fast path never needs the key table.
     ///
     /// ```
@@ -931,32 +935,32 @@ impl<Req, Res> Pool<Req, Res> {
     /// let mut cx = Context::from_waker(Waker::noop());
     ///
     /// // Room: the slot is taken at once, and the caller works under it.
-    /// let Poll::Ready(Ok(lease)) = pool.acquire(Profile::write()).poll(&mut cx) else {
+    /// let Poll::Ready(Ok(permit)) = pool.acquire(Profile::write()).poll(&mut cx) else {
     ///     panic!("taken at once")
     /// };
-    /// assert_eq!(lease.slot(), 1);
+    /// assert_eq!(permit.slot(), 1);
     ///
-    /// // No room: the next lease waits for the scheduler, in priority order with the rest.
+    /// // No room: the next acquire waits for the scheduler, in priority order with the rest.
     /// let mut next = pool.acquire(Profile::write());
     /// assert!(next.poll(&mut cx).is_pending());
     /// scheduler.tick(Instant::now(), &mut |_| {
-    ///     unreachable!("leases are not dispatched")
+    ///     unreachable!("acquires are not dispatched")
     /// });
     ///
-    /// // The first lease drops, the scheduler grants the slot to the waiting caller.
-    /// drop(lease);
+    /// // The first permit drops, the scheduler grants the slot to the waiting caller.
+    /// drop(permit);
     /// scheduler.tick(Instant::now(), &mut |_| unreachable!());
-    /// let Poll::Ready(Ok(lease)) = next.poll(&mut cx) else {
+    /// let Poll::Ready(Ok(permit)) = next.poll(&mut cx) else {
     ///     panic!("granted")
     /// };
-    /// assert_eq!(lease.slot(), 1);
+    /// assert_eq!(permit.slot(), 1);
     /// ```
     pub fn acquire(&self, profile: Profile) -> Acquire<'_, Req, Res> {
         self.acquire_weighted(profile, 1)
     }
 
-    /// [`lease`](Pool::acquire), for work that weighs `weight` rather than one: what it adds to
-    /// the weight in flight while the lease is held, which the policy's weight marks are read
+    /// [`acquire`](Pool::acquire), for work that weighs `weight` rather than one: what it adds to
+    /// the weight in flight while the permit is held, which the policy's weight limits are read
     /// against. One `fetch_add` still: the slot and the weight are taken together, and given
     /// back together.
     ///
@@ -986,7 +990,8 @@ impl<Req, Res> Pool<Req, Res> {
     /// };
     /// assert_eq!(pool.status().weight(), 12);
     ///
-    /// // Three slots are free, but the weight in flight is over the mark: the next one waits.
+    /// // Three slots are free, but the weight in flight is over the weight limit: the next one
+    /// // waits.
     /// let mut next = pool.acquire(Profile::write());
     /// assert!(next.poll(&mut cx).is_pending());
     /// drop(next);
@@ -1006,7 +1011,7 @@ impl<Req, Res> Pool<Req, Res> {
         };
         probe!(AcquireQueued);
         let Some(index) = shared.requests.claim() else {
-            // The ring the fast path's undo owed, with no submission to make it; the caller
+            // The notification the fast path's undo owed, with no submission to make it; the caller
             // runs on with the error.
             if owed {
                 shared.notify_as(Notifier::RunsOn);
@@ -1035,20 +1040,21 @@ impl<Req, Res> Pool<Req, Res> {
     }
 
     /// Another ticket for the response `of` will get: a follower of it, with no payload and no
-    /// weight of its own. One slab claim, one reader added, a few stores, one push, one ring.
+    /// weight of its own. One slab claim, one reader added, a few stores, one push, one
+    /// notification.
     ///
-    /// The ride carries `of`'s profile, so it queues at `of`'s priority. The scheduler attaches it
-    /// on `of`'s group if that still stands, to be finished with it, and finishes it at once if
-    /// `of` already is; either way it resolves to the response `of` reads, or unanswered if the
-    /// runner gave none. A ride of a follower, or of another ride, reads the response that one
-    /// reads, even if that one was dropped meanwhile.
+    /// The follower carries `of`'s profile, so it queues at `of`'s priority. The scheduler attaches
+    /// it to `of`'s group if that still stands, to be finished with it, and finishes it at once if
+    /// `of` already is; either way it resolves to the response `of` reads, or to no response if the
+    /// runner gave none. A follower of a follower reads the response that one reads, even if that
+    /// one was dropped meanwhile.
     ///
     /// It is rejected if `of` is, or if the policy will not take it, and for nothing else. A
-    /// ride the scheduler comes to before `of`, because it was promoted past it, say, has `of`
+    /// follower the scheduler comes to before `of`, because it was promoted past it, say, has `of`
     /// attached first.
     ///
     /// If the pool has no room for another request in flight, or had none for `of`, which
-    /// then has no response to come, the ride resolves to [`Outcome::Full`].
+    /// then has no response to come, the follower resolves to [`Outcome::Full`].
     ///
     /// ## Panics
     ///
@@ -1068,13 +1074,13 @@ impl<Req, Res> Pool<Req, Res> {
         let of_node = requests.get(of.index);
         let word = of_node.word().load();
         // `of` holds a claim on the cell it reads until `of` is released, so that cell cannot be
-        // released under this add. But the scheduler moves an explicit ride's claim when it
-        // decides it: as it attaches it, before the seat, which this load acquires, or as it
-        // rejects it, which leaves it off a group for good. So a leader is read only of an `of` on a
-        // group, and an `of` off one is the target itself, which the scheduler follows when it
-        // seats the ride. A keyed `of` gets its claim and its leader just after its seat, and
-        // the scheduler adds that claim before it finishes the leader, so an add that finds
-        // that leader lands before the finish or after the claim, and the leader is not
+        // released under this add. But the scheduler moves an explicit follower's claim when it
+        // decides it: as it attaches it, before the attach, which this load acquires, or as it
+        // rejects it, which leaves it off a group for good. So a leader is read only of an `of` on
+        // a group, and an `of` off one is the target itself, which the scheduler resolves when it
+        // attaches the follower. A keyed `of` gets its claim and its leader just after it is
+        // attached, and the scheduler adds that claim before it finishes the leader, so an add that
+        // finds that leader lands before the finish or after the claim, and the leader is not
         // released under it either way.
         let target = match of_node.leader() {
             leader if leader != 0 && word.role().in_group() => leader,
@@ -1111,7 +1117,7 @@ impl<Req, Res> Pool<Req, Res> {
         })
     }
 
-    /// The payload the request at `index` carries, for the runner it departed to. One
+    /// The payload the request at `index` carries, for the runner it was dispatched to. One
     /// compare-and-swap and one store; `None` if it was taken already, or lent to a caller
     /// that leads its group.
     pub fn payload(&self, index: u16) -> Option<Req> {
@@ -1124,23 +1130,23 @@ impl<Req, Res> Pool<Req, Res> {
         self.shared.requests.response(index).put(response)
     }
 
-    /// The runner is done with a group. It finishes the members it was sent with and wakes
-    /// them, puts the group where the scheduler retires it, and gives the slot back: one
-    /// close, one end, one finish and one wake a member, one put, one release. It rings only
-    /// if the scheduler has something to do now: a group waiting that the slot lets through,
-    /// as for a lease given back, or a ride attached to the group after it left, which the
-    /// scheduler finishes. Otherwise the group waits for whatever tick comes next. A group
-    /// still open to followers as it left, which may take one by its key at any moment, is the
-    /// scheduler's to finish, on the tick this rings for, and so is every group of a pool
-    /// too large to keep a group to spare for each slot. A dispatch that names no group, one
-    /// its caller dispatched, is ended here whole unless something rode it: its slot and its
-    /// count back and its request finished, with no tick.
+    /// The runner is done with a group. It finishes the members it was sent with and wakes them,
+    /// puts the group where the scheduler retires it, and gives the slot back: one close, one end,
+    /// one finish and one wake a member, one put, one release. The scheduler is notified only if it
+    /// has something to do now: a group waiting that the slot lets through, as for a permit given
+    /// back, or a follower attached to the group after it left, which the scheduler finishes.
+    /// Otherwise the group waits for whatever tick comes next. A group still open to followers as
+    /// it left, which may take one by its key at any moment, is the scheduler's to finish, on the
+    /// tick this notifies it for, and so is every group of a pool too large to keep a group to
+    /// spare for each slot. A dispatch that names no group, one its caller dispatched, is ended
+    /// here whole unless something followed it: its slot and its count back and its request
+    /// finished, with no tick.
     ///
     /// Once per dispatch, and only one the scheduler handed to the dispatch closure. A
     /// second call for a group not yet retired does nothing. Past that nothing here can tell,
     /// and anything else is a bug, though never undefined behaviour: members finished before
     /// their runner is done, so a late response lands in the cell of whoever claims the index
-    /// next, a fence lowered early, a slot index handed out twice, and counts that stay
+    /// next, the exclusive state ended early, a slot index handed out twice, and counts that stay
     /// wrong, so the pool admits too little or too much. A group a caller leads, under
     /// [`Pool::enter`], is never finished by this, whatever dispatch it is given: only its
     /// leader ends it.
@@ -1153,7 +1159,7 @@ impl<Req, Res> Pool<Req, Res> {
         conclude(&self.shared, dispatch, 0, Notifier::Waits);
     }
 
-    /// The pool as it stands: how many slots are busy, the floor, the fence. One load.
+    /// The pool as it stands: how many slots are busy, the floor, the exclusive state. One load.
     pub fn status(&self) -> PoolStatus {
         self.shared.status.load()
     }
@@ -1170,7 +1176,7 @@ impl<Req, Res> Pool<Req, Res> {
     }
 
     /// Let work back in: admit everything at least as urgent as `floor` from now on. One
-    /// `fetch_and`, which never raises the floor, and one ring, so the scheduler sends what
+    /// `fetch_and`, which never raises the floor, and one notification, so the scheduler sends what
     /// waited. Returns the pool as it was.
     pub fn lower_floor(&self, floor: Priority) -> PoolStatus {
         let prior = self.shared.status.lower_floor(floor);
@@ -1194,14 +1200,14 @@ impl<Req, Res> Pool<Req, Res> {
 }
 
 /// The mark, on an entry of what has ended, for a group whose leader went away before finishing
-/// it: the scheduler re-leads it or ends it, by the policy. Above the group index's sixteen
+/// it: the scheduler retries it or ends it, by the policy. Above the group index's sixteen
 /// bits.
 pub(crate) const LEADER_LOST: u32 = 1 << 16;
 
-/// The mark for a direct dispatch whose end is the scheduler's to make: one it gave a group
-/// for a request that rides it by name, or a flight lost with requests aboard. The entry
-/// names its leader, a request, where any other names a group. Beside [`LED`] if its caller
-/// led it, and [`LEADER_LOST`] if that caller went away.
+/// The mark for a direct dispatch whose end is the scheduler's to make: one it gave a group for a
+/// request that follows it by name, or a flight lost with requests that had joined it. The entry
+/// names its leader, a request, where any other names a group. Beside [`LED`] if its caller led it,
+/// and [`LEADER_LOST`] if that caller went away.
 pub(crate) const DIRECT: u32 = 1 << 18;
 
 /// The mark for a group completed from its caller's side: by the caller that ran it, or for it
@@ -1211,19 +1217,19 @@ pub(crate) const DIRECT: u32 = 1 << 18;
 /// caller leads: their payloads may be lent to it; see [`enter`](crate::enter).
 pub(crate) const LED: u32 = 1 << 17;
 
-/// The caller leading `group` went away mid-flight. One put and one ring; the scheduler does
-/// the rest on its next tick.
+/// The caller leading `group` went away mid-flight. One put and one notification; the scheduler
+/// does the rest on its next tick.
 pub(crate) fn leader_lost<Req, Res>(shared: &Shared<Req, Res>, group: u16, notifier: Notifier) {
     shared.retire(u32::from(group) | LEADER_LOST);
     shared.notify_as(notifier);
 }
 
-/// A runner, or a lease's caller, or the scheduler for a lease whose caller gave up, is done
+/// A runner, or a permit's caller, or the scheduler for an acquire whose caller gave up, is done
 /// with a group: close it, record it over, give the slot back, put it where the scheduler
-/// finds it to retire, ring. The slot's index goes back before its count, so a consumer the
-/// count admits finds an index, as a lease taken without the scheduler counts on. An ordinary
+/// finds it to retire, notify. The slot's index goes back before its count, so a take the
+/// count admits finds an index, as a permit taken without the scheduler counts on. An ordinary
 /// slot goes back with the weight it was taken with, the group's, which the word its finish
-/// returns still holds: nothing adds weight to a group once it has departed.
+/// returns still holds: nothing adds weight to a group once it has started.
 pub(crate) fn complete<Req, Res>(
     shared: &Shared<Req, Res>,
     dispatch: &Dispatch,
@@ -1236,8 +1242,8 @@ pub(crate) fn complete<Req, Res>(
 /// side it is from: [`LED`], or none.
 ///
 /// A runner finishes the members it was sent with itself, and wakes them, if nobody can
-/// still board the group by its key: [`finish_sent`]. Then the scheduler has only the group to
-/// retire, whenever it next ticks, and is rung only for what cannot wait for that.
+/// still join the group by its key: [`finish_sent`]. Then the scheduler has only the group to
+/// retire, whenever it next ticks, and is notified only for what cannot wait for that.
 fn conclude<Req, Res>(
     shared: &Shared<Req, Res>,
     dispatch: &Dispatch,
@@ -1260,7 +1266,7 @@ fn conclude<Req, Res>(
         return;
     }
     if side != LED && prior.progress().started() {
-        // Read after the moves above found the group departed, so it is this group's.
+        // Read after the moves above found the group started, so it is this group's.
         let sent =
             shared.heads[usize::from(dispatch.group)].load(core::sync::atomic::Ordering::Relaxed);
         if sent & RUNS != 0 {
@@ -1281,14 +1287,15 @@ fn conclude<Req, Res>(
 }
 
 /// The mark, on an entry of what has ended, for a group whose runner finished the members it
-/// was sent with: the scheduler finishes whoever boarded after, and nobody else.
+/// was sent with: the scheduler finishes whoever joined after, and nobody else.
 pub(crate) const DONE: u32 = 1 << 19;
 
 /// In a group's word of [`Shared::heads`]: it went to a runner, which finishes the members it
 /// was sent with as it completes the group.
 pub(crate) const RUNS: u64 = 1 << 32;
 
-/// What [`Shared::heads`] holds for a group sent with `leader` first aboard and `last` last.
+/// What [`Shared::heads`] holds for a group sent with `leader` the first to join and `last` the
+/// last.
 #[inline]
 pub(crate) const fn sent_with(leader: u16, last: u16, runs: bool) -> u64 {
     leader as u64 | (last as u64) << 16 | if runs { RUNS } else { 0 }
@@ -1300,7 +1307,7 @@ pub(crate) const fn sent_with(leader: u16, last: u16, runs: bool) -> u64 {
 /// indices its members held may lead groups again: so a pool keeps more groups than
 /// requests. Of the groups the scheduler has yet to retire, those that held a slot when it
 /// last took what had ended are no more than slots, since a runner gives the slot back only
-/// once it has put its group where the next take finds it. Any other departed since, in the
+/// once it has put its group where the next take finds it. Any other started since, in the
 /// tick that took, once that tick had attached all it attaches: so nothing attached since leads
 /// from an index such a group's members freed, and those groups and the ones that stand each
 /// have a leader of their own. A group for every request, then, and one more for every slot.
@@ -1314,27 +1321,27 @@ pub(crate) fn groups_for(requests: u16, slots: u16) -> u16 {
 /// it wakes as it finishes them.
 const WAKES: usize = 16;
 
-/// A runner is done with a group nobody can still board by its key: finish the members it
-/// was sent with, `sent`, each by the one move that finishes a request; put the group where
-/// the scheduler finds it to retire; give the slot back; wake the members; and ring only if
-/// the scheduler has something to do now.
+/// A runner is done with a group nobody can still join by its key: finish the members it was sent
+/// with, `sent`, each by the one move that finishes a request; put the group where the scheduler
+/// finds it to retire; give the slot back; wake the members; and notify the scheduler only if it
+/// has something to do now.
 ///
 /// The members are the pool's own record of the dispatch, not the caller's: a `Dispatch`
 /// is plain data that safe code can write. They are finished before the group is put, so the
 /// scheduler never retires a group a member still sits on. The slot goes back after the put,
 /// which is what bounds the groups that stand with their members gone ([`groups_for`]). And
 /// the members are woken after the slot is back, since a waker may take a while, and before
-/// the ring, so that under a driver whose wake runs the scheduler next it is the scheduler
+/// the notification, so that under a driver whose wake runs the scheduler next it is the scheduler
 /// that runs next, with the slot to give away. A request is finished once its reader word
 /// says so; the wake may come after its index has been freed and claimed again, as it may
 /// for any finisher taken off its processor between the two, and then wakes the claimer for
 /// nothing.
 ///
-/// The ring is owed for what a lease given back owes it for ([`acquire::owed`]): a rank marked
-/// that the slot lets through, the fence, a lease that waits alone. And for a follower attached
-/// after the group left, which only the scheduler finishes: `late`, read in the word this
-/// group's end returned. Otherwise the group waits where it lies for the next tick, whatever
-/// brings it, and until then holds its index and its key, and nothing else.
+/// The notification is owed for what a permit given back owes it for ([`acquire::owed`]): a rank
+/// marked that the slot lets through, an active exclusive state, an acquire that waits as the sole
+/// waiter. And for a follower attached after the group left, which only the scheduler finishes:
+/// `late`, read in the word this group's end returned. Otherwise the group waits where it lies for
+/// the next tick, whatever brings it, and until then holds its index and its key, and nothing else.
 #[inline]
 fn finish_sent<Req, Res>(
     shared: &Shared<Req, Res>,
@@ -1484,7 +1491,7 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
 
     /// Where the request is in its life. Two loads. Done and rejected are final: the scheduler
     /// sets them in the one move that finishes the request, so a caller that reads either may
-    /// act on it at once. Waiting and attached may be a moment old. A request the pool had no
+    /// act on it at once. Queued and scheduled may be a moment old. A request the pool had no
     /// room for reads rejected: it was rejected before any group.
     pub fn state(&self) -> State {
         if self.index == 0 {
@@ -1494,7 +1501,7 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
     }
 
     /// Raise the request's priority. If this call is the one that raised it, the request is
-    /// pushed again at the new priority and the scheduler rung. Nothing, if the ticket has seen
+    /// pushed again at the new priority and the scheduler notified. Nothing, if the ticket has seen
     /// the request finished: a finished request goes nowhere.
     pub fn promote(&self, priority: Priority) {
         if !matches!(self.phase, TicketPhase::Live) {
@@ -1544,8 +1551,8 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
     ///
     /// ## Panics
     ///
-    /// Panics if the response has 2^30 readers already: answers handed out and not dropped,
-    /// tickets and rides.
+    /// Panics if the response has 2^30 readers already: responses handed out and not dropped,
+    /// tickets and followers.
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Outcome<'a, Req, Res>>
     where
         Res: Sync,
@@ -1690,8 +1697,8 @@ impl<'a, Req, Res> Clone for Response<'a, Req, Res> {
     ///
     /// ## Panics
     ///
-    /// Panics if the response has 2^30 readers already: answers handed out and not dropped,
-    /// tickets and rides.
+    /// Panics if the response has 2^30 readers already: responses handed out and not dropped,
+    /// tickets and followers.
     fn clone(&self) -> Response<'a, Req, Res> {
         self.shared.requests.get(self.index).readers().add();
         Response { ..*self }

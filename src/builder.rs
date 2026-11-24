@@ -46,9 +46,9 @@ use crate::{
 /// // Eight things at once. The scheduler runs on a thread of its own.
 /// let (pool, scheduler) = Pool::<(), ()>::builder(8).spawn();
 ///
-/// let lease = block_on(pool.acquire(Profile::read())).expect("a slot");
-/// assert!((1..=8).contains(&lease.slot()));
-/// drop(lease);
+/// let permit = block_on(pool.acquire(Profile::read())).expect("a slot");
+/// assert!((1..=8).contains(&permit.slot()));
+/// drop(permit);
 ///
 /// scheduler.stop();
 /// scheduler.join().unwrap();
@@ -208,7 +208,7 @@ where
 {
     /// The pool, with its scheduler running on a thread of its own, for callers that do their
     /// own work under [`Pool::acquire`] and [`Pool::enter`]. Nothing performs what is
-    /// [submitted](Pool::submit) to such a pool: it is answered with nothing,
+    /// [submitted](Pool::submit) to such a pool: it is given no response,
     /// [`Outcome::NoResponse`](crate::Outcome::NoResponse).
     ///
     /// The handle stops the thread. Dropping it leaves the thread running for as long as the
@@ -222,10 +222,10 @@ where
     ///
     /// `dispatch` is called on that thread with each [`Dispatch`]: one piece of work, or one
     /// batch, that now holds a slot. It is handed the pool as well, so it need own nothing.
-    /// It must not do the work itself, which would hold up everyone else's turn: it ticks
+    /// It must not do the work itself, which would hold up everyone else's turn: it passes
     /// the dispatch to whatever does, a channel or a thread pool, and returns. That runner
-    /// makes a [`Job`](crate::Job) of it with [`Pool::job`], which has what each request
-    /// aboard asked for and takes its response, and gives the slot back as it is dropped.
+    /// makes a [`Job`](crate::Job) of it with [`Pool::job`], which has what each of its
+    /// requests asked for and takes its response, and gives the slot back as it is dropped.
     pub fn spawn_with(
         self,
         mut dispatch: impl FnMut(&Pool<Req, Res>, Dispatch) + Send + 'static,
@@ -279,11 +279,11 @@ where
     ///
     /// let ticket = pool
     ///     .submit(Submission::new(Profile::write(), "hello".to_string()));
-    /// let Outcome::Done(answer) = ticket.await else {
-    ///     panic!("answered")
+    /// let Outcome::Done(response) = ticket.await else {
+    ///     panic!("responded to")
     /// };
-    /// assert_eq!(*answer, 5);
-    /// drop(answer);
+    /// assert_eq!(*response, 5);
+    /// drop(response);
     ///
     /// scheduler.stop();
     /// scheduler.join().await.unwrap();
@@ -363,7 +363,7 @@ mod tests {
     }
 
     #[test]
-    fn the_defaults_are_the_policy_for_its_slots_and_room_by_the_slot() {
+    fn the_defaults_are_the_policy_for_its_slots_and_max_requests_by_the_slot() {
         let (pool, scheduler) = Pool::<(), ()>::builder(8).build();
         let policy = scheduler.policy();
         let default = Policy::for_slots(8);
@@ -425,11 +425,11 @@ mod tests {
     }
 
     #[test]
-    fn a_spawned_pool_leases_and_answers_a_submission_with_nothing() {
+    fn a_spawned_pool_gives_a_permit_and_gives_a_submission_no_response() {
         let (pool, scheduler) = Pool::<u8, u8>::builder(1).spawn();
         let permit = block_on(pool.acquire(Profile::write())).expect("not rejected");
         assert_eq!(permit.slot(), 1);
-        // Behind the lease, so through the scheduler: nothing performs it, and it is ended.
+        // Behind the permit, so through the scheduler: nothing performs it, and it is ended.
         let ticket = pool.submit(Submission::new(Profile::write(), 7));
         drop(permit);
         assert_eq!(block_on(ticket), Outcome::NoResponse);
@@ -457,7 +457,7 @@ mod tests {
         });
         let ticket = pool.submit(Submission::new(Profile::write(), 7));
         let Outcome::Done(response) = block_on(ticket) else {
-            panic!("answered")
+            panic!("responded to")
         };
         assert_eq!(*response, 8);
         drop(response);
@@ -468,7 +468,7 @@ mod tests {
 
     #[cfg(feature = "tokio")]
     #[test]
-    fn a_pool_spawned_on_tokio_leases_and_runs_what_is_submitted() {
+    fn a_pool_spawned_on_tokio_gives_a_permit_and_runs_what_is_submitted() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_time()
@@ -497,7 +497,7 @@ mod tests {
                 });
             let ticket = pool.submit(Submission::new(Profile::write(), 7));
             let Outcome::Done(response) = ticket.await else {
-                panic!("answered")
+                panic!("responded to")
             };
             assert_eq!(*response, 8);
             drop(response);

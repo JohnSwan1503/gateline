@@ -1,4 +1,4 @@
-//! The models side by side, through the tokio driver: `cargo bench --bench models --features
+//! The workloads side by side, through the tokio driver: `cargo bench --bench workloads --features
 //! tokio`. Tasks on a multi-thread runtime each take a slot, hold it across one yield, and give
 //! it back, as work that awaits something under its slot does.
 //!
@@ -60,7 +60,7 @@
 //! loop: `crate: async-lock`, `crate: asyncband`, `crate: saa` and `crate: tower limit` in
 //! place of `lease`, and `crate: asyncband flight` in place of `enter`, with `crate: asyncband
 //! flight, pairs`, `fours` and `herd` for callers that share a key, and `crate: dataloader` in
-//! place of a batched `submit`. No other build compiles them; `models/rivals.rs` has the rows,
+//! place of a batched `submit`. No other build compiles them; `workloads/rivals.rs` has the rows,
 //! and what each crate does with a waiter.
 //!
 //! With one caller, where the scheduler sleeps between requests; with two callers for one slot;
@@ -1467,13 +1467,13 @@ fn layered_share(tasks: u64, slots: u16, combining: bool) -> Round {
 
 /// The crates a user would reach for, in a build made with `--cfg rivals`.
 #[cfg(rivals)]
-#[path = "models/rivals.rs"]
+#[path = "workloads/rivals.rs"]
 mod rivals;
 
-type Model = fn(u64, u16, bool) -> Round;
+type Workload = fn(u64, u16, bool) -> Round;
 
 /// Every row: its name, whether it runs under the combining driver, and what it runs.
-const ROWS: [(&str, bool, Model); 23] = [
+const ROWS: [(&str, bool, Workload); 23] = [
     ("bare", false, bare),
     ("semaphore", false, semaphore),
     ("baton", false, baton),
@@ -1502,18 +1502,18 @@ const ROWS: [(&str, bool, Model); 23] = [
 
 /// More rows with the `tower` feature: the pool as a tower layer.
 #[cfg(feature = "tower")]
-const LAYERED: [(&str, bool, Model); 4] = [
+const LAYERED: [(&str, bool, Workload); 4] = [
     ("lease, tower layer", false, layered),
     ("lease, tower layer, combining", true, layered),
     ("enter, tower layer", false, layered_share),
     ("enter, tower layer, combining", true, layered_share),
 ];
 #[cfg(not(feature = "tower"))]
-const LAYERED: [(&str, bool, Model); 0] = [];
+const LAYERED: [(&str, bool, Workload); 0] = [];
 
 /// More rows in a build made with `--cfg rivals`: a crate in place of a way in.
 #[cfg(rivals)]
-const BASELINES: [(&str, bool, Model); 6] = [
+const BASELINES: [(&str, bool, Workload); 6] = [
     ("crate: async-lock", false, rivals::async_lock),
     ("crate: asyncband", false, rivals::asyncband),
     ("crate: saa", false, rivals::saa),
@@ -1526,11 +1526,11 @@ const BASELINES: [(&str, bool, Model); 6] = [
     ),
 ];
 #[cfg(not(rivals))]
-const BASELINES: [(&str, bool, Model); 0] = [];
+const BASELINES: [(&str, bool, Workload); 0] = [];
 
 /// Rows whose callers share, two tasks to a key. After every other row, so that each of those
 /// runs where it ran in a build without these.
-const PAIRS: [(&str, bool, Model); 4] = [
+const PAIRS: [(&str, bool, Workload); 4] = [
     ("stack: flight, pairs", false, stack_flight_pairs),
     (
         "stack: flight, sharded, pairs",
@@ -1543,7 +1543,7 @@ const PAIRS: [(&str, bool, Model); 4] = [
 
 /// More rows whose callers share: four tasks to a key, every task on one key, two to a key
 /// under `submit`, and batched reads. After the pairs, for the same reason.
-const SHARED: [(&str, bool, Model); 16] = [
+const SHARED: [(&str, bool, Workload); 16] = [
     ("stack: flight, fours", false, stack_flight_fours),
     (
         "stack: flight, sharded, fours",
@@ -1572,7 +1572,7 @@ const SHARED: [(&str, bool, Model); 16] = [
 
 /// The crates in those shapes, in a build made with `--cfg rivals`.
 #[cfg(rivals)]
-const BASELINES_SHARED: [(&str, bool, Model); 4] = [
+const BASELINES_SHARED: [(&str, bool, Workload); 4] = [
     (
         "crate: asyncband flight, fours",
         false,
@@ -1587,19 +1587,19 @@ const BASELINES_SHARED: [(&str, bool, Model); 4] = [
     ("crate: dataloader, full", false, rivals::dataloader_full),
 ];
 #[cfg(not(rivals))]
-const BASELINES_SHARED: [(&str, bool, Model); 0] = [];
+const BASELINES_SHARED: [(&str, bool, Workload); 0] = [];
 
 /// `Pool::share`, the pool's own single-flight, in the loops of `enter` and `enter, pairs`.
 /// After every other row, so that each of those runs where it ran in a build without these.
-const HELPERS: [(&str, bool, Model); 2] = [
+const HELPERS: [(&str, bool, Workload); 2] = [
     ("share", false, share),
     ("share, pairs", false, share_pairs),
 ];
 
-/// The median over rounds of the time `model` takes, per operation, with the spread.
-fn measure(name: &str, tasks: u64, slots: u16, combining: bool, model: Model, rounds: usize) {
+/// The median over rounds of the time `workload` takes, per operation, with the spread.
+fn measure(name: &str, tasks: u64, slots: u16, combining: bool, workload: Workload, rounds: usize) {
     let mut rounds: Vec<Round> = (0..rounds)
-        .map(|_| model(tasks, slots, combining))
+        .map(|_| workload(tasks, slots, combining))
         .collect();
     rounds.sort_unstable_by_key(|round| round.wall);
     let total = tasks * ops();
@@ -1647,7 +1647,7 @@ fn main() {
     );
     println!(
         "{:<30} {:>5} {:>5} {:>8} {:>8} {:>8} {:>8} {:>7} {:>7} {:>6} {:>6}",
-        "model",
+        "workload",
         "tasks",
         "slots",
         "ns/op",
@@ -1674,9 +1674,9 @@ fn main() {
             .chain(SHARED)
             .chain(BASELINES_SHARED)
             .chain(HELPERS);
-        for (name, combining, model) in rows {
+        for (name, combining, workload) in rows {
             if picked(name) {
-                measure(name, tasks, slots, combining, model, rounds);
+                measure(name, tasks, slots, combining, workload, rounds);
             }
         }
         println!();

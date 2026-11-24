@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build one tree several ways, by `--cfg` switches, and run the models bench of each alternately.
+"""Build one tree several ways, by `--cfg` switches, and run the workloads bench of each alternately.
 
     benches/study/variants.py [--runs N] [--features F] name[=cfg,cfg] ... [-- words]
     benches/study/variants.py --runs 5 base@/tmp/base plain off=x_no_attempt -- "=enter" 16/4
@@ -24,7 +24,7 @@ def build(tree, name, cfgs):
     flags = ["-C target-feature=+lse"] if platform.machine() in ("aarch64", "arm64") else []
     env["RUSTFLAGS"] = " ".join(flags + [f"--cfg {cfg}" for cfg in cfgs])
     env["CARGO_TARGET_DIR"] = os.path.join(ROOT, "target", "variants", name)
-    out = subprocess.run(["cargo", "bench", "--bench", "models", "--features", FEATURES, "--no-run",
+    out = subprocess.run(["cargo", "bench", "--bench", "workloads", "--features", FEATURES, "--no-run",
                           "--message-format=json"], cwd=tree, env=env, capture_output=True, text=True)
     if out.returncode != 0:
         sys.exit(f"{name}: build failed\n{out.stderr[-3000:]}")
@@ -35,7 +35,7 @@ def build(tree, name, cfgs):
         except ValueError:
             continue
         if (message.get("reason") == "compiler-artifact"
-                and message.get("target", {}).get("name") == "models" and message.get("executable")):
+                and message.get("target", {}).get("name") == "workloads" and message.get("executable")):
             exe = message["executable"]
     if not exe:
         sys.exit(f"{name}: no executable")

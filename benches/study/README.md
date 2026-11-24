@@ -2,7 +2,7 @@
 
 A study of where a request's time goes, made on 2026-11-11 against commit `1967e3d`, on the
 8-core aarch64 Linux machine the top-level README's figures come from. What it measured with
-is in this tree: the rows of `benches/models.rs` and `benches/primitives.rs`, the counters behind
+is in this tree: the rows of `benches/workloads.rs` and `benches/primitives.rs`, the counters behind
 `--cfg probe`, and the scripts beside this file. What it found worth having is in the
 commits after `1967e3d`. This file is the findings, and the list of what is left to harden.
 
@@ -197,7 +197,7 @@ stacks 103 to 350.
 1. **`Dispatch::group` is zero** for a submission its caller dispatched. A dispatch closure
    that keys anything by the trip sees it. `slot` and `leader` are as before.
 2. **The scheduler's side is not under loom.** The three new words are: a key's slot in
-   `flights` (six models, and one in `lease.rs` for what a leader does with its list), the
+   `flights` (six models, and one in `acquire.rs` for what a leader does with its list), the
    lease word's direct states (two), and the waker. What the scheduler does with a key's
    slot is not modelled: a hold, a request joined to a flight on its caller's behalf, a
    held slot given to the request being seated, a ride put beside the request it rides, a
@@ -267,7 +267,7 @@ stacks 103 to 350.
     reason, while the waiter read a stamp out of the word it was about to compare-and-swap;
     every move on that word is now one instruction from a word already known, and both are
     caught. A model that passes is only as good as the mutants it has been shown to catch:
-    `lease.rs`'s six for the waiter of one catch seven, and the older words' models have
+    `acquire.rs`'s six for the waiter of one catch seven, and the older words' models have
     not all been put to that. And one instruction is shipped that is not the one modelled,
     for the same reason: a put on the pile of what has ended reads the top first by a load,
     and under loom by a `fetch_or` of no bits. With the load the model of two putters and
@@ -830,7 +830,7 @@ The rules the study went by:
 
 - Compare against a copy of the commit you started from, in alternating runs, and give the
   spread between runs with the median.
-- Read a difference under about 15% on a `models` row as code layout until a single-thread
+- Read a difference under about 15% on a `workloads` row as code layout until a single-thread
   row in `primitives` shows it too. The semaphore row has none of this crate's code in it and
   has moved 4 to 17% between two builds.
 - A number is not explained until a measurement explains it. Add rows that do the same work
@@ -843,7 +843,7 @@ The scripts:
 
 ```sh
 mkdir /tmp/base && git archive 1967e3d | tar -x -C /tmp/base
-cp benches/models.rs benches/primitives.rs /tmp/base/benches/   # the same rows on both sides
+cp benches/workloads.rs benches/primitives.rs /tmp/base/benches/   # the same rows on both sides
 
 # Trees run alternately: medians, least and most, and the last tree's over the first's.
 benches/study/ab.py --runs 7 base=/tmp/base new=.

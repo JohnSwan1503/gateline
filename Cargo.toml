@@ -34,7 +34,7 @@ harness = false
 required-features = ["internals"]
 
 [[bench]]
-name = "models"
+name = "workloads"
 harness = false
 required-features = ["tokio"]
 
@@ -71,7 +71,7 @@ required-features = ["tokio"]
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7"
 
-# What the pool is read against in `benches/models.rs`, in a build made with `--cfg rivals`.
+# What the pool is read against in `benches/workloads.rs`, in a build made with `--cfg rivals`.
 # No other build compiles them.
 [target.'cfg(rivals)'.dev-dependencies]
 async-lock = "3.5.0"

@@ -60,7 +60,7 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       - run: cargo bench --features tokio,tower,internals --no-run
       # The rows that read the pool against other crates build only under this cfg.
-      - run: cargo clippy --bench models --features tokio,tower -- -D warnings
+      - run: cargo clippy --bench workloads --features tokio,tower -- -D warnings
         env:
           RUSTFLAGS: --cfg rivals
 

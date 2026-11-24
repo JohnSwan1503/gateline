@@ -1,5 +1,5 @@
 #!/bin/bash
-# The models bench as a counting build: `--cfg probe`, against a copy of tokio patched to count
+# The workloads bench as a counting build: `--cfg probe`, against a copy of tokio patched to count
 # what its workers do. Under each row comes a second line: wakes and the ones that crossed
 # workers, polls, passes and who made them, steals, parks, each per operation.
 #
@@ -41,5 +41,5 @@ lock=$(mktemp)
 cp Cargo.lock "$lock"
 trap 'cp "$lock" Cargo.lock; rm -f "$lock"' EXIT
 RUSTFLAGS="$flags" CARGO_TARGET_DIR="$root/target/probe/build" \
-    cargo bench --quiet --bench models --features tokio \
+    cargo bench --quiet --bench workloads --features tokio \
     --config "patch.crates-io.tokio.path=\"$copy\"" -- "$@"

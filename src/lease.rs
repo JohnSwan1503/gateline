@@ -61,7 +61,7 @@
 //!
 //! No slot goes back unseen beside a waiter asleep, and no lock makes it so. The waiter
 //! writes itself in, and then looks at the pool by a move on the ledger that changes nothing
-//! ([`look`](crate::ledger::AtomicPoolStatus::look)), where a load would have no place among the
+//! ([`look`](crate::status::AtomicPoolStatus::look)), where a load would have no place among the
 //! ledger's moves. A slot given back before that move is in the word it returns: the waiter
 //! takes itself back out and takes the slot. One given back after it acquires the waiter's
 //! word with the ledger's, and whoever gave it looks at the place again once the slot is
@@ -136,12 +136,6 @@ use crate::{
         Admits,
         Claimed,
     },
-    ledger::{
-        AtomicPoolStatus,
-        Limit,
-        PoolStatus,
-        queued_bit,
-    },
     node::Node,
     pool::{
         DIRECT as RETIRED_DIRECT,
@@ -168,6 +162,12 @@ use crate::{
         State,
     },
     scheduler::Dispatch,
+    status::{
+        AtomicPoolStatus,
+        Limit,
+        PoolStatus,
+        queued_bit,
+    },
     sync::{
         AtomicU64,
         Ordering,
@@ -937,7 +937,7 @@ pub(crate) enum Wait {
 /// decides everything itself, pass by pass.
 ///
 /// It writes itself in, and then looks at the pool once more, by a move on the ledger
-/// ([`look`](crate::ledger::AtomicPoolStatus::look)) and not a load. A release before that move is
+/// ([`look`](crate::status::AtomicPoolStatus::look)) and not a load. A release before that move is
 /// in the word it returns: there is room, the waiter takes itself back out, and takes the
 /// slot as the fast path does. A release after it acquires the waiter's word with the ledger's,
 /// and finds the waiter; see [`owed`]. So no slot goes back unseen beside a waiter asleep.

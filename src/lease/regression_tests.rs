@@ -27,15 +27,15 @@ use crate::{
     Outcome,
     Policy,
     Submission,
-    ledger::{
-        ExclusiveState,
-        PoolStatus,
-    },
     profile::{
         Hold,
         Sharing,
     },
     scheduler::Scheduler,
+    status::{
+        ExclusiveState,
+        PoolStatus,
+    },
 };
 
 type Req = u64;
@@ -509,7 +509,7 @@ fn the_onset_window_lets_fast_leases_pass_a_pushed_request() {
     assert!(dispatches.is_empty(), "the ticket finds the slot taken");
     assert_eq!(
         pool.status().queued(),
-        crate::ledger::queued_bit(Priority::Interactive)
+        crate::status::queued_bit(Priority::Interactive)
     );
     assert!(
         pool.acquire(Profile::write()).index() != 0,
@@ -543,7 +543,7 @@ fn opportunistic_work_is_refused_while_a_lessees_add_is_in_flight() {
     let in_flight =
         pool.shared()
             .status
-            .take(Priority::Critical, 1, crate::ledger::Limit::slots(u16::MAX));
+            .take(Priority::Critical, 1, crate::status::Limit::slots(u16::MAX));
     assert!(in_flight.is_ok());
     assert!(tick(&mut scheduler).is_empty());
     assert!(

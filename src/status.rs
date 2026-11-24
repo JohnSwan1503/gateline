@@ -128,14 +128,14 @@
 //! assert!(pool.take(Priority::Background, 1, marked).is_ok());
 //! ```
 
-pub mod fence;
+pub mod exclusive;
 
 #[cfg(all(test, not(loom)))]
 mod tests;
 
 use core::fmt;
 
-pub use fence::ExclusiveState;
+pub use exclusive::ExclusiveState;
 
 use crate::{
     cache_padded::CachePadded,

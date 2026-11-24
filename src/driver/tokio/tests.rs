@@ -706,7 +706,7 @@ fn tasks_that_share_slots(slots: u16, tasks: usize, combining: bool) -> (usize, 
         }
         // A granted lease is completed by its caller and retired on a pass after that.
         let deadline = Instant::now() + Duration::from_secs(30);
-        while pool.status() != crate::ledger::PoolStatus::new(slots) || !nothing_claimed(&pool, 64)
+        while pool.status() != crate::status::PoolStatus::new(slots) || !nothing_claimed(&pool, 64)
         {
             assert!(
                 Instant::now() < deadline,

@@ -1142,7 +1142,7 @@ fn main() {
         },
     ));
     rows.extend(measure(
-        "AtomicPoolStatus::take_fast + release (weighed, under a weight limit)",
+        "AtomicPoolStatus::take_fast + release (weighed, under a limit)",
         ITERS,
         &threads,
         || AtomicPoolStatus::new(PoolStatus::new(u16::MAX)),

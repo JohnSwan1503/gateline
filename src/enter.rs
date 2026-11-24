@@ -1,8 +1,8 @@
 //! Keyed work the callers run; see [`Pool::enter`](crate::Pool::enter).
 //!
 //! The first caller to enter for a key leads its trip: the scheduler grants it the departure,
-//! slot and all, as it grants a [`Permit`](crate::Permit), and its [`Entering`] resolves to a
-//! [`Lead`]. It runs the work for everyone aboard, with their payloads lent to it where they
+//! slot and all, as it grants a [`Permit`](crate::Permit), and its [`Enter`] resolves to a
+//! [`Leader`]. It runs the work for everyone aboard, with their payloads lent to it where they
 //! lie, puts their answers, and finishes. The rest resolve to their answers, read in place.
 //! There is no runner and no dispatch closure, and the work never leaves the caller's task.
 //!
@@ -39,11 +39,11 @@
 //! - the release of the member's request, which comes after it is finished: by the scheduler,
 //!   only as it retires the trip, or by the leader of a departure with no trip, of its own
 //!   request, as it ends it. A trip a caller leads is retired on its leader's word alone,
-//!   [`Lead::finish`] or the loss of the lead, never on a runner's
+//!   [`Leader::finish`] or the loss of the lead, never on a runner's
 //!   [`Pool::complete`](crate::Pool::complete), which a leader does not control; see
 //!   [`LED`](crate::pool::LED). And both end the borrow the references were lent under.
 //!
-//! So a [`Lead`] lends only the payloads of its own trip's members, through the [`Member`]s it
+//! So a [`Leader`] lends only the payloads of its own trip's members, through the [`Member`]s it
 //! hands out, and never by a bare index.
 
 use core::{
@@ -78,9 +78,9 @@ use crate::{
 };
 
 /// What an entered request resolves to.
-pub enum Turn<'a, P, A> {
+pub enum Entered<'a, P, A> {
     /// This caller leads: it holds the slot and runs the work for everyone aboard.
-    Lead(Lead<'a, P, A>),
+    Leader(Leader<'a, P, A>),
     /// A leader ran it: its answer, read in place.
     Done(Response<'a, P, A>),
     /// A leader ran it and answered nothing for this request, or every leader went away.
@@ -93,21 +93,21 @@ pub enum Turn<'a, P, A> {
 }
 
 // Written out rather than derived: a derive would ask the same of `P`, which no turn shows.
-impl<P, A: fmt::Debug> fmt::Debug for Turn<'_, P, A> {
+impl<P, A: fmt::Debug> fmt::Debug for Entered<'_, P, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Turn::Lead(lead) => f.debug_tuple("Lead").field(lead).finish(),
-            Turn::Done(answer) => f.debug_tuple("Done").field(answer).finish(),
-            Turn::NoResponse => f.write_str("NoResponse"),
-            Turn::Rejected => f.write_str("Rejected"),
-            Turn::Full => f.write_str("Full"),
+            Entered::Leader(lead) => f.debug_tuple("Leader").field(lead).finish(),
+            Entered::Done(answer) => f.debug_tuple("Done").field(answer).finish(),
+            Entered::NoResponse => f.write_str("NoResponse"),
+            Entered::Rejected => f.write_str("Rejected"),
+            Entered::Full => f.write_str("Full"),
         }
     }
 }
 
 /// The leader's hold on its trip: the slot, and the members aboard. The leader runs the work,
-/// puts an [`respond`](Lead::respond) for the trip's riders or one for each
-/// [`member`](Lead::members) of a batch, and calls [`finish`](Lead::finish), which completes
+/// puts a [`respond`](Leader::respond) for the trip's riders or one for each
+/// [`member`](Leader::members) of a batch, and calls [`finish`](Leader::finish), which completes
 /// the trip.
 ///
 /// Dropping it without finishing, as a cancelled or panicking leader does, loses the trip: the
@@ -115,7 +115,7 @@ impl<P, A: fmt::Debug> fmt::Debug for Turn<'_, P, A> {
 /// Forgetting it keeps the slot for ever, and its members waiting, as forgetting a
 /// [`Permit`](crate::Permit) keeps its slot.
 #[must_use = "dropping a lead without `finish` loses the trip"]
-pub struct Lead<'a, P, A> {
+pub struct Leader<'a, P, A> {
     pool: &'a Pool<P, A>,
     /// The trip as granted. Its `leader` is this caller's own request.
     dispatch: Dispatch,
@@ -125,14 +125,14 @@ pub struct Lead<'a, P, A> {
     finished: bool,
 }
 
-impl<P, A> Lead<'_, P, A> {
+impl<P, A> Leader<'_, P, A> {
     /// The slot held, `1..=slots`: which connection, say, the work goes through. Nothing else
     /// holds it until the trip is finished, however many times it is led.
     pub fn slot(&self) -> u16 {
         self.dispatch.slot
     }
 
-    /// This caller's own request: which of the [`members`](Lead::members) it is.
+    /// This caller's own request: which of the [`members`](Leader::members) it is.
     pub fn index(&self) -> u16 {
         self.dispatch.leader
     }
@@ -182,21 +182,21 @@ impl<P, A> Lead<'_, P, A> {
     }
 }
 
-/// A [`Lead`] with its borrow of the pool taken off, as a
+/// A [`Leader`] with its borrow of the pool taken off, as a
 /// [`RawPermit`](crate::lease::RawPermit) is a lease's: the trip stays led until the lead is put
-/// back together, by [`Lead::from_raw`], and finished or dropped.
+/// back together, by [`Leader::from_raw`], and finished or dropped.
 #[cfg(feature = "tower")]
-pub(crate) struct RawLead {
+pub(crate) struct RawLeader {
     dispatch: Dispatch,
     head: u16,
 }
 
 #[cfg(feature = "tower")]
-impl<'a, P, A> Lead<'a, P, A> {
+impl<'a, P, A> Leader<'a, P, A> {
     /// Take the borrow off. The trip is neither finished nor lost: whoever has the raw lead
     /// owes one or the other.
-    pub(crate) fn into_raw(self) -> RawLead {
-        let raw = RawLead {
+    pub(crate) fn into_raw(self) -> RawLeader {
+        let raw = RawLeader {
             dispatch: self.dispatch,
             head: self.head,
         };
@@ -208,10 +208,10 @@ impl<'a, P, A> Lead<'a, P, A> {
     ///
     /// ## Safety
     ///
-    /// `raw` came from [`into_raw`](Lead::into_raw) on a lead of `pool`, and is put back
+    /// `raw` came from [`into_raw`](Leader::into_raw) on a lead of `pool`, and is put back
     /// together once: a trip is finished or lost once.
-    pub(crate) unsafe fn from_raw(pool: &'a Pool<P, A>, raw: RawLead) -> Lead<'a, P, A> {
-        Lead {
+    pub(crate) unsafe fn from_raw(pool: &'a Pool<P, A>, raw: RawLeader) -> Leader<'a, P, A> {
+        Leader {
             pool,
             dispatch: raw.dispatch,
             head: raw.head,
@@ -220,7 +220,7 @@ impl<'a, P, A> Lead<'a, P, A> {
     }
 }
 
-impl<P, A> Drop for Lead<'_, P, A> {
+impl<P, A> Drop for Leader<'_, P, A> {
     fn drop(&mut self) {
         if self.finished {
             return;
@@ -238,16 +238,16 @@ impl<P, A> Drop for Lead<'_, P, A> {
     }
 }
 
-impl<P, A> fmt::Debug for Lead<'_, P, A> {
+impl<P, A> fmt::Debug for Leader<'_, P, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Lead")
+        f.debug_struct("Leader")
             .field("slot", &self.dispatch.slot)
             .field("index", &self.dispatch.leader)
             .finish()
     }
 }
 
-/// One request aboard a trip, as its [`Lead`] sees it: what it asked for, and where its answer
+/// One request aboard a trip, as its [`Leader`] sees it: what it asked for, and where its answer
 /// goes. It borrows the lead, so nothing of a trip is touched once it is finished or lost.
 pub struct Member<'l, P, A> {
     pool: &'l Pool<P, A>,
@@ -255,7 +255,7 @@ pub struct Member<'l, P, A> {
 }
 
 impl<'l, P, A> Member<'l, P, A> {
-    /// The request's index, as [`Ticket::index`] and [`Lead::index`] name requests.
+    /// The request's index, as [`Ticket::index`] and [`Leader::index`] name requests.
     pub fn index(&self) -> u16 {
         self.index
     }
@@ -283,7 +283,7 @@ impl<'l, P, A> Member<'l, P, A> {
 
     /// The answer for this member alone: for a batch, where each member reads its own. `Err`
     /// hands it back if one is there already. A rider reads the trip's
-    /// [`respond`](Lead::respond) instead, and one put here for it is never read.
+    /// [`respond`](Leader::respond) instead, and one put here for it is never read.
     pub fn respond(&self, answer: A) -> Result<(), A> {
         self.pool.respond(self.index, answer)
     }
@@ -395,7 +395,7 @@ impl<P, A> Pool<P, A> {
         async move {
             loop {
                 match entering.await {
-                    Turn::Lead(lead) => {
+                    Entered::Leader(lead) => {
                         let answer = work(lead.slot()).await;
                         // Refused only if a caller that ran this before answered and then
                         // went away: what it put is what the others read.
@@ -403,29 +403,29 @@ impl<P, A> Pool<P, A> {
                         lead.finish();
                         return Ok(answer);
                     }
-                    Turn::Done(answer) => return Ok(A::clone(&answer)),
+                    Entered::Done(answer) => return Ok(A::clone(&answer)),
                     // Whoever ran it went away before answering, and the policy ended the
                     // work there: ask again, and perhaps run it.
-                    Turn::NoResponse => entering = self.enter(asked.clone()),
-                    Turn::Rejected => return Err(Error::Rejected),
-                    Turn::Full => return Err(Error::Full),
+                    Entered::NoResponse => entering = self.enter(asked.clone()),
+                    Entered::Rejected => return Err(Error::Rejected),
+                    Entered::Full => return Err(Error::Full),
                 }
             }
         }
     }
 }
 
-/// An entered request, until it resolves: poll it, or await it, for its [`Turn`]. Dropping it
+/// An entered request, until it resolves: poll it, or await it, for its [`Entered`]. Dropping it
 /// gives up: a request still waiting is cancelled, and a trip granted to it meanwhile is lost,
 /// to be led by the next member or ended, by the policy.
 #[must_use = "an entered request does nothing unless polled; dropping it gives up"]
-pub struct Entering<'a, P, A> {
+pub struct Enter<'a, P, A> {
     ticket: Option<Ticket<'a, P, A>>,
 }
 
-impl<'a, P, A> Entering<'a, P, A> {
-    pub(crate) fn new(ticket: Ticket<'a, P, A>) -> Entering<'a, P, A> {
-        Entering {
+impl<'a, P, A> Enter<'a, P, A> {
+    pub(crate) fn new(ticket: Ticket<'a, P, A>) -> Enter<'a, P, A> {
+        Enter {
             ticket: Some(ticket),
         }
     }
@@ -444,7 +444,7 @@ impl<'a, P, A> Entering<'a, P, A> {
     /// ## Panics
     ///
     /// Panics if polled again after it resolved, or if the answer has 2^30 readers already.
-    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Turn<'a, P, A>>
+    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Entered<'a, P, A>>
     where
         A: Sync,
     {
@@ -454,7 +454,7 @@ impl<'a, P, A> Entering<'a, P, A> {
             // The pool had no room for the request: the ticket holds none, and goes with
             // nothing to give up.
             self.ticket = None;
-            return Poll::Ready(Turn::Full);
+            return Poll::Ready(Entered::Full);
         }
         let node = pool.shared().requests.get(index);
         // A grant that is there already needs no waker: a caller that led at once, or one
@@ -474,7 +474,7 @@ impl<'a, P, A> Entering<'a, P, A> {
                 trip => pool.shared().heads[usize::from(trip)]
                     .load(core::sync::atomic::Ordering::Relaxed) as u16,
             };
-            return Poll::Ready(Turn::Lead(Lead {
+            return Poll::Ready(Entered::Leader(Leader {
                 pool,
                 dispatch: departure,
                 head,
@@ -489,7 +489,7 @@ impl<'a, P, A> Entering<'a, P, A> {
         let shared = pool.shared();
         let turn = match node.state() {
             State::Queued | State::Scheduled => return Poll::Pending,
-            State::Rejected => Turn::Rejected,
+            State::Rejected => Entered::Rejected,
             State::Done => {
                 let leader = node.leader();
                 let at = if leader == 0 { index } else { leader };
@@ -506,9 +506,9 @@ impl<'a, P, A> Entering<'a, P, A> {
                             node.set_leader(0);
                             leave(shared, index);
                         }
-                        return Poll::Ready(Turn::Done(answer));
+                        return Poll::Ready(Entered::Done(answer));
                     }
-                    None => Turn::NoResponse,
+                    None => Entered::NoResponse,
                 }
             }
         };
@@ -545,28 +545,28 @@ impl<'a, P, A> Entering<'a, P, A> {
     }
 }
 
-/// An [`Entering`] with its borrow of the pool taken off, as a
+/// An [`Enter`] with its borrow of the pool taken off, as a
 /// [`RawPermit`](crate::lease::RawPermit) is a lease's. `None` inside if it had resolved.
 #[cfg(feature = "tower")]
-pub(crate) struct RawEntering(Option<crate::pool::RawTicket>);
+pub(crate) struct RawEnter(Option<crate::pool::RawTicket>);
 
 #[cfg(feature = "tower")]
-impl<'a, P, A> Entering<'a, P, A> {
+impl<'a, P, A> Enter<'a, P, A> {
     /// Take the borrow off. Nothing is given up: the request keeps its place, and whoever has
     /// the raw entering owes its poll or its drop.
-    pub(crate) fn into_raw(mut self) -> RawEntering {
+    pub(crate) fn into_raw(mut self) -> RawEnter {
         // With the ticket out, the drop that follows gives nothing up.
-        RawEntering(self.ticket.take().map(Ticket::into_raw))
+        RawEnter(self.ticket.take().map(Ticket::into_raw))
     }
 
     /// Put the borrow back on.
     ///
     /// ## Safety
     ///
-    /// `raw` came from [`into_raw`](Entering::into_raw) on an entering of `pool`, and is put
+    /// `raw` came from [`into_raw`](Enter::into_raw) on an entering of `pool`, and is put
     /// back together once.
-    pub(crate) unsafe fn from_raw(pool: &'a Pool<P, A>, raw: RawEntering) -> Entering<'a, P, A> {
-        Entering {
+    pub(crate) unsafe fn from_raw(pool: &'a Pool<P, A>, raw: RawEnter) -> Enter<'a, P, A> {
+        Enter {
             // SAFETY: a raw ticket inside a raw entering came from that entering's own, of
             // `pool`.
             ticket: raw
@@ -576,23 +576,23 @@ impl<'a, P, A> Entering<'a, P, A> {
     }
 }
 
-impl<'a, P, A: Sync> Future for Entering<'a, P, A> {
-    type Output = Turn<'a, P, A>;
+impl<'a, P, A: Sync> Future for Enter<'a, P, A> {
+    type Output = Entered<'a, P, A>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Turn<'a, P, A>> {
-        Entering::poll(self.get_mut(), cx)
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Entered<'a, P, A>> {
+        Enter::poll(self.get_mut(), cx)
     }
 }
 
-impl<P, A> Drop for Entering<'_, P, A> {
+impl<P, A> Drop for Enter<'_, P, A> {
     fn drop(&mut self) {
         self.release();
     }
 }
 
-impl<P, A> fmt::Debug for Entering<'_, P, A> {
+impl<P, A> fmt::Debug for Enter<'_, P, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Entering")
+        f.debug_struct("Enter")
             .field("index", &self.ticket.as_ref().map(Ticket::index))
             .finish()
     }
@@ -602,8 +602,8 @@ impl<P, A> fmt::Debug for Entering<'_, P, A> {
 /// what they touch is atomic.
 const _: () = {
     const fn crosses<T: Send + Sync>() {}
-    crosses::<Lead<'static, core::cell::Cell<u8>, u64>>();
-    crosses::<Entering<'static, core::cell::Cell<u8>, u64>>();
+    crosses::<Leader<'static, core::cell::Cell<u8>, u64>>();
+    crosses::<Enter<'static, core::cell::Cell<u8>, u64>>();
 };
 
 #[cfg(all(test, not(loom)))]
@@ -640,13 +640,13 @@ mod tests {
         });
     }
 
-    fn poll<'a>(entering: &mut Entering<'a, u64, u64>) -> Poll<Turn<'a, u64, u64>> {
+    fn poll<'a>(entering: &mut Enter<'a, u64, u64>) -> Poll<Entered<'a, u64, u64>> {
         entering.poll(&mut Context::from_waker(Waker::noop()))
     }
 
-    fn lead<'a>(entering: &mut Entering<'a, u64, u64>) -> Lead<'a, u64, u64> {
+    fn lead<'a>(entering: &mut Enter<'a, u64, u64>) -> Leader<'a, u64, u64> {
         match poll(entering) {
-            Poll::Ready(Turn::Lead(lead)) => lead,
+            Poll::Ready(Entered::Leader(lead)) => lead,
             _ => panic!("leads"),
         }
     }
@@ -782,7 +782,7 @@ mod tests {
         assert!(!first.is_full());
         let mut full = pool.enter(Submission::new(Profile::write(), 2));
         assert!(full.is_full());
-        assert!(matches!(poll(&mut full), Poll::Ready(Turn::Full)));
+        assert!(matches!(poll(&mut full), Poll::Ready(Entered::Full)));
         assert!(!full.is_full(), "said once");
         drop(full);
         // One dropped before it is polled gives nothing up, and is in nobody's way.
@@ -790,7 +790,7 @@ mod tests {
         assert!(unpolled.is_full());
         drop(unpolled);
         pass(&mut scheduler);
-        let Poll::Ready(Turn::Lead(lead)) = poll(&mut first) else {
+        let Poll::Ready(Entered::Leader(lead)) = poll(&mut first) else {
             panic!("the one request the pool has room for leads")
         };
         lead.finish();
@@ -823,7 +823,7 @@ mod tests {
         assert_eq!(leader.respond(8), Ok(()));
         leader.finish();
         pass(&mut scheduler);
-        let Poll::Ready(Turn::Done(answer)) = poll(&mut b) else {
+        let Poll::Ready(Entered::Done(answer)) = poll(&mut b) else {
             panic!("the rider reads the leader's answer")
         };
         assert_eq!(*answer, 8);
@@ -850,7 +850,7 @@ mod tests {
         assert_eq!(second.respond(9), Ok(()));
         second.finish();
         pass(&mut scheduler);
-        let Poll::Ready(Turn::Done(answer)) = poll(&mut c) else {
+        let Poll::Ready(Entered::Done(answer)) = poll(&mut c) else {
             panic!("the last rider reads the second leader's answer")
         };
         assert_eq!(*answer, 9);
@@ -910,11 +910,11 @@ mod tests {
             drop(lead(&mut a));
             pass(&mut scheduler);
             match poll(&mut b) {
-                Poll::Ready(Turn::Lead(second)) => {
+                Poll::Ready(Entered::Leader(second)) => {
                     assert!(releads, "the default ends a lost write");
                     second.finish();
                 }
-                Poll::Ready(Turn::NoResponse) => assert!(!releads, "asked to re-lead"),
+                Poll::Ready(Entered::NoResponse) => assert!(!releads, "asked to re-lead"),
                 _ => panic!("resolved one way or the other"),
             }
             pass(&mut scheduler);
@@ -949,7 +949,7 @@ mod tests {
         leader.finish();
         pass(&mut scheduler);
         for (entering, answered) in [(&mut b, 21), (&mut c, 31)] {
-            let Poll::Ready(Turn::Done(answer)) = poll(entering) else {
+            let Poll::Ready(Entered::Done(answer)) = poll(entering) else {
                 panic!("each member reads its own answer")
             };
             assert_eq!(*answer, answered);
@@ -1006,7 +1006,7 @@ mod tests {
         let mut a = pool.enter(read());
         let b = pool.enter(read());
         scheduler.tick(Instant::now, &mut |_| unreachable!());
-        let Poll::Ready(Turn::Lead(leader)) = a.poll(&mut Context::from_waker(Waker::noop()))
+        let Poll::Ready(Entered::Leader(leader)) = a.poll(&mut Context::from_waker(Waker::noop()))
         else {
             panic!("leads")
         };
@@ -1106,7 +1106,7 @@ mod tests {
         assert_eq!(pool.respond(departures[0].leader, 8), Ok(()));
         pool.complete(&departures[0]);
         pass(&mut scheduler);
-        let Poll::Ready(Turn::Done(answer)) = poll(&mut entered) else {
+        let Poll::Ready(Entered::Done(answer)) = poll(&mut entered) else {
             panic!("it reads the runner's answer")
         };
         assert_eq!(*answer, 8);
@@ -1147,7 +1147,7 @@ mod tests {
         assert_eq!(put, [true, true, false], "the third was answered already");
         second.finish();
         pass(&mut scheduler);
-        let Poll::Ready(Turn::Done(answer)) = poll(&mut c) else {
+        let Poll::Ready(Entered::Done(answer)) = poll(&mut c) else {
             panic!("answered by the first leader")
         };
         assert_eq!(*answer, 31);
@@ -1205,7 +1205,7 @@ mod tests {
                                 tokio::task::yield_now().await;
                             };
                             match entering.await {
-                                Turn::Lead(lead) => {
+                                Entered::Leader(lead) => {
                                     tokio::task::yield_now().await;
                                     if seed.is_multiple_of(4) {
                                         // Gone mid-flight.
@@ -1217,14 +1217,14 @@ mod tests {
                                         led.fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
-                                Turn::Done(answer) => {
+                                Entered::Done(answer) => {
                                     assert_eq!(*answer, key * 10, "the key's answer");
                                     rode.fetch_add(1, Ordering::Relaxed);
                                 }
                                 // Every leader of its trip went away.
-                                Turn::NoResponse => {}
-                                Turn::Rejected => panic!("nothing refuses a read with room"),
-                                Turn::Full => panic!("the pool had room"),
+                                Entered::NoResponse => {}
+                                Entered::Rejected => panic!("nothing refuses a read with room"),
+                                Entered::Full => panic!("the pool had room"),
                             }
                         }
                     })
@@ -1455,7 +1455,7 @@ mod tests {
                                 continue;
                             }
                             match entering.await {
-                                Turn::Lead(lead) => {
+                                Entered::Leader(lead) => {
                                     assert_eq!(lead.payload(), Some(&key));
                                     tokio::task::yield_now().await;
                                     if (seed >> 48).is_multiple_of(6) {
@@ -1467,14 +1467,14 @@ mod tests {
                                         led.fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
-                                Turn::Done(answer) => {
+                                Entered::Done(answer) => {
                                     assert_eq!(*answer, key * 10, "the key's answer");
                                     rode.fetch_add(1, Ordering::Relaxed);
                                 }
                                 // Every leader of its flight went away.
-                                Turn::NoResponse => {}
-                                Turn::Rejected => panic!("nothing refuses a read"),
-                                Turn::Full => panic!("the pool had room"),
+                                Entered::NoResponse => {}
+                                Entered::Rejected => panic!("nothing refuses a read"),
+                                Entered::Full => panic!("the pool had room"),
                             }
                         }
                     })
@@ -1697,20 +1697,20 @@ mod direct_tests {
         scheduler.tick(now, &mut |_| unreachable!("callers run their own work"));
     }
 
-    fn poll<'a>(entering: &mut Entering<'a, u64, u64>) -> Poll<Turn<'a, u64, u64>> {
+    fn poll<'a>(entering: &mut Enter<'a, u64, u64>) -> Poll<Entered<'a, u64, u64>> {
         entering.poll(&mut Context::from_waker(Waker::noop()))
     }
 
-    fn lead<'a>(entering: &mut Entering<'a, u64, u64>) -> Lead<'a, u64, u64> {
+    fn lead<'a>(entering: &mut Enter<'a, u64, u64>) -> Leader<'a, u64, u64> {
         match poll(entering) {
-            Poll::Ready(Turn::Lead(lead)) => lead,
+            Poll::Ready(Entered::Leader(lead)) => lead,
             _ => panic!("leads"),
         }
     }
 
-    fn answered(entering: &mut Entering<'_, u64, u64>) -> u64 {
+    fn answered(entering: &mut Enter<'_, u64, u64>) -> u64 {
         match poll(entering) {
-            Poll::Ready(Turn::Done(answer)) => *answer,
+            Poll::Ready(Entered::Done(answer)) => *answer,
             _ => panic!("reads its leader's answer"),
         }
     }
@@ -2025,7 +2025,7 @@ mod direct_tests {
         assert_eq!(leader.members().count(), 2, "seated together, as ever");
         leader.finish();
         pass(&mut scheduler);
-        assert!(matches!(poll(&mut b), Poll::Ready(Turn::NoResponse)));
+        assert!(matches!(poll(&mut b), Poll::Ready(Entered::NoResponse)));
         at_rest(&pool);
         // A request capped in how many it shares with is the scheduler's to count.
         let (pool, mut scheduler) = self::pool(2, Policy::for_slots(2));
@@ -2261,7 +2261,7 @@ mod direct_tests {
         assert!(!crate::lease::hand_slot(shared, waiter as u16, taken));
         shared.slots.release(taken);
         shared.ledger.release(1);
-        assert!(matches!(poll(&mut c), Poll::Ready(Turn::NoResponse)));
+        assert!(matches!(poll(&mut c), Poll::Ready(Entered::NoResponse)));
         drop(c);
         assert!(!scheduler.rung());
         at_rest(&pool);
@@ -2511,7 +2511,7 @@ mod direct_tests {
         // Its trip departs with nobody to run it, as a trip whose leader went before its
         // grant does: the slot goes back, and whoever joined reads unanswered.
         pass(&mut scheduler);
-        assert!(matches!(poll(&mut c), Poll::Ready(Turn::NoResponse)));
+        assert!(matches!(poll(&mut c), Poll::Ready(Entered::NoResponse)));
         drop(c);
         at_rest(&pool);
         // Every index is free again.
@@ -2578,14 +2578,14 @@ mod direct_tests {
         let mut b = pool.enter(read());
         assert_eq!(slot(&pool, 7), (true, true, 0));
         pass(&mut scheduler);
-        assert!(matches!(poll(&mut a), Poll::Ready(Turn::Rejected)));
+        assert!(matches!(poll(&mut a), Poll::Ready(Entered::Rejected)));
         pass(&mut scheduler);
         let lead = lead(&mut b);
         // And one the policy will not take does not join a flight in the air.
         let mut c = pool.enter(Submission::new(unwanted, 7).keyed(7));
         assert_eq!(slot(&pool, 7), (true, false, 0), "not on the list");
         pass(&mut scheduler);
-        assert!(matches!(poll(&mut c), Poll::Ready(Turn::Rejected)));
+        assert!(matches!(poll(&mut c), Poll::Ready(Entered::Rejected)));
         lead.finish();
         pass(&mut scheduler);
         at_rest(&pool);
@@ -2637,7 +2637,7 @@ mod direct_tests {
         assert!(poll(&mut ahead).is_pending(), "passed, by urgency");
         let second = lead(&mut b);
         second.finish();
-        assert!(matches!(poll(&mut c), Poll::Ready(Turn::NoResponse)));
+        assert!(matches!(poll(&mut c), Poll::Ready(Entered::NoResponse)));
         drop(c);
         pass(&mut scheduler);
         lead(&mut ahead).finish();

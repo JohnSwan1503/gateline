@@ -10,7 +10,7 @@
 //! shares nothing and finds room, with nothing waiting at its urgency or above, skips the push
 //! and the pass: its caller takes the slot and hands the departure over itself; see `submit`.
 //! The runner walks its [`members`], takes each one's [`payload`], performs the
-//! trip, puts an [`respond`] for each, and calls [`complete`], which finishes and wakes the
+//! trip, puts a [`respond`] for each, and calls [`complete`], which finishes and wakes the
 //! members it was sent with, gives the slot back and puts the trip where the scheduler
 //! retires it, and rings only if something waits for the slot: wait-free too. The caller
 //! polls the ticket, which registers a
@@ -125,7 +125,7 @@ use std::{
 
 use crate::{
     arena::Arena,
-    enter::Entering,
+    enter::Enter,
     flights::Flights,
     lease::{
         self,
@@ -605,7 +605,7 @@ impl<P, A> Pool<P, A> {
     /// dropped; a ride is one, and so is a lease or an entry that waits for the scheduler. With
     /// `requests` of them in flight, the next is told the pool is full the first time it is
     /// polled: [`Outcome::Full`] for a submission or a ride,
-    /// [`Turn::Full`](crate::Turn::Full) for an entry, and
+    /// [`Entered::Full`](crate::Entered::Full) for an entry, and
     /// [`Error::Full`](crate::Error::Full) for a lease.
     pub fn new(slots: u16, requests: u16, policy: Policy) -> (Pool<P, A>, Scheduler<P, A>) {
         let (queue, consumer) = Queue::new(2 * requests as usize);
@@ -642,11 +642,11 @@ impl<P, A> Pool<P, A> {
     }
 
     /// Submit work the callers run themselves, with no runner between. Await what this
-    /// returns for the caller's [`Turn`](crate::Turn); if the pool has no room for another
-    /// request in flight that is [`Turn::Full`](crate::Turn::Full), the first time it is
+    /// returns for the caller's [`Entered`](crate::Entered); if the pool has no room for another
+    /// request in flight that is [`Entered::Full`](crate::Entered::Full), the first time it is
     /// polled, and the payload is dropped here. The request is seated
     /// as any other is, by its key: the first caller for a key leads the trip, and its
-    /// [`Entering`] resolves to a [`Turn::Lead`](crate::Turn::Lead), holding the slot. It runs
+    /// [`Enter`] resolves to an [`Entered::Leader`](crate::Entered::Leader), holding the slot. It runs
     /// the work for everyone aboard, puts their answers, and finishes. The rest resolve to
     /// their answers, read in place, as a [`Ticket`] does.
     ///
@@ -659,7 +659,7 @@ impl<P, A> Pool<P, A> {
     /// that comes for the key while that work flies, within the policy's
     /// [ride window](Policy::coalesce_window), joins it there, and the leader answers and wakes
     /// it as it finishes, again with no pass; so such a leader finds itself alone among its
-    /// [`members`](crate::Lead::members). With no room, a leader waits for its slot as any
+    /// [`members`](crate::Leader::members). With no room, a leader waits for its slot as any
     /// request does, and whoever comes for its key meanwhile joins it. Work that batches
     /// always waits for the scheduler, which is the one that gathers a batch; so does work
     /// that caps what it shares a trip with, and keyed work under a policy with a ride
@@ -680,10 +680,10 @@ impl<P, A> Pool<P, A> {
     /// };
     ///
     /// use gateline::{
+    ///     Entered,
     ///     Policy,
     ///     Pool,
     ///     Submission,
-    ///     Turn,
     ///     profile::Profile,
     /// };
     ///
@@ -698,7 +698,7 @@ impl<P, A> Pool<P, A> {
     ///     unreachable!("nothing is dispatched")
     /// });
     ///
-    /// let Poll::Ready(Turn::Lead(lead)) = first.poll(&mut cx) else {
+    /// let Poll::Ready(Entered::Leader(lead)) = first.poll(&mut cx) else {
     ///     panic!("the first caller leads")
     /// };
     /// assert!(second.poll(&mut cx).is_pending());
@@ -711,15 +711,15 @@ impl<P, A> Pool<P, A> {
     ///
     /// // The rider reads the leader's answer in place.
     /// scheduler.tick(Instant::now(), &mut |_| unreachable!());
-    /// let Poll::Ready(Turn::Done(answer)) = second.poll(&mut cx) else {
+    /// let Poll::Ready(Entered::Done(answer)) = second.poll(&mut cx) else {
     ///     panic!("answered")
     /// };
     /// assert_eq!(*answer, 5);
     /// ```
-    pub fn enter(&self, submission: Submission<P>) -> Entering<'_, P, A> {
+    pub fn enter(&self, submission: Submission<P>) -> Enter<'_, P, A> {
         let shared = &*self.shared;
         let Some(index) = shared.requests.claim() else {
-            return Entering::new(Ticket::full(self, submission.profile));
+            return Enter::new(Ticket::full(self, submission.profile));
         };
         let record = shared.requests.record(index);
         let node = &record.node;
@@ -744,7 +744,7 @@ impl<P, A> Pool<P, A> {
         if settled.is_err() {
             shared.push(index, urgency);
         }
-        Entering::new(Ticket::live(self, index))
+        Enter::new(Ticket::live(self, index))
     }
 
     /// How to wake the scheduler when it is parked. Set once, before anything is submitted;

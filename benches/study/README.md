@@ -474,7 +474,7 @@ What the pool decides is what it decided, with these exceptions:
 - A request capped in how many it shares with (`sharing_at_most`) neither leads nor joins
   a flight in the word, which keeps no count. The scheduler seats it as before, and if it
   meets such a flight it leads a trip of its own beside it, where before it rode.
-- Whoever joins a flight is not among its leader's `Lead::members()`, also when it joined
+- Whoever joins a flight is not among its leader's `Leader::members()`, also when it joined
   while the leader waited for a slot. Before, requests seated ahead of the departure were.
 - A request too late for a flight makes its key the scheduler's until the trip it then
   leads is retired.

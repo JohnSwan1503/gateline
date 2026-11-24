@@ -47,6 +47,7 @@ use std::{
 
 use gateline::{
     Dispatch,
+    Entered,
     Ledger,
     Limit,
     Policy,
@@ -55,7 +56,6 @@ use gateline::{
     State,
     Submission,
     Ticket,
-    Turn,
     internals::{
         Arena,
         AtomicLedger,
@@ -829,7 +829,7 @@ fn enters_as(
         let asked = if keyed { asked.keyed(7) } else { asked };
         let mut entering = pool.enter(asked);
         pass(scheduler);
-        let Poll::Ready(Turn::Lead(lead)) = entering.poll(cx) else {
+        let Poll::Ready(Entered::Leader(lead)) = entering.poll(cx) else {
             panic!("a key of its own: it leads")
         };
         let _ = lead.respond(7);
@@ -910,7 +910,7 @@ fn enters_directly(
         // At once, unless its key is with the scheduler, whose thread then seats it.
         let lead = loop {
             match entering.poll(cx) {
-                Poll::Ready(Turn::Lead(lead)) => break lead,
+                Poll::Ready(Entered::Leader(lead)) => break lead,
                 Poll::Ready(_) => panic!("a key nobody else flies for: it leads"),
                 Poll::Pending => std::hint::spin_loop(),
             }
@@ -923,7 +923,7 @@ fn enters_directly(
             // the first caller's answer, or the lead, if the first had finished by then.
             loop {
                 match second.poll(cx) {
-                    Poll::Ready(Turn::Lead(lead)) => {
+                    Poll::Ready(Entered::Leader(lead)) => {
                         let _ = lead.respond(7);
                         lead.finish();
                     }

@@ -25,7 +25,7 @@ use super::*;
 use crate::{
     Policy,
     Submission,
-    enter::Turn,
+    enter::Entered,
     ledger::queued_bit,
     profile::{
         Hold,
@@ -571,7 +571,7 @@ fn a_lead_that_finishes_hands_its_slot_to_a_lease_that_waits_alone() {
     let (pool, scheduler) = Pool::<(), u32>::new(1, 32, Policy::for_slots(1));
     pool.hand_clock(Instant::now);
     assert!(scheduler.park());
-    let Poll::Ready(Turn::Lead(lead)) = pool
+    let Poll::Ready(Entered::Leader(lead)) = pool
         .enter(Submission::new(Profile::write(), ()))
         .poll(&mut cx())
     else {

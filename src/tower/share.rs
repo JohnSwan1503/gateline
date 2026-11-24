@@ -19,14 +19,14 @@ use tower_service::Service;
 
 use super::Error;
 use crate::{
+    Entered,
     Pool,
     Submission,
-    Turn,
     enter::{
-        Entering,
-        Lead,
-        RawEntering,
-        RawLead,
+        Enter,
+        Leader,
+        RawEnter,
+        RawLeader,
     },
 };
 
@@ -172,15 +172,15 @@ struct ShareGuard<R> {
 enum Held {
     Nothing,
     /// An entry, not yet resolved.
-    Entered(RawEntering),
+    Entered(RawEnter),
     /// The lead of a trip: its slot, and everyone aboard waiting on this caller.
-    Leading(RawLead),
+    Leading(RawLeader),
 }
 
 /// What an entry resolved to, with nothing borrowed.
-enum Turned<R> {
+enum EnteredOwned<R> {
     /// This caller leads, and the hold has the lead.
-    Lead,
+    Leader,
     /// Someone else led: a clone of its response.
     Done(R),
     /// Whoever led answered nothing: its service failed it, or it went away.
@@ -198,30 +198,32 @@ impl<R> ShareGuard<R> {
     }
 
     /// Poll the entry.
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Turned<R>>
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<EnteredOwned<R>>
     where
         R: Clone + Sync,
     {
         let Held::Entered(entered) = mem::replace(&mut self.held, Held::Nothing) else {
             panic!("polled with nothing entered");
         };
-        // SAFETY: `entered` came from an `Entering` of this pool, in `enter` or below, and is
+        // SAFETY: `entered` came from an `Enter` of this pool, in `enter` or below, and is
         // put back on here once: `held` was emptied of it above.
-        let mut entering = unsafe { Entering::from_raw(&self.pool, entered) };
+        let mut entering = unsafe { Enter::from_raw(&self.pool, entered) };
         match entering.poll(cx) {
             Poll::Pending => {
                 self.held = Held::Entered(entering.into_raw());
                 Poll::Pending
             }
-            Poll::Ready(Turn::Lead(lead)) => {
+            Poll::Ready(Entered::Leader(lead)) => {
                 self.held = Held::Leading(lead.into_raw());
-                Poll::Ready(Turned::Lead)
+                Poll::Ready(EnteredOwned::Leader)
             }
             // Cloned out of the cell the leader put it in, and the cell left.
-            Poll::Ready(Turn::Done(answer)) => Poll::Ready(Turned::Done(R::clone(&answer))),
-            Poll::Ready(Turn::NoResponse) => Poll::Ready(Turned::NoResponse),
-            Poll::Ready(Turn::Rejected) => Poll::Ready(Turned::Rejected),
-            Poll::Ready(Turn::Full) => Poll::Ready(Turned::Full),
+            Poll::Ready(Entered::Done(answer)) => {
+                Poll::Ready(EnteredOwned::Done(R::clone(&answer)))
+            }
+            Poll::Ready(Entered::NoResponse) => Poll::Ready(EnteredOwned::NoResponse),
+            Poll::Ready(Entered::Rejected) => Poll::Ready(EnteredOwned::Rejected),
+            Poll::Ready(Entered::Full) => Poll::Ready(EnteredOwned::Full),
         }
     }
 
@@ -234,9 +236,9 @@ impl<R> ShareGuard<R> {
         let Held::Leading(leading) = mem::replace(&mut self.held, Held::Nothing) else {
             return;
         };
-        // SAFETY: `leading` came from a `Lead` of this pool, in `poll`, and is put back on
+        // SAFETY: `leading` came from a `Leader` of this pool, in `poll`, and is put back on
         // once.
-        let lead = unsafe { Lead::from_raw(&self.pool, leading) };
+        let lead = unsafe { Leader::from_raw(&self.pool, leading) };
         if let Some(response) = response {
             // Refused only if a leader before this one answered and then went away: what it
             // put is what the others read.
@@ -249,10 +251,10 @@ impl<R> ShareGuard<R> {
     fn release(&mut self) {
         match mem::replace(&mut self.held, Held::Nothing) {
             Held::Nothing => {}
-            // SAFETY: as in `poll`: from an `Entering` of this pool, and put back on once.
-            Held::Entered(entered) => drop(unsafe { Entering::from_raw(&self.pool, entered) }),
-            // SAFETY: as in `finish`: from a `Lead` of this pool, and put back on once.
-            Held::Leading(leading) => drop(unsafe { Lead::from_raw(&self.pool, leading) }),
+            // SAFETY: as in `poll`: from an `Enter` of this pool, and put back on once.
+            Held::Entered(entered) => drop(unsafe { Enter::from_raw(&self.pool, entered) }),
+            // SAFETY: as in `finish`: from a `Leader` of this pool, and put back on once.
+            Held::Leading(leading) => drop(unsafe { Leader::from_raw(&self.pool, leading) }),
         }
     }
 }
@@ -315,7 +317,7 @@ where
         loop {
             match this.state.as_mut().project() {
                 StateProj::Entered { .. } => match ready!(this.hold.poll(cx)) {
-                    Turned::Lead => {
+                    EnteredOwned::Leader => {
                         let StateOwn::Entered {
                             mut service,
                             request,
@@ -326,19 +328,19 @@ where
                         let response = service.call(request);
                         this.state.set(State::Leading { response });
                     }
-                    Turned::Done(response) => {
+                    EnteredOwned::Done(response) => {
                         this.state.set(State::Done);
                         return Poll::Ready(Ok(response));
                     }
                     // Nothing to read: the leader's service failed it, or the leader went
                     // away and the policy ended its trip. This request asks again, and may
                     // lead: it still has its own service and request.
-                    Turned::NoResponse => this.hold.enter(*this.asked),
-                    Turned::Rejected => {
+                    EnteredOwned::NoResponse => this.hold.enter(*this.asked),
+                    EnteredOwned::Rejected => {
                         this.state.set(State::Done);
                         return Poll::Ready(Err(Error::Rejected));
                     }
-                    Turned::Full => {
+                    EnteredOwned::Full => {
                         this.state.set(State::Done);
                         return Poll::Ready(Err(Error::Full));
                     }

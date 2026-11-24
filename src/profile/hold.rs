@@ -1,5 +1,5 @@
 use crate::{
-    lane::bitfield,
+    bitfield::bitfield,
     profile::sharing::Sharing,
 };
 

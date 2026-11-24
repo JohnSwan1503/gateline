@@ -143,13 +143,13 @@ macro_rules! probe {
 }
 
 mod arena;
+mod bitfield;
 mod builder;
 pub mod driver;
 mod enter;
 mod flights;
 mod handoff;
 mod job;
-mod lane;
 mod lease;
 mod ledger;
 mod line;

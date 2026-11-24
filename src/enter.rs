@@ -14,7 +14,7 @@
 //! pass is made for any of them; see `flights` and `acquire::fly`. A leader that finds no room
 //! keeps its flight and waits for a slot with the scheduler, which hands it one as a grant,
 //! and whoever comes for the key meanwhile joins the flight all the same. Work that shares
-//! nothing leads the same way, with room and nothing waiting at its urgency or above, and
+//! nothing leads the same way, with room and nothing waiting at its priority or above, and
 //! has no flight; see `acquire::dispatch_direct`.
 //!
 //! Whoever joins a flight reads its leader's answer and is no [`Member`] of the lead: the
@@ -1260,7 +1260,7 @@ mod tests {
     }
 
     /// Callers on a multi-thread runtime pile onto more keys than there are slots, some of
-    /// them two keys to one slot of the key table, at mixed urgencies, entered and
+    /// them two keys to one slot of the key table, at mixed priorities, entered and
     /// submitted. Leaders go away mid-flight, and callers give up while they wait to lead or
     /// to be answered, at random. Every caller that stays resolves, every answer read is
     /// its own key's, the slots all come back, and so does every request index.
@@ -2314,10 +2314,10 @@ mod direct_tests {
 
     /// A more urgent request for the key of a flight whose leader waits alone goes to the
     /// scheduler, which joins it and moves the flight up, and the leader is taken from where
-    /// it waited and attached at that urgency. So the flight goes as soon as the pool admits
+    /// it waited and attached at that priority. So the flight goes as soon as the pool admits
     /// work that urgent, as a group moved up does, with no slot given back.
     #[test]
-    fn a_flight_moved_up_as_its_leader_waits_alone_goes_when_its_new_urgency_may() {
+    fn a_flight_moved_up_as_its_leader_waits_alone_goes_when_its_new_priority_may() {
         let mut policy = Policy::for_slots(2);
         policy.slot_limits[Priority::Interactive.index()] = 1;
         let (pool, mut scheduler) = pool(2, policy);
@@ -2350,10 +2350,10 @@ mod direct_tests {
         at_rest(&pool);
     }
 
-    /// The same with no slot to spare: the leader waits in a group at the urgency its flight
+    /// The same with no slot to spare: the leader waits in a group at the priority its flight
     /// was moved up to, and a caller that urgent joins the flight by its word from here.
     #[test]
-    fn a_flight_moved_up_as_its_leader_waits_alone_is_joined_at_its_new_urgency() {
+    fn a_flight_moved_up_as_its_leader_waits_alone_is_joined_at_its_new_priority() {
         let (pool, mut scheduler) = asleep(1);
         let mut a = pool.enter(Submission::new(Profile::read(), 1).with_key(1));
         let first = lead(&mut a);
@@ -2380,7 +2380,7 @@ mod direct_tests {
         at_rest(&pool);
     }
 
-    /// A flight moved up while its leader waited alone takes its place at its new urgency
+    /// A flight moved up while its leader waited alone takes its place at its new priority
     /// behind what already waits there, as a group that is moved up does.
     #[test]
     fn a_flight_moved_up_as_its_leader_waits_alone_goes_behind_what_waits_at_its_new_priority() {
@@ -2411,7 +2411,7 @@ mod direct_tests {
     }
 
     /// A request the scheduler joined to a flight whose leader waits alone is promoted past
-    /// the flight's urgency: the flight moves up, as for a more urgent request joined to it.
+    /// the flight's priority: the flight moves up, as for a more urgent request joined to it.
     #[test]
     fn a_promotion_aboard_a_flight_whose_leader_waits_alone_moves_it_up() {
         let mut policy = Policy::for_slots(2);
@@ -2624,7 +2624,7 @@ mod direct_tests {
         assert_eq!(slot(&pool, 7), (true, true, 0), "but by the scheduler");
         first.finish();
         tick(&mut scheduler);
-        assert!(poll(&mut ahead).is_pending(), "passed, by urgency");
+        assert!(poll(&mut ahead).is_pending(), "passed, by priority");
         let second = lead(&mut b);
         assert_eq!(second.respond(1), Ok(()));
         second.finish();
@@ -2649,7 +2649,7 @@ mod direct_tests {
         assert_eq!(slot(&pool, 7), (true, true, 0));
         first.finish();
         tick(&mut scheduler);
-        assert!(poll(&mut ahead).is_pending(), "passed, by urgency");
+        assert!(poll(&mut ahead).is_pending(), "passed, by priority");
         let second = lead(&mut b);
         second.finish();
         assert!(matches!(poll(&mut c), Poll::Ready(Entered::NoResponse)));

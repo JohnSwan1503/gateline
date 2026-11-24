@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! bits    lane      moves
-//!  0..32  profile   urgency rises (fetch_or); the rest is fixed; see profile
+//!  0..32  profile   priority rises (fetch_or); the rest is fixed; see profile
 //! 32..40  history   0b1 cancelled; recorded once, never erased (fetch_or)
 //! 40..48  role      0b001 in a group, 0b011 and gets its own answer, 0b111 and leads it;
 //!                   written once, with the group, by the attaching compare-and-swap, and
@@ -16,7 +16,7 @@
 //! ```
 //!
 //! Every lane is set-once or set-only, except the seat, which is set once and may be cleared
-//! once, so a word changes at most eight times in its life: three urgency bits can rise, two
+//! once, so a word changes at most eight times in its life: three priority bits can rise, two
 //! sharing bits can fall, one event can be recorded, and the seat can be written and
 //! cleared. Any compare-and-swap loop on the word therefore retries at most eight times: it is
 //! wait-free with a constant bound, not merely lock-free. That is the property a counter cannot
@@ -154,7 +154,7 @@ impl Request {
         }
     }
 
-    /// Raise urgency to `urgency` if that is higher. Never lowers it.
+    /// Raise priority to `priority` if that is higher. Never lowers it.
     #[cfg(any(test, feature = "internals"))]
     pub const fn promoted(self, priority: crate::profile::Priority) -> Request {
         Request {
@@ -251,7 +251,7 @@ impl Request {
     /// ## Safety
     ///
     /// `bits` must decode under [`Request::from_bits`]. A word from [`Request::to_bits`]
-    /// qualifies, and so does one that has since had urgency bits or the cancelled bit OR'd
+    /// qualifies, and so does one that has since had priority bits or the cancelled bit OR'd
     /// in, sharing bits cleared, the role and group cleared together, or a whole `Request`
     /// swapped in, which is all an [`AtomicRequest`] ever does to one.
     #[inline(always)]

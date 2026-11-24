@@ -31,7 +31,7 @@ use crate::{
 type Req = &'static str;
 type Res = u32;
 
-/// Four slots, every urgency free to hold all of them, and each urgency's weight mark as given,
+/// Four slots, every priority free to hold all of them, and each priority's weight mark as given,
 /// by its index.
 fn with_weight_limits(weights: [u32; 4]) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
     let policy = Policy {
@@ -139,7 +139,7 @@ fn work_waits_while_the_weight_in_flight_is_at_its_mark_and_goes_when_it_is_unde
 }
 
 #[test]
-fn each_urgency_goes_by_its_own_mark() {
+fn each_priority_goes_by_its_own_mark() {
     // Deferred work goes while less than five is in flight, interactive while less than twenty,
     // critical whatever is, and opportunistic work never.
     let (pool, mut scheduler) = with_weight_limits([0, 5, 20, u32::MAX]);

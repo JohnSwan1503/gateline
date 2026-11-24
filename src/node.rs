@@ -305,7 +305,7 @@ impl Node {
     /// is read before it, though, so it can be the claim before's: the claimer's state paired
     /// with the claim before's word. The scheduler then acts on the claimer's request from the
     /// wrong word, perhaps before its payload is in, and the request's own entry finds it
-    /// attached or refused. From the wrong word it can skip the seat, if the word's urgency is
+    /// attached or refused. From the wrong word it can skip the seat, if the word's priority is
     /// above the entry's ring, which leaves it to the request's own entry; refuse it spuriously,
     /// if the word is cancelled or its profile is one the policy will not take; fail
     /// `attach_word`, if the word is in a group, which refuses it too; or attach it, the swap

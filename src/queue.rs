@@ -1,5 +1,5 @@
 //! What callers have submitted and the scheduler has not yet seen: an [`Entry`] per request,
-//! its index and serial, by urgency, in the order they came. One bounded [`Ring`] per urgency,
+//! its index and serial, by priority, in the order they came. One bounded [`Ring`] per priority,
 //! with any number of producers and exactly one consumer, the scheduler.
 //!
 //! ## Why one consumer
@@ -67,7 +67,7 @@
 //!     "the scheduler is awake: it will see these on its next look"
 //! );
 //!
-//! // The scheduler looks: the most urgent first, in order within an urgency.
+//! // The scheduler looks: the most urgent first, in order within a priority.
 //! park_state.begin_tick();
 //! assert_eq!(consumer.pop(), Some((Priority::Interactive, entry(9))));
 //! assert_eq!(consumer.pop(), Some((Priority::Background, entry(7))));
@@ -154,7 +154,7 @@ const _: () = {
     assert!(high.index == 0 && high.generation == u16::MAX);
 };
 
-/// One ring per urgency. The producers' side; the one [`Consumer`] pops.
+/// One ring per priority. The producers' side; the one [`Consumer`] pops.
 pub struct Queue {
     rings: [Arc<Ring>; 4],
 }
@@ -164,7 +164,7 @@ pub struct Consumer {
     heads: [Head; 4],
 }
 
-const _: () = assert!(Priority::ALL.len() == 4, "one ring per urgency");
+const _: () = assert!(Priority::ALL.len() == 4, "one ring per priority");
 
 impl Queue {
     /// Four rings of at least `capacity` slots each, and their one consumer.
@@ -180,7 +180,7 @@ impl Queue {
         )
     }
 
-    /// Push `entry` at the back of the ring for `urgency`. One `fetch_add` and two stores.
+    /// Push `entry` at the back of the ring for `priority`. One `fetch_add` and two stores.
     #[inline]
     pub fn push(&self, priority: Priority, entry: Entry) {
         self.rings[priority.index()].push(entry.to_bits());
@@ -190,7 +190,7 @@ impl Queue {
         &self.rings[priority.index()]
     }
 
-    /// How many are queued across every urgency, give or take the pushes in flight.
+    /// How many are queued across every priority, give or take the pushes in flight.
     #[cfg(any(test, feature = "internals"))]
     pub fn len(&self) -> usize {
         self.rings.iter().map(|ring| ring.len()).sum()
@@ -201,7 +201,7 @@ impl Queue {
         self.rings.iter().all(|ring| ring.is_empty())
     }
 
-    /// How many pushes have found a ring full, across every urgency.
+    /// How many pushes have found a ring full, across every priority.
     #[cfg(any(test, feature = "internals"))]
     pub fn stalls(&self) -> usize {
         self.rings.iter().map(|ring| ring.stalls()).sum()
@@ -219,14 +219,14 @@ impl Consumer {
             .find_map(|priority| self.pop_from(priority).map(|entry| (priority, entry)))
     }
 
-    /// The front of the ring for `urgency`, if one is published. For sweeping a lower ring,
+    /// The front of the ring for `priority`, if one is published. For sweeping a lower ring,
     /// or honouring patience.
     #[inline]
     pub fn pop_from(&mut self, priority: Priority) -> Option<Entry> {
         self.heads[priority.index()].pop().map(Entry::from_bits)
     }
 
-    /// The front of the ring for `urgency`, if one is published, without taking it.
+    /// The front of the ring for `priority`, if one is published, without taking it.
     pub fn peek_from(&self, priority: Priority) -> Option<Entry> {
         self.heads[priority.index()].peek().map(Entry::from_bits)
     }

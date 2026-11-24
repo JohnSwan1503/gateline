@@ -5,15 +5,15 @@
 //! pool decides who goes next. One admission decision does the work of a semaphore, a priority
 //! queue, a single-flight group and a batcher:
 //!
-//! - **Priority.** The most urgent work goes first, each urgency has its share of the slots, and
+//! - **Priority.** The most urgent work goes first, each priority has its share of the slots, and
 //!   deferred work is not starved: past the policy's patience it goes ahead of interactive work.
-//! - **Weight.** Work may weigh more than one, and each urgency stops being admitted at its
+//! - **Weight.** Work may weigh more than one, and each priority stops being admitted at its
 //!   weight mark, so a few heavy jobs do not count the same as a few light ones.
 //! - **Sharing.** Identical requests, by key, ride one group and read one answer, in place and
 //!   uncopied. Distinct requests to the same key batch into one group with an answer each.
 //! - **Exclusion.** An exclusive job fences the pool: admission stops for all but what the
 //!   policy lets past, the work in flight drains, the job runs, and the fence comes down.
-//! - **Shedding.** A floor holds back everything below an urgency while it is raised.
+//! - **Shedding.** A floor holds back everything below a priority while it is raised.
 //!
 //! ## Three ways to run work
 //!
@@ -21,7 +21,7 @@
 //!   groups and hands each to a dispatch closure, whose runner performs it and answers, through
 //!   a [`Job`]. For work that workers or connections perform.
 //! - [`Pool::acquire`] takes a slot for the caller to work under, as a semaphore permit is held,
-//!   but in urgency order with everything else, and behind a fence. With room and nothing
+//!   but in priority order with everything else, and behind a fence. With room and nothing
 //!   waiting it is two atomic instructions and never reaches the scheduler.
 //! - [`Pool::enter`] is keyed work the callers run themselves: the first caller for a key leads
 //!   and runs it once for everyone waiting on that key, and the rest read its answer. With
@@ -106,7 +106,7 @@
 //!   core itself never sleeps, spawns or reads a clock it was not handed; see
 //!   [`Scheduler::tick`].
 //! - [`profile`] is the vocabulary work is described in, and [`Policy`] the knobs the scheduler
-//!   decides by: slots and weight by urgency, patience, the ride window, the batch hold, the
+//!   decides by: slots and weight by priority, patience, the ride window, the batch hold, the
 //!   fence.
 //!
 //! ## What it costs

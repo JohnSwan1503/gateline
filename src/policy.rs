@@ -27,11 +27,11 @@ pub enum LeaderLost {
 /// What the scheduler consults. Build one with [`Policy::for_slots`] and change fields.
 #[derive(Debug, Clone, Copy)]
 pub struct Policy {
-    /// Ordinary slots each urgency may hold at once, by [`Priority::index`]. Lower urgencies
+    /// Ordinary slots each priority may hold at once, by [`Priority::index`]. Lower priorities
     /// get a smaller share, so the pool keeps room for what matters when it is busy.
     pub slot_limits: [u16; 4],
-    /// The weight in flight at which each urgency stops being admitted, by [`Priority::index`]:
-    /// work at an urgency goes while the weight of the work that holds ordinary slots, a
+    /// The weight in flight at which each priority stops being admitted, by [`Priority::index`]:
+    /// work at a priority goes while the weight of the work that holds ordinary slots, a
     /// [`Submission`](crate::Submission)'s `weight` each, is below its mark. A high-water mark:
     /// what is admitted is not weighed against it, so the weight in flight passes a mark by
     /// less than one group's weight, and a hard bound is a mark that much lower. `u32::MAX` is
@@ -44,7 +44,7 @@ pub struct Policy {
     /// pass earlier for work pushed while that pass runs. Work promoted to deferred counts from
     /// the pass that moves it.
     pub starvation_timeout: Duration,
-    /// How long after a group departs a follower may still join it, by the follower's urgency. Its
+    /// How long after a group departs a follower may still join it, by the follower's priority. Its
     /// answer may then predate its arrival by this much.
     pub coalesce_window: [Duration; 4],
     /// How long a batch that still has room is held back to let it grow. It counts from the
@@ -100,7 +100,7 @@ impl Policy {
         }
     }
 
-    /// What `urgency` may hold: its slots and its weight mark.
+    /// What `priority` may hold: its slots and its weight mark.
     #[inline]
     pub const fn limit(&self, priority: Priority) -> Limit {
         Limit::new(
@@ -109,17 +109,17 @@ impl Policy {
         )
     }
 
-    /// Every urgency's limit, by [`Priority::index`].
+    /// Every priority's limit, by [`Priority::index`].
     pub(crate) fn every_limit(&self) -> [Limit; 4] {
         Priority::ALL.map(|priority| self.limit(priority))
     }
 
-    /// May a follower of every urgency join a group in flight, for some while?
+    /// May a follower of every priority join a group in flight, for some while?
     pub(crate) fn coalesces_in_flight(&self) -> bool {
         self.coalesce_window.iter().all(|window| !window.is_zero())
     }
 
-    /// Each urgency's ride window in whole nanoseconds, by its index, for callers that join
+    /// Each priority's ride window in whole nanoseconds, by its index, for callers that join
     /// a flight without the scheduler: saturating, and never zero for a window that is not.
     pub(crate) fn coalesce_windows(&self) -> [u64; 4] {
         self.coalesce_window.map(|window| {
@@ -128,7 +128,7 @@ impl Policy {
         })
     }
 
-    /// How long after a group departs a follower at `urgency` may still join it.
+    /// How long after a group departs a follower at `priority` may still join it.
     #[inline]
     pub const fn coalesce_window(&self, priority: Priority) -> Duration {
         self.coalesce_window[priority.index()]
@@ -149,7 +149,7 @@ impl Policy {
     }
 }
 
-/// A share of the slots, but never none: a tiny pool still serves every urgency.
+/// A share of the slots, but never none: a tiny pool still serves every priority.
 const fn at_least_one(slots: u16) -> u16 {
     if slots == 0 { 1 } else { slots }
 }

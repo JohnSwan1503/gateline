@@ -197,7 +197,7 @@ fn every_pool_has_a_word_of_its_own_and_reads_back() {
     assert_eq!(count, 4 * 3 * 5);
 }
 
-/// No word is junk: the floor is as many urgencies up as it has bits set, and the fence is held
+/// No word is junk: the floor is as many priorities up as it has bits set, and the fence is held
 /// if its high bit is. The moves only ever store thermometer codes, and a word that is not one
 /// still reads as a pool.
 #[test]
@@ -403,7 +403,7 @@ fn the_release_that_drains_a_raised_fence_knows_it() {
 }
 
 #[test]
-fn the_floor_moves_both_ways_and_stays_an_urgency() {
+fn the_floor_moves_both_ways_and_stays_a_priority() {
     let pool = AtomicPoolStatus::new(PoolStatus::new(4));
     assert_eq!(
         pool.raise_floor(Priority::Background).floor(),

@@ -225,7 +225,7 @@ fn the_more_urgent_request_goes_first() {
         seen: Arc::clone(&seen),
         ready: false,
     };
-    // A request says its own urgency: a hundred and over is critical.
+    // A request says its own priority: a hundred and over is critical.
     let mut service = Admit::new(inner, pool.clone(), |request: &u32| {
         if *request >= 100 {
             Profile::write().with_priority(Priority::Critical)

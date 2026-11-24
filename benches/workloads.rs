@@ -11,7 +11,7 @@
 //! What each is read against:
 //!
 //! - `bare`: the loop with no primitive in it, one yield an operation: the column's floor.
-//! - `semaphore`: `tokio::sync::Semaphore`, which orders nothing by urgency.
+//! - `semaphore`: `tokio::sync::Semaphore`, which orders nothing by priority.
 //! - `baton`: a fair permit at its least, a counter and a lock-free queue of waiters: what a
 //!   handover costs on this runtime with nothing else decided.
 //! - `stack: flight`: what a user writes in place of `enter`: a semaphore, and a map of keys in

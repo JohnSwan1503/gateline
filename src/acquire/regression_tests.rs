@@ -201,7 +201,7 @@ impl Rng {
     }
 }
 
-/// Fast and granted leases at every urgency, exclusive leases, brief critical leases that may
+/// Fast and granted leases at every priority, exclusive leases, brief critical leases that may
 /// pass the fence, dispatched submits (exclusive ones too), and leasings dropped before their
 /// first poll and while waiting, from many threads against the std driver. Checks: no slot
 /// index held twice; never more ordinary holders than slots; an exclusive holder alone but for
@@ -493,7 +493,7 @@ fn a_forgotten_exclusive_leasing_holds_the_fence_for_ever() {
 }
 
 /// The onset window, as documented: a request pushed and not yet popped is passed by a fast
-/// lease at the same urgency, and by any number of them until the scheduler's next pass.
+/// lease at the same priority, and by any number of them until the scheduler's next pass.
 #[test]
 fn the_onset_window_lets_fast_leases_pass_a_pushed_request() {
     let (pool, mut scheduler) = Pool::<Req, Res>::new(1, 8, Policy::for_slots(1));

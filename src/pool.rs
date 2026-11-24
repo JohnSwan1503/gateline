@@ -7,7 +7,7 @@
 //! its rank, and whoever gives back a slot that rank may take rings for it; see `submit`. The
 //! scheduler thread forms groups and takes slots, and hands each group to a runner
 //! as a [`Dispatch`]. Under a driver that lets a caller call its dispatch, a submission that
-//! shares nothing and finds room, with nothing waiting at its urgency or above, skips the push
+//! shares nothing and finds room, with nothing waiting at its priority or above, skips the push
 //! and the pass: its caller takes the slot and hands the dispatch over itself; see `submit`.
 //! The runner walks its [`members`], takes each one's [`payload`], performs the
 //! group, puts a [`respond`] for each, and calls [`complete`], which finishes and wakes the
@@ -283,7 +283,7 @@ impl<Req, Res> Shared<Req, Res> {
             .push(row * places + usize::from(entry as u16), entry);
     }
 
-    /// Queue the request at `index` for the scheduler, at `urgency`: one push and one ring.
+    /// Queue the request at `index` for the scheduler, at `priority`: one push and one ring.
     /// By whoever holds the index, whose reset wrote the serial the entry carries.
     #[inline]
     pub(crate) fn push(&self, index: u16, priority: Priority) {
@@ -299,7 +299,7 @@ impl<Req, Res> Shared<Req, Res> {
     /// scheduler has nothing to decide for it until a slot comes back. By whoever holds
     /// the index.
     ///
-    /// With room for its urgency the scheduler has a dispatch to make, and is rung for it:
+    /// With room for its priority the scheduler has a dispatch to make, and is rung for it:
     /// one load says so, of the line a taker moves. With no room, a pass could only attach
     /// the request in a group and leave the group waiting, if it is work the scheduler simply
     /// holds until a slot comes ([`waits_unseen`](Shared::waits_unseen)). Then the request
@@ -736,7 +736,7 @@ impl<Req, Res> Pool<Req, Res> {
         // Work that rides by its key takes its place in the key's flight: it leads it, or
         // joins the one in the air, and the scheduler hears of it only if it must wait for a
         // slot; see `enter_flight`. Work that shares nothing leads at once with room and nothing
-        // waiting at its urgency or above; see `dispatch_direct`.
+        // waiting at its priority or above; see `dispatch_direct`.
         let (profile, key, weight) = (submission.profile, submission.key, submission.weight);
         let settled = if acquire::shares(profile, key) {
             acquire::enter_flight(shared, index, profile, key, weight)
@@ -810,7 +810,7 @@ impl<Req, Res> Pool<Req, Res> {
     ///
     /// Under a driver whose dispatch a caller may call, the tokio driver's `spawn_combining`,
     /// a submission that shares nothing departs here and now if there is room and nothing
-    /// waits at its urgency or above: the caller takes the slot, as a [lease](Pool::acquire)
+    /// waits at its priority or above: the caller takes the slot, as a [lease](Pool::acquire)
     /// does, and calls the dispatch itself, with no push, no pass and no wake, whoever else
     /// is calling it. Its [`Dispatch`] names no group, and its runner's
     /// [`complete`](Pool::complete) gives the slot back and finishes the request there and
@@ -835,7 +835,7 @@ impl<Req, Res> Pool<Req, Res> {
         // holds.
         let put = unsafe { record.payload.put_owned(submission.payload) };
         debug_assert!(put.is_ok(), "empty, and nobody else has the index");
-        // Work that shares nothing, with room and nothing waiting at its urgency or above,
+        // Work that shares nothing, with room and nothing waiting at its priority or above,
         // departs here and now, if the driver lets its dispatch run on this thread; see
         // `dispatch_direct`.
         let profile = submission.profile;
@@ -876,11 +876,11 @@ impl<Req, Res> Pool<Req, Res> {
     /// [`Error`](crate::Error). The request takes its place in line here, not when
     /// it is first polled, so callers are served in the order they asked.
     ///
-    /// If the ledger admits `profile`'s urgency under the policy's limit, and the scheduler
-    /// holds no group waiting at that urgency or above, the slot is taken here and then: one
+    /// If the ledger admits `profile`'s priority under the policy's limit, and the scheduler
+    /// holds no group waiting at that priority or above, the slot is taken here and then: one
     /// `fetch_add` and one `fetch_or`, with no request index, no queue and no wake, and the
     /// [`Acquire`] is ready at once. Otherwise the request goes to the scheduler, at its
-    /// urgency, like any other, and its dispatch is granted to this caller rather than handed
+    /// priority, like any other, and its dispatch is granted to this caller rather than handed
     /// to the dispatch closure. If that route needs a request index and there is none, the
     /// [`Acquire`] holds nothing, and says [`Error::Full`](crate::Error::Full) the
     /// first time it is polled.
@@ -894,7 +894,7 @@ impl<Req, Res> Pool<Req, Res> {
     /// one, with no group to retire, or that place to wait in. Either needs a request index
     /// too.
     ///
-    /// The fast path does not jump groups the scheduler is holding at this urgency or above:
+    /// The fast path does not jump groups the scheduler is holding at this priority or above:
     /// the scheduler marks their ranks in the ledger before it leaves them waiting, in the
     /// word the lease adds to. What it can pass is what the scheduler has not yet seen: a
     /// request pushed and not yet popped, for at most the scheduler's next pass; and a batch
@@ -936,7 +936,7 @@ impl<Req, Res> Pool<Req, Res> {
     /// };
     /// assert_eq!(lease.slot(), 1);
     ///
-    /// // No room: the next lease waits for the scheduler, in urgency order with the rest.
+    /// // No room: the next lease waits for the scheduler, in priority order with the rest.
     /// let mut next = pool.acquire(Profile::write());
     /// assert!(next.poll(&mut cx).is_pending());
     /// scheduler.tick(Instant::now(), &mut |_| {
@@ -1037,7 +1037,7 @@ impl<Req, Res> Pool<Req, Res> {
     /// Another ticket for the answer `of` will get: a follower of it, with no payload and no
     /// weight of its own. One arena claim, one reader added, a few stores, one push, one ring.
     ///
-    /// The ride carries `of`'s profile, so it queues at `of`'s urgency. The scheduler attaches it
+    /// The ride carries `of`'s profile, so it queues at `of`'s priority. The scheduler attaches it
     /// on `of`'s group if that still stands, to be finished with it, and finishes it at once if
     /// `of` already is; either way it resolves to the answer `of` reads, or unanswered if the
     /// runner gave none. A ride of a follower, or of another ride, reads the answer that one
@@ -1162,7 +1162,7 @@ impl<Req, Res> Pool<Req, Res> {
     /// lowers the floor. Returns the pool as it was.
     ///
     /// Work below the floor is not refused for it. Deferred and interactive groups wait for the
-    /// floor to come down, and the groups behind them at their urgency wait with them;
+    /// floor to come down, and the groups behind them at their priority wait with them;
     /// opportunistic work is turned away, as it is whenever it finds no room. Critical work is
     /// never below the floor, and what already holds a slot keeps it.
     pub fn raise_floor(&self, floor: Priority) -> PoolStatus {
@@ -1468,7 +1468,7 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
         self.shared().requests.get(self.index).word().load()
     }
 
-    /// The request's profile as it stands: as submitted, at the urgency it has been promoted
+    /// The request's profile as it stands: as submitted, at the priority it has been promoted
     /// to since. One load.
     pub fn profile(&self) -> Profile {
         if let TicketPhase::Full(profile) = self.phase {
@@ -1493,8 +1493,8 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
         self.shared().requests.get(self.index).state()
     }
 
-    /// Raise the request's urgency. If this call is the one that raised it, the request is
-    /// pushed again at the new urgency and the scheduler rung. Nothing, if the ticket has seen
+    /// Raise the request's priority. If this call is the one that raised it, the request is
+    /// pushed again at the new priority and the scheduler rung. Nothing, if the ticket has seen
     /// the request finished: a finished request goes nowhere.
     pub fn promote(&self, priority: Priority) {
         if !matches!(self.phase, TicketPhase::Live) {

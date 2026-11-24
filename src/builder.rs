@@ -135,7 +135,7 @@ impl<Req, Res> Builder<Req, Res> {
         self
     }
 
-    /// Let work at `urgency` in only while fewer than `slots` of the pool's slots are busy,
+    /// Let work at `priority` in only while fewer than `slots` of the pool's slots are busy,
     /// which keeps the rest free for work that is more urgent.
     ///
     /// By default opportunistic work stops at half the slots, deferred work at three
@@ -145,7 +145,7 @@ impl<Req, Res> Builder<Req, Res> {
         self
     }
 
-    /// Let work at `urgency` in only while the work that holds slots weighs less than
+    /// Let work at `priority` in only while the work that holds slots weighs less than
     /// `weight` in all, by the weights its callers gave it
     /// ([`Submission::with_weight`](crate::Submission::with_weight),
     /// [`Pool::acquire_weighted`]). The work let in is not itself counted against the limit, so
@@ -169,7 +169,7 @@ impl<Req, Res> Builder<Req, Res> {
     /// much older than the question. Zero shares only among callers that were waiting when
     /// the work began. By default a millisecond.
     ///
-    /// The policy keeps one window for each urgency, and this sets all four.
+    /// The policy keeps one window for each priority, and this sets all four.
     pub fn coalesce_window(mut self, window: Duration) -> Builder<Req, Res> {
         self.policy.coalesce_window = [window; 4];
         self

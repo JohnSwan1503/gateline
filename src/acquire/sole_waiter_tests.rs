@@ -875,7 +875,7 @@ fn what_was_pushed_before_a_lease_came_stays_ahead_of_it() {
 /// that a critical request's push brings attaches the waiter too, and the critical one goes
 /// first, as it would have from the rings.
 #[test]
-fn a_waiter_adopted_beside_more_urgent_work_waits_its_turn_by_urgency() {
+fn a_waiter_adopted_beside_more_urgent_work_waits_its_turn_by_priority() {
     let (pool, mut scheduler) = pool(1);
     let held = fast(&pool, Profile::write());
     let mut waiter = waiting(&pool, Profile::write());
@@ -888,7 +888,7 @@ fn a_waiter_adopted_beside_more_urgent_work_waits_its_turn_by_urgency() {
 
     drop(held);
     tick(&mut scheduler);
-    assert!(waiter.poll(&mut cx()).is_pending(), "by urgency");
+    assert!(waiter.poll(&mut cx()).is_pending(), "by priority");
     let Poll::Ready(Ok(permit)) = critical.poll(&mut cx()) else {
         panic!("granted")
     };
@@ -904,7 +904,7 @@ fn a_waiter_adopted_beside_more_urgent_work_waits_its_turn_by_urgency() {
 }
 
 /// A word read from the place claims the waiter that was read, and not one that came since
-/// for the same request, of the same urgency and weight: its index was claimed again, and
+/// for the same request, of the same priority and weight: its index was claimed again, and
 /// the serial in the word moved on. So a look at the pool taken for one waiter is never
 /// spent on another.
 #[test]
@@ -917,7 +917,7 @@ fn a_word_read_before_a_waiter_left_claims_nobody_who_came_after() {
     // A give-back's read.
     let read = shared.sole_waiter.waiter();
     assert_eq!(SoleWaiter::read(read), (index, Priority::Interactive, 1));
-    // The waiter gives up, and another comes for the same index, urgency and weight.
+    // The waiter gives up, and another comes for the same index, priority and weight.
     drop(first);
     let second = waiting(&pool, Profile::write());
     assert_eq!(second.index(), index, "the index is claimed again");
@@ -1112,7 +1112,7 @@ fn two_callers_and_one_slot_wait_alone_and_give_up_beside_a_thread_that_spins() 
 /// A flight is moved up, for a more urgent request the scheduler joined to it, before its
 /// leader has come to rest where it waits alone, so the pass that moved it up found nobody
 /// there to attach. The leader finds its word moved up once it is there, and rings; and the
-/// pass that brings attaches it to a group at that urgency.
+/// pass that brings attaches it to a group at that priority.
 #[test]
 fn a_leader_that_comes_to_rest_under_a_flight_moved_up_rings_to_be_attached() {
     let (pool, mut scheduler) = pool(1);
@@ -1147,7 +1147,7 @@ fn a_leader_that_comes_to_rest_under_a_flight_moved_up_rings_to_be_attached() {
     assert_eq!(
         sole_waiter(&pool),
         0,
-        "attached, at the urgency its word says"
+        "attached, at the priority its word says"
     );
     assert_eq!(pool.status().queued(), queued_bit(Priority::Critical));
 

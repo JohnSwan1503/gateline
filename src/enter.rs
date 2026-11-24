@@ -11,11 +11,11 @@
 //! share, takes its slot itself as a lease's fast path does, and leads at once. A caller
 //! that comes for the key while it flies, within the policy's ride window, puts itself on
 //! the flight's list by one swap, and the leader answers and wakes it as it finishes. No
-//! pass is made for any of them; see `flights` and `lease::fly`. A leader that finds no room
+//! pass is made for any of them; see `flights` and `acquire::fly`. A leader that finds no room
 //! keeps its flight and waits for a slot with the scheduler, which hands it one as a grant,
 //! and whoever comes for the key meanwhile joins the flight all the same. Work that shares
 //! nothing leads the same way, with room and nothing waiting at its urgency or above, and
-//! has no flight; see `lease::dispatch_direct`.
+//! has no flight; see `acquire::dispatch_direct`.
 //!
 //! Whoever joins a flight reads its leader's answer and is no [`Member`] of the lead: the
 //! leader is handed nobody's payload but its own. The scheduler seats a request on a trip
@@ -59,7 +59,7 @@ use core::{
 
 use crate::{
     Submission,
-    lease::{
+    acquire::{
         end_direct,
         give_up,
     },
@@ -183,7 +183,7 @@ impl<Req, Res> Leader<'_, Req, Res> {
 }
 
 /// A [`Leader`] with its borrow of the pool taken off, as a
-/// [`RawPermit`](crate::lease::RawPermit) is a lease's: the trip stays led until the lead is put
+/// [`RawPermit`](crate::acquire::RawPermit) is a lease's: the trip stays led until the lead is put
 /// back together, by [`Leader::from_raw`], and finished or dropped.
 #[cfg(feature = "tower")]
 pub(crate) struct RawLeader {
@@ -549,7 +549,7 @@ impl<'a, Req, Res> Enter<'a, Req, Res> {
 }
 
 /// An [`Enter`] with its borrow of the pool taken off, as a
-/// [`RawPermit`](crate::lease::RawPermit) is a lease's. `None` inside if it had resolved.
+/// [`RawPermit`](crate::acquire::RawPermit) is a lease's. `None` inside if it had resolved.
 #[cfg(feature = "tower")]
 pub(crate) struct RawEnter(Option<crate::pool::RawTicket>);
 
@@ -2268,8 +2268,8 @@ mod direct_tests {
             "its flight stands: the hander's to end"
         );
         first.finish();
-        let taken = crate::lease::take(shared, Profile::read(), 1).expect("the slot is back");
-        assert!(!crate::lease::hand_slot(shared, waiter as u16, taken));
+        let taken = crate::acquire::take(shared, Profile::read(), 1).expect("the slot is back");
+        assert!(!crate::acquire::hand_slot(shared, waiter as u16, taken));
         shared.slots.release(taken);
         shared.status.release(1);
         assert!(matches!(poll(&mut c), Poll::Ready(Entered::NoResponse)));

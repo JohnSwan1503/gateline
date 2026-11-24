@@ -462,7 +462,7 @@ impl PoolStatus {
 
     /// For the word a release returns: may the scheduler be waiting on releases? Trips queued
     /// for a slot, or a fence waiting for the drain. If not, nobody needs to hear of this one;
-    /// if so, [`lease::wanted`](crate::lease) says whether this one is worth a ring.
+    /// if so, [`acquire::wanted`](crate::acquire) says whether this one is worth a ring.
     #[inline(always)]
     pub(crate) const fn awaited(&self) -> bool {
         self.queued() != 0 || self.exclusive_active()
@@ -663,7 +663,7 @@ impl AtomicPoolStatus {
     /// have turned the taker away, which is the contended case, where the taker queues anyway.
     ///
     /// `Ok` carries the pool as it was. `Err` carries the word the undo returned: an undo is a
-    /// release, and is rung for as one; see [`lease::wanted`](crate::lease).
+    /// release, and is rung for as one; see [`acquire::wanted`](crate::acquire).
     #[inline]
     pub fn take_fast(
         &self,
@@ -747,7 +747,7 @@ impl AtomicPoolStatus {
     /// before it is in the pool it returns, and whoever releases after it has acquired, with
     /// the word their release moved, whatever the looker wrote before it looked. For a waiter
     /// that writes itself somewhere a release looks only afterwards, and must not sleep
-    /// beside a slot that went back in between; see [`lease`](crate::lease).
+    /// beside a slot that went back in between; see [`acquire`](crate::acquire).
     #[inline]
     pub(crate) fn look(&self) -> PoolStatus {
         self.pool(self.word.fetch_or(0, Ordering::AcqRel))
@@ -819,7 +819,7 @@ mod loom_tests {
 
     use super::*;
     use crate::{
-        lease::{
+        acquire::{
             PublishedPolicy,
             wanted_under,
         },

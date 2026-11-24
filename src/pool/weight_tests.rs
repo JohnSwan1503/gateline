@@ -8,11 +8,11 @@ use std::{
 
 use super::*;
 use crate::{
+    acquire::Permit,
     enter::{
         Enter,
         Entered,
     },
-    lease::Permit,
     profile::{
         Access,
         Hold,

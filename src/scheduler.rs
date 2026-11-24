@@ -29,7 +29,7 @@
 //! Sending a trip means taking a slot from the ledger, which is optimistic and never loops,
 //! then claiming a slot index, departing the trip, and handing a [`Dispatch`] to the runner:
 //! the dispatch closure, or, for a request whose caller runs it, that caller, through its lease
-//! word (see [`lease`](crate::lease)). A trip that cannot take a slot marks its rank queued in
+//! word (see [`acquire`](crate::acquire)). A trip that cannot take a slot marks its rank queued in
 //! the ledger before it is left waiting, so a lease taken without the scheduler does not pass
 //! it, and a release from then on rings if it would let that rank's take through; the mark is
 //! cleared once nothing at that rank waits.
@@ -43,13 +43,13 @@
 //!
 //! A caller under a driver may form a departure of its own, with no trip. Work that shares
 //! nothing does when nothing is left to decide: room, and nothing waiting at its urgency or
-//! above; see `lease::dispatch_direct`. The scheduler hears of it only if a request rides it by
+//! above; see `acquire::dispatch_direct`. The scheduler hears of it only if a request rides it by
 //! name, and then gives it a trip as it stands, whose end is retired as any trip's is; see
 //! `adopt`.
 //!
 //! Work that rides by its key leads or joins its key's *flight*, in the key's slot of the
 //! pool's [`flights`](crate::flights), and a flight's leader answers and wakes whoever
-//! joined it, with no pass; see `lease::fly`. The scheduler hears of a flight three ways:
+//! joined it, with no pass; see `acquire::fly`. The scheduler hears of a flight three ways:
 //!
 //! - Its leader found no room and comes for a slot. It is queued on a trip that is only its
 //!   place in line, and when that trip would depart, the slot is handed to the leader as a
@@ -90,12 +90,7 @@ use std::{
 use keys::Keys;
 
 use crate::{
-    flights::{
-        CLOSED,
-        FlightView,
-    },
-    group::Group,
-    lease::{
+    acquire::{
         self,
         Settled,
         adopt,
@@ -103,6 +98,11 @@ use crate::{
         leave_sole_waiter,
         offer,
     },
+    flights::{
+        CLOSED,
+        FlightView,
+    },
+    group::Group,
     policy::Policy,
     pool::{
         DIRECT,
@@ -594,7 +594,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// the policy has changed since. Two compares when it has not.
     ///
     /// A give-back decides whether to ring by the limits, read after the ledger word it moved;
-    /// see `lease::wanted`. So once new limits are stored, the marks already in the ledger are
+    /// see `acquire::wanted`. So once new limits are stored, the marks already in the ledger are
     /// marked again, one `fetch_or` that changes no bit: a give-back whose word comes after it
     /// reads the new limits, and one whose word came before is in the word this pass takes by.
     fn publish_policy(&mut self) {
@@ -790,7 +790,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         let left = shared.flights.since(key);
         shared.flights.stamp(key, CLOSED);
         let mut last = leader;
-        let mut follower = lease::reversed(shared, node.next());
+        let mut follower = acquire::reversed(shared, node.next());
         while follower != 0 {
             let follower_node = shared.requests.get(follower);
             let next = follower_node.next();
@@ -807,7 +807,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                 shared.requests.get(last).set_next(follower);
                 last = follower;
             } else {
-                lease::send_on(shared, {
+                acquire::send_on(shared, {
                     follower_node.set_next(0);
                     follower
                 });
@@ -905,7 +905,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// ends the flight to answer and wake; with no window, as a ride of a request on a trip
     /// has none, and moving a flight that waits up to its own urgency. It keeps its claim
     /// on `target`, and the word of it, until whoever ends the flight moves it to the
-    /// leader's cell (`lease::land`); so a ride that is sent back with a flight that will
+    /// leader's cell (`acquire::land`); so a ride that is sent back with a flight that will
     /// not carry it is a ride of `target` still.
     ///
     /// Which flight that is, the scheduler noted as it joined `target`: by its leader, whose
@@ -1066,7 +1066,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// The lease at `index` waited alone, and has just been seated at `urgency`: its trip
     /// goes to the front of that rank. A waiter writes itself in only while the scheduler
     /// sleeps with nothing rung, no rank marked and no fence up (see
-    /// [`lease`](crate::lease)), so nothing the rings have held since, and nothing left
+    /// [`acquire`](crate::acquire)), so nothing the rings have held since, and nothing left
     /// waiting at any rank, came before it: whatever stands in its rank's queue was pushed
     /// as it came or after, or is a batch held back to grow, which anything may pass. And
     /// every pass takes the waiter, so nothing is seated in a pass before the one that
@@ -1109,7 +1109,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// and with nothing to order it against, a trip would only be something to retire. It is
     /// handed a slot now, bare, if the pool admits it, as the fast path would have taken one;
     /// and if there is none, it is left in the place for a waiter of one
-    /// ([`lease`](crate::lease)), where whoever gives a slot back hands it that slot with no
+    /// ([`acquire`](crate::acquire)), where whoever gives a slot back hands it that slot with no
     /// pass. Either way its lease, when it comes, is as one the fast path took, and gives
     /// its slot back, or on, without the scheduler. So a pool with one waiter at a time
     /// comes to rest there whatever went before, and the scheduler sleeps.
@@ -1215,7 +1215,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     fn moved_up(&self, index: u16, priority: Priority) -> bool {
         let node = self.shared.requests.get(index);
         node.grant().leads_waiting_flight()
-            && lease::moved_up(&self.shared.flights, node.key(), priority)
+            && acquire::moved_up(&self.shared.flights, node.key(), priority)
     }
 
     /// Seat one popped entry, act on its promotion, or skip it as stale.
@@ -1423,7 +1423,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// for a slot of the pool? Work that rides and does not batch, that the scheduler would
     /// simply hold until a slot came: interactive or critical, not exclusive. Under a
     /// driver, whose clock the callers that join a flight read, and a policy that lets a
-    /// rider of every urgency join a trip in flight. What `lease::fly` asks of a caller.
+    /// rider of every urgency join a trip in flight. What `acquire::fly` asks of a caller.
     fn leads_flights(&self, profile: crate::profile::Profile) -> bool {
         // The clock first: a scheduler passed by hand has none, and asks nothing more.
         self.shared.clock.get().is_some()
@@ -1499,7 +1499,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     #[inline(never)]
     fn abandon(&mut self, index: u16) {
         let key = self.shared.requests.get(index).key();
-        lease::send_on(&self.shared, self.shared.flights.end(key));
+        acquire::send_on(&self.shared, self.shared.flights.end(key));
     }
 
     /// The request at `index`, which the scheduler is seating under the hold whose word is
@@ -1637,7 +1637,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         let key = node.key();
         // The leader of no trip again, as a caller that leads at once is.
         reattach(node, 0);
-        shared.flights.start(key, lease::stamp(now.nanos(shared)));
+        shared.flights.start(key, acquire::stamp(now.nanos(shared)));
         if node
             .grant()
             .grant_flight(dispatch.slot, leader, dispatch.bypass)
@@ -1653,7 +1653,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         } else {
             shared.status.release(weight);
         }
-        lease::finish_flight(shared, leader, key, followers);
+        acquire::finish_flight(shared, leader, key, followers);
         finish(shared, leader);
         // A slot is back that a trip passed over in this pass may want.
         shared.park_state.notify();
@@ -1983,7 +1983,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             self.queued &= !stale;
             // A submission that marked one of those ranks for itself, and did not ring,
             // may be in the rank's ring unseen: then pass again for it.
-            if lease::unmark(&self.shared.status, stale, |priority| {
+            if acquire::unmark(&self.shared.status, stale, |priority| {
                 self.consumer.peek_from(priority).is_some()
             }) {
                 self.shared.park_state.notify();

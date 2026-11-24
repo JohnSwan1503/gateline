@@ -867,7 +867,7 @@ mod loom_tests {
         Sent,
     }
 
-    /// `lease::enter_flight_by`, less everything but the words: a caller of urgency `rank` comes for
+    /// `acquire::enter_flight_by`, less everything but the words: a caller of urgency `rank` comes for
     /// key 7, to lead if `leads` and the slot is free, or to join the flight there if the
     /// flight admits it, looking at the slot `tries` times after its first look.
     fn come(

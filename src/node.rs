@@ -21,7 +21,7 @@ use std::{
 };
 
 use crate::{
-    lease::AtomicGrant,
+    acquire::AtomicGrant,
     profile::Profile,
     readers::{
         AtomicReaders,
@@ -190,7 +190,7 @@ pub struct Node {
     /// loom checks it against the reader word.
     generation: sync::AtomicU16,
     /// Whether the caller runs the request itself, and the departure the scheduler grants it
-    /// if so; see [`lease`](crate::lease). Written by the claimer at reset, read by the
+    /// if so; see [`acquire`](crate::acquire). Written by the claimer at reset, read by the
     /// scheduler as it seats the request, then the handshake between the two.
     grant: AtomicGrant,
 }
@@ -292,9 +292,9 @@ impl Node {
     /// while the scheduler acts on it, since only the scheduler finishes a request that was
     /// pushed to it. But for a lease it does not seat, which it hands a slot with no trip or
     /// leaves to wait alone: that one is its caller's to finish from that moment, and the
-    /// scheduler has done with it by then, its one entry popped; see `lease::hand_slot`.
+    /// scheduler has done with it by then, its one entry popped; see `acquire::hand_slot`.
     /// One whose caller formed its departure itself was never pushed; see
-    /// `lease::dispatch_direct`. A promotion of it is, and that entry finds it on trip zero,
+    /// `acquire::dispatch_direct`. A promotion of it is, and that entry finds it on trip zero,
     /// which is no trip, or on the trip the scheduler gave it, already departed, or finished:
     /// the scheduler does nothing to it in any of them.
     ///

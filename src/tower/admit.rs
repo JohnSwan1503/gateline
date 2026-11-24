@@ -20,7 +20,7 @@ use super::Error;
 use crate::{
     Pool,
     Submission,
-    lease::{
+    acquire::{
         Acquire,
         Permit,
         RawAcquire,

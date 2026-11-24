@@ -124,17 +124,17 @@ use std::{
 };
 
 use crate::{
+    acquire::{
+        self,
+        Acquire,
+        PublishedPolicy,
+    },
     cache_padded::CachePadded,
     enter::Enter,
     flights::Flights,
     group::{
         AtomicGroup,
         Group,
-    },
-    lease::{
-        self,
-        Acquire,
-        PublishedPolicy,
     },
     node::Submission,
     policy::Policy,
@@ -194,7 +194,7 @@ pub struct Shared<Req, Res> {
     /// The lease that waits alone, if one does; see [`lease`]. A line of its
     /// own: it moves at every handover when two callers share a slot, and whoever gives a
     /// slot back reads it, so it must not ride on a line that moves for other reasons.
-    pub(crate) sole_waiter: CachePadded<lease::SoleWaiter>,
+    pub(crate) sole_waiter: CachePadded<acquire::SoleWaiter>,
     /// Did the scheduler's last pass leave the pool with no room for interactive work? A
     /// hint, for a submission to go by before it looks at anything that moves
     /// ([`Shared::push_submitted`]): the scheduler stores it when it changes, as a pass
@@ -304,7 +304,7 @@ impl<Req, Res> Shared<Req, Res> {
     /// the request on a trip and leave the trip waiting, if it is work the scheduler simply
     /// holds until a slot comes ([`waits_unseen`](Shared::waits_unseen)). Then the request
     /// marks its rank in the ledger, as the scheduler marks the rank of a trip it leaves
-    /// waiting, and does not ring ([`lease::push_quietly`]): whoever gives back a slot that
+    /// waiting, and does not ring ([`acquire::push_quietly`]): whoever gives back a slot that
     /// lets the rank through rings, as for any marked rank, and the pass that brings pops
     /// the request, seats it and sends it off, all in one.
     ///
@@ -334,8 +334,8 @@ impl<Req, Res> Shared<Req, Res> {
             generation: self.requests.get(index).generation(),
         };
         let limit = self.published.limit(priority);
-        let quiet = lease::push_quietly(
-            lease::Inbox {
+        let quiet = acquire::push_quietly(
+            acquire::Inbox {
                 queue: &self.queue,
                 park_state: &self.park_state,
                 status: &self.status,
@@ -630,7 +630,7 @@ impl<Req, Res> Pool<Req, Res> {
                 .map(|_| core::sync::atomic::AtomicU64::new(0))
                 .collect(),
             flights: Flights::for_requests(requests),
-            sole_waiter: CachePadded(lease::SoleWaiter::new()),
+            sole_waiter: CachePadded(acquire::SoleWaiter::new()),
             tight: CachePadded(core::sync::atomic::AtomicBool::new(false)),
             wake: OnceLock::new(),
             direct: OnceLock::new(),
@@ -738,11 +738,11 @@ impl<Req, Res> Pool<Req, Res> {
         // slot; see `enter_flight`. Work that shares nothing leads at once with room and nothing
         // waiting at its urgency or above; see `dispatch_direct`.
         let (profile, key, weight) = (submission.profile, submission.key, submission.weight);
-        let settled = if lease::shares(profile, key) {
-            lease::enter_flight(shared, index, profile, key, weight)
+        let settled = if acquire::shares(profile, key) {
+            acquire::enter_flight(shared, index, profile, key, weight)
         } else {
             // What an undone take owes is rung for by the push below, which always rings.
-            lease::dispatch_direct(shared, index, profile, weight, false)
+            acquire::dispatch_direct(shared, index, profile, weight, false)
                 .map(drop)
                 .map_err(drop)
         };
@@ -768,7 +768,7 @@ impl<Req, Res> Pool<Req, Res> {
 
     /// The clock the driver passes by: handing it over lets callers form departures of their
     /// own, with no pass, and join one another's; see
-    /// [`dispatch_direct`](crate::lease::dispatch_direct) and [`enter_flight`](crate::lease::enter_flight). A
+    /// [`dispatch_direct`](crate::acquire::dispatch_direct) and [`enter_flight`](crate::acquire::enter_flight). A
     /// flight notes when it left by this clock, a caller that joins it reads this clock, and
     /// the scheduler reads the note by the one its passes are given, so they must be one
     /// clock. Set once, by a driver, before anything is submitted. A scheduler nobody has
@@ -843,7 +843,7 @@ impl<Req, Res> Pool<Req, Res> {
         if (submission.key == 0 || profile.sharing() == Sharing::Unshared)
             && let Some(dispatch) = shared.direct.get()
         {
-            match lease::dispatch_direct(shared, index, profile, submission.weight, true) {
+            match acquire::dispatch_direct(shared, index, profile, submission.weight, true) {
                 Ok(slot) => {
                     dispatch(Dispatch {
                         group: 0,
@@ -997,7 +997,7 @@ impl<Req, Res> Pool<Req, Res> {
     /// ```
     pub fn acquire_weighted(&self, profile: Profile, weight: u16) -> Acquire<'_, Req, Res> {
         let shared = &*self.shared;
-        let owed = match lease::take(shared, profile, weight) {
+        let owed = match acquire::take(shared, profile, weight) {
             Ok(slot) => {
                 probe!(AcquireFast);
                 return Acquire::ready(self, slot, weight);
@@ -1021,15 +1021,15 @@ impl<Req, Res> Pool<Req, Res> {
                 && !shared.requests.record(index).payload.is_full(),
             "a released index leaves its cells empty"
         );
-        match lease::wait_as_sole_waiter(shared, index, profile, weight, owed) {
-            lease::Wait::SoleWaiter => {}
-            lease::Wait::Took(slot) => {
+        match acquire::wait_as_sole_waiter(shared, index, profile, weight, owed) {
+            acquire::Wait::SoleWaiter => {}
+            acquire::Wait::Took(slot) => {
                 // Nobody ever saw the request: finished, then out, which frees the index.
                 node.readers().finish();
                 leave(shared, index);
                 return Acquire::ready(self, slot, weight);
             }
-            lease::Wait::Queue => shared.push(index, profile.priority()),
+            acquire::Wait::Queue => shared.push(index, profile.priority()),
         }
         Acquire::queued(self, index)
     }
@@ -1246,7 +1246,7 @@ fn conclude<Req, Res>(
 ) {
     if dispatch.group == 0 {
         // A departure its caller formed, with no trip: its lease word says who ends it.
-        lease::end_direct(shared, dispatch, side != LED, false, notifier);
+        acquire::end_direct(shared, dispatch, side != LED, false, notifier);
         return;
     }
     let group = shared.groups.get(dispatch.group);
@@ -1330,7 +1330,7 @@ const WAKES: usize = 16;
 /// for any finisher taken off its processor between the two, and then wakes the claimer for
 /// nothing.
 ///
-/// The ring is owed for what a lease given back owes it for ([`lease::owed`]): a rank marked
+/// The ring is owed for what a lease given back owes it for ([`acquire::owed`]): a rank marked
 /// that the slot lets through, the fence, a lease that waits alone. And for a rider seated
 /// after the trip left, which only the scheduler finishes: `late`, read in the word this
 /// trip's end returned. Otherwise the trip waits where it lies for the next pass, whatever
@@ -1375,7 +1375,7 @@ fn finish_sent<Req, Res>(
         shared.status.release_bypass();
         true
     } else {
-        lease::owed(shared, shared.status.release(weight), weight)
+        acquire::owed(shared, shared.status.release(weight), weight)
     };
     for &member in &wakes[..waking] {
         probe!(WakeFinish);
@@ -1388,7 +1388,7 @@ fn finish_sent<Req, Res>(
 
 /// A [`Ticket`] with its borrow of the pool taken off: what it holds, as plain data, for a
 /// holder that owns its pool handle and so cannot also borrow it; see
-/// [`RawPermit`](crate::lease::RawPermit). The request stays claimed until the ticket is put
+/// [`RawPermit`](crate::acquire::RawPermit). The request stays claimed until the ticket is put
 /// back together, by [`Ticket::from_raw`], and dropped.
 #[cfg(feature = "tower")]
 pub(crate) struct RawTicket {

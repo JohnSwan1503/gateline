@@ -2,7 +2,7 @@
 //!
 //! [`Pool::acquire`](crate::Pool::acquire) asks for a slot at a [`Profile`]. If the pool status admits
 //! the profile's priority and nothing at that priority or above is queued, the caller takes the
-//! slot there and then: one `fetch_add` on the pool status and one `fetch_or` on the slot arena, at
+//! slot there and then: one `fetch_add` on the pool status and one `fetch_or` on the slot slab, at
 //! the caller's home, on a line other threads seldom touch, with no load before either, no
 //! request index, no queue, no scheduler pass and no wake. That is the fast path. The
 //! [`Permit`] it gets gives the slot back when it drops: one `fetch_and` and one `fetch_sub`,
@@ -257,7 +257,7 @@ impl AtomicGrant {
         AtomicGrant(AtomicU64::new(DISPATCH))
     }
 
-    /// Start over: the caller runs the request, or the dispatch closure does. For the arena's
+    /// Start over: the caller runs the request, or the dispatch closure does. For the slab's
     /// claimer only, before the index is published. One store.
     #[inline]
     pub(crate) fn reset(&self, caller_runs: bool) {
@@ -274,7 +274,7 @@ impl AtomicGrant {
         self.0.load(Ordering::Relaxed) != DISPATCH
     }
 
-    /// The caller wants a slot and no group: a lease. For the arena's claimer only, after the
+    /// The caller wants a slot and no group: a lease. For the slab's claimer only, after the
     /// reset and before the request is published. One store.
     #[inline]
     pub(crate) fn want_slot(&self) {
@@ -305,7 +305,7 @@ impl AtomicGrant {
     }
 
     /// The caller, which has just led its key's flight and found no slot, waits for one as
-    /// that flight's leader. For the arena's claimer only, before the request is pushed.
+    /// that flight's leader. For the slab's claimer only, before the request is pushed.
     /// One store.
     #[inline]
     pub(crate) fn wait_flight(&self) {
@@ -393,7 +393,7 @@ impl AtomicGrant {
     }
 
     /// The request at `leader` departs on `slot` with no group, formed by its own caller: the
-    /// grant is in the word from the start. For the arena's claimer only, before the request is
+    /// grant is in the word from the start. For the slab's claimer only, before the request is
     /// published. One store.
     #[inline]
     pub(crate) fn reset_direct(&self, slot: u16, leader: u16, runner: bool) {

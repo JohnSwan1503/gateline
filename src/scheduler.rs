@@ -1266,7 +1266,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// nothing.
     ///
     /// Down and back in this one loop, so a chain costs no stack however long it is, and a
-    /// caller can make one as long as the arena. Each request on it is held by the claim of
+    /// caller can make one as long as the slab. Each request on it is held by the claim of
     /// the ride above it, so none is released meanwhile, and only the scheduler attaches or
     /// rejects, so each still waits when its turn comes. How many are put off is counted
     /// here, so a request that puts nothing off, as nearly all do, looks at nothing more.
@@ -2484,7 +2484,7 @@ fn adopt_sole_waiter<Req, Res>(shared: &Shared<Req, Res>) -> Option<(Priority, E
 /// Is `request` on the list `top` heads, the latest to join first? For the scheduler, of the
 /// list a hold's word shows. The links are read as they stand, and the flight may end
 /// meanwhile, its list turned round and its requests claimed again: the answer is good
-/// only if a swap from that word then takes, and the walk is no longer than the arena.
+/// only if a swap from that word then takes, and the walk is no longer than the slab.
 fn listed<Req, Res>(shared: &Shared<Req, Res>, top: u16, request: u16) -> bool {
     let mut at = top;
     for _ in 0..shared.requests.capacity() {

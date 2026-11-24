@@ -89,7 +89,7 @@ const AGAIN: u8 = 0b100;
 /// only reads it, under `Waking`, and two reads do not race. Nothing in the state byte orders
 /// that read after the last write, though, so whoever hands the slot from one poller, or one
 /// consumer, to the next must: that is why [`register`] and [`take`] are `unsafe`. In the pool the
-/// arena does it: a request index is freed with a release and claimed with an acquire, and a
+/// slab does it: a request index is freed with a release and claimed with an acquire, and a
 /// ticket polls with `&mut self`.
 ///
 /// No wake is lost between a registration and the poller's read of whatever the wake is for: a
@@ -305,7 +305,7 @@ impl UniqueWaker {
     ///   this call. Not overlapping it is not enough: the slot is first read with no atomic, and
     ///   nothing in the slot orders that read after an earlier write. One poller calling in
     ///   turn is ordered by its own program order, and the next poller after another by
-    ///   whatever handed the slot over, as the arena's release and claim of a request index do.
+    ///   whatever handed the slot over, as the slab's release and claim of a request index do.
     #[inline]
     pub unsafe fn register(&self, waker: &Waker) {
         // SAFETY: every write of the slot happens before this read, by the caller's promise,

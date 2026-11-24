@@ -128,7 +128,7 @@ fn claim_from_starts_where_asked_and_wraps() {
 }
 
 #[test]
-fn a_thread_keeps_its_home_in_each_arena_it_claims_from_in_turn() {
+fn a_thread_keeps_its_home_in_each_slab_it_claims_from_in_turn() {
     let slabs = [70, 300, 1000, 0].map(|capacity| Slab::new(capacity, |_| ()));
     let homes = slabs.each_ref().map(|slab| match slab.capacity() as usize {
         0 => 0,
@@ -138,7 +138,7 @@ fn a_thread_keeps_its_home_in_each_arena_it_claims_from_in_turn() {
         assert_eq!(
             slabs.each_ref().map(Slab::home),
             homes,
-            "kept, or worked out again, never another arena's"
+            "kept, or worked out again, never another slab's"
         );
     }
 }
@@ -190,7 +190,7 @@ fn claim_home_takes_this_threads_home_blind_and_scans_on_if_it_is_taken() {
 }
 
 #[test]
-fn a_spread_arena_hands_out_every_index_once_and_no_bit_past_each_words_share() {
+fn a_spread_slab_hands_out_every_index_once_and_no_bit_past_each_words_share() {
     for (capacity, per_word) in [(64, 4), (64, 1), (10, 4), (100, 8), (64, 64), (3, 2)] {
         let slab = Slab::spread(capacity, per_word, |index| index);
         let mut held: Vec<u16> = std::iter::from_fn(|| slab.claim()).collect();
@@ -219,7 +219,7 @@ fn a_spread_arena_hands_out_every_index_once_and_no_bit_past_each_words_share() 
 }
 
 #[test]
-fn threads_take_words_of_their_own_in_a_spread_arena() {
+fn threads_take_words_of_their_own_in_a_spread_slab() {
     let slab = Slab::spread(64, 4, |_| ());
     let words: HashSet<usize> = (0..16)
         .map(|ordinal| slab.locate(slab.home_of(ordinal)).0)
@@ -241,6 +241,6 @@ fn threads_take_words_of_their_own_in_a_spread_arena() {
     assert_eq!(
         packed.home_of(1),
         68 % 64,
-        "a packed arena keeps the old homes"
+        "a packed slab keeps the old homes"
     );
 }

@@ -47,13 +47,13 @@ use crate::cache_padded::CachePadded;
 
 /// `capacity` entries at indices `1..=capacity`, and a bitmap of which are claimed.
 pub struct Slab<T> {
-    /// One word per 64 entries, or fewer for a [spread](Slab::spread) arena, each on a cache
+    /// One word per 64 entries, or fewer for a [spread](Slab::spread) slab, each on a cache
     /// line of its own, so threads scanning different words do not share a line either. Costs
     /// a cache line per word.
     claimed: Box<[CachePadded<AtomicU64>]>,
     entries: Box<[T]>,
-    /// This arena's number, never reused, by which a thread knows the home it kept is this
-    /// arena's. Zero is none.
+    /// This slab's number, never reused, by which a thread knows the home it kept is this
+    /// slab's. Zero is none.
     id: usize,
     /// How many entries a bitmap word holds, as a power of two: 6 for 64.
     shift: u32,
@@ -61,12 +61,12 @@ pub struct Slab<T> {
 
 const BITS: usize = u64::BITS as usize;
 
-/// The next arena's number.
+/// The next slab's number.
 static SLABS: AtomicUsize = AtomicUsize::new(1);
 
 thread_local! {
-    /// The arenas this thread last claimed from, by the low two bits of their number, and its
-    /// home in each. Four, so that the three arenas a pool makes one after the other, its
+    /// The slabs this thread last claimed from, by the low two bits of their number, and its
+    /// home in each. Four, so that the three slabs a pool makes one after the other, its
     /// requests, its groups and its slots, keep a home each: the scheduler claims from the last
     /// two in turn, and a caller that takes its own slot from the first and the last.
     static HOMES: [Cell<(usize, u16)>; 4] = const {
@@ -86,7 +86,7 @@ impl<T> Slab<T> {
     }
 
     /// As [`new`](Slab::new), with `per_word` entries to a bitmap word rather than 64, so the
-    /// arena spreads over more cache lines: for a small arena that many threads claim from at
+    /// slab spreads over more cache lines: for a small slab that many threads claim from at
     /// once, whose homes then fall in words of their own, and whose claims and releases stay on
     /// lines no other thread is moving. `per_word` is rounded up to a power of two, at most 64.
     pub fn spread(capacity: u16, per_word: usize, entry: impl FnMut(u16) -> T) -> Slab<T> {
@@ -204,10 +204,10 @@ impl<T> Slab<T> {
 
     /// Where this thread starts its scans: threads number themselves on first use, and
     /// successive threads start 67 indices apart, which is a different word and a different
-    /// bit of it. In a spread arena, successive threads take successive words instead, and the
-    /// next bit of each once every word has one. Worked out once per thread and arena and
+    /// bit of it. In a spread slab, successive threads take successive words instead, and the
+    /// next bit of each once every word has one. Worked out once per thread and slab and
     /// kept, so a claim pays one thread-local read for it, and no division. A thread keeps
-    /// four, by the low two bits of the arena's number; one that claims from two arenas of the
+    /// four, by the low two bits of the slab's number; one that claims from two slabs of the
     /// same bits in turn works its home out each time, a division.
     #[inline]
     pub(crate) fn home(&self) -> u16 {

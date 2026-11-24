@@ -48,7 +48,7 @@ impl AtomicRequest {
         Self::decode(self.0.load(Ordering::Acquire))
     }
 
-    /// Start over as `request`. For the arena's claimer only, before the index is published:
+    /// Start over as `request`. For the slab's claimer only, before the index is published:
     /// nothing else may be looking. One store.
     #[inline]
     pub fn reset(&self, request: Request) {

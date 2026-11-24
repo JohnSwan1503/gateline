@@ -54,7 +54,7 @@
 //!     },
 //! };
 //!
-//! // A request's word, and the reader word beside it, as the arena holds them.
+//! // A request's word, and the reader word beside it, as the slab holds them.
 //! let node = Node::new();
 //! let request = node.word();
 //! let group = 7;

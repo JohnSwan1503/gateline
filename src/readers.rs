@@ -132,7 +132,7 @@ impl AtomicReaders {
         Readers::from_bits(self.0.load(Ordering::Acquire))
     }
 
-    /// Start over with `count` readers and the scheduler not done. For the arena's claimer
+    /// Start over with `count` readers and the scheduler not done. For the slab's claimer
     /// only, before the index is published. One store, with `Release`: the scheduler may read
     /// it through a late entry of the request before, and must then see the generation the
     /// claimer moved on first; see [`Node::state_for`](crate::node::Node::state_for).

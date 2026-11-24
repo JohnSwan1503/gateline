@@ -491,7 +491,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     pub fn tick(&mut self, mut clock: impl Clock, dispatch: &mut dyn FnMut(Dispatch)) -> Tick {
         let mut now = Now::new(&mut clock);
         probe!(Tick);
-        #[cfg(probe)]
+        #[cfg(gateline_probe)]
         let did = {
             use crate::probe::{
                 Event,
@@ -499,7 +499,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             };
             || local(Event::Retired) + local(Event::Attached) + local(Event::Dispatched)
         };
-        #[cfg(probe)]
+        #[cfg(gateline_probe)]
         let before = did();
         self.shared.park_state.begin_tick();
         self.close_batches();
@@ -513,7 +513,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             self.had_open_batches = has_open_batches;
             self.shared.published.publish_open_batches(has_open_batches);
         }
-        #[cfg(probe)]
+        #[cfg(gateline_probe)]
         if did() == before {
             probe!(TickIdle);
         }

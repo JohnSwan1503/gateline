@@ -134,10 +134,10 @@
 // and are not held to it.
 #![cfg_attr(not(feature = "internals"), warn(missing_docs))]
 
-/// Count an event, in a build made with `--cfg probe`; nothing otherwise.
+/// Count an event, in a build made with `--cfg gateline_probe`; nothing otherwise.
 macro_rules! probe {
     ($event:ident) => {
-        #[cfg(probe)]
+        #[cfg(gateline_probe)]
         $crate::probe::count($crate::probe::Event::$event);
     };
 }
@@ -155,7 +155,7 @@ mod job;
 mod node;
 mod policy;
 mod pool;
-#[cfg(probe)]
+#[cfg(gateline_probe)]
 #[doc(hidden)]
 pub mod probe;
 pub mod profile;

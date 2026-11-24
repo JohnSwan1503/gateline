@@ -598,10 +598,10 @@ mod loom_tests {
                     "the response is there to read"
                 );
             }
-            let rang = runner.join().unwrap();
+            let notified = runner.join().unwrap();
             assert!(
-                over != rang,
-                "seen by one side: over {over}, notified {rang}"
+                over != notified,
+                "seen by one side: over {over}, notified {notified}"
             );
             assert_eq!(group.load().progress(), Progress::Done);
         });

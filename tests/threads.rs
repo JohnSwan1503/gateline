@@ -44,9 +44,9 @@ fn serve(
     pause: Duration,
 ) {
     while !stop.load(Ordering::Acquire) {
-        let mut deps = Vec::new();
-        scheduler.tick(Instant::now(), &mut |d| deps.push(d));
-        for d in deps {
+        let mut dispatches = Vec::new();
+        scheduler.tick(Instant::now(), &mut |d| dispatches.push(d));
+        for d in dispatches {
             for m in pool.members(&d) {
                 if let Some(p) = pool.payload(m)
                     && m == d.leader
@@ -103,12 +103,12 @@ fn threaded_keyed_followers_read_in_place() {
                             }
                         };
                         match out {
-                            Outcome::Done(ans) => {
-                                assert_eq!(**ans, key + 1);
-                                let again = ans.clone();
+                            Outcome::Done(response) => {
+                                assert_eq!(**response, key + 1);
+                                let again = response.clone();
                                 drop(ticket);
                                 assert_eq!(**again, key + 1);
-                                drop(ans);
+                                drop(response);
                                 assert_eq!(**again, key + 1);
                             }
                             Outcome::NoResponse => panic!("no response"),
@@ -170,7 +170,7 @@ fn threaded_follows_of_requests_being_promoted_are_never_rejected() {
                     }
                 };
                 match out {
-                    Outcome::Done(ans) => assert_eq!(**ans, i + 1),
+                    Outcome::Done(response) => assert_eq!(**response, i + 1),
                     Outcome::NoResponse => panic!("no response"),
                     Outcome::Rejected => panic!("rejected"),
                     Outcome::Full => panic!("the pool had room"),

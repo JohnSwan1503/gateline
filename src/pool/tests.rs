@@ -809,8 +809,8 @@ fn next_is_the_earliest_of_the_linger_expiry_and_the_starvation_deadline() {
 #[test]
 fn drain_timeout_sends_the_exclusive_job_beside_a_straggler() {
     let (pool, mut scheduler) = pool(2);
-    let starvation_timeout = Duration::from_millis(10);
-    scheduler.policy_mut().drain_timeout = starvation_timeout;
+    let drain_timeout = Duration::from_millis(10);
+    scheduler.policy_mut().drain_timeout = drain_timeout;
     let now = Instant::now();
     let straggler = pool.submit(Submission::new(Profile::write(), "slow"));
     let running = tick(&mut scheduler, now);
@@ -822,15 +822,15 @@ fn drain_timeout_sends_the_exclusive_job_beside_a_straggler() {
     assert_eq!(pool.status().exclusive(), ExclusiveState::Draining);
     assert_eq!(
         ticked.wake_at,
-        Some(now + starvation_timeout),
+        Some(now + drain_timeout),
         "the drain started at `now`"
     );
 
-    let (ticked, dispatches) = timed(&mut scheduler, now + starvation_timeout / 2);
+    let (ticked, dispatches) = timed(&mut scheduler, now + drain_timeout / 2);
     assert!(dispatches.is_empty(), "still waiting");
-    assert_eq!(ticked.wake_at, Some(now + starvation_timeout));
+    assert_eq!(ticked.wake_at, Some(now + drain_timeout));
 
-    let (ticked, dispatches) = timed(&mut scheduler, now + starvation_timeout);
+    let (ticked, dispatches) = timed(&mut scheduler, now + drain_timeout);
     assert_eq!(dispatches.len(), 1, "the drain timeout is out: it goes");
     assert!(dispatches[0].exclusive);
     assert_eq!(dispatches[0].leader, exclusive.index());
@@ -842,7 +842,7 @@ fn drain_timeout_sends_the_exclusive_job_beside_a_straggler() {
     pool.complete(&running[0]);
     pool.complete(&dispatches[0]);
     assert_eq!(pool.status().exclusive(), ExclusiveState::Open);
-    tick(&mut scheduler, now + starvation_timeout);
+    tick(&mut scheduler, now + drain_timeout);
     assert_eq!(
         (straggler.state(), exclusive.state()),
         (State::Done, State::Done)
@@ -3619,7 +3619,7 @@ fn a_mark_with_nothing_waiting_behind_it_is_cleared_by_the_next_tick() {
 }
 
 /// A pool of two slots whose policy lets batches linger a second to grow, under a driver.
-fn holding() -> (Pool<Req, Res>, Scheduler<Req, Res>) {
+fn lingering() -> (Pool<Req, Res>, Scheduler<Req, Res>) {
     let mut policy = Policy::for_slots(2);
     policy.batch_linger = Duration::from_secs(1);
     driven(policy)
@@ -3636,7 +3636,7 @@ fn row() -> Submission<Req> {
 /// before it looks at its key's word; and says so again once none is open.
 #[test]
 fn a_tick_says_when_it_leaves_an_open_batch_and_when_it_leaves_none() {
-    let (pool, mut scheduler) = holding();
+    let (pool, mut scheduler) = lingering();
     let now = Instant::now();
     assert!(!pool.shared().published.open_batches());
     let _first = pool.submit(row());
@@ -3655,7 +3655,7 @@ fn a_tick_says_when_it_leaves_an_open_batch_and_when_it_leaves_none() {
 /// notifies the scheduler, as it would with nothing said, so the word would only cost it a move.
 #[test]
 fn a_batch_with_one_place_left_is_not_open() {
-    let (pool, mut scheduler) = holding();
+    let (pool, mut scheduler) = lingering();
     let now = Instant::now();
     let pair = || {
         Submission::new(Profile::write_batched(), "row")
@@ -3676,7 +3676,7 @@ fn a_batch_with_one_place_left_is_not_open() {
 /// the scheduler, and the tick it brings attaches everyone and sends the batch off.
 #[test]
 fn a_request_for_an_open_batch_takes_a_place_and_notifies_nobody() {
-    let (pool, mut scheduler) = holding();
+    let (pool, mut scheduler) = lingering();
     let now = Instant::now();
     let first = pool.submit(row());
     assert!(
@@ -3720,7 +3720,7 @@ fn a_request_for_an_open_batch_takes_a_place_and_notifies_nobody() {
 /// linger's end brings the tick, and the tick finds them in their rings.
 #[test]
 fn an_open_batch_starts_with_whoever_joined_when_its_linger_is_up() {
-    let (pool, mut scheduler) = holding();
+    let (pool, mut scheduler) = lingering();
     let now = Instant::now();
     let linger = Duration::from_secs(1);
     // No cap: it takes whoever comes.
@@ -3757,7 +3757,7 @@ fn an_open_batch_starts_with_whoever_joined_when_its_linger_is_up() {
 #[test]
 fn a_request_an_open_batch_must_change_for_notifies_the_scheduler() {
     fn notifies(asked: Submission<Req>) -> bool {
-        let (pool, mut scheduler) = holding();
+        let (pool, mut scheduler) = lingering();
         let _first = pool.submit(row());
         assert!(tick(&mut scheduler, Instant::now()).is_empty());
         assert!(scheduler.try_park());
@@ -3792,7 +3792,7 @@ fn a_request_an_open_batch_must_change_for_notifies_the_scheduler() {
 /// at once.
 #[test]
 fn a_batch_capped_by_weight_is_joined_through_the_scheduler() {
-    let (pool, mut scheduler) = holding();
+    let (pool, mut scheduler) = lingering();
     let _first = pool.submit(row().with_max_batch_weight(2));
     assert!(tick(&mut scheduler, Instant::now()).is_empty(), "lingering");
     assert!(scheduler.try_park());

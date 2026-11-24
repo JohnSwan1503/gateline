@@ -92,16 +92,16 @@ impl Ring {
     /// in which case this waits for the consumer to free the slot and counts a stall.
     #[inline]
     pub fn push(&self, value: u32) {
-        let ticket = self.tail.0.fetch_add(1, Ordering::Relaxed);
-        let slot = &self.slots[ticket & self.mask];
-        if slot.seq.load(Ordering::Acquire) != ticket {
+        let position = self.tail.0.fetch_add(1, Ordering::Relaxed);
+        let slot = &self.slots[position & self.mask];
+        if slot.seq.load(Ordering::Acquire) != position {
             self.stalls.0.fetch_add(1, Ordering::Relaxed);
-            while slot.seq.load(Ordering::Acquire) != ticket {
+            while slot.seq.load(Ordering::Acquire) != position {
                 spin_loop();
             }
         }
         slot.value.store(value, Ordering::Relaxed);
-        slot.seq.store(ticket.wrapping_add(1), Ordering::Release);
+        slot.seq.store(position.wrapping_add(1), Ordering::Release);
     }
 
     /// How many are queued, give or take the pushes in flight.
@@ -133,11 +133,11 @@ impl Ring {
         self.tail.0.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// The stores a producer with `ticket` would make.
-    pub(crate) fn publish(&self, ticket: usize, value: u32) {
-        let slot = &self.slots[ticket & self.mask];
+    /// The stores a producer with `position` would make.
+    pub(crate) fn publish(&self, position: usize, value: u32) {
+        let slot = &self.slots[position & self.mask];
         slot.value.store(value, Ordering::Relaxed);
-        slot.seq.store(ticket.wrapping_add(1), Ordering::Release);
+        slot.seq.store(position.wrapping_add(1), Ordering::Release);
     }
 }
 

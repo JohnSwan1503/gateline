@@ -1241,9 +1241,8 @@ mod tests {
                 .collect();
             for task in tasks {
                 // Miri's clock moves with the code it runs: a minute of it is not long.
-                let starvation_timeout =
-                    std::time::Duration::from_secs(if cfg!(miri) { 900 } else { 60 });
-                tokio::time::timeout(starvation_timeout, task)
+                let timeout = std::time::Duration::from_secs(if cfg!(miri) { 900 } else { 60 });
+                tokio::time::timeout(timeout, task)
                     .await
                     .expect("a caller was stranded")
                     .unwrap();
@@ -1362,7 +1361,7 @@ mod tests {
                 .unwrap();
             flights.end(1);
             let keys = Arc::new([1, 2, 3, 4, 5, 6, twin, beside]);
-            let (led, rode, went) = (
+            let (led, followed, went) = (
                 Arc::new(AtomicU64::new(0)),
                 Arc::new(AtomicU64::new(0)),
                 Arc::new(AtomicU64::new(0)),
@@ -1371,8 +1370,8 @@ mod tests {
                 .map(|task| {
                     let pool = pool.clone();
                     let keys = Arc::clone(&keys);
-                    let (led, rode, went) =
-                        (Arc::clone(&led), Arc::clone(&rode), Arc::clone(&went));
+                    let (led, followed, went) =
+                        (Arc::clone(&led), Arc::clone(&followed), Arc::clone(&went));
                     tokio::spawn(async move {
                         let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ (task + 1);
                         for _ in 0..if cfg!(miri) { 12 } else { 3_000 } {
@@ -1482,7 +1481,7 @@ mod tests {
                                 }
                                 Entered::Done(response) => {
                                     assert_eq!(*response, key * 10, "the key's response");
-                                    rode.fetch_add(1, Ordering::Relaxed);
+                                    followed.fetch_add(1, Ordering::Relaxed);
                                 }
                                 // Every leader of its flight went away.
                                 Entered::NoResponse => {}
@@ -1494,9 +1493,8 @@ mod tests {
                 })
                 .collect();
             for task in tasks {
-                let starvation_timeout =
-                    std::time::Duration::from_secs(if cfg!(miri) { 900 } else { 60 });
-                tokio::time::timeout(starvation_timeout, task)
+                let timeout = std::time::Duration::from_secs(if cfg!(miri) { 900 } else { 60 });
+                tokio::time::timeout(timeout, task)
                     .await
                     .expect("a caller was stranded")
                     .unwrap();
@@ -1527,7 +1525,7 @@ mod tests {
                 .map(|_| pool.enter(Submission::new(Profile::read(), 1).with_key(1)))
                 .collect();
             drop(all);
-            rode.load(Ordering::Relaxed) > 0
+            followed.load(Ordering::Relaxed) > 0
         })
     }
 
@@ -1899,7 +1897,7 @@ mod direct_tests {
         let (pool, mut scheduler) = pool(2, Policy::for_slots(2));
         let mut a = pool.enter(read());
         let first = lead(&mut a);
-        let reserved = first.slot();
+        let held = first.slot();
         let mut b = pool.enter(read());
         assert!(poll(&mut b).is_pending());
         drop(first);
@@ -1912,7 +1910,7 @@ mod direct_tests {
         assert_eq!(pool.status().busy(), 1, "and still on its slot");
         tick(&mut scheduler);
         let second = lead(&mut b);
-        assert_eq!(second.slot(), reserved, "the group keeps its slot");
+        assert_eq!(second.slot(), held, "the group keeps its slot");
         assert_eq!(pool.status().busy(), 1, "and holds it throughout");
         assert_eq!(second.respond(9), Ok(()));
         second.finish();

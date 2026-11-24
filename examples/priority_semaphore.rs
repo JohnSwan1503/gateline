@@ -24,20 +24,20 @@ use gateline::{
 };
 use tokio::sync::Barrier;
 
-/// One piece of work: take a place in line at `urgency`, wait for the slot, note that it ran.
+/// One piece of work: take a place in line at `priority`, wait for the slot, note that it ran.
 async fn work(
     pool: Pool,
-    urgency: Priority,
+    priority: Priority,
     in_line: Arc<Barrier>,
     ran: Arc<Mutex<Vec<Priority>>>,
 ) {
     // Asking takes the place in line. Awaiting waits for the turn.
-    let asking = pool.acquire(Profile::write().with_priority(urgency));
+    let asking = pool.acquire(Profile::write().with_priority(priority));
     in_line.wait().await;
-    let lease = asking.await.expect("not turned away");
-    ran.lock().unwrap().push(urgency);
+    let permit = asking.await.expect("not turned away");
+    ran.lock().unwrap().push(priority);
     // The slot goes back when the lease is dropped.
-    drop(lease);
+    drop(permit);
 }
 
 fn main() {
@@ -71,10 +71,10 @@ fn main() {
         let in_line = Arc::new(Barrier::new(arrivals.len() + 1));
         let ran = Arc::new(Mutex::new(Vec::new()));
         let mut callers = Vec::new();
-        for urgency in arrivals {
+        for priority in arrivals {
             callers.push(tokio::spawn(work(
                 pool.clone(),
-                urgency,
+                priority,
                 in_line.clone(),
                 ran.clone(),
             )));

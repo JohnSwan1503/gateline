@@ -119,8 +119,9 @@ fn scenario<Res: MakeAns>() {
         let now = Instant::now();
         let mut a = pool.submit(Submission::new(Profile::write(), Pay::new(&c, 1)));
         let mut b = pool.submit(Submission::new(Profile::write(), Pay::new(&c, 2)));
-        let mut lead = pool.submit(Submission::new(Profile::read(), Pay::new(&c, 3)).with_key(7));
-        let mut rider = pool.submit(Submission::new(Profile::read(), Pay::new(&c, 4)).with_key(7));
+        let mut leader = pool.submit(Submission::new(Profile::read(), Pay::new(&c, 3)).with_key(7));
+        let mut follower =
+            pool.submit(Submission::new(Profile::read(), Pay::new(&c, 4)).with_key(7));
         let cancelled = pool.submit(Submission::new(Profile::write(), Pay::new(&c, 5)));
         let forgotten = pool.submit(Submission::new(Profile::write(), Pay::new(&c, 6)));
         let mut explicit = pool.follow(&a);
@@ -161,20 +162,20 @@ fn scenario<Res: MakeAns>() {
         };
         assert!(std::ptr::eq(&*ans_a, &*ans_x), "read in place");
         assert!(matches!(poll_now(&mut b), Outcome::NoResponse));
-        let Outcome::Done(ans_l) = poll_now(&mut lead) else {
+        let Outcome::Done(ans_l) = poll_now(&mut leader) else {
             panic!("lead answered")
         };
-        let Outcome::Done(ans_r) = poll_now(&mut rider) else {
+        let Outcome::Done(ans_r) = poll_now(&mut follower) else {
             panic!("rider answered")
         };
         assert!(std::ptr::eq(&*ans_l, &*ans_r));
         assert_eq!(ans_r.value(), 103);
         let ans_l2 = ans_l.clone();
-        drop(lead);
+        drop(leader);
         drop(ans_l);
         drop(a);
         drop(ans_x);
-        drop(rider);
+        drop(follower);
         assert_eq!(ans_l2.value(), 103);
         assert_eq!(ans_a.value(), 101);
         drop(ans_r);
@@ -205,12 +206,12 @@ fn scenario<Res: MakeAns>() {
 }
 
 #[test]
-fn drops_plain_answer() {
+fn drops_plain_response() {
     scenario::<Ans>();
 }
 
 #[test]
-fn drops_over_aligned_answer() {
+fn drops_over_aligned_response() {
     scenario::<OverAns>();
 }
 
@@ -243,11 +244,11 @@ fn drops_zst() {
         scheduler.tick(now, &mut |d| pool.complete(&d));
         scheduler.tick(now, &mut |_| {});
         let mut cx = Context::from_waker(Waker::noop());
-        let Poll::Ready(Outcome::Done(answer)) = t.poll(&mut cx) else {
+        let Poll::Ready(Outcome::Done(response)) = t.poll(&mut cx) else {
             panic!("done")
         };
-        let () = *answer;
-        drop(answer);
+        let () = *response;
+        drop(response);
         drop(t);
     }
     assert_eq!(ZP.load(SeqCst), 2);

@@ -129,7 +129,7 @@ pub fn asyncband_flight(tasks: u64, slots: u16, _: bool) -> Round {
             async move {
                 let key = task + 1;
                 for _ in 0..ops() {
-                    let answer = flights
+                    let response = flights
                         .work(key, async || {
                             let _permit = permits.acquire(1).await;
                             // The work, done once for everyone waiting on the key.
@@ -137,7 +137,7 @@ pub fn asyncband_flight(tasks: u64, slots: u16, _: bool) -> Round {
                             key
                         })
                         .await;
-                    assert_eq!(answer, key);
+                    assert_eq!(response, key);
                 }
             }
         })
@@ -173,7 +173,7 @@ fn asyncband_flight_sharing(tasks: u64, slots: u16, per: u64) -> Round {
                 // The task's own, so counting moves no shared line.
                 let led = AtomicU64::new(0);
                 for _ in 0..ops() {
-                    let answer = flights
+                    let response = flights
                         .work(key, async || {
                             let _permit = permits.acquire(1).await;
                             led.fetch_add(1, Ordering::Relaxed);
@@ -182,7 +182,7 @@ fn asyncband_flight_sharing(tasks: u64, slots: u16, per: u64) -> Round {
                             key
                         })
                         .await;
-                    assert_eq!(answer, key);
+                    assert_eq!(response, key);
                 }
                 ran.add(led.into_inner());
             }

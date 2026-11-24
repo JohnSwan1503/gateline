@@ -37,11 +37,11 @@ pub struct Ring {
     head: Line<AtomicUsize>,
     /// How many pushes found the ring full and had to wait.
     stalls: Line<AtomicUsize>,
-    slots: Box<[Slot]>,
+    slots: Box<[RingSlot]>,
     mask: usize,
 }
 
-struct Slot {
+struct RingSlot {
     seq: AtomicUsize,
     value: AtomicU32,
 }
@@ -50,7 +50,7 @@ struct Slot {
 /// are bigger, so only the shipped build is pinned.
 #[cfg(not(loom))]
 const _: () = assert!(
-    size_of::<Slot>() == 2 * size_of::<usize>(),
+    size_of::<RingSlot>() == 2 * size_of::<usize>(),
     "a slot is a sequence and a value in two words"
 );
 
@@ -65,7 +65,7 @@ impl Ring {
     pub fn new(capacity: usize) -> (Arc<Ring>, Head) {
         let capacity = capacity.max(1).next_power_of_two();
         let slots = (0..capacity)
-            .map(|seq| Slot {
+            .map(|seq| RingSlot {
                 seq: AtomicUsize::new(seq),
                 value: AtomicU32::new(0),
             })

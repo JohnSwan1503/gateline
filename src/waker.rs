@@ -145,10 +145,10 @@ const AGAIN: u8 = 0b100;
 /// [`register`]: AtomicWaker::register
 /// [`wake`]: AtomicWaker::wake
 /// [`take`]: AtomicWaker::take
-pub struct AtomicWaker(Slot);
+pub struct AtomicWaker(WakerSlot);
 
 /// What both wakers are: the state byte, and the waker it guards.
-struct Slot {
+struct WakerSlot {
     state: AtomicU8,
     waker: UnsafeCell<Option<Waker>>,
 }
@@ -157,19 +157,19 @@ struct Slot {
 // which `enter` and `take` arrange. An `AtomicWaker` also reads it holding neither, from its
 // one poller, after every write by the `unsafe` contracts of its `register` and `take`.
 // `Waker` is `Send + Sync`.
-unsafe impl Send for Slot {}
-unsafe impl Sync for Slot {}
+unsafe impl Send for WakerSlot {}
+unsafe impl Sync for WakerSlot {}
 
-impl Slot {
-    fn new() -> Slot {
-        Slot {
+impl WakerSlot {
+    fn new() -> WakerSlot {
+        WakerSlot {
             state: AtomicU8::new(Attendance::Idle.discriminant()),
             waker: UnsafeCell::new(None),
         }
     }
 
     /// Take the slot to register in: idle to registering, one compare-and-swap. `Err` is who
-    /// was there instead. Until [`leave`](Slot::leave), a wake that arrives records `Crossed`
+    /// was there instead. Until [`leave`](WakerSlot::leave), a wake that arrives records `Crossed`
     /// and leaves the slot, and the wake, to the registrar.
     #[inline]
     fn enter(&self) -> Result<(), Attendance> {
@@ -186,7 +186,7 @@ impl Slot {
 
     /// Let go after registering: registering to idle, one compare-and-swap. `false` if a wake
     /// crossed the registration: the slot is still the registrar's, who owes the wake, and
-    /// lets go with [`leave_crossed`](Slot::leave_crossed).
+    /// lets go with [`leave_crossed`](WakerSlot::leave_crossed).
     #[inline]
     fn leave(&self) -> bool {
         self.state
@@ -281,7 +281,7 @@ impl Slot {
 
 impl AtomicWaker {
     pub fn new() -> AtomicWaker {
-        AtomicWaker(Slot::new())
+        AtomicWaker(WakerSlot::new())
     }
 
     #[cfg(any(test, feature = "internals"))]
@@ -373,7 +373,7 @@ impl AtomicWaker {
             return false;
         }
         // Lets go of the slot if the waker's wake panics.
-        let hold = Hold(&self.0.state);
+        let hold = WakeGuard(&self.0.state);
         // SAFETY: we hold `Waking`, which keeps the poller from writing: a registration that
         // writes sees it and wakes its own waker instead of entering, and one that does not
         // only reads, as this does, and as another finisher never does: it leaves word and
@@ -425,12 +425,12 @@ impl AtomicWaker {
 /// For the tokio driver, whose wakers are every producer whose ring finds the scheduler
 /// parked, and the host that stops it.
 #[cfg(any(feature = "tokio", test))]
-pub(crate) struct SharedWaker(Slot);
+pub(crate) struct SharedWaker(WakerSlot);
 
 #[cfg(any(feature = "tokio", test))]
 impl SharedWaker {
     pub(crate) fn new() -> SharedWaker {
-        SharedWaker(Slot::new())
+        SharedWaker(WakerSlot::new())
     }
 
     /// Register `waker` as the one to wake, replacing any other. By the one poller.
@@ -488,9 +488,9 @@ impl SharedWaker {
 
 /// A finisher's hold on the slot. Let go with [`let_go`](Hold::let_go); dropped only by a
 /// waker's wake that panics.
-struct Hold<'a>(&'a AtomicU8);
+struct WakeGuard<'a>(&'a AtomicU8);
 
-impl Hold<'_> {
+impl WakeGuard<'_> {
     /// Let go of the slot, and say whether word was left to wake again: one swap to idle,
     /// which takes the word with the hold, so no word is ever left with nobody.
     ///
@@ -505,7 +505,7 @@ impl Hold<'_> {
     }
 }
 
-impl Drop for Hold<'_> {
+impl Drop for WakeGuard<'_> {
     /// The waker's wake panicked: let go of the slot, and of any word left, which wanted the
     /// same waker woken.
     #[cold]
@@ -876,7 +876,7 @@ mod tests {
 
         // The holder, letting go.
         assert!(
-            Hold(&slot.0.state).let_go(),
+            WakeGuard(&slot.0.state).let_go(),
             "word was left: a wake is owed"
         );
         assert_eq!(

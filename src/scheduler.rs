@@ -92,7 +92,7 @@ use keys::Keys;
 use crate::{
     flights::{
         CLOSED,
-        Seen,
+        FlightView,
     },
     lease::{
         self,
@@ -856,7 +856,7 @@ impl<P, A> Scheduler<P, A> {
     /// gave back, or ended, and has nothing to move up.
     ///
     /// [`lead_flight`]: Scheduler::lead_flight
-    fn raise_flight(&mut self, key: u64, seen: Seen, urgency: Urgency, now: &mut Now<'_>) {
+    fn raise_flight(&mut self, key: u64, seen: FlightView, urgency: Urgency, now: &mut Now<'_>) {
         let rank = urgency.index() as u8;
         if rank <= seen.waits() || !self.shared.flights.raise(key, seen, rank) {
             return;
@@ -1498,7 +1498,7 @@ impl<P, A> Scheduler<P, A> {
     #[inline(never)]
     fn ride_flight(
         &mut self,
-        mut seen: Seen,
+        mut seen: FlightView,
         key: u64,
         index: u16,
         word: Request,
@@ -1580,7 +1580,7 @@ impl<P, A> Scheduler<P, A> {
     #[cfg(test)]
     pub(crate) fn ride_under(
         &mut self,
-        seen: Seen,
+        seen: FlightView,
         key: u64,
         index: u16,
         mut clock: impl Clock,

@@ -146,7 +146,7 @@ where
         let asking = pool.lease_weighing(asked.profile, asked.weight).into_raw();
         AdmitFuture {
             state: State::Waiting { service, request },
-            hold: Hold {
+            hold: AdmitGuard {
                 pool,
                 held: Held::Asking(asking),
             },
@@ -157,7 +157,7 @@ where
 /// What a response's future holds of the pool, as plain data beside the handle it came from:
 /// a future that owns its pool cannot also borrow it, as a [`Leasing`] and a [`Lease`] do.
 /// Whatever is held when it drops goes back.
-struct Hold<P, A> {
+struct AdmitGuard<P, A> {
     pool: Pool<P, A>,
     held: Held,
 }
@@ -170,7 +170,7 @@ enum Held {
     Slot(RawLease),
 }
 
-impl<P, A> Hold<P, A> {
+impl<P, A> AdmitGuard<P, A> {
     /// Poll the lease asked for: `Ok` with a slot now held, or why the pool gave none.
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), crate::Error>> {
         let Held::Asking(asking) = mem::replace(&mut self.held, Held::Nothing) else {
@@ -204,7 +204,7 @@ impl<P, A> Hold<P, A> {
     }
 }
 
-impl<P, A> Drop for Hold<P, A> {
+impl<P, A> Drop for AdmitGuard<P, A> {
     fn drop(&mut self) {
         self.release();
     }
@@ -221,7 +221,7 @@ pin_project! {
     {
         #[pin]
         state: State<S, Request>,
-        hold: Hold<P, A>,
+        hold: AdmitGuard<P, A>,
     }
 }
 

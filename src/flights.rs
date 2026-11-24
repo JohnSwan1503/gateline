@@ -122,12 +122,12 @@ pub(crate) const CLOSED: u64 = u64::MAX;
 
 /// A slot's word as some party found it, with the tag of the key it was found for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Seen {
+pub(crate) struct FlightView {
     word: u64,
     tag: u64,
 }
 
-impl Seen {
+impl FlightView {
     /// Nothing there at all: no flight, and nothing of the scheduler's.
     #[inline]
     pub(crate) fn free(self) -> bool {
@@ -197,8 +197,8 @@ impl Seen {
     /// This word once `joiner` has joined the flight it shows: what [`Flights::join`]
     /// leaves there.
     #[inline]
-    pub(crate) fn joined(self, joiner: u16) -> Seen {
-        Seen {
+    pub(crate) fn joined(self, joiner: u16) -> FlightView {
+        FlightView {
             word: (self.word & !TOP) | u64::from(joiner) << TOP_SHIFT,
             tag: self.tag,
         }
@@ -237,7 +237,7 @@ pub(crate) enum Admits {
 
 /// A slot its leader has just claimed, for the leader to say when the flight left without
 /// finding the slot again.
-pub(crate) struct Claimed<'a>(&'a Slot);
+pub(crate) struct Claimed<'a>(&'a KeySlot);
 
 impl Claimed<'_> {
     /// The flight left at `nanos`, says its leader, which has its slot of the pool. One
@@ -255,14 +255,14 @@ impl core::fmt::Debug for Claimed<'_> {
 }
 
 /// One slot: its word, and when the flight in it left.
-struct Slot {
+struct KeySlot {
     word: AtomicU64,
     since: AtomicU64,
 }
 
 /// The slots, a power of two of them.
 pub(crate) struct Flights {
-    slots: Box<[Slot]>,
+    slots: Box<[KeySlot]>,
     /// How far to shift a hash right to leave an index into `slots`.
     shift: u32,
 }
@@ -274,7 +274,7 @@ impl Flights {
         let len = (4 * usize::from(requests)).next_power_of_two().max(4);
         Flights {
             slots: (0..len)
-                .map(|_| Slot {
+                .map(|_| KeySlot {
                     word: AtomicU64::new(0),
                     since: AtomicU64::new(CLOSED),
                 })
@@ -285,7 +285,7 @@ impl Flights {
 
     /// `key`'s slot, and its tag: the bits of its hash below those that pick the slot.
     #[inline]
-    fn slot(&self, key: u64) -> (&Slot, u64) {
+    fn slot(&self, key: u64) -> (&KeySlot, u64) {
         let hash = key.wrapping_mul(GOLDEN);
         let tag = (hash >> (self.shift - TAG_BITS)) & ((1 << TAG_BITS) - 1);
         (&self.slots[(hash >> self.shift) as usize], tag)
@@ -295,7 +295,7 @@ impl Flights {
     /// zero. `Ok` is the slot, for the leader to stamp. `Err` is the word that stood there
     /// instead: a flight, for this key or another, or something of the scheduler's.
     #[inline]
-    pub(crate) fn claim(&self, key: u64, leader: u16) -> Result<Claimed<'_>, Seen> {
+    pub(crate) fn claim(&self, key: u64, leader: u16) -> Result<Claimed<'_>, FlightView> {
         let (slot, tag) = self.slot(key);
         slot.word
             .compare_exchange(
@@ -305,13 +305,13 @@ impl Flights {
                 Ordering::Acquire,
             )
             .map(|_| Claimed(slot))
-            .map_err(|word| Seen { word, tag })
+            .map_err(|word| FlightView { word, tag })
     }
 
     /// The word in `key`'s slot, for a request that may not lead: a compare-and-swap of
     /// zero for zero, so that no party's look is a load ahead of its own write.
     #[inline]
-    pub(crate) fn look(&self, key: u64) -> Seen {
+    pub(crate) fn look(&self, key: u64) -> FlightView {
         let (slot, tag) = self.slot(key);
         let word = match slot
             .word
@@ -319,7 +319,7 @@ impl Flights {
         {
             Ok(word) | Err(word) => word,
         };
-        Seen { word, tag }
+        FlightView { word, tag }
     }
 
     /// The word in `key`'s slot, by a move that changes nothing: one `fetch_or` of no bits.
@@ -330,19 +330,19 @@ impl Flights {
     /// looks only after it has [moved the flight up](Flights::raise): one of the two sees
     /// the other.
     #[inline]
-    pub(crate) fn look_after(&self, key: u64) -> Seen {
+    pub(crate) fn look_after(&self, key: u64) -> FlightView {
         let (slot, tag) = self.slot(key);
-        Seen {
+        FlightView {
             word: slot.word.fetch_or(0, Ordering::AcqRel),
             tag,
         }
     }
 
     /// Join the flight `seen` shows in `key`'s slot, as `joiner`, whose link already names
-    /// [`seen.top()`](Seen::top). One compare-and-swap from that word. `Err` is the word
+    /// [`seen.top()`](FlightView::top). One compare-and-swap from that word. `Err` is the word
     /// that stood there instead, and the request is on no list.
     #[inline]
-    pub(crate) fn join(&self, key: u64, seen: Seen, joiner: u16) -> Result<(), Seen> {
+    pub(crate) fn join(&self, key: u64, seen: FlightView, joiner: u16) -> Result<(), FlightView> {
         let (slot, tag) = self.slot(key);
         slot.word
             .compare_exchange(
@@ -352,7 +352,7 @@ impl Flights {
                 Ordering::Acquire,
             )
             .map(drop)
-            .map_err(|word| Seen { word, tag })
+            .map_err(|word| FlightView { word, tag })
     }
 
     /// The flight `seen` shows in `key`'s slot, which waits, waits from here at the urgency
@@ -366,7 +366,7 @@ impl Flights {
     /// comes for one; and a leader that waits where no pass finds it looks at it once it is
     /// there ([`look_after`](Flights::look_after)), and rings if it was moved up meanwhile.
     #[inline]
-    pub(crate) fn raise(&self, key: u64, seen: Seen, rank: u8) -> bool {
+    pub(crate) fn raise(&self, key: u64, seen: FlightView, rank: u8) -> bool {
         debug_assert!(
             seen.waits() != 0 && seen.waits() < rank && rank <= 3,
             "up, for a flight that waits"
@@ -379,7 +379,7 @@ impl Flights {
     }
 
     /// May a request whose urgency has the place `rank` in `Urgency::ALL` join the flight
-    /// `seen` shows in `key`'s slot, which is [open](Seen::open) to it? What a caller asks
+    /// `seen` shows in `key`'s slot, which is [open](FlightView::open) to it? What a caller asks
     /// between its look and its swap from that word, and the answer is good for the flight
     /// the swap puts it on; see the module's words on who may do what.
     ///
@@ -392,7 +392,7 @@ impl Flights {
     pub(crate) fn admits(
         &self,
         key: u64,
-        seen: Seen,
+        seen: FlightView,
         rank: u8,
         in_time: impl FnOnce(u64) -> bool,
     ) -> Admits {
@@ -495,10 +495,10 @@ impl Flights {
     /// it. One `fetch_add`. Returns the word as the hold left it: its flight, if one is
     /// there, stands until its end, and no caller joins it or leads there from here.
     #[inline]
-    pub(crate) fn hold(&self, key: u64) -> Seen {
+    pub(crate) fn hold(&self, key: u64) -> FlightView {
         let (slot, tag) = self.slot(key);
         let word = slot.word.fetch_add(HELD, Ordering::AcqRel) + HELD;
-        Seen { word, tag }
+        FlightView { word, tag }
     }
 
     /// The scheduler holds `key` no longer. One `fetch_sub`.
@@ -600,7 +600,7 @@ impl Flights {
             {
                 Ok(_) if left == 0 => return Boarded::Last,
                 Ok(_) => return Boarded::Seated,
-                Err(word) => seen = Seen { word, tag },
+                Err(word) => seen = FlightView { word, tag },
             }
         }
         Boarded::No
@@ -610,7 +610,7 @@ impl Flights {
     #[cfg(test)]
     pub(crate) fn load(&self, key: u64) -> (u16, u16, u16) {
         let (slot, tag) = self.slot(key);
-        let seen = Seen {
+        let seen = FlightView {
             word: slot.word.load(Ordering::Acquire),
             tag,
         };
@@ -851,7 +851,7 @@ mod loom_tests {
         /// It claimed the slot.
         Led,
         /// It joined, from this word, and if the flight had left, going by this moment.
-        Joined(Seen, Option<u64>),
+        Joined(FlightView, Option<u64>),
         /// To the scheduler.
         Sent,
     }

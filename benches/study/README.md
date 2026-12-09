@@ -1,10 +1,10 @@
 # Can gateline cost what a tokio semaphore costs?
 
-A study of where a request's time goes, made on 2026-11-11 against commit `1967e3d`, on the
+A study of where a request's time goes, made on 2026-11-11 against commit `17cdf6e`, on the
 8-core aarch64 Linux machine the top-level README's figures come from. What it measured with
 is in this tree: the rows of `benches/workloads.rs` and `benches/primitives.rs`, the counters behind
 `--cfg gateline_probe`, and the scripts beside this file. What it found worth having is in the
-commits after `1967e3d`. This file is the findings, and the list of what is left to harden.
+commits after `17cdf6e`. This file is the findings, and the list of what is left to harden.
 
 The question: one admission decision does the work of a semaphore, a priority queue, a
 single-flight group and a batcher. Can the pool offer those at the cost of a
@@ -21,7 +21,7 @@ handover goes through the scheduler, and nothing merged here changes that. (Two 
 have changed since; see [left to harden](#left-to-harden).)
 
 Four workers, ns an operation, medians of seven alternating runs of the tree as merged
-against a copy of `1967e3d`. Columns are tasks / slots.
+against a copy of `17cdf6e`. Columns are tasks / slots.
 
 | | 1 / 1 | 2 / 1 | 16 / 16 | 16 / 4 |
 |---|---:|---:|---:|---:|
@@ -38,7 +38,7 @@ against a copy of `1967e3d`. Columns are tasks / slots.
 | `submit`, a dispatch any thread may call (hidden) | 404 | 486 | **271** | 613 |
 
 Brackets are the combining driver. The rows that are not the pool's are from the build of the
-tree as merged; in the build of `1967e3d` they read within 4% of that, but for the one-task
+tree as merged; in the build of `17cdf6e` they read within 4% of that, but for the one-task
 column, which moves more than that by itself.
 
 - **`acquire`** was at parity with one task and ahead with sixteen. A thread-local change takes
@@ -60,7 +60,7 @@ single-thread row in `primitives` shows it too.
 
 ## What was merged
 
-Seven commits, each measured against `1967e3d` in alternating runs. Figures are medians, on
+Seven commits, each measured against `17cdf6e` in alternating runs. Figures are medians, on
 four workers unless it says otherwise; each commit's message has the runs and their spread.
 
 | Commit | What it does | What it bought |
@@ -77,7 +77,7 @@ four workers unless it says otherwise; each commit's message has the runs and th
 
 Counts are per operation, from the counting build (`counted.sh`); nanoseconds are from the
 ordinary build, in the study's own sets of three alternating runs, which agree with the seven
-above within the spread. "Before" is `1967e3d`; "direct" is a request that took the new path. Worker
+above within the spread. "Before" is `17cdf6e`; "direct" is a request that took the new path. Worker
 parks per operation are the same within noise for every row, the bare loop included: 0.05 to
 0.35 with one task, 0.06 to 0.15 with two, 0.00 to 0.07 with sixteen. So the sleeping
 scheduler task does not make workers park.
@@ -406,7 +406,7 @@ fourteen bits of the key's hash. A second word says when the flight left.
 - A flight lost with requests that have joined goes to the scheduler whole, under a
   reservation taken before its slot is freed.
 
-Seven alternating runs against `43c251d`, four workers, ns an operation: the median, and
+Seven alternating runs against `82fb8b1`, four workers, ns an operation: the median, and
 for the tree as built the least and the most. The stacks' rows are from the same runs of
 the same tree. `fours` has four tasks to a key and `herd` has every task on one; with two
 tasks all three are two tasks on one key.
@@ -513,7 +513,7 @@ caught the first form of that look, a load: each side wrote and then read, with 
 order the two, and both could miss. It is a `fetch_or` of no bits now, as the pool status's
 look is.
 
-Seven alternating runs against `93e9422`, four workers, the median with the least and the
+Seven alternating runs against `ffea995`, four workers, the median with the least and the
 most:
 
 | tasks / slots | 1 / 1 | 2 / 1 | 16 / 16 | 16 / 4 |
@@ -577,7 +577,7 @@ when it has changed. The first form looked at the park state and the pool status
 submission, and the rows with a slot for every task read 2 to 7% more for it:
 `dispatch, inline` 264 to 279.
 
-Seven alternating runs against `ba92ab8`, four workers, the median with the least and the
+Seven alternating runs against `8e4e5b7`, four workers, the median with the least and the
 most:
 
 | tasks / slots | 2 / 1 | 16 / 16 | 16 / 4 |
@@ -631,7 +631,7 @@ stands until a tick retires it while their indices lead groups again, so a pool 
 group for every request and one for every slot (`groups_for` has why that is enough); a
 pool too large for that keeps what it kept, and its scheduler finishes every member.
 
-Seven alternating runs against `b07a116`, four workers, the median with the least and
+Seven alternating runs against `1000c17`, four workers, the median with the least and
 the most:
 
 | tasks / slots | 1 / 1 | 2 / 1 | 16 / 16 | 16 / 4 |
@@ -698,7 +698,7 @@ that cost 9 to 10% for nothing: `batch, full` 454 to 498 with two tasks for one 
 the scheduler says whether any batch is open in a word of its own, stored as a tick ends
 when it has changed, and a request looks at its key's word only when that says one may.
 
-Seven alternating runs against `27d6450`, four workers, the median with the least and the
+Seven alternating runs against `c34d3d9`, four workers, the median with the least and the
 most:
 
 | tasks / slots | 1 / 1 | 2 / 1 | 16 / 16 | 16 / 4 |
@@ -801,7 +801,7 @@ Estimates, each with what it rests on.
 
 ## Where parity is not reached
 
-From the sitting the README's table is from, on `545eed4`, unless a bullet says otherwise.
+From the sitting the README's table is from, on `112af7f`, unless a bullet says otherwise.
 
 - **Two tasks for one slot, `submit`.** 475 against 374 through a oneshot; 468 under the
   combining driver, which is ahead of the stack that responds through a task's handle, 536.
@@ -851,7 +851,7 @@ The rules the study went by:
 The scripts:
 
 ```sh
-mkdir /tmp/base && git archive 1967e3d | tar -x -C /tmp/base
+mkdir /tmp/base && git archive 17cdf6e | tar -x -C /tmp/base
 cp benches/workloads.rs benches/primitives.rs /tmp/base/benches/   # the same rows on both sides
 
 # Trees run alternately: medians, least and most, and the last tree's over the first's.

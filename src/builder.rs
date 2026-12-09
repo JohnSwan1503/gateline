@@ -376,10 +376,14 @@ mod tests {
         assert_eq!(max_requests(&pool), 256);
         // Never too little to be useful, and never past what an index can name.
         assert_eq!(max_requests(&Pool::<(), ()>::builder(1).build().0), 64);
-        assert_eq!(
-            max_requests(&Pool::<(), ()>::builder(4_000).build().0),
-            u16::MAX
-        );
+        // Not under Miri, where filling a pool takes time by the square of its size: forty
+        // seconds for 2,048 requests, and so half a day for these 65,535.
+        if !cfg!(miri) {
+            assert_eq!(
+                max_requests(&Pool::<(), ()>::builder(4_000).build().0),
+                u16::MAX
+            );
+        }
         assert_eq!(
             max_requests(&Pool::<(), ()>::builder(8).max_requests(3).build().0),
             3

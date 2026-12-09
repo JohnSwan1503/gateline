@@ -115,7 +115,7 @@ fn unshared(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Ins
 /// Three identical keyed reads, start to finish, on this thread: the first leads a group and
 /// the other two follow it, which the dispatch checks before completing it as `unshared` does.
 fn coalesce(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Instant) {
-    let read = Submission::new(Profile::read(), "ride").with_key(7);
+    let read = Submission::new(Profile::read(), "coalesce").with_key(7);
     let tickets = [(); 3].map(|()| pool.submit(read));
     scheduler.tick(now, &mut |dispatch| {
         assert_eq!(pool.members(&dispatch).count(), 3);

@@ -168,6 +168,8 @@ impl<T> Handoff<T> {
         Some(value)
     }
 
+    // No empty line follows the example's closing fence: rustfmt does not see its opening,
+    // which is in the attributes, and its versions disagree about an empty line there.
     /// A reference to the value, if the cell is full, for reading it in place. One load.
     /// Readers on different threads hold one each, at once, hence `T: Sync`; a `Cell` does
     /// not compile:
@@ -181,7 +183,6 @@ impl<T> Handoff<T> {
     /// // SAFETY: nothing takes from the cell.
     /// let _ = unsafe { cell.peek() };
     /// ```
-    /// 
     /// ## Safety
     ///
     /// The cell must stay full, and untaken, for as long as the reference lives. The pool

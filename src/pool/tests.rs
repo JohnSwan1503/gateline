@@ -1612,7 +1612,15 @@ fn a_caller_sees_the_finish_as_one_step_and_one_wake() {
     });
     assert!(tick(&mut scheduler, now).is_empty());
     assert_eq!(seen, [State::Scheduled, State::Done], "nothing between");
-    assert_eq!(counter.0.load(Ordering::Acquire), 1, "and one wake");
+    // One wake, since each poll finds its own waker registered, as `will_wake` says. Miri does
+    // not promise one address per vtable, so `will_wake` says no there, and each poll registers
+    // afresh, as for another task: one that finds the finisher mid-wake wakes itself as well.
+    let wakes = counter.0.load(Ordering::Acquire);
+    if cfg!(miri) {
+        assert!(wakes >= 1, "and a wake");
+    } else {
+        assert_eq!(wakes, 1, "and one wake");
+    }
     assert_eq!(ticket.request(), word, "the request word never moved");
     assert_eq!(
         readers(&pool, index),

@@ -1,4 +1,4 @@
-//! Who is still reading a request's answer, and whether the scheduler is done with the
+//! Who is still reading a request's response, and whether the scheduler is done with the
 //! request. The index is freed by whoever makes the word read finished with nobody reading:
 //! a [`leave`] whose prior word was one reader and finished, or a [`finish`] whose prior
 //! word had no readers. Exactly one party sees that, so the release is exactly once with no
@@ -6,18 +6,18 @@
 //!
 //! ## The count
 //!
-//! Nothing bounds it but this. A clone of an answer or another poll of a ticket is one more
+//! Nothing bounds it but this. A clone of a response or another poll of a ticket is one more
 //! reader, and a reader forgotten never leaves, so a caller can count as high as it likes at no
 //! cost in memory; and if the count came round to one, the word would say last out with a live
-//! answer in the cell. So [`add`] looks at the word its `fetch_add` returns, as `Arc::clone`
+//! response in the cell. So [`add`] looks at the word its `fetch_add` returns, as `Arc::clone`
 //! does. At 2^30 it takes the reader back and panics, on the thread that asked. That is half the
-//! lane, and the half above it is the margin for adds that have counted and not yet taken
+//! field, and the half above it is the margin for adds that have counted and not yet taken
 //! themselves back: one per thread, and no machine has 2^30 threads.
 //!
-//! The lane is thirty-one bits because a limit a real fan-out can reach is no use: 32,768 riders
-//! each holding an answer is 65,536 readers, with nothing forgotten.
+//! The field is thirty-one bits because a limit a real fan-out can reach is no use: 32,768
+//! followers each holding a response is 65,536 readers, with nothing forgotten.
 //!
-//! Only a clone, a poll or a [`Pool::ride`] looks for the limit. The scheduler's adds do not:
+//! Only a clone, a poll or a [`Pool::follow`] looks for the limit. The scheduler's adds do not:
 //! a panic there would take the pool down. Each of them is for a request index that takes a
 //! claim through its leader, and an index holds one such claim at a time, so they sit at most
 //! 65,535 above what the looking adds let in, in the margin beside the adds about to take
@@ -26,33 +26,33 @@
 //! [`add`]: AtomicReaders::add
 //! [`leave`]: AtomicReaders::leave
 //! [`finish`]: AtomicReaders::finish
-//! [`Pool::ride`]: crate::pool::Pool::ride
+//! [`Pool::follow`]: crate::pool::Pool::follow
 
 use crate::sync::{
     AtomicU32,
     Ordering,
 };
 
-/// How many are reading the answer cell, and whether the scheduler has finished the request.
+/// How many are reading the response cell, and whether the scheduler has finished the request.
 /// Thirty-two bits: finished in the lowest and the count above it, so every move is one
 /// instruction on a `u32`, and no carry or borrow reaches finished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Readers {
-    /// Who holds a claim on the cell: the ticket, each rider, each [`Answer`] handed out.
+    /// Who holds a claim on the cell: the ticket, each follower, each [`Response`] handed out.
     ///
-    /// [`Answer`]: crate::pool::Answer
+    /// [`Response`]: crate::pool::Response
     pub count: u32,
-    /// The scheduler is done: finished or refused, nothing more will be put in the cell.
+    /// The scheduler is done: finished or rejected, nothing more will be put in the cell.
     pub finished: bool,
 }
 
 /// The finished bit, below the count.
 const FINISHED: u32 = 1;
 
-/// One reader, in the count lane.
+/// One reader, in the count field.
 const ONE: u32 = FINISHED << 1;
 
-/// How many readers a request may have: half of what the count lane holds. See the module docs.
+/// How many readers a request may have: half of what the count field holds. See the module docs.
 pub(crate) const LIMIT: u32 = 1 << (u32::BITS - 2);
 
 impl Readers {
@@ -87,7 +87,7 @@ impl Readers {
     }
 }
 
-/// The lanes do not overlap, and a word round-trips at both ends.
+/// The fields do not overlap, and a word comes back from its bits unchanged at both ends.
 const _: () = {
     assert!(FINISHED < ONE, "finished sits below the count");
     let full = Readers::from_bits(
@@ -132,9 +132,9 @@ impl AtomicReaders {
         Readers::from_bits(self.0.load(Ordering::Acquire))
     }
 
-    /// Start over with `count` readers and the scheduler not done. For the arena's claimer
+    /// Start over with `count` readers and the scheduler not done. For the slab's claimer
     /// only, before the index is published. One store, with `Release`: the scheduler may read
-    /// it through a late entry of the request before, and must then see the serial the
+    /// it through a late entry of the request before, and must then see the generation the
     /// claimer moved on first; see [`Node::state_for`](crate::node::Node::state_for).
     #[inline]
     pub fn reset(&self, count: u32) {
@@ -158,7 +158,7 @@ impl AtomicReaders {
     pub fn add(&self) -> Readers {
         let prior = Readers::from_bits(self.0.fetch_add(ONE, Ordering::AcqRel));
         if prior.count >= LIMIT {
-            self.turn_away();
+            self.overflow();
         }
         prior
     }
@@ -172,7 +172,7 @@ impl AtomicReaders {
     /// this request, and is made under a claim on it, held directly or through a request that
     /// holds one. An index holds one claim through its leader at a time, so such adds sit at
     /// most 65,535 above the limit the looking adds keep to, and with the adds about to take
-    /// themselves back, one per thread, still far below the top of the lane: the count never
+    /// themselves back, one per thread, still far below the top of the field: the count never
     /// carries out of it, nor comes round to one.
     #[inline]
     pub(crate) unsafe fn add_unchecked(&self) -> Readers {
@@ -183,9 +183,9 @@ impl AtomicReaders {
     /// one test and one branch never taken.
     #[cold]
     #[inline(never)]
-    fn turn_away(&self) -> ! {
+    fn overflow(&self) -> ! {
         self.0.fetch_sub(ONE, Ordering::AcqRel);
-        panic!("too many readers of one answer");
+        panic!("too many readers of one response");
     }
 
     /// One reader out. One `fetch_sub`. Returns the word as it was: if that was
@@ -250,7 +250,7 @@ mod tests {
             }
             .to_bits(),
             !FINISHED,
-            "a count too big for the lane stays out of the finished bit"
+            "a count too big for the field stays out of the finished bit"
         );
     }
 
@@ -451,7 +451,7 @@ mod loom_tests {
                 count: 2,
                 finished: false,
             }));
-            // The answer cell: each reader reads it before it leaves, and whoever frees the
+            // The response cell: each reader reads it before it leaves, and whoever frees the
             // index empties it, which loom checks comes after every read.
             let cell = Arc::new(UnsafeCell::new(7u64));
             let free = |cell: &UnsafeCell<u64>| {
@@ -492,9 +492,9 @@ mod loom_tests {
     }
 
     /// Two adds race a leave at the limit, which makes room for one: however they fall, an add
-    /// turned away takes itself back, so the word ends at what stuck.
+    /// rejected takes itself back, so the word ends at what stuck.
     #[test]
-    fn loom_an_add_turned_away_at_the_limit_takes_itself_back() {
+    fn loom_an_add_rejected_at_the_limit_takes_itself_back() {
         loom::model(|| {
             let word = Arc::new(AtomicReaders::new(Readers {
                 count: LIMIT,

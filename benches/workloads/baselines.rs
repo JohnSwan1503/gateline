@@ -1,9 +1,9 @@
 //! The crates a user would reach for in place of a way in, each used as its own documentation
-//! shows, in the loop every other row runs. Only in a build made with `--cfg rivals`, the one
-//! build that compiles them: see `Cargo.toml`.
+//! shows, in the loop every other row runs. Only in a build made with `--cfg gateline_baselines`,
+//! the one build that compiles them: see `Cargo.toml`.
 //!
-//! In place of `Pool::lease`, a permit: `async-lock`, `asyncband` and `saa`, each a semaphore
-//! that orders nothing by urgency, and `tower`'s concurrency limit around a service. In place
+//! In place of `Pool::acquire`, a permit: `async-lock`, `asyncband` and `saa`, each a semaphore
+//! that orders nothing by priority, and `tower`'s concurrency limit around a service. In place
 //! of `Pool::enter`, `asyncband`'s single-flight group with the work under a permit of its
 //! semaphore. In place of a batched `Pool::submit`, the `dataloader` crate's loader.
 
@@ -129,7 +129,7 @@ pub fn asyncband_flight(tasks: u64, slots: u16, _: bool) -> Round {
             async move {
                 let key = task + 1;
                 for _ in 0..ops() {
-                    let answer = flights
+                    let response = flights
                         .work(key, async || {
                             let _permit = permits.acquire(1).await;
                             // The work, done once for everyone waiting on the key.
@@ -137,7 +137,7 @@ pub fn asyncband_flight(tasks: u64, slots: u16, _: bool) -> Round {
                             key
                         })
                         .await;
-                    assert_eq!(answer, key);
+                    assert_eq!(response, key);
                 }
             }
         })
@@ -158,7 +158,7 @@ pub fn asyncband_flight_herd(tasks: u64, slots: u16, _: bool) -> Round {
 }
 
 /// The same with `per` tasks for each key, or one key for them all, as in the `enter, pairs`
-/// rows and those after: a caller that finds its key in flight waits for that flight's answer.
+/// rows and those after: a caller that finds its key in flight waits for that flight's response.
 fn asyncband_flight_sharing(tasks: u64, slots: u16, per: u64) -> Round {
     runtime().block_on(async {
         let permits = Arc::new(asyncband::semaphore::Semaphore::new(usize::from(slots)));
@@ -173,7 +173,7 @@ fn asyncband_flight_sharing(tasks: u64, slots: u16, per: u64) -> Round {
                 // The task's own, so counting moves no shared line.
                 let led = AtomicU64::new(0);
                 for _ in 0..ops() {
-                    let answer = flights
+                    let response = flights
                         .work(key, async || {
                             let _permit = permits.acquire(1).await;
                             led.fetch_add(1, Ordering::Relaxed);
@@ -182,7 +182,7 @@ fn asyncband_flight_sharing(tasks: u64, slots: u16, per: u64) -> Round {
                             key
                         })
                         .await;
-                    assert_eq!(answer, key);
+                    assert_eq!(response, key);
                 }
                 ran.add(led.into_inner());
             }
@@ -208,7 +208,7 @@ impl dataloader::BatchFn<u64, u64> for Read {
 /// `dataloader::non_cached::Loader` as its documentation shows: a caller's `load` adds its key
 /// to what is pending behind an async mutex, yields ten times for others to add theirs, and
 /// then whoever comes back first runs the batch function for everything pending, under the
-/// mutex, so one batch flies at a time whatever the slots. Each task asks for an id of its
+/// mutex, so one batch is in flight at a time whatever the slots. Each task asks for an id of its
 /// own, as in the `batch` rows.
 pub fn dataloader(tasks: u64, _: u16, _: bool) -> Round {
     dataloader_with(tasks, false)

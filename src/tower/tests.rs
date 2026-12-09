@@ -26,14 +26,14 @@ use crate::{
     Policy,
     Pool,
     Scheduler,
-    profile::Urgency,
+    profile::Priority,
 };
 
 /// What the service behind the pool sees, shared by its clones.
 #[derive(Default)]
 pub(super) struct Seen {
     /// Requests under way now, and the most there have been at once.
-    pub(super) flying: AtomicUsize,
+    pub(super) in_flight: AtomicUsize,
     pub(super) most: AtomicUsize,
     /// Every request, in the order the service was called with it.
     pub(super) called: Mutex<Vec<u32>>,
@@ -41,9 +41,9 @@ pub(super) struct Seen {
     pub(super) held: AtomicBool,
 }
 
-/// A service that answers a request with twice it, once `held` is lowered, and fails an odd
-/// one. Each clone knows whether it was polled ready, as a service that reserves something
-/// does, and refuses a call it was not polled ready for.
+/// A service that responds to a request with twice it, once `held` is lowered, and fails an odd
+/// one. Each clone knows whether it was polled ready, as a service that reserves something does,
+/// and rejects a call it was not polled ready for.
 pub(super) struct Double {
     pub(super) seen: Arc<Seen>,
     pub(super) ready: bool,
@@ -71,8 +71,8 @@ impl Future for Doubling {
     fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
         if !self.counted {
             self.counted = true;
-            let flying = self.seen.flying.fetch_add(1, Ordering::SeqCst) + 1;
-            self.seen.most.fetch_max(flying, Ordering::SeqCst);
+            let in_flight = self.seen.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.seen.most.fetch_max(in_flight, Ordering::SeqCst);
         }
         if self.seen.held.load(Ordering::SeqCst) {
             return Poll::Pending;
@@ -87,7 +87,7 @@ impl Future for Doubling {
 impl Drop for Doubling {
     fn drop(&mut self) {
         if self.counted {
-            self.seen.flying.fetch_sub(1, Ordering::SeqCst);
+            self.seen.in_flight.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -125,9 +125,9 @@ fn pool(slots: u16, requests: u16) -> (Pooled, Scheduler<(), ()>) {
     Pool::new(slots, requests, Policy::for_slots(slots))
 }
 
-fn pass(scheduler: &mut Scheduler<(), ()>) {
-    scheduler.pass(Instant::now(), &mut |_| {
-        unreachable!("a layer leases: nothing is dispatched")
+fn tick(scheduler: &mut Scheduler<(), ()>) {
+    scheduler.tick(Instant::now(), &mut |_| {
+        unreachable!("a layer acquires: nothing is dispatched")
     });
 }
 
@@ -142,8 +142,8 @@ fn admit(pool: &Pooled) -> (Admitting, Arc<Seen>) {
         seen: Arc::clone(&seen),
         ready: false,
     };
-    let describe: fn(&u32) -> Profile = |_| Profile::write();
-    (AdmitLayer::new(pool.clone(), describe).layer(inner), seen)
+    let classify: fn(&u32) -> Profile = |_| Profile::write();
+    (AdmitLayer::new(pool.clone(), classify).layer(inner), seen)
 }
 
 /// Poll the service ready and call it.
@@ -159,18 +159,18 @@ fn a_request_takes_a_slot_and_gives_it_back_with_its_response() {
     seen.held.store(true, Ordering::SeqCst);
 
     let mut response = call(&mut service, 4);
-    assert_eq!(pool.ledger().busy(), 1, "asked for as it is called");
+    assert_eq!(pool.status().busy(), 1, "asked for as it is called");
     assert!(response.as_mut().poll(&mut cx()).is_pending());
-    assert_eq!(seen.flying.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.in_flight.load(Ordering::SeqCst), 1);
 
     seen.held.store(false, Ordering::SeqCst);
     assert_eq!(response.as_mut().poll(&mut cx()), Poll::Ready(Ok(8)));
     assert_eq!(
-        pool.ledger().busy(),
+        pool.status().busy(),
         0,
         "back with the response, before the future drops"
     );
-    assert_eq!(seen.flying.load(Ordering::SeqCst), 0);
+    assert_eq!(seen.in_flight.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -182,7 +182,7 @@ fn a_service_error_comes_back_as_its_own_and_the_slot_with_it() {
         response.as_mut().poll(&mut cx()),
         Poll::Ready(Err(Error::Service("odd")))
     );
-    assert_eq!(pool.ledger().busy(), 0);
+    assert_eq!(pool.status().busy(), 0);
 }
 
 #[test]
@@ -195,7 +195,7 @@ fn requests_wait_for_a_slot_and_the_service_is_not_called_until_then() {
     assert!(first.as_mut().poll(&mut cx()).is_pending());
     let mut second = call(&mut service, 4);
     assert!(second.as_mut().poll(&mut cx()).is_pending());
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert!(second.as_mut().poll(&mut cx()).is_pending());
     assert_eq!(
         *seen.called.lock().unwrap(),
@@ -205,7 +205,7 @@ fn requests_wait_for_a_slot_and_the_service_is_not_called_until_then() {
 
     seen.held.store(false, Ordering::SeqCst);
     assert_eq!(first.as_mut().poll(&mut cx()), Poll::Ready(Ok(4)));
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(second.as_mut().poll(&mut cx()), Poll::Ready(Ok(8)));
     assert_eq!(*seen.called.lock().unwrap(), [2, 4]);
     assert_eq!(
@@ -213,8 +213,8 @@ fn requests_wait_for_a_slot_and_the_service_is_not_called_until_then() {
         1,
         "one slot, one at a time"
     );
-    pass(&mut scheduler);
-    assert_eq!(pool.ledger().busy(), 0);
+    tick(&mut scheduler);
+    assert_eq!(pool.status().busy(), 0);
 }
 
 #[test]
@@ -225,10 +225,10 @@ fn the_more_urgent_request_goes_first() {
         seen: Arc::clone(&seen),
         ready: false,
     };
-    // A request says its own urgency: a hundred and over is critical.
+    // A request says its own priority: a hundred and over is critical.
     let mut service = Admit::new(inner, pool.clone(), |request: &u32| {
         if *request >= 100 {
-            Profile::write().with_urgency(Urgency::Critical)
+            Profile::write().with_priority(Priority::Critical)
         } else {
             Profile::write()
         }
@@ -241,25 +241,25 @@ fn the_more_urgent_request_goes_first() {
     let mut urgent = call(&mut service, 100);
     assert!(ordinary.as_mut().poll(&mut cx()).is_pending());
     assert!(urgent.as_mut().poll(&mut cx()).is_pending());
-    pass(&mut scheduler);
+    tick(&mut scheduler);
 
     seen.held.store(false, Ordering::SeqCst);
     assert_eq!(holder.as_mut().poll(&mut cx()), Poll::Ready(Ok(4)));
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert!(
         ordinary.as_mut().poll(&mut cx()).is_pending(),
         "asked first, and less urgent"
     );
     assert_eq!(urgent.as_mut().poll(&mut cx()), Poll::Ready(Ok(200)));
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(ordinary.as_mut().poll(&mut cx()), Poll::Ready(Ok(8)));
     assert_eq!(*seen.called.lock().unwrap(), [2, 100, 4]);
 }
 
 #[test]
-fn a_weight_counts_against_the_mark() {
+fn a_weight_counts_against_the_weight_limit() {
     let policy = Policy {
-        weights: [10; 4],
+        weight_limits: [10; 4],
         ..Policy::for_slots(4)
     };
     let (pool, mut scheduler) = Pool::<(), ()>::new(4, 8, policy);
@@ -276,21 +276,21 @@ fn a_weight_counts_against_the_mark() {
 
     let mut heavy = call(&mut service, 12);
     assert!(heavy.as_mut().poll(&mut cx()).is_pending());
-    assert_eq!(pool.ledger().weight(), 12);
+    assert_eq!(pool.status().weight(), 12);
     let mut light = call(&mut service, 2);
     assert!(light.as_mut().poll(&mut cx()).is_pending());
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert!(
         light.as_mut().poll(&mut cx()).is_pending(),
-        "three slots free, and the weight in flight over the mark"
+        "three slots free, and the weight in flight over the weight limit"
     );
 
     seen.held.store(false, Ordering::SeqCst);
     assert_eq!(heavy.as_mut().poll(&mut cx()), Poll::Ready(Ok(24)));
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(light.as_mut().poll(&mut cx()), Poll::Ready(Ok(4)));
-    pass(&mut scheduler);
-    assert_eq!(pool.ledger().weight(), 0);
+    tick(&mut scheduler);
+    assert_eq!(pool.status().weight(), 0);
 }
 
 #[test]
@@ -303,23 +303,23 @@ fn a_response_dropped_while_it_waits_leaves_the_queue() {
     assert!(holder.as_mut().poll(&mut cx()).is_pending());
     let mut waiting = call(&mut service, 4);
     assert!(waiting.as_mut().poll(&mut cx()).is_pending());
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     drop(waiting);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
 
     seen.held.store(false, Ordering::SeqCst);
     assert_eq!(holder.as_mut().poll(&mut cx()), Poll::Ready(Ok(4)));
-    pass(&mut scheduler);
-    assert_eq!(pool.ledger().busy(), 0, "nobody was granted the slot");
+    tick(&mut scheduler);
+    assert_eq!(pool.status().busy(), 0, "nobody was granted the slot");
     assert_eq!(
         *seen.called.lock().unwrap(),
         [2],
         "and nothing was called for it"
     );
 
-    // Its place in the table is free again once the scheduler has retired what it refused:
+    // Its place in the table is free again once the scheduler has retired what it rejected:
     // two more can wait at once.
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     seen.held.store(true, Ordering::SeqCst);
     let mut holder = call(&mut service, 6);
     assert!(holder.as_mut().poll(&mut cx()).is_pending());
@@ -340,19 +340,19 @@ fn a_response_dropped_under_way_gives_its_slot_back() {
     assert!(fast.as_mut().poll(&mut cx()).is_pending());
     let mut granted = call(&mut service, 4);
     assert!(granted.as_mut().poll(&mut cx()).is_pending());
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     drop(fast);
-    assert_eq!(seen.flying.load(Ordering::SeqCst), 0);
-    pass(&mut scheduler);
+    assert_eq!(seen.in_flight.load(Ordering::SeqCst), 0);
+    tick(&mut scheduler);
     assert!(granted.as_mut().poll(&mut cx()).is_pending());
     assert_eq!(
-        seen.flying.load(Ordering::SeqCst),
+        seen.in_flight.load(Ordering::SeqCst),
         1,
         "the second is under the slot"
     );
     drop(granted);
-    pass(&mut scheduler);
-    assert_eq!(pool.ledger().busy(), 0);
+    tick(&mut scheduler);
+    assert_eq!(pool.status().busy(), 0);
 }
 
 #[test]
@@ -362,23 +362,23 @@ fn a_response_never_polled_gives_back_what_it_was_given() {
 
     // The fast path's slot, held by a future nobody polled.
     let unpolled = call(&mut service, 2);
-    assert_eq!(pool.ledger().busy(), 1);
+    assert_eq!(pool.status().busy(), 1);
     drop(unpolled);
-    assert_eq!(pool.ledger().busy(), 0);
+    assert_eq!(pool.status().busy(), 0);
 
     // And a grant that came while nobody polled.
     seen.held.store(true, Ordering::SeqCst);
     let mut holder = call(&mut service, 4);
     assert!(holder.as_mut().poll(&mut cx()).is_pending());
     let unpolled = call(&mut service, 6);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     seen.held.store(false, Ordering::SeqCst);
     assert_eq!(holder.as_mut().poll(&mut cx()), Poll::Ready(Ok(8)));
-    pass(&mut scheduler);
-    assert_eq!(pool.ledger().busy(), 1, "granted to the one that waits");
+    tick(&mut scheduler);
+    assert_eq!(pool.status().busy(), 1, "granted to the one that waits");
     drop(unpolled);
-    pass(&mut scheduler);
-    assert_eq!(pool.ledger().busy(), 0);
+    tick(&mut scheduler);
+    assert_eq!(pool.status().busy(), 0);
     assert_eq!(*seen.called.lock().unwrap(), [4], "never called for either");
 }
 
@@ -402,17 +402,17 @@ fn a_pool_with_no_room_for_the_request_says_so() {
 }
 
 #[test]
-fn work_the_pool_turns_away_says_so() {
+fn work_the_pool_rejects_says_so() {
     let (pool, mut scheduler) = pool(1, 8);
     let seen = Arc::new(Seen::default());
     let inner = Double {
         seen: Arc::clone(&seen),
         ready: false,
     };
-    // Opportunistic work is not queued: with no room it is turned away.
+    // Best-effort work is not queued: with no room it is rejected.
     let mut service = Admit::new(inner, pool.clone(), |request: &u32| {
         if *request >= 100 {
-            Profile::write().with_urgency(Urgency::Opportunistic)
+            Profile::write().with_priority(Priority::BestEffort)
         } else {
             Profile::write()
         }
@@ -423,10 +423,10 @@ fn work_the_pool_turns_away_says_so() {
     assert!(holder.as_mut().poll(&mut cx()).is_pending());
     let mut spare = call(&mut service, 100);
     assert!(spare.as_mut().poll(&mut cx()).is_pending());
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(
         spare.as_mut().poll(&mut cx()),
-        Poll::Ready(Err(Error::Refused))
+        Poll::Ready(Err(Error::Rejected))
     );
     assert_eq!(*seen.called.lock().unwrap(), [2], "never called for it");
 }
@@ -448,7 +448,7 @@ fn the_service_polled_ready_is_the_one_called() {
     assert!(second.as_mut().poll(&mut cx()).is_pending());
     seen.held.store(false, Ordering::SeqCst);
     assert_eq!(first.as_mut().poll(&mut cx()), Poll::Ready(Ok(4)));
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(second.as_mut().poll(&mut cx()), Poll::Ready(Ok(8)));
 }
 

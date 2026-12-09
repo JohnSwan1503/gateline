@@ -48,9 +48,9 @@
     )),
     repr(align(64))
 )]
-pub(crate) struct Line<T>(pub(crate) T);
+pub(crate) struct CachePadded<T>(pub(crate) T);
 
-impl<T> core::ops::Deref for Line<T> {
+impl<T> core::ops::Deref for CachePadded<T> {
     type Target = T;
 
     #[inline(always)]
@@ -60,9 +60,9 @@ impl<T> core::ops::Deref for Line<T> {
 }
 
 #[cfg(test)]
-impl<T> Line<T> {
+impl<T> CachePadded<T> {
     /// The cache line this target pads to, in bytes.
-    pub(crate) const SIZE: usize = align_of::<Line<()>>();
+    pub(crate) const SIZE: usize = align_of::<CachePadded<()>>();
 }
 
 #[cfg(test)]
@@ -70,12 +70,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_line_is_one_cache_line() {
-        assert_eq!(size_of::<Line<u8>>(), Line::<u8>::SIZE);
-        assert_eq!(size_of::<Line<u64>>(), Line::<u64>::SIZE);
-        assert_eq!(align_of::<Line<u8>>(), Line::<u8>::SIZE);
-        assert!(Line::<u8>::SIZE.is_power_of_two() && Line::<u8>::SIZE >= 16);
+    fn a_cache_padded_value_is_one_cache_line() {
+        assert_eq!(size_of::<CachePadded<u8>>(), CachePadded::<u8>::SIZE);
+        assert_eq!(size_of::<CachePadded<u64>>(), CachePadded::<u64>::SIZE);
+        assert_eq!(align_of::<CachePadded<u8>>(), CachePadded::<u8>::SIZE);
+        assert!(CachePadded::<u8>::SIZE.is_power_of_two() && CachePadded::<u8>::SIZE >= 16);
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        assert_eq!(Line::<u8>::SIZE, 128, "paired prefetch, or a 128-byte line");
+        assert_eq!(
+            CachePadded::<u8>::SIZE,
+            128,
+            "paired prefetch, or a 128-byte line"
+        );
     }
 }

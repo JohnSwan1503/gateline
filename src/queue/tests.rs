@@ -6,27 +6,27 @@ use std::{
 
 use super::*;
 
-/// An entry for `index`, with a serial that differs from it in every bit, so a half that went
+/// An entry for `index`, with a generation that differs from it in every bit, so a half that went
 /// astray shows.
 fn entry(index: u16) -> Entry {
     Entry {
         index,
-        serial: !index,
+        generation: !index,
     }
 }
 
 #[test]
 fn an_entry_round_trips_through_its_bits_with_the_index_in_the_low_half() {
     for index in [0, 1, 7, 0x8000, u16::MAX] {
-        for serial in [0, 1, 0x8000, u16::MAX] {
-            let entry = Entry { index, serial };
+        for generation in [0, 1, 0x8000, u16::MAX] {
+            let entry = Entry { index, generation };
             assert_eq!(Entry::from_bits(entry.to_bits()), entry);
         }
     }
     assert_eq!(
         Entry {
             index: 0x1234,
-            serial: 0xabcd
+            generation: 0xabcd
         }
         .to_bits(),
         0xabcd_1234
@@ -71,10 +71,10 @@ fn ring_wraps_round_for_many_laps() {
 }
 
 #[test]
-fn a_ticket_taken_but_not_published_holds_the_front() {
+fn a_position_claimed_but_not_published_holds_the_front() {
     let (ring, mut head) = Ring::new(4);
-    // A producer that has its ticket but has not written yet.
-    let ticket = ring.take_ticket();
+    // A producer that has its position but has not written yet.
+    let position = ring.claim_position();
     ring.push(2);
     assert_eq!(ring.len(), 2);
     assert_eq!(
@@ -83,7 +83,7 @@ fn a_ticket_taken_but_not_published_holds_the_front() {
         "the front is not published; the one behind it is"
     );
     assert_eq!(head.peek(), None);
-    ring.publish(ticket, 1);
+    ring.publish(position, 1);
     assert_eq!(head.pop(), Some(1));
     assert_eq!(head.pop(), Some(2));
 }
@@ -145,27 +145,27 @@ fn many_producers_one_consumer_keeps_each_producers_order() {
 fn queue_pops_the_most_urgent_first_and_in_order_within() {
     let (queue, mut consumer) = Queue::new(8);
     assert!(queue.is_empty());
-    queue.push(Urgency::Opportunistic, entry(1));
-    queue.push(Urgency::Deferred, entry(2));
-    queue.push(Urgency::Critical, entry(3));
-    queue.push(Urgency::Deferred, entry(4));
-    queue.push(Urgency::Interactive, entry(5));
+    queue.push(Priority::BestEffort, entry(1));
+    queue.push(Priority::Background, entry(2));
+    queue.push(Priority::Critical, entry(3));
+    queue.push(Priority::Background, entry(4));
+    queue.push(Priority::Interactive, entry(5));
     assert_eq!(queue.len(), 5);
-    assert_eq!(queue.ring(Urgency::Deferred).len(), 2);
-    assert_eq!(consumer.peek_from(Urgency::Deferred), Some(entry(2)));
-    assert_eq!(consumer.pop(), Some((Urgency::Critical, entry(3))));
-    assert_eq!(consumer.pop(), Some((Urgency::Interactive, entry(5))));
+    assert_eq!(queue.ring(Priority::Background).len(), 2);
+    assert_eq!(consumer.peek_from(Priority::Background), Some(entry(2)));
+    assert_eq!(consumer.pop(), Some((Priority::Critical, entry(3))));
+    assert_eq!(consumer.pop(), Some((Priority::Interactive, entry(5))));
     assert_eq!(
-        consumer.pop_from(Urgency::Opportunistic),
+        consumer.pop_from(Priority::BestEffort),
         Some(entry(1)),
-        "patience, say"
+        "starvation timeout, say"
     );
-    assert_eq!(consumer.pop(), Some((Urgency::Deferred, entry(2))));
-    assert_eq!(consumer.pop(), Some((Urgency::Deferred, entry(4))));
+    assert_eq!(consumer.pop(), Some((Priority::Background, entry(2))));
+    assert_eq!(consumer.pop(), Some((Priority::Background, entry(4))));
     assert_eq!(consumer.pop(), None);
     assert!(queue.is_empty());
     assert_eq!(queue.stalls(), 0);
-    assert_eq!(consumer.head(Urgency::Critical).ring().capacity(), 8);
+    assert_eq!(consumer.head(Priority::Critical).ring().capacity(), 8);
 }
 
 #[test]
@@ -174,80 +174,94 @@ fn the_consumer_is_one_handle_that_moves() {
     let queue = Arc::new(queue);
     let producer = {
         let queue = Arc::clone(&queue);
-        thread::spawn(move || queue.push(Urgency::Interactive, entry(42)))
+        thread::spawn(move || queue.push(Priority::Interactive, entry(42)))
     };
     producer.join().unwrap();
     let scheduler = thread::spawn(move || consumer.pop());
     assert_eq!(
         scheduler.join().unwrap(),
-        Some((Urgency::Interactive, entry(42)))
+        Some((Priority::Interactive, entry(42)))
     );
 }
 
 #[test]
-fn bell_is_closed_under_or() {
-    for state in Bell::ALL {
-        assert_eq!(Bell::from_bits(state.discriminant()), state);
+fn park_state_is_closed_under_or() {
+    for state in ParkState::ALL {
+        assert_eq!(ParkState::from_bits(state.discriminant()), state);
     }
-    for a in Bell::ALL {
-        for b in Bell::ALL {
+    for a in ParkState::ALL {
+        for b in ParkState::ALL {
             assert_eq!(a.record(b), b.record(a));
             assert_eq!(a.record(a), a);
             assert_eq!(
-                Bell::from_bits(a.discriminant() | b.discriminant()),
+                ParkState::from_bits(a.discriminant() | b.discriminant()),
                 a.record(b)
             );
         }
     }
-    assert!(Bell::Woken.parked() && Bell::Woken.rung());
-    assert!(!Bell::Quiet.parked() && !Bell::Quiet.rung());
-    assert_eq!(Bell::Parked.record(Bell::Rung), Bell::Woken);
+    assert!(ParkState::Woken.parked() && ParkState::Woken.notified());
+    assert!(!ParkState::Idle.parked() && !ParkState::Idle.notified());
+    assert_eq!(
+        ParkState::Parked.record(ParkState::Notified),
+        ParkState::Woken
+    );
 }
 
 #[test]
-fn bell_wakes_once_per_idle_period_and_never_loses_a_ring() {
-    let bell = AtomicBell::new();
-    assert_eq!(bell.load(), Bell::Quiet);
-    assert!(!bell.ring(), "nobody asleep");
-    assert_eq!(bell.load(), Bell::Rung);
-    assert!(!bell.park(), "rung since the last look: do not sleep");
-    assert_eq!(bell.load(), Bell::Quiet, "and the bell is quiet again");
+fn park_state_wakes_once_per_idle_period_and_never_loses_a_notification() {
+    let park_state = AtomicParkState::new();
+    assert_eq!(park_state.load(), ParkState::Idle);
+    assert!(!park_state.notify(), "nobody asleep");
+    assert_eq!(park_state.load(), ParkState::Notified);
+    assert!(
+        !park_state.park(),
+        "notified since the last look: do not sleep"
+    );
+    assert_eq!(
+        park_state.load(),
+        ParkState::Idle,
+        "and the park state is idle again"
+    );
 
-    assert_eq!(bell.looking(), Bell::Quiet);
-    assert!(bell.park(), "quiet since the look: sleep");
-    assert_eq!(bell.load(), Bell::Parked);
-    assert!(bell.is_parked());
-    assert!(bell.ring(), "the first producer wakes it");
-    assert_eq!(bell.load(), Bell::Woken);
-    assert!(!bell.ring(), "the second does not");
-    assert!(!bell.ring());
-    assert!(bell.is_rung());
-    assert_eq!(bell.looking(), Bell::Woken, "returns what it found");
-    assert_eq!(bell.load(), Bell::Quiet);
-    assert!(bell.park());
-    bell.looking();
-    assert!(!AtomicBell::default().is_parked());
+    assert_eq!(park_state.begin_tick(), ParkState::Idle);
+    assert!(park_state.park(), "idle since the look: sleep");
+    assert_eq!(park_state.load(), ParkState::Parked);
+    assert!(park_state.is_parked());
+    assert!(park_state.notify(), "the first producer wakes it");
+    assert_eq!(park_state.load(), ParkState::Woken);
+    assert!(!park_state.notify(), "the second does not");
+    assert!(!park_state.notify());
+    assert!(park_state.is_notified());
+    assert_eq!(
+        park_state.begin_tick(),
+        ParkState::Woken,
+        "returns what it found"
+    );
+    assert_eq!(park_state.load(), ParkState::Idle);
+    assert!(park_state.park());
+    park_state.begin_tick();
+    assert!(!AtomicParkState::default().is_parked());
 }
 
 #[test]
-fn bell_hands_off_between_real_threads() {
+fn park_state_hands_off_between_real_threads() {
     for _ in 0..if cfg!(miri) { 5 } else { 50 } {
-        let bell = Arc::new(AtomicBell::new());
+        let park_state = Arc::new(AtomicParkState::new());
         let (queue, mut consumer) = Queue::new(64);
         let queue = Arc::new(queue);
         let scheduler = {
-            let (bell, queue) = (Arc::clone(&bell), Arc::clone(&queue));
+            let (park_state, queue) = (Arc::clone(&park_state), Arc::clone(&queue));
             thread::spawn(move || {
                 let mut got = 0;
                 loop {
-                    bell.looking();
+                    park_state.begin_tick();
                     while let Some((_, entry)) = consumer.pop() {
                         got += entry.index;
                     }
                     if got == 1 + 2 + 3 + 4 {
                         return got;
                     }
-                    if bell.park() {
+                    if park_state.park() {
                         thread::park();
                     }
                     let _ = queue.len();
@@ -255,15 +269,15 @@ fn bell_hands_off_between_real_threads() {
             })
         };
         let producers: Vec<_> = (1..=4u16)
-            .map(|trip| {
-                let (bell, queue, scheduler) = (
-                    Arc::clone(&bell),
+            .map(|group| {
+                let (park_state, queue, scheduler) = (
+                    Arc::clone(&park_state),
                     Arc::clone(&queue),
                     scheduler.thread().clone(),
                 );
                 thread::spawn(move || {
-                    queue.push(Urgency::Interactive, entry(trip));
-                    if bell.ring() {
+                    queue.push(Priority::Interactive, entry(group));
+                    if park_state.notify() {
                         scheduler.unpark();
                     }
                 })

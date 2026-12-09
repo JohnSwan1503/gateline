@@ -1,7 +1,8 @@
 #!/bin/bash
-# The models bench as a counting build: `--cfg probe`, against a copy of tokio patched to count
-# what its workers do. Under each row comes a second line: wakes and the ones that crossed
-# workers, polls, passes and who made them, steals, parks, each per operation.
+# The workloads bench as a counting build: `--cfg gateline_probe`, against a copy of tokio
+# patched to count what its workers do. Under each row comes a second line: wakes and the
+# ones that crossed workers, polls, ticks and who made them, steals, parks, each per
+# operation.
 #
 #   benches/study/counted.sh [words that pick rows and columns, as the bench takes them]
 #   WORKERS=1 benches/study/counted.sh "=enter" 16/16
@@ -32,7 +33,7 @@ if [ ! -f "$copy/src/probe.rs" ]; then
     (cd "$copy" && patch -p1 --quiet < "$here/tokio-$version-probe.patch")
 fi
 # RUSTFLAGS replaces the flags .cargo/config.toml sets, so say them again.
-flags="--cfg probe"
+flags="--cfg gateline_probe"
 case "$(uname -m)" in
     aarch64 | arm64) flags="$flags -C target-feature=+lse" ;;
 esac
@@ -41,5 +42,5 @@ lock=$(mktemp)
 cp Cargo.lock "$lock"
 trap 'cp "$lock" Cargo.lock; rm -f "$lock"' EXIT
 RUSTFLAGS="$flags" CARGO_TARGET_DIR="$root/target/probe/build" \
-    cargo bench --quiet --bench models --features tokio \
+    cargo bench --quiet --bench workloads --features tokio \
     --config "patch.crates-io.tokio.path=\"$copy\"" -- "$@"

@@ -1,152 +1,155 @@
-//! The knobs. Plain data indexed by [`Urgency::index`], plus two predicates a pool may
+//! The knobs. Plain data indexed by [`Priority::index`], plus two predicates a pool may
 //! replace, so a decision is a table lookup or a function call and never a lock.
 
 use core::time::Duration;
 
 use crate::{
-    ledger::Limit,
     profile::{
-        Effect,
+        Access,
         Hold,
+        Priority,
         Profile,
-        Urgency,
     },
+    status::Limit,
 };
 
-/// What becomes of a trip whose leader, a caller running it under
+/// What becomes of a group whose leader, a caller running it under
 /// [`Pool::enter`](crate::Pool::enter), went away before finishing it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Lost {
+pub enum LeaderLost {
     /// The next member still waiting leads it, on the slot it holds.
-    Relead,
-    /// The trip ends, and members the leader had not answered read unanswered: the work may or
-    /// may not have applied.
-    Unanswered,
+    Retry,
+    /// The group ends, and members the leader had not responded to read no response: the work may
+    /// or may not have applied.
+    Abort,
 }
 
 /// What the scheduler consults. Build one with [`Policy::for_slots`] and change fields.
 #[derive(Debug, Clone, Copy)]
 pub struct Policy {
-    /// Ordinary slots each urgency may hold at once, by [`Urgency::index`]. Lower urgencies
+    /// Ordinary slots each priority may hold at once, by [`Priority::index`]. Lower priorities
     /// get a smaller share, so the pool keeps room for what matters when it is busy.
-    pub limits: [u16; 4],
-    /// The weight in flight at which each urgency stops being admitted, by [`Urgency::index`]:
-    /// work at an urgency goes while the weight of the work that holds ordinary slots, a
-    /// [`Submission`](crate::Submission)'s `weight` each, is below its mark. A high-water mark:
-    /// what is admitted is not weighed against it, so the weight in flight passes a mark by
-    /// less than one trip's weight, and a hard bound is a mark that much lower. `u32::MAX` is
-    /// no mark, and no mark is above [`Limit::WEIGHT_MAX`], 2^30. Work that passes a fence,
-    /// and the exclusive job behind it, is not weighed.
-    pub weights: [u32; 4],
-    /// How long steady foreground traffic may keep deferred work waiting before deferred work
-    /// goes first. It counts from the scheduler's pass that admits the work, not from its
+    pub slot_limits: [u16; 4],
+    /// The weight in flight at which each priority stops being admitted, by [`Priority::index`]:
+    /// work at a priority goes while the weight of the work that holds ordinary slots, a
+    /// [`Submission`](crate::Submission)'s `weight` each, is below its weight limit. A high-water
+    /// mark: what is admitted is not weighed against it, so the weight in flight passes a limit by
+    /// less than one group's weight, and a hard bound is a limit that much lower. `u32::MAX` is no
+    /// limit, and no limit is above [`Limit::WEIGHT_MAX`], 2^30. Work that bypasses the exclusive
+    /// state, and the exclusive job behind it, is not weighed.
+    pub weight_limits: [u32; 4],
+    /// How long steady foreground traffic may keep background work waiting before background work
+    /// goes first. It counts from the scheduler's tick that attaches the work, not from its
     /// submission, which reads no clock: a wake of the scheduler later, at most, and up to a
-    /// pass earlier for work pushed while that pass runs. Work promoted to deferred counts from
-    /// the pass that moves it.
-    pub patience: Duration,
-    /// How long after a trip departs a rider may still join it, by the rider's urgency. Its
-    /// answer may then predate its arrival by this much.
-    pub ride_window: [Duration; 4],
-    /// How long a batch that still has room is held back to let it grow. It counts from the
-    /// scheduler's pass that admits the batch's first request, as `patience` does; a batch
-    /// admitted while the hold was zero is not held.
-    pub batch_hold: Duration,
-    /// Slots that work the fence lets past may hold beside an exclusive job.
-    pub beside: u8,
+    /// tick earlier for work pushed while that tick runs. Work promoted to background counts from
+    /// the tick that moves it.
+    pub starvation_timeout: Duration,
+    /// How long after a group starts a follower may still join it, by the follower's priority. Its
+    /// response may then predate its arrival by this much.
+    pub coalesce_window: [Duration; 4],
+    /// How long a batch that still has room lingers to grow. It counts from the scheduler's tick
+    /// that attaches the batch's first request, as `starvation_timeout` does; a batch whose first
+    /// request was attached while the linger was zero does not linger.
+    pub batch_linger: Duration,
+    /// Slots that work bypassing the exclusive state may hold.
+    pub bypass_slots: u8,
     /// How long an exclusive job waits for the ordinary slots to drain. Once it has waited
-    /// this long the scheduler holds the fence and sends it anyway, beside the stragglers,
+    /// this long the scheduler holds exclusive and sends it anyway, beside the stragglers,
     /// which is this policy's call to make: the job then runs alongside whatever had not
     /// finished. `Duration::MAX` waits for ever.
-    pub fence_patience: Duration,
+    pub drain_timeout: Duration,
     /// May this profile take a general slot at all? The default keeps open-ended holds out.
-    pub may_take: fn(Profile) -> bool,
-    /// May this profile go past a raised fence? The default lets brief critical work past.
-    pub passes_fence: fn(Profile) -> bool,
-    /// What becomes of a trip of this profile, the leader's, when a caller leading it goes away
-    /// mid-flight. The default re-leads reads, and ends anything that changes state, since
+    pub accepts: fn(Profile) -> bool,
+    /// May this profile bypass the exclusive state? The default lets brief critical work bypass it.
+    pub bypasses_exclusive: fn(Profile) -> bool,
+    /// What becomes of a group of this profile, the leader's, when a caller leading it goes away
+    /// mid-flight. The default retries reads, and ends anything that changes state, since
     /// running a write again may apply it twice.
-    pub on_lost: fn(Profile) -> Lost,
+    pub on_leader_lost: fn(Profile) -> LeaderLost,
 }
 
 impl Policy {
-    /// Sensible knobs for a pool of `slots` slots: opportunistic work may hold half of them,
-    /// deferred three quarters, interactive and critical all, and never none; no weight marks;
-    /// a tenth of a second of patience; a millisecond's ride window; no batch hold; one slot
-    /// beside an exclusive job, which waits for the drain for ever.
+    /// Sensible knobs for a pool of `slots` slots: best-effort work may hold half of them,
+    /// background three quarters, interactive and critical all, and never none; no weight limits; a
+    /// tenth of a second of starvation timeout; a millisecond's coalesce window; no batch linger;
+    /// one bypass slot beside an exclusive job, which waits for the drain for ever.
     pub const fn for_slots(slots: u16) -> Policy {
         Policy {
-            limits: [
+            slot_limits: [
                 at_least_one(slots / 2),
                 at_least_one(slots / 4 * 3),
                 slots,
                 slots,
             ],
-            weights: [u32::MAX; 4],
-            patience: Duration::from_millis(100),
-            ride_window: [Duration::from_millis(1); 4],
-            batch_hold: Duration::ZERO,
-            beside: 1,
-            fence_patience: Duration::MAX,
-            may_take: |profile| !matches!(profile.hold(), Hold::OpenEnded),
-            passes_fence: |profile| {
-                matches!(profile.urgency(), Urgency::Critical)
+            weight_limits: [u32::MAX; 4],
+            starvation_timeout: Duration::from_millis(100),
+            coalesce_window: [Duration::from_millis(1); 4],
+            batch_linger: Duration::ZERO,
+            bypass_slots: 1,
+            drain_timeout: Duration::MAX,
+            accepts: |profile| !matches!(profile.hold(), Hold::OpenEnded),
+            bypasses_exclusive: |profile| {
+                matches!(profile.priority(), Priority::Critical)
                     && matches!(profile.hold(), Hold::Brief)
-                    && !matches!(profile.effect(), Effect::Exclusive)
+                    && !matches!(profile.access(), Access::Exclusive)
             },
-            on_lost: |profile| match profile.effect() {
-                Effect::ReadOnly => Lost::Relead,
-                _ => Lost::Unanswered,
+            on_leader_lost: |profile| match profile.access() {
+                Access::Read => LeaderLost::Retry,
+                _ => LeaderLost::Abort,
             },
         }
     }
 
-    /// What `urgency` may hold: its slots and its weight mark.
+    /// What `priority` may hold: its slots and its weight limit.
     #[inline]
-    pub const fn limit(&self, urgency: Urgency) -> Limit {
-        Limit::new(self.limits[urgency.index()], self.weights[urgency.index()])
+    pub const fn limit(&self, priority: Priority) -> Limit {
+        Limit::new(
+            self.slot_limits[priority.index()],
+            self.weight_limits[priority.index()],
+        )
     }
 
-    /// Every urgency's limit, by [`Urgency::index`].
+    /// Every priority's limit, by [`Priority::index`].
     pub(crate) fn every_limit(&self) -> [Limit; 4] {
-        Urgency::ALL.map(|urgency| self.limit(urgency))
+        Priority::ALL.map(|priority| self.limit(priority))
     }
 
-    /// May a rider of every urgency join a trip in flight, for some while?
-    pub(crate) fn rides_in_flight(&self) -> bool {
-        self.ride_window.iter().all(|window| !window.is_zero())
+    /// May a follower of every priority join a group in flight, for some while?
+    pub(crate) fn coalesces_in_flight(&self) -> bool {
+        self.coalesce_window.iter().all(|window| !window.is_zero())
     }
 
-    /// Each urgency's ride window in whole nanoseconds, by its index, for callers that join
+    /// Each priority's coalesce window in whole nanoseconds, by its index, for callers that join
     /// a flight without the scheduler: saturating, and never zero for a window that is not.
-    pub(crate) fn ride_windows(&self) -> [u64; 4] {
-        self.ride_window.map(|window| {
+    pub(crate) fn coalesce_windows(&self) -> [u64; 4] {
+        self.coalesce_window.map(|window| {
             let nanos = u64::try_from(window.as_nanos()).unwrap_or(u64::MAX);
             if window.is_zero() { 0 } else { nanos.max(1) }
         })
     }
 
-    /// How long after a trip departs a rider at `urgency` may still join it.
+    /// How long after a group starts a follower at `priority` may still join it.
     #[inline]
-    pub const fn ride_window(&self, urgency: Urgency) -> Duration {
-        self.ride_window[urgency.index()]
+    pub const fn coalesce_window(&self, priority: Priority) -> Duration {
+        self.coalesce_window[priority.index()]
     }
 
-    /// May `profile` take a general slot at all? Calls the [`may_take`](Policy::may_take)
+    /// May `profile` take a general slot at all? Calls the [`accepts`](Policy::accepts)
     /// field.
     #[inline]
-    pub fn may_take(&self, profile: Profile) -> bool {
-        (self.may_take)(profile)
+    pub fn accepts(&self, profile: Profile) -> bool {
+        (self.accepts)(profile)
     }
 
-    /// May `profile` go past a raised fence? Calls the [`passes_fence`](Policy::passes_fence)
-    /// field.
+    /// May `profile` bypass the exclusive state? Calls the
+    /// [`bypasses_exclusive`](Policy::bypasses_exclusive) field.
     #[inline]
-    pub fn passes_fence(&self, profile: Profile) -> bool {
-        (self.passes_fence)(profile)
+    pub fn bypasses_exclusive(&self, profile: Profile) -> bool {
+        (self.bypasses_exclusive)(profile)
     }
 }
 
-/// A share of the slots, but never none: a tiny pool still serves every urgency.
+/// A share of the slots, but never none: a tiny pool still serves every priority.
 const fn at_least_one(slots: u16) -> u16 {
     if slots == 0 { 1 } else { slots }
 }
@@ -159,22 +162,22 @@ mod tests {
     #[test]
     fn defaults_keep_room_and_let_the_right_work_past() {
         let policy = Policy::for_slots(8);
-        assert_eq!(policy.limits, [4, 6, 8, 8]);
+        assert_eq!(policy.slot_limits, [4, 6, 8, 8]);
         assert_eq!(
-            Policy::for_slots(1).limits,
+            Policy::for_slots(1).slot_limits,
             [1, 1, 1, 1],
             "never a share of none"
         );
-        assert_eq!(Policy::for_slots(2).limits, [1, 1, 2, 2]);
-        assert_eq!(policy.limit(Urgency::Opportunistic), Limit::slots(4));
-        assert_eq!(policy.limit(Urgency::Critical), Limit::slots(8));
-        let marked = Policy {
-            weights: [10, 20, u32::MAX, u32::MAX],
+        assert_eq!(Policy::for_slots(2).slot_limits, [1, 1, 2, 2]);
+        assert_eq!(policy.limit(Priority::BestEffort), Limit::slots(4));
+        assert_eq!(policy.limit(Priority::Critical), Limit::slots(8));
+        let limited = Policy {
+            weight_limits: [10, 20, u32::MAX, u32::MAX],
             ..policy
         };
-        assert_eq!(marked.limit(Urgency::Deferred), Limit::new(6, 20));
+        assert_eq!(limited.limit(Priority::Background), Limit::new(6, 20));
         assert_eq!(
-            marked.every_limit(),
+            limited.every_limit(),
             [
                 Limit::new(4, 10),
                 Limit::new(6, 20),
@@ -182,34 +185,40 @@ mod tests {
                 Limit::slots(8)
             ]
         );
-        assert!(policy.may_take(Profile::read()));
+        assert!(policy.accepts(Profile::read()));
         let feed = Profile::new(
-            Effect::ReadOnly,
+            Access::Read,
             Hold::OpenEnded,
-            Sharing::Rideable,
-            Urgency::Interactive,
+            Sharing::Coalesce,
+            Priority::Interactive,
         );
         assert!(
-            !policy.may_take(feed),
+            !policy.accepts(feed),
             "open-ended holds stay out of general slots"
         );
-        let probe = Profile::read().with_urgency(Urgency::Critical);
-        assert!(policy.passes_fence(probe), "brief critical work passes");
+        let probe = Profile::read().with_priority(Priority::Critical);
         assert!(
-            !policy.passes_fence(Profile::read()),
+            policy.bypasses_exclusive(probe),
+            "brief critical work bypasses"
+        );
+        assert!(
+            !policy.bypasses_exclusive(Profile::read()),
             "interactive does not"
         );
         let migration = Profile::new(
-            Effect::Exclusive,
+            Access::Exclusive,
             Hold::Brief,
-            Sharing::Singular,
-            Urgency::Critical,
+            Sharing::Unshared,
+            Priority::Critical,
         );
-        assert!(!policy.passes_fence(migration), "nor another exclusive job");
+        assert!(
+            !policy.bypasses_exclusive(migration),
+            "nor another exclusive job"
+        );
         assert_eq!(
-            policy.ride_window(Urgency::Deferred),
+            policy.coalesce_window(Priority::Background),
             Duration::from_millis(1)
         );
-        assert_eq!(policy.fence_patience, Duration::MAX, "waits for the drain");
+        assert_eq!(policy.drain_timeout, Duration::MAX, "waits for the drain");
     }
 }

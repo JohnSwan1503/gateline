@@ -98,133 +98,133 @@ unsafe impl GlobalAlloc for Counting {
     }
 }
 
-type P = &'static str;
-type A = u32;
+type Req = &'static str;
+type Res = u32;
 
-/// One solo write, start to finish, on this thread: submit; a pass, which departs it and
-/// whose dispatch is the runner, completing it on the spot; a pass, which finishes it; and
+/// One unshared write, start to finish, on this thread: submit; a tick, which dispatches it and
+/// whose dispatch is the runner, completing it on the spot; a tick, which finishes it; and
 /// the drop of the ticket, which frees the index.
-fn solo(pool: &Pool<P, A>, scheduler: &mut Scheduler<P, A>, now: Instant) {
-    let ticket = pool.submit(Submission::new(Profile::write(), "solo"));
-    scheduler.pass(now, &mut |departure| pool.complete(&departure));
-    scheduler.pass(now, &mut |_| unreachable!("nothing else waits"));
+fn unshared(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Instant) {
+    let ticket = pool.submit(Submission::new(Profile::write(), "unshared"));
+    scheduler.tick(now, &mut |dispatch| pool.complete(&dispatch));
+    scheduler.tick(now, &mut |_| unreachable!("nothing else waits"));
     assert_eq!(ticket.state(), State::Done);
     drop(ticket);
 }
 
-/// Three identical keyed reads, start to finish, on this thread: the first leads a trip and
-/// the other two ride it, which the dispatch checks before completing it as `solo` does.
-fn ride(pool: &Pool<P, A>, scheduler: &mut Scheduler<P, A>, now: Instant) {
-    let read = Submission::new(Profile::read(), "ride").keyed(7);
+/// Three identical keyed reads, start to finish, on this thread: the first leads a group and
+/// the other two follow it, which the dispatch checks before completing it as `unshared` does.
+fn coalesce(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Instant) {
+    let read = Submission::new(Profile::read(), "coalesce").with_key(7);
     let tickets = [(); 3].map(|()| pool.submit(read));
-    scheduler.pass(now, &mut |departure| {
-        assert_eq!(pool.members(&departure).count(), 3);
-        pool.complete(&departure);
+    scheduler.tick(now, &mut |dispatch| {
+        assert_eq!(pool.members(&dispatch).count(), 3);
+        pool.complete(&dispatch);
     });
-    scheduler.pass(now, &mut |_| unreachable!("nothing else waits"));
+    scheduler.tick(now, &mut |_| unreachable!("nothing else waits"));
     assert!(tickets.iter().all(|ticket| ticket.state() == State::Done));
     drop(tickets);
 }
 
 /// The numbers are the code's as it stands, not a wish. A request costs nothing on the heap:
-/// a trip's members are linked through their nodes, so standing a trip, joining it and
-/// handing it to a runner as a `Departure` allocate nothing, on the scheduler's side or the
+/// a group's members are linked through their nodes, so standing a group, joining it and
+/// handing it to a runner as a `Dispatch` allocate nothing, on the scheduler's side or the
 /// runner's. The caller allocates nothing to submit, poll or drop, and nothing is allocated per
-/// pass. Change these on purpose or not at all.
+/// tick. Change these on purpose or not at all.
 #[test]
-fn a_warm_pool_allocates_nothing_per_solo_request_or_per_trip_of_three() {
-    let (pool, mut scheduler) = Pool::<P, A>::new(4, 64, Policy::for_slots(4));
+fn a_warm_pool_allocates_nothing_per_unshared_request_or_per_group_of_three() {
+    let (pool, mut scheduler) = Pool::<Req, Res>::new(4, 64, Policy::for_slots(4));
     let now = Instant::now();
     // Warm, so that what is counted is the steady state.
     for _ in 0..4 {
-        solo(&pool, &mut scheduler, now);
-        ride(&pool, &mut scheduler, now);
+        unshared(&pool, &mut scheduler, now);
+        coalesce(&pool, &mut scheduler, now);
     }
 
     const REQUESTS: usize = 16;
     let before = tally();
     for _ in 0..REQUESTS {
-        solo(&pool, &mut scheduler, now);
+        unshared(&pool, &mut scheduler, now);
     }
     assert_eq!(
         tally().since(before),
         Tally::ZERO,
-        "nothing per solo request"
+        "nothing per unshared request"
     );
 
-    const TRIPS: usize = 8;
+    const GROUPS: usize = 8;
     let before = tally();
-    for _ in 0..TRIPS {
-        ride(&pool, &mut scheduler, now);
+    for _ in 0..GROUPS {
+        coalesce(&pool, &mut scheduler, now);
     }
     assert_eq!(
         tally().since(before),
         Tally::ZERO,
-        "nothing per trip of three"
+        "nothing per group of three"
     );
 }
 
-/// One lease the fast path takes, start to finish: take it, poll it out, drop it.
-fn fast_lease(pool: &Pool<P, A>) {
-    let mut leasing = pool.lease(Profile::write());
-    let Poll::Ready(Ok(lease)) = leasing.poll(&mut Context::from_waker(std::task::Waker::noop()))
+/// One permit the fast path takes, start to finish: take it, poll it out, drop it.
+fn fast_permit(pool: &Pool<Req, Res>) {
+    let mut acquire = pool.acquire(Profile::write());
+    let Poll::Ready(Ok(permit)) = acquire.poll(&mut Context::from_waker(std::task::Waker::noop()))
     else {
         panic!("taken at once")
     };
-    drop(lease);
+    drop(permit);
 }
 
-/// One lease the scheduler grants, start to finish, with every slot held: queue it; a pass,
-/// which finds no room and marks its rank; give a slot back; a pass, which grants it; poll it
-/// out and drop it, which completes the trip; a pass, which retires it.
-fn granted_lease(pool: &Pool<P, A>, scheduler: &mut Scheduler<P, A>, now: Instant) {
+/// One permit the scheduler grants, start to finish, with every slot held: queue for it; a tick,
+/// which finds no room and marks its rank; give a slot back; a tick, which grants it; poll it
+/// out and drop it, which completes the group; a tick, which retires it.
+fn granted_permit(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Instant) {
     let cx = &mut Context::from_waker(std::task::Waker::noop());
     let held = [(); 4].map(|()| {
-        let mut leasing = pool.lease(Profile::write());
-        let Poll::Ready(Ok(lease)) = leasing.poll(cx) else {
+        let mut acquire = pool.acquire(Profile::write());
+        let Poll::Ready(Ok(permit)) = acquire.poll(cx) else {
             panic!("room")
         };
-        lease
+        permit
     });
-    let mut leasing = pool.lease(Profile::write());
-    assert!(leasing.poll(cx).is_pending());
-    scheduler.pass(now, &mut |_| unreachable!("granted, not dispatched"));
+    let mut acquire = pool.acquire(Profile::write());
+    assert!(acquire.poll(cx).is_pending());
+    scheduler.tick(now, &mut |_| unreachable!("granted, not dispatched"));
     drop(held);
-    scheduler.pass(now, &mut |_| unreachable!("granted, not dispatched"));
-    let Poll::Ready(Ok(lease)) = leasing.poll(cx) else {
+    scheduler.tick(now, &mut |_| unreachable!("granted, not dispatched"));
+    let Poll::Ready(Ok(permit)) = acquire.poll(cx) else {
         panic!("granted")
     };
-    drop(lease);
-    scheduler.pass(now, &mut |_| unreachable!("nothing else waits"));
+    drop(permit);
+    scheduler.tick(now, &mut |_| unreachable!("nothing else waits"));
 }
 
-/// A lease costs nothing on the heap either way: the fast path touches two words and a slot,
-/// and the scheduler's grant travels in the request's lease word.
+/// A permit costs nothing on the heap either way: the fast path touches two words and a slot,
+/// and the scheduler's grant travels in the request's grant word.
 #[test]
-fn a_warm_pool_allocates_nothing_per_lease_taken_at_once_or_granted() {
-    let (pool, mut scheduler) = Pool::<P, A>::new(4, 64, Policy::for_slots(4));
+fn a_warm_pool_allocates_nothing_per_permit_taken_at_once_or_granted() {
+    let (pool, mut scheduler) = Pool::<Req, Res>::new(4, 64, Policy::for_slots(4));
     let now = Instant::now();
     for _ in 0..4 {
-        fast_lease(&pool);
-        granted_lease(&pool, &mut scheduler, now);
+        fast_permit(&pool);
+        granted_permit(&pool, &mut scheduler, now);
     }
     let before = tally();
     for _ in 0..16 {
-        fast_lease(&pool);
+        fast_permit(&pool);
     }
     assert_eq!(
         tally().since(before),
         Tally::ZERO,
-        "nothing per lease taken at once"
+        "nothing per permit taken at once"
     );
     let before = tally();
     for _ in 0..8 {
-        granted_lease(&pool, &mut scheduler, now);
+        granted_permit(&pool, &mut scheduler, now);
     }
     assert_eq!(
         tally().since(before),
         Tally::ZERO,
-        "nothing per lease granted"
+        "nothing per permit granted"
     );
-    assert_eq!(pool.ledger(), Ledger::new(4));
+    assert_eq!(pool.status(), PoolStatus::new(4));
 }

@@ -7,8 +7,8 @@
 //! - a read is shared: the same query asked twenty times at once runs once;
 //! - a migration needs the database to itself: the pool stops letting work in, waits for
 //!   what is running to finish, runs the migration alone, and opens again;
-//! - a health check is let past a migration, so the database does not look dead meanwhile;
-//! - a subscription, which would keep its connection for good, is turned away.
+//! - a health check bypasses a migration, so the database does not look dead meanwhile;
+//! - a subscription, which would keep its connection for good, is rejected.
 //!
 //! ```sh
 //! cargo run --example database --features tokio
@@ -31,32 +31,32 @@ use gateline::{
     Pool,
     Submission,
     profile::{
-        Effect,
+        Access,
         Hold,
+        Priority,
         Profile,
         Sharing,
-        Urgency,
     },
 };
 
 /// A schema change: it needs the pool to itself, and takes a while.
 const MIGRATION: Profile = Profile::new(
-    Effect::Exclusive,
+    Access::Exclusive,
     Hold::Long,
-    Sharing::Singular,
-    Urgency::Interactive,
+    Sharing::Unshared,
+    Priority::Interactive,
 );
 
 /// A subscription: it ends only when the client goes away.
 const LISTEN: Profile = Profile::new(
-    Effect::ReadOnly,
+    Access::Read,
     Hold::OpenEnded,
-    Sharing::Singular,
-    Urgency::Interactive,
+    Sharing::Unshared,
+    Priority::Interactive,
 );
 
 /// A health check: brief, and it must not wait behind anything.
-const PING: Profile = Profile::read().with_urgency(Urgency::Critical);
+const PING: Profile = Profile::read().with_priority(Priority::Critical);
 
 struct Connection {
     id: usize,
@@ -70,7 +70,7 @@ impl Connection {
 }
 
 struct Database {
-    /// A slot for each connection. It carries nothing, and answers a query's result.
+    /// A slot for each connection. It carries nothing, and responds with a query's result.
     pool: Pool<(), String>,
     connections: Vec<Connection>,
     queries: AtomicUsize,
@@ -79,7 +79,7 @@ struct Database {
     migrating: AtomicBool,
 }
 
-/// The pool had no room for another caller, or turned this one away.
+/// The pool had no room for another caller, or rejected this one.
 #[derive(Debug)]
 struct Unavailable;
 
@@ -99,7 +99,7 @@ impl Database {
     async fn run(&self, slot: u16, sql: &str) -> String {
         assert!(
             !self.migrating.load(Ordering::SeqCst),
-            "nothing ordinary runs beside a migration"
+            "nothing ordinary bypasses a migration"
         );
         self.queries.fetch_add(1, Ordering::SeqCst);
         self.running.fetch_add(1, Ordering::SeqCst);
@@ -111,23 +111,23 @@ impl Database {
         rows
     }
 
-    /// A write: a connection of its own, for as long as the lease is held.
+    /// A write: a connection of its own, for as long as the permit is held.
     async fn write(&self, sql: &str) -> Result<String, Unavailable> {
-        let lease = self.pool.lease(Profile::write()).await?;
-        Ok(self.run(lease.slot(), sql).await)
+        let permit = self.pool.acquire(Profile::write()).await?;
+        Ok(self.run(permit.slot(), sql).await)
     }
 
     /// A read: callers asking the same query at the same moment share one run of it.
     async fn read(&self, sql: &str) -> Result<String, Unavailable> {
-        let asked = Submission::new(Profile::read(), ()).keyed_by(sql);
+        let asked = Submission::new(Profile::read(), ()).with_hashed_key(sql);
         // Whoever asks first runs the query, on the connection of the slot it is given.
         let rows = self.pool.share(asked, |slot| self.run(slot, sql)).await?;
         Ok(rows)
     }
 
-    /// A migration: alone in the database from the moment the lease is granted.
+    /// A migration: alone in the database from the moment the permit is granted.
     async fn migrate(&self, sql: &str) -> Result<String, Unavailable> {
-        let lease = self.pool.lease(MIGRATION).await?;
+        let permit = self.pool.acquire(MIGRATION).await?;
         assert_eq!(
             self.running.load(Ordering::SeqCst),
             0,
@@ -135,18 +135,18 @@ impl Database {
         );
         self.migrating.store(true, Ordering::SeqCst);
         let done = self
-            .connection(lease.slot())
+            .connection(permit.slot())
             .query(sql, Duration::from_millis(40))
             .await;
         self.migrating.store(false, Ordering::SeqCst);
-        // Dropping the lease opens the pool again.
+        // Dropping the permit opens the pool again.
         Ok(done)
     }
 
     /// A health check. Says whether it ran while a migration did.
     async fn ping(&self) -> Result<bool, Unavailable> {
-        let lease = self.pool.lease(PING).await?;
-        self.connection(lease.slot())
+        let permit = self.pool.acquire(PING).await?;
+        self.connection(permit.slot())
             .query("SELECT 1", Duration::from_millis(1))
             .await;
         Ok(self.migrating.load(Ordering::SeqCst))
@@ -216,9 +216,9 @@ fn main() {
         // A write that comes now waits for the migration to end: `run` checks.
         writers.push(spawn_write(8));
         // A health check does not.
-        let beside = database.ping().await.unwrap();
-        println!("the health check ran beside the migration: {beside}");
-        assert!(beside);
+        let bypassed = database.ping().await.unwrap();
+        println!("the health check bypassed the migration: {bypassed}");
+        assert!(bypassed);
 
         migration.await.unwrap();
         for writer in writers {
@@ -228,9 +228,9 @@ fn main() {
 
         // A subscription would hold a connection for good, so the pool will not give it one.
         // It wants a connection of its own, outside the pool.
-        let listen = database.pool.lease(LISTEN).await;
-        println!("a subscription was turned away: {}", listen.is_err());
-        assert!(matches!(listen, Err(Error::Refused)));
+        let listen = database.pool.acquire(LISTEN).await;
+        println!("a subscription was rejected: {}", listen.is_err());
+        assert!(matches!(listen, Err(Error::Rejected)));
 
         scheduler.stop();
         scheduler.join().await.unwrap();

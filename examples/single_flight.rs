@@ -1,9 +1,9 @@
 //! Filling a cache without a stampede.
 //!
 //! Three hundred callers want three pages that are not in the cache yet. Left alone, each
-//! would see a miss and fetch its page, three hundred fetches for three answers. Here the
+//! would see a miss and fetch its page, three hundred fetches for three responses. Here the
 //! first caller for a page fetches it and everyone else who asks meanwhile is handed that
-//! one answer. The same pool bounds how many fetches run at once: two.
+//! one response. The same pool bounds how many fetches run at once: two.
 //!
 //! ```sh
 //! cargo run --example single_flight --features tokio
@@ -50,10 +50,10 @@ impl Upstream {
 
 struct Pages {
     /// What has been fetched. The pool shares fetches that are under way and keeps nothing
-    /// afterwards, so finished answers live here. A real cache (moka, quick_cache) goes in
+    /// afterwards, so finished responses live here. A real cache (moka, quick_cache) goes in
     /// this field.
     cache: RwLock<HashMap<String, String>>,
-    /// A slot for each fetch that may run at once. It carries nothing, and answers a page.
+    /// A slot for each fetch that may run at once. It carries nothing, and responds with a page.
     pool: Pool<(), String>,
     upstream: Upstream,
 }
@@ -71,7 +71,7 @@ impl Pages {
         }
         // The same key is the same work. The first caller to ask runs this, holding a slot,
         // and everyone who asks meanwhile is handed what it returns.
-        let asked = Submission::new(Profile::read(), ()).keyed_by(url);
+        let asked = Submission::new(Profile::read(), ()).with_hashed_key(url);
         let fetch = |_slot| async {
             // Someone may have finished the same fetch between the look at the cache above
             // and this caller's turn.
@@ -97,10 +97,10 @@ fn main() {
     runtime.block_on(async {
         let (pool, scheduler) = Pool::builder(2)
             // Room for every caller to wait.
-            .room_for(1_000)
+            .max_requests(1_000)
             // A caller may join a fetch that started up to a second ago. The default is a
-            // millisecond, which suits answers that go stale quickly.
-            .ride_window(Duration::from_secs(1))
+            // millisecond, which suits responses that go stale quickly.
+            .coalesce_window(Duration::from_secs(1))
             .spawn_tokio();
         let pages = Arc::new(Pages {
             cache: RwLock::default(),

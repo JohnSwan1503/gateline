@@ -19,75 +19,75 @@ use tower_service::Service;
 
 use super::Error;
 use crate::{
+    Entered,
     Pool,
     Submission,
-    Turn,
     enter::{
-        Entering,
-        Lead,
-        RawEntering,
-        RawLead,
+        Enter,
+        Leader,
+        RawEnter,
+        RawLeader,
     },
 };
 
 /// Wraps a service in [`Share`]: requests that carry the same key at once share one call of
 /// the service, under one slot of `pool`. See the [module](super#sharing-a-call).
-pub struct ShareLayer<D, R> {
-    pool: Pool<(), R>,
-    describe: D,
+pub struct ShareLayer<C, Res> {
+    pool: Pool<(), Res>,
+    classify: C,
 }
 
-impl<D, R> ShareLayer<D, R> {
-    /// A layer over `pool`, whose answers are the service's responses. `describe` is asked of
+impl<C, Res> ShareLayer<C, Res> {
+    /// A layer over `pool`, whose responses are the service's responses. `classify` is asked of
     /// each request what it asks of the pool, its key among it: a [`Submission`], or whatever
     /// turns into one.
-    pub fn new(pool: Pool<(), R>, describe: D) -> ShareLayer<D, R> {
-        ShareLayer { pool, describe }
+    pub fn new(pool: Pool<(), Res>, classify: C) -> ShareLayer<C, Res> {
+        ShareLayer { pool, classify }
     }
 }
 
-// Written out rather than derived: a derive would ask `R: Clone`.
-impl<D: Clone, R> Clone for ShareLayer<D, R> {
-    fn clone(&self) -> ShareLayer<D, R> {
+// Written out rather than derived: a derive would ask `Res: Clone`.
+impl<C: Clone, Res> Clone for ShareLayer<C, Res> {
+    fn clone(&self) -> ShareLayer<C, Res> {
         ShareLayer {
             pool: self.pool.clone(),
-            describe: self.describe.clone(),
+            classify: self.classify.clone(),
         }
     }
 }
 
-impl<D, R> fmt::Debug for ShareLayer<D, R> {
+impl<C, Res> fmt::Debug for ShareLayer<C, Res> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ShareLayer").finish_non_exhaustive()
     }
 }
 
-impl<S, D: Clone, R> Layer<S> for ShareLayer<D, R> {
-    type Service = Share<S, D, R>;
+impl<S, C: Clone, Res> Layer<S> for ShareLayer<C, Res> {
+    type Service = Share<S, C, Res>;
 
-    fn layer(&self, inner: S) -> Share<S, D, R> {
-        Share::new(inner, self.pool.clone(), self.describe.clone())
+    fn layer(&self, inner: S) -> Share<S, C, Res> {
+        Share::new(inner, self.pool.clone(), self.classify.clone())
     }
 }
 
 /// A service whose requests that carry the same key at once share one call: the first takes a
 /// slot of the pool and calls the service, and the rest are handed clones of its response.
 /// See the [module](super#sharing-a-call).
-pub struct Share<S, D, R> {
+pub struct Share<S, C, Res> {
     inner: S,
-    pool: Pool<(), R>,
-    describe: D,
+    pool: Pool<(), Res>,
+    classify: C,
 }
 
-impl<S, D, R> Share<S, D, R> {
-    /// `inner` behind `pool`, whose answers are its responses. `describe` is asked of each
+impl<S, C, Res> Share<S, C, Res> {
+    /// `inner` behind `pool`, whose responses are its responses. `classify` is asked of each
     /// request what it asks of the pool, its key among it: a [`Submission`], or whatever turns
     /// into one.
-    pub fn new(inner: S, pool: Pool<(), R>, describe: D) -> Share<S, D, R> {
+    pub fn new(inner: S, pool: Pool<(), Res>, classify: C) -> Share<S, C, Res> {
         Share {
             inner,
             pool,
-            describe,
+            classify,
         }
     }
 
@@ -107,17 +107,17 @@ impl<S, D, R> Share<S, D, R> {
     }
 }
 
-impl<S: Clone, D: Clone, R> Clone for Share<S, D, R> {
-    fn clone(&self) -> Share<S, D, R> {
+impl<S: Clone, C: Clone, Res> Clone for Share<S, C, Res> {
+    fn clone(&self) -> Share<S, C, Res> {
         Share {
             inner: self.inner.clone(),
             pool: self.pool.clone(),
-            describe: self.describe.clone(),
+            classify: self.classify.clone(),
         }
     }
 }
 
-impl<S: fmt::Debug, D, R> fmt::Debug for Share<S, D, R> {
+impl<S: fmt::Debug, C, Res> fmt::Debug for Share<S, C, Res> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Share")
             .field("inner", &self.inner)
@@ -125,72 +125,72 @@ impl<S: fmt::Debug, D, R> fmt::Debug for Share<S, D, R> {
     }
 }
 
-impl<S, D, T, Request, R> Service<Request> for Share<S, D, R>
+impl<S, C, T, ServiceRequest, Res> Service<ServiceRequest> for Share<S, C, Res>
 where
-    S: Service<Request, Response = R> + Clone,
-    D: Fn(&Request) -> T,
+    S: Service<ServiceRequest, Response = Res> + Clone,
+    C: Fn(&ServiceRequest) -> T,
     T: Into<Submission<()>>,
-    R: Clone + Sync,
+    Res: Clone + Sync,
 {
     type Error = Error<S::Error>;
-    type Future = ShareFuture<S, Request>;
-    type Response = R;
+    type Future = ShareFuture<S, ServiceRequest>;
+    type Response = Res;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error<S::Error>>> {
         self.inner.poll_ready(cx).map_err(Error::Service)
     }
 
-    fn call(&mut self, request: Request) -> ShareFuture<S, Request> {
-        let asked: Submission<()> = (self.describe)(&request).into();
+    fn call(&mut self, request: ServiceRequest) -> ShareFuture<S, ServiceRequest> {
+        let asked: Submission<()> = (self.classify)(&request).into();
         // The service that was polled ready goes with the request, and a clone takes its
         // place, as in `Admit`: this request may be the one that calls it.
         let clone = self.inner.clone();
         let service = mem::replace(&mut self.inner, clone);
-        let mut hold = Hold {
+        let mut guard = ShareGuard {
             pool: self.pool.clone(),
             held: Held::Nothing,
         };
         // Entered here, not at the first poll, so requests wait in the order they were made.
-        hold.enter(asked);
+        guard.enter(asked);
         ShareFuture {
             state: State::Entered { service, request },
-            hold,
+            guard,
             asked,
         }
     }
 }
 
 /// What a response's future holds of the pool, as plain data beside the handle it came from,
-/// as `Admit`'s does: an entry that waits, or the lead of a trip. Whatever is held when it
-/// drops is given up: an entry leaves the queue, and a trip led is lost, for the policy to
+/// as `Admit`'s does: an entry that waits, or the leader of a group. Whatever is held when it
+/// drops is given up: an entry leaves the queue, and a group led is lost, for the policy to
 /// lead again or end.
-struct Hold<R> {
-    pool: Pool<(), R>,
+struct ShareGuard<Res> {
+    pool: Pool<(), Res>,
     held: Held,
 }
 
 enum Held {
     Nothing,
     /// An entry, not yet resolved.
-    Entered(RawEntering),
-    /// The lead of a trip: its slot, and everyone aboard waiting on this caller.
-    Leading(RawLead),
+    Entered(RawEnter),
+    /// The leader of a group: its slot, and everyone in it waiting on this caller.
+    Leading(RawLeader),
 }
 
 /// What an entry resolved to, with nothing borrowed.
-enum Turned<R> {
-    /// This caller leads, and the hold has the lead.
-    Lead,
+enum EnteredOwned<Res> {
+    /// This caller leads, and the guard has the leader.
+    Leader,
     /// Someone else led: a clone of its response.
-    Done(R),
-    /// Whoever led answered nothing: its service failed it, or it went away.
-    Unanswered,
-    Refused,
+    Done(Res),
+    /// Whoever led gave no response: its service failed it, or it went away.
+    NoResponse,
+    Rejected,
     /// The pool had no room for the request.
     Full,
 }
 
-impl<R> Hold<R> {
+impl<Res> ShareGuard<Res> {
     /// Enter the pool as `asked`.
     fn enter(&mut self, asked: Submission<()>) {
         debug_assert!(matches!(self.held, Held::Nothing));
@@ -198,66 +198,68 @@ impl<R> Hold<R> {
     }
 
     /// Poll the entry.
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Turned<R>>
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<EnteredOwned<Res>>
     where
-        R: Clone + Sync,
+        Res: Clone + Sync,
     {
         let Held::Entered(entered) = mem::replace(&mut self.held, Held::Nothing) else {
             panic!("polled with nothing entered");
         };
-        // SAFETY: `entered` came from an `Entering` of this pool, in `enter` or below, and is
+        // SAFETY: `entered` came from an `Enter` of this pool, in `enter` or below, and is
         // put back on here once: `held` was emptied of it above.
-        let mut entering = unsafe { Entering::from_raw(&self.pool, entered) };
-        match entering.poll(cx) {
+        let mut enter = unsafe { Enter::from_raw(&self.pool, entered) };
+        match enter.poll(cx) {
             Poll::Pending => {
-                self.held = Held::Entered(entering.into_raw());
+                self.held = Held::Entered(enter.into_raw());
                 Poll::Pending
             }
-            Poll::Ready(Turn::Lead(lead)) => {
-                self.held = Held::Leading(lead.into_raw());
-                Poll::Ready(Turned::Lead)
+            Poll::Ready(Entered::Leader(leader)) => {
+                self.held = Held::Leading(leader.into_raw());
+                Poll::Ready(EnteredOwned::Leader)
             }
             // Cloned out of the cell the leader put it in, and the cell left.
-            Poll::Ready(Turn::Done(answer)) => Poll::Ready(Turned::Done(R::clone(&answer))),
-            Poll::Ready(Turn::Unanswered) => Poll::Ready(Turned::Unanswered),
-            Poll::Ready(Turn::Refused) => Poll::Ready(Turned::Refused),
-            Poll::Ready(Turn::Full) => Poll::Ready(Turned::Full),
+            Poll::Ready(Entered::Done(response)) => {
+                Poll::Ready(EnteredOwned::Done(Res::clone(&response)))
+            }
+            Poll::Ready(Entered::NoResponse) => Poll::Ready(EnteredOwned::NoResponse),
+            Poll::Ready(Entered::Rejected) => Poll::Ready(EnteredOwned::Rejected),
+            Poll::Ready(Entered::Full) => Poll::Ready(EnteredOwned::Full),
         }
     }
 
-    /// The trip this caller leads is done: `response` for everyone aboard, if the service gave
+    /// The group this caller leads is done: `response` for everyone in it, if the service gave
     /// one, and the slot back.
-    fn finish(&mut self, response: Option<&R>)
+    fn finish(&mut self, response: Option<&Res>)
     where
-        R: Clone,
+        Res: Clone,
     {
         let Held::Leading(leading) = mem::replace(&mut self.held, Held::Nothing) else {
             return;
         };
-        // SAFETY: `leading` came from a `Lead` of this pool, in `poll`, and is put back on
+        // SAFETY: `leading` came from a `Leader` of this pool, in `poll`, and is put back on
         // once.
-        let lead = unsafe { Lead::from_raw(&self.pool, leading) };
+        let leader = unsafe { Leader::from_raw(&self.pool, leading) };
         if let Some(response) = response {
-            // Refused only if a leader before this one answered and then went away: what it
+            // Rejected only if a leader before this one responded and then went away: what it
             // put is what the others read.
-            let _ = lead.answer(response.clone());
+            let _ = leader.respond(response.clone());
         }
-        lead.finish();
+        leader.finish();
     }
 
     /// Give up whatever is held.
     fn release(&mut self) {
         match mem::replace(&mut self.held, Held::Nothing) {
             Held::Nothing => {}
-            // SAFETY: as in `poll`: from an `Entering` of this pool, and put back on once.
-            Held::Entered(entered) => drop(unsafe { Entering::from_raw(&self.pool, entered) }),
-            // SAFETY: as in `finish`: from a `Lead` of this pool, and put back on once.
-            Held::Leading(leading) => drop(unsafe { Lead::from_raw(&self.pool, leading) }),
+            // SAFETY: as in `poll`: from an `Enter` of this pool, and put back on once.
+            Held::Entered(entered) => drop(unsafe { Enter::from_raw(&self.pool, entered) }),
+            // SAFETY: as in `finish`: from a `Leader` of this pool, and put back on once.
+            Held::Leading(leading) => drop(unsafe { Leader::from_raw(&self.pool, leading) }),
         }
     }
 }
 
-impl<R> Drop for Hold<R> {
+impl<Res> Drop for ShareGuard<Res> {
     fn drop(&mut self) {
         self.release();
     }
@@ -266,17 +268,17 @@ impl<R> Drop for Hold<R> {
 pin_project! {
     /// The response of a service behind [`Share`]: the service's own if this request leads,
     /// and a clone of the leader's if another does. Dropping it gives up: a request still
-    /// waiting leaves the queue, and one that leads loses its trip, which the pool's policy
-    /// hands to the next request aboard or ends.
+    /// waiting leaves the queue, and one that leads loses its group, which the pool's policy
+    /// hands to the next request in it or ends.
     #[must_use = "a response does nothing unless polled; dropping it gives up"]
-    pub struct ShareFuture<S, Request>
+    pub struct ShareFuture<S, ServiceRequest>
     where
-        S: Service<Request>,
+        S: Service<ServiceRequest>,
     {
         #[pin]
-        state: State<S, Request>,
-        hold: Hold<S::Response>,
-        // What the request asked, to ask again if whoever led it answers nothing.
+        state: State<S, ServiceRequest>,
+        guard: ShareGuard<S::Response>,
+        // What the request asked, to ask again if whoever led it gives no response.
         asked: Submission<()>,
     }
 }
@@ -284,14 +286,14 @@ pin_project! {
 pin_project! {
     #[project = StateProj]
     #[project_replace = StateOwn]
-    enum State<S, Request>
+    enum State<S, ServiceRequest>
     where
-        S: Service<Request>,
+        S: Service<ServiceRequest>,
     {
         /// Entered, with the service that was polled ready: it leads, or reads a leader's
-        /// answer.
-        Entered { service: S, request: Request },
-        /// Leading: under the slot, for everyone aboard.
+        /// response.
+        Entered { service: S, request: ServiceRequest },
+        /// Leading: under the slot, for everyone in the group.
         Leading {
             #[pin]
             response: S::Future,
@@ -300,9 +302,9 @@ pin_project! {
     }
 }
 
-impl<S, Request> Future for ShareFuture<S, Request>
+impl<S, ServiceRequest> Future for ShareFuture<S, ServiceRequest>
 where
-    S: Service<Request>,
+    S: Service<ServiceRequest>,
     S::Response: Clone + Sync,
 {
     type Output = Result<S::Response, Error<S::Error>>;
@@ -314,8 +316,8 @@ where
         let mut this = self.project();
         loop {
             match this.state.as_mut().project() {
-                StateProj::Entered { .. } => match ready!(this.hold.poll(cx)) {
-                    Turned::Lead => {
+                StateProj::Entered { .. } => match ready!(this.guard.poll(cx)) {
+                    EnteredOwned::Leader => {
                         let StateOwn::Entered {
                             mut service,
                             request,
@@ -326,28 +328,28 @@ where
                         let response = service.call(request);
                         this.state.set(State::Leading { response });
                     }
-                    Turned::Done(response) => {
+                    EnteredOwned::Done(response) => {
                         this.state.set(State::Done);
                         return Poll::Ready(Ok(response));
                     }
                     // Nothing to read: the leader's service failed it, or the leader went
-                    // away and the policy ended its trip. This request asks again, and may
+                    // away and the policy ended its group. This request asks again, and may
                     // lead: it still has its own service and request.
-                    Turned::Unanswered => this.hold.enter(*this.asked),
-                    Turned::Refused => {
+                    EnteredOwned::NoResponse => this.guard.enter(*this.asked),
+                    EnteredOwned::Rejected => {
                         this.state.set(State::Done);
-                        return Poll::Ready(Err(Error::Refused));
+                        return Poll::Ready(Err(Error::Rejected));
                     }
-                    Turned::Full => {
+                    EnteredOwned::Full => {
                         this.state.set(State::Done);
                         return Poll::Ready(Err(Error::Full));
                     }
                 },
                 StateProj::Leading { response } => {
                     let output = ready!(response.poll(cx));
-                    // The response's future goes first, and whatever it held, then the trip.
+                    // The response's future goes first, and whatever it held, then the group.
                     this.state.set(State::Done);
-                    this.hold.finish(output.as_ref().ok());
+                    this.guard.finish(output.as_ref().ok());
                     return Poll::Ready(output.map_err(Error::Service));
                 }
                 StateProj::Done => panic!("polled after it resolved"),
@@ -356,9 +358,9 @@ where
     }
 }
 
-impl<S, Request> fmt::Debug for ShareFuture<S, Request>
+impl<S, ServiceRequest> fmt::Debug for ShareFuture<S, ServiceRequest>
 where
-    S: Service<Request>,
+    S: Service<ServiceRequest>,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let state = match self.state {
@@ -391,8 +393,8 @@ const _: () = {
             core::future::ready(Ok(request))
         }
     }
-    type Describe = fn(&u32) -> Submission<()>;
-    crosses::<ShareLayer<Describe, u32>>();
-    crosses::<Share<Echo, Describe, u32>>();
+    type Classify = fn(&u32) -> Submission<()>;
+    crosses::<ShareLayer<Classify, u32>>();
+    crosses::<Share<Echo, Classify, u32>>();
     crosses::<ShareFuture<Echo, u32>>();
 };

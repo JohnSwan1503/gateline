@@ -1,4 +1,4 @@
-//! What telling the pool about urgency buys a service under overload.
+//! What telling the pool about priority buys a service under overload.
 //!
 //! A service that can do four things at once is asked for far more: forty-eight background
 //! reports that come back as fast as they are served, eight users loading pages, and a
@@ -34,8 +34,8 @@ use std::{
 use gateline::{
     Pool,
     profile::{
+        Priority,
         Profile,
-        Urgency,
     },
     tower::AdmitLayer,
 };
@@ -57,14 +57,14 @@ fn alike(_: &Request) -> Profile {
 }
 
 /// Each request by what it is.
-fn by_urgency(request: &Request) -> Profile {
+fn by_priority(request: &Request) -> Profile {
     match request {
         // Must never wait behind users, or a busy service looks like a dead one.
-        Request::Health => Profile::read().with_urgency(Urgency::Critical),
+        Request::Health => Profile::read().with_priority(Priority::Critical),
         // Someone is waiting.
         Request::Page => Profile::read(),
         // Nobody is waiting, but it has to run eventually.
-        Request::Report => Profile::read().with_urgency(Urgency::Deferred),
+        Request::Report => Profile::read().with_priority(Priority::Background),
     }
 }
 
@@ -79,15 +79,15 @@ struct Measured {
     reports: usize,
 }
 
-async fn run(describe: fn(&Request) -> Profile, shed: bool) -> Measured {
-    let (pool, scheduler) = Pool::<(), ()>::builder(4).room_for(1_000).spawn_tokio();
+async fn run(classify: fn(&Request) -> Profile, shed: bool) -> Measured {
+    let (pool, scheduler) = Pool::<(), ()>::builder(4).max_requests(1_000).spawn_tokio();
     if shed {
-        pool.raise_floor(Urgency::Interactive);
+        pool.raise_floor(Priority::Interactive);
     }
 
     // The service: two milliseconds of work for whatever it is asked.
     let service = ServiceBuilder::new()
-        .layer(AdmitLayer::new(pool.clone(), describe))
+        .layer(AdmitLayer::new(pool.clone(), classify))
         .service_fn(|_: Request| async {
             tokio::time::sleep(Duration::from_millis(2)).await;
             Ok::<_, Infallible>(())
@@ -130,7 +130,7 @@ async fn run(describe: fn(&Request) -> Profile, shed: bool) -> Measured {
     // The reports served during the run. With the floor raised they are still waiting:
     // lower it, and they are served.
     let served = reports.load(Ordering::Relaxed);
-    pool.lower_floor(Urgency::Opportunistic);
+    pool.lower_floor(Priority::BestEffort);
     for reporter in reporters {
         reporter.await.unwrap();
     }
@@ -157,14 +157,14 @@ fn main() {
         .unwrap();
     runtime.block_on(async {
         let mut alike = run(alike, false).await;
-        let mut urgent = run(by_urgency, false).await;
-        let mut shed = run(by_urgency, true).await;
+        let mut urgent = run(by_priority, false).await;
+        let mut shed = run(by_priority, true).await;
 
         println!("                         health p99    page p99    pages    reports");
         for (name, measured) in [
             ("all alike", &mut alike),
-            ("by urgency", &mut urgent),
-            ("by urgency, shedding", &mut shed),
+            ("by priority", &mut urgent),
+            ("by priority, shedding", &mut shed),
         ] {
             println!(
                 "{name:<24} {:>10.1?} {:>11.1?} {:>8} {:>10}",
@@ -175,14 +175,14 @@ fn main() {
             );
         }
 
-        // Described alike, a health check waits behind every report in line. By urgency it
+        // Described alike, a health check waits behind every report in line. By priority it
         // waits for a slot to come free and no longer.
         assert!(p99(&mut urgent.health) * 2 < p99(&mut alike.health));
         assert!(p99(&mut urgent.pages) * 2 < p99(&mut alike.pages));
-        // So users, who ask again once they are answered, are served more pages in the
-        // same time. Reports give way and are still served: fewer of them, since by
-        // default a quarter of the slots is kept from deferred work, for whoever is
-        // waiting. `Builder::limit` moves that.
+        // So users, who ask again once they have their response, are served more pages
+        // in the same time. Reports give way and are still served: fewer of them, since
+        // by default a quarter of the slots is kept from background work, for whoever
+        // is waiting. `Builder::slot_limit` moves that.
         assert!(urgent.pages.len() > alike.pages.len());
         assert!(urgent.reports > 0);
         // Shedding stops them until the floor comes down.

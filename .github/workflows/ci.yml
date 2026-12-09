@@ -60,9 +60,9 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       - run: cargo bench --features tokio,tower,internals --no-run
       # The rows that read the pool against other crates build only under this cfg.
-      - run: cargo clippy --bench models --features tokio,tower -- -D warnings
+      - run: cargo clippy --bench workloads --features tokio,tower -- -D warnings
         env:
-          RUSTFLAGS: --cfg rivals
+          RUSTFLAGS: --cfg gateline_baselines
 
   # The models of the words' interleavings: twelve minutes on the machine they were written
   # on. No optional features: tokio reads the cfg as its own and does not build under it.
@@ -76,7 +76,7 @@ jobs:
         env:
           RUSTFLAGS: --cfg loom
 
-  # The unit tests under Miri, for the cells that hold payloads and answers and for the waker
+  # The unit tests under Miri, for the cells that hold payloads and responses and for the waker
   # slots, which are the crate's `unsafe`: two minutes for the first step and a minute and a
   # half for the second, where they were written. Tests too long for it are cut down or
   # skipped under `cfg(miri)`, each where it stands.

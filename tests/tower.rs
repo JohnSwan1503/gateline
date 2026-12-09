@@ -1,7 +1,7 @@
 //! The tower layers on a multi-thread tokio runtime, under both tokio drivers: never more
-//! requests under way than the pool has slots, everything given back when responses are
-//! dropped wherever they happen to be, and under `Share` every request answered for its own
-//! key, by fewer calls than there were requests.
+//! requests under way than the pool has slots, everything given back when responses are dropped
+//! wherever they happen to be, and under `Share` every request responded to for its own key, by
+//! fewer calls than there were requests.
 
 use std::{
     convert::Infallible,
@@ -27,8 +27,8 @@ use gateline::{
     Submission,
     driver,
     profile::{
+        Priority,
         Profile,
-        Urgency,
     },
     tower::{
         AdmitLayer,
@@ -57,10 +57,10 @@ fn runtime() -> Runtime {
         .expect("a runtime")
 }
 
-fn drive<A: Send + Sync + 'static>(
+fn drive<Res: Send + Sync + 'static>(
     combining: bool,
-    pool: Pool<(), A>,
-    scheduler: Scheduler<(), A>,
+    pool: Pool<(), Res>,
+    scheduler: Scheduler<(), Res>,
 ) -> driver::tokio::Handle {
     let dispatch = |_| unreachable!("a layer runs its own work: nothing is dispatched");
     if combining {
@@ -72,19 +72,19 @@ fn drive<A: Send + Sync + 'static>(
 
 /// How many requests are under way, and the most there have been at once.
 #[derive(Default)]
-struct Flying {
+struct InFlight {
     now: AtomicUsize,
     most: AtomicUsize,
 }
 
 /// One request under way, until it is dropped: by its response, or with it, part way.
-struct Under(Arc<Flying>);
+struct Under(Arc<InFlight>);
 
 impl Under {
-    fn way(flying: &Arc<Flying>) -> Under {
-        let now = flying.now.fetch_add(1, Ordering::SeqCst) + 1;
-        flying.most.fetch_max(now, Ordering::SeqCst);
-        Under(Arc::clone(flying))
+    fn way(in_flight: &Arc<InFlight>) -> Under {
+        let now = in_flight.now.fetch_add(1, Ordering::SeqCst) + 1;
+        in_flight.most.fetch_max(now, Ordering::SeqCst);
+        Under(Arc::clone(in_flight))
     }
 }
 
@@ -94,18 +94,18 @@ impl Drop for Under {
     }
 }
 
-/// A service behind `pool` that yields `yields` times under its slot and answers a request
+/// A service behind `pool` that yields `yields` times under its slot and responds to a request
 /// with the next number. Every third request is critical and every seventh weighs two.
 fn service(
     pool: &Pool<(), ()>,
-    flying: &Arc<Flying>,
+    in_flight: &Arc<InFlight>,
     yields: usize,
 ) -> impl Service<u32, Response = u32, Error = Error<Infallible>, Future: Send> + Clone + Send + 'static
 {
-    let flying = Arc::clone(flying);
+    let in_flight = Arc::clone(in_flight);
     let admit = AdmitLayer::new(pool.clone(), |request: &u32| {
         let profile = match request % 3 {
-            0 => Profile::write().with_urgency(Urgency::Critical),
+            0 => Profile::write().with_priority(Priority::Critical),
             _ => Profile::write(),
         };
         (profile, if request.is_multiple_of(7) { 2 } else { 1 })
@@ -113,9 +113,9 @@ fn service(
     ServiceBuilder::new()
         .layer(admit)
         .service_fn(move |request: u32| {
-            let flying = Arc::clone(&flying);
+            let in_flight = Arc::clone(&in_flight);
             async move {
-                let _under = Under::way(&flying);
+                let _under = Under::way(&in_flight);
                 for _ in 0..yields {
                     yield_now().await;
                 }
@@ -125,7 +125,7 @@ fn service(
 }
 
 /// Call `service` until the pool has room for the request. A place in the pool's table is a
-/// request's until the scheduler has retired it, a pass after it is done, so a table can be
+/// request's until the scheduler has retired it, a tick after it is done, so a table can be
 /// full for a moment of requests that are over: sixteen tasks filled sixty-four places that
 /// way, on a machine with more threads running than cores, in five runs of 120.
 async fn call<S>(service: &mut S, request: u32) -> u32
@@ -144,23 +144,23 @@ where
 
 /// Nothing is held of the pool: no slot, no weight, and no place in its table of requests.
 ///
-/// Looked for, not read once. A slot given back rings the scheduler, which retires what it
-/// granted on its next pass; a request given up is released a pass after the scheduler comes
+/// Looked for, not read once. A slot given back notifies the scheduler, which retires what it
+/// granted on its next tick; a request given up is released a tick after the scheduler comes
 /// to it, and one it had granted just as its caller went takes a slot for a moment and gives
 /// it back. So the pool is drained once it is seen with nothing busy and, with every slot
 /// held, a place in the table for every request it has room for.
-async fn assert_drained<A>(pool: &Pool<(), A>) {
+async fn assert_drained<Res>(pool: &Pool<(), Res>) {
     for _ in 0..2_000 {
-        let ledger = pool.ledger();
-        if (ledger.busy(), ledger.weight()) == (0, 0) {
-            let held: Vec<_> = (0..SLOTS).map(|_| pool.lease(Profile::write())).collect();
+        let status = pool.status();
+        if (status.busy(), status.weight()) == (0, 0) {
+            let held: Vec<_> = (0..SLOTS).map(|_| pool.acquire(Profile::write())).collect();
             let mut asked: Vec<_> = (0..REQUESTS)
-                .map(|_| pool.lease(Profile::write()))
+                .map(|_| pool.acquire(Profile::write()))
                 .collect();
-            // A lease the pool had no room for says so the first time it is polled.
+            // An acquire the pool had no room for says so the first time it is polled.
             let cx = &mut Context::from_waker(Waker::noop());
-            let whole = asked.iter_mut().all(|leasing| {
-                !matches!(leasing.poll(cx), Poll::Ready(Err(gateline::Error::Full)))
+            let whole = asked.iter_mut().all(|acquire| {
+                !matches!(acquire.poll(cx), Poll::Ready(Err(gateline::Error::Full)))
             });
             drop(asked);
             drop(held);
@@ -170,15 +170,15 @@ async fn assert_drained<A>(pool: &Pool<(), A>) {
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    panic!("something is still held: {:?}", pool.ledger());
+    panic!("something is still held: {:?}", pool.status());
 }
 
 fn never_more_than_the_slots(combining: bool) {
     runtime().block_on(async {
         let (pool, scheduler) = Pool::<(), ()>::new(SLOTS, REQUESTS, Policy::for_slots(SLOTS));
         let handle = drive(combining, pool.clone(), scheduler);
-        let flying = Arc::new(Flying::default());
-        let service = service(&pool, &flying, 1);
+        let in_flight = Arc::new(InFlight::default());
+        let service = service(&pool, &in_flight, 1);
         let tasks: Vec<_> = (0..16u32)
             .map(|task| {
                 let mut service = service.clone();
@@ -193,7 +193,7 @@ fn never_more_than_the_slots(combining: bool) {
         for task in tasks {
             task.await.expect("ran");
         }
-        let most = flying.most.load(Ordering::SeqCst);
+        let most = in_flight.most.load(Ordering::SeqCst);
         assert!((1..=usize::from(SLOTS)).contains(&most), "{most} at once");
         assert_drained(&pool).await;
         handle.stop();
@@ -215,8 +215,8 @@ fn aborted_gives_back(combining: bool) {
     runtime().block_on(async {
         let (pool, scheduler) = Pool::<(), ()>::new(SLOTS, REQUESTS, Policy::for_slots(SLOTS));
         let handle = drive(combining, pool.clone(), scheduler);
-        let flying = Arc::new(Flying::default());
-        let service = service(&pool, &flying, 3);
+        let in_flight = Arc::new(InFlight::default());
+        let service = service(&pool, &in_flight, 3);
         for round in 0..20u32 {
             let tasks: Vec<_> = (0..24u32)
                 .map(|task| {
@@ -226,7 +226,7 @@ fn aborted_gives_back(combining: bool) {
                             let request = task * 10_000 + n;
                             let ready = service.ready().await.expect("ready");
                             match ready.call(request).await {
-                                Ok(answer) => assert_eq!(answer, request + 1),
+                                Ok(response) => assert_eq!(response, request + 1),
                                 Err(Error::Full) => yield_now().await,
                                 Err(other) => panic!("{other:?}"),
                             }
@@ -243,9 +243,9 @@ fn aborted_gives_back(combining: bool) {
                 assert!(task.await.expect_err("aborted").is_cancelled());
             }
         }
-        let most = flying.most.load(Ordering::SeqCst);
+        let most = in_flight.most.load(Ordering::SeqCst);
         assert!((1..=usize::from(SLOTS)).contains(&most), "{most} at once");
-        assert_eq!(flying.now.load(Ordering::SeqCst), 0);
+        assert_eq!(in_flight.now.load(Ordering::SeqCst), 0);
         assert_drained(&pool).await;
         handle.stop();
         handle.join().await.expect("stopped");
@@ -266,25 +266,25 @@ fn aborted_requests_give_everything_back_combining() {
 const KEYS: u32 = 8;
 
 /// A service behind `pool` that shares by key: it yields `yields` times under its slot and
-/// answers a request with its key, so whoever leads a trip answers for everyone aboard.
+/// responds to a request with its key, so whoever leads a group responds for everyone in it.
 fn sharing(
     pool: &Pool<(), u32>,
-    flying: &Arc<Flying>,
+    in_flight: &Arc<InFlight>,
     calls: &Arc<AtomicUsize>,
     yields: usize,
 ) -> impl Service<u32, Response = u32, Error = Error<Infallible>, Future: Send> + Clone + Send + 'static
 {
-    let (flying, calls) = (Arc::clone(flying), Arc::clone(calls));
+    let (in_flight, calls) = (Arc::clone(in_flight), Arc::clone(calls));
     let share = ShareLayer::new(pool.clone(), |request: &u32| {
-        Submission::from(Profile::read()).keyed(u64::from(request % KEYS) + 1)
+        Submission::from(Profile::read()).with_key(u64::from(request % KEYS) + 1)
     });
     ServiceBuilder::new()
         .layer(share)
         .service_fn(move |request: u32| {
-            let flying = Arc::clone(&flying);
+            let in_flight = Arc::clone(&in_flight);
             calls.fetch_add(1, Ordering::SeqCst);
             async move {
-                let _under = Under::way(&flying);
+                let _under = Under::way(&in_flight);
                 for _ in 0..yields {
                     yield_now().await;
                 }
@@ -293,12 +293,12 @@ fn sharing(
         })
 }
 
-fn shared_calls_answer_everyone(combining: bool) {
+fn shared_calls_respond_to_everyone(combining: bool) {
     runtime().block_on(async {
         let (pool, scheduler) = Pool::<(), u32>::new(SLOTS, REQUESTS, Policy::for_slots(SLOTS));
         let handle = drive(combining, pool.clone(), scheduler);
-        let (flying, calls) = (Arc::new(Flying::default()), Arc::new(AtomicUsize::new(0)));
-        let service = sharing(&pool, &flying, &calls, 2);
+        let (in_flight, calls) = (Arc::new(InFlight::default()), Arc::new(AtomicUsize::new(0)));
+        let service = sharing(&pool, &in_flight, &calls, 2);
         const EACH: u32 = 2_000;
         let tasks: Vec<_> = (0..16u32)
             .map(|task| {
@@ -314,7 +314,7 @@ fn shared_calls_answer_everyone(combining: bool) {
         for task in tasks {
             task.await.expect("ran");
         }
-        let most = flying.most.load(Ordering::SeqCst);
+        let most = in_flight.most.load(Ordering::SeqCst);
         assert!((1..=usize::from(SLOTS)).contains(&most), "{most} at once");
         // Sixteen tasks over eight keys, each call across two yields: some were shared.
         let calls = calls.load(Ordering::SeqCst);
@@ -330,21 +330,21 @@ fn shared_calls_answer_everyone(combining: bool) {
 }
 
 #[test]
-fn shared_calls_answer_every_request_for_its_key() {
-    shared_calls_answer_everyone(false);
+fn shared_calls_respond_to_every_request_for_its_key() {
+    shared_calls_respond_to_everyone(false);
 }
 
 #[test]
-fn shared_calls_answer_every_request_for_its_key_combining() {
-    shared_calls_answer_everyone(true);
+fn shared_calls_respond_to_every_request_for_its_key_combining() {
+    shared_calls_respond_to_everyone(true);
 }
 
 fn aborted_sharing_gives_back(combining: bool) {
     runtime().block_on(async {
         let (pool, scheduler) = Pool::<(), u32>::new(SLOTS, REQUESTS, Policy::for_slots(SLOTS));
         let handle = drive(combining, pool.clone(), scheduler);
-        let (flying, calls) = (Arc::new(Flying::default()), Arc::new(AtomicUsize::new(0)));
-        let service = sharing(&pool, &flying, &calls, 3);
+        let (in_flight, calls) = (Arc::new(InFlight::default()), Arc::new(AtomicUsize::new(0)));
+        let service = sharing(&pool, &in_flight, &calls, 3);
         for round in 0..20u32 {
             let tasks: Vec<_> = (0..24u32)
                 .map(|task| {
@@ -354,7 +354,7 @@ fn aborted_sharing_gives_back(combining: bool) {
                             let request = task + n;
                             let ready = service.ready().await.expect("ready");
                             match ready.call(request).await {
-                                Ok(answer) => assert_eq!(answer, request % KEYS),
+                                Ok(response) => assert_eq!(response, request % KEYS),
                                 Err(Error::Full) => yield_now().await,
                                 Err(other) => panic!("{other:?}"),
                             }
@@ -362,8 +362,8 @@ fn aborted_sharing_gives_back(combining: bool) {
                     })
                 })
                 .collect();
-            // Long enough for some to lead, some to ride and some to wait, then gone: leaders
-            // with riders aboard among them, whose trips the rest must lead or leave.
+            // Long enough for some to lead, some to follow and some to wait, then gone: leaders
+            // that have followers among them, whose groups the rest must lead or leave.
             tokio::time::sleep(Duration::from_micros(200 + 150 * u64::from(round))).await;
             for task in &tasks {
                 task.abort();
@@ -372,9 +372,9 @@ fn aborted_sharing_gives_back(combining: bool) {
                 assert!(task.await.expect_err("aborted").is_cancelled());
             }
         }
-        let most = flying.most.load(Ordering::SeqCst);
+        let most = in_flight.most.load(Ordering::SeqCst);
         assert!((1..=usize::from(SLOTS)).contains(&most), "{most} at once");
-        assert_eq!(flying.now.load(Ordering::SeqCst), 0);
+        assert_eq!(in_flight.now.load(Ordering::SeqCst), 0);
         assert_drained(&pool).await;
         handle.stop();
         handle.join().await.expect("stopped");

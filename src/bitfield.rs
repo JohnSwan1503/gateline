@@ -1,13 +1,13 @@
-//! Lanes: the one-byte enums the words are made of.
+//! Fields: the one-byte enums the words are made of.
 //!
-//! A word is a few lanes side by side, and each lane moves by one instruction: a `fetch_or`
-//! to record something, a `fetch_and` to give something up. That only works if the lane's
+//! A word is a few fields side by side, and each field moves by one instruction: a `fetch_or`
+//! to record something, a `fetch_and` to give something up. That only works if the field's
 //! variants are chosen so the instruction always lands on another variant. The macros here
-//! write out what every lane has, and check at compile time what each one claims.
+//! write out what every field has, and check at compile time what each one claims.
 
-/// What every lane has: its variants in the order declared, its bits, and the way back from
-/// bits. `lane!(Fence { Open, Raised, Held })`, after the `#[repr(u8)]` enum itself.
-macro_rules! lane {
+/// What every field has: its variants in the order declared, its bits, and the way back from
+/// bits. `bitfield!(ExclusiveState { Open, Draining, Held })`, after the `#[repr(u8)]` enum itself.
+macro_rules! bitfield {
     ($name:ident { $($variant:ident),+ $(,)? }) => {
         impl $name {
             /// Every variant, in the order declared.
@@ -33,8 +33,8 @@ macro_rules! lane {
     };
 }
 
-/// A lane whose variants, in the order declared, each keep the bits of the one before and add
-/// their own. So the OR of any two is the later one and the AND the earlier: raising the lane
+/// A field whose variants, in the order declared, each keep the bits of the one before and add
+/// their own. So the OR of any two is the later one and the AND the earlier: raising the field
 /// is one `fetch_or`, lowering it one `fetch_and`, and it never holds anything but a variant.
 macro_rules! thermometer {
     ($name:ident) => {
@@ -56,9 +56,9 @@ macro_rules! thermometer {
     };
 }
 
-/// A lane closed under OR: any two variants' bits together are a variant's. So recording an
+/// A field closed under OR: any two variants' bits together are a variant's. So recording an
 /// event is one `fetch_or`, and `record` is that OR, by value.
-macro_rules! records {
+macro_rules! or_closed {
     ($name:ident) => {
         impl $name {
             /// This with `event` recorded as well: the OR of the two.
@@ -90,6 +90,6 @@ macro_rules! records {
     };
 }
 
-pub(crate) use lane;
-pub(crate) use records;
+pub(crate) use bitfield;
+pub(crate) use or_closed;
 pub(crate) use thermometer;

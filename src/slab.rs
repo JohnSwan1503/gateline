@@ -1,34 +1,34 @@
 //! A fixed table of words indexed by `u16`, with zero reserved to mean none, so an index can
-//! sit in a lane of another word: the trip lane of a request, the leader of a trip.
+//! sit in a field of another word: the group field of a request, the leader of a group.
 //!
 //! Claiming an index is one `fetch_or` on a bitmap word: the first to set a bit owns it, and
 //! a claimer whose `fetch_or` finds the bit already set moves to the next clear one, so a
 //! claim is bounded by the bitmap and never loops on contention. Releasing is one `fetch_and`.
 //! Each thread starts its scan at an offset of its own, and each bitmap word has a cache line
 //! to itself, so concurrent claimers seldom meet on a word or a line at all.
-//! [`Arena::claim_from`] takes the starting index instead, for a caller with a better idea,
+//! [`Slab::claim_from`] takes the starting index instead, for a caller with a better idea,
 //! such as the index it last released.
 //!
 //! There is no generation counter. An index may be released only once nothing live refers to
-//! it, which for a trip means after every member's request has been finished: the scheduler
-//! does that as it retires the trip, before it releases the index.
+//! it, which for a group means after every member's request has been finished: the scheduler
+//! does that as it retires the group, before it releases the index.
 #![cfg_attr(feature = "internals", doc = "```")]
 #![cfg_attr(not(feature = "internals"), doc = "```ignore")]
 //! use gateline::{
 //!     internals::{
-//!         Arena,
-//!         AtomicTrip,
-//!         Trip,
+//!         Slab,
+//!         AtomicGroup,
+//!         Group,
 //!     },
 //!     profile::Sharing,
 //! };
 //!
-//! let trips = Arena::new(64, |_| AtomicTrip::new(Trip::new(Sharing::Singular, 0)));
-//! let index = trips.claim().expect("room");
+//! let groups = Slab::new(64, |_| AtomicGroup::new(Group::new(Sharing::Unshared, 0)));
+//! let index = groups.claim().expect("room");
 //! assert_ne!(index, 0, "zero means none");
-//! trips.get(index).reset(Trip::new(Sharing::Any, 2));
-//! // ... publish `index` in a request word, run the trip, finish its members ...
-//! trips.release(index);
+//! groups.get(index).reset(Group::new(Sharing::Any, 2));
+//! // ... publish `index` in a request word, run the group, finish its members ...
+//! groups.release(index);
 //! ```
 
 #[cfg(test)]
@@ -43,17 +43,17 @@ use core::{
     },
 };
 
-use crate::line::Line;
+use crate::cache_padded::CachePadded;
 
 /// `capacity` entries at indices `1..=capacity`, and a bitmap of which are claimed.
-pub struct Arena<T> {
-    /// One word per 64 entries, or fewer for a [spread](Arena::spread) arena, each on a cache
+pub struct Slab<T> {
+    /// One word per 64 entries, or fewer for a [spread](Slab::spread) slab, each on a cache
     /// line of its own, so threads scanning different words do not share a line either. Costs
     /// a cache line per word.
-    claimed: Box<[Line<AtomicU64>]>,
+    claimed: Box<[CachePadded<AtomicU64>]>,
     entries: Box<[T]>,
-    /// This arena's number, never reused, by which a thread knows the home it kept is this
-    /// arena's. Zero is none.
+    /// This slab's number, never reused, by which a thread knows the home it kept is this
+    /// slab's. Zero is none.
     id: usize,
     /// How many entries a bitmap word holds, as a power of two: 6 for 64.
     shift: u32,
@@ -61,13 +61,13 @@ pub struct Arena<T> {
 
 const BITS: usize = u64::BITS as usize;
 
-/// The next arena's number.
-static ARENAS: AtomicUsize = AtomicUsize::new(1);
+/// The next slab's number.
+static SLABS: AtomicUsize = AtomicUsize::new(1);
 
 thread_local! {
-    /// The arenas this thread last claimed from, by the low two bits of their number, and its
-    /// home in each. Four, so that the three arenas a pool makes one after the other, its
-    /// requests, its trips and its slots, keep a home each: the scheduler claims from the last
+    /// The slabs this thread last claimed from, by the low two bits of their number, and its
+    /// home in each. Four, so that the three slabs a pool makes one after the other, its
+    /// requests, its groups and its slots, keep a home each: the scheduler claims from the last
     /// two in turn, and a caller that takes its own slot from the first and the last.
     static HOMES: [Cell<(usize, u16)>; 4] = const {
         [
@@ -79,17 +79,17 @@ thread_local! {
     };
 }
 
-impl<T> Arena<T> {
+impl<T> Slab<T> {
     /// `capacity` entries, each built by `entry` from its index, `1..=capacity`.
-    pub fn new(capacity: u16, entry: impl FnMut(u16) -> T) -> Arena<T> {
-        Arena::spread(capacity, BITS, entry)
+    pub fn new(capacity: u16, entry: impl FnMut(u16) -> T) -> Slab<T> {
+        Slab::spread(capacity, BITS, entry)
     }
 
-    /// As [`new`](Arena::new), with `per_word` entries to a bitmap word rather than 64, so the
-    /// arena spreads over more cache lines: for a small arena that many threads claim from at
+    /// As [`new`](Slab::new), with `per_word` entries to a bitmap word rather than 64, so the
+    /// slab spreads over more cache lines: for a small slab that many threads claim from at
     /// once, whose homes then fall in words of their own, and whose claims and releases stay on
     /// lines no other thread is moving. `per_word` is rounded up to a power of two, at most 64.
-    pub fn spread(capacity: u16, per_word: usize, entry: impl FnMut(u16) -> T) -> Arena<T> {
+    pub fn spread(capacity: u16, per_word: usize, entry: impl FnMut(u16) -> T) -> Slab<T> {
         let per_word = per_word.clamp(1, BITS).next_power_of_two();
         let entries = (1..=capacity)
             .map(entry)
@@ -107,14 +107,14 @@ impl<T> Arena<T> {
                 } else {
                     u64::MAX << first_past
                 };
-                Line(AtomicU64::new(past))
+                CachePadded(AtomicU64::new(past))
             })
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        Arena {
+        Slab {
             claimed,
             entries,
-            id: ARENAS.fetch_add(1, Ordering::Relaxed),
+            id: SLABS.fetch_add(1, Ordering::Relaxed),
             shift: per_word.trailing_zeros(),
         }
     }
@@ -136,7 +136,7 @@ impl<T> Arena<T> {
 
     /// Claim a free index, or `None` if every one is taken.
     ///
-    /// Starts the scan at this thread's own offset; see [`Arena::claim_from`].
+    /// Starts the scan at this thread's own offset; see [`Slab::claim_from`].
     #[inline]
     pub fn claim(&self) -> Option<u16> {
         self.claim_from(self.home())
@@ -146,7 +146,7 @@ impl<T> Arena<T> {
     /// on a word other threads are moving costs less than a load and then a `fetch_or`, since
     /// the load pulls the line in only for the `fetch_or` to take it away again. Threads keep
     /// homes apart, so the home is usually free; if not, the word the `fetch_or` returned says
-    /// so, and this scans on as [`claim`](Arena::claim) does.
+    /// so, and this scans on as [`claim`](Slab::claim) does.
     #[inline]
     pub fn claim_home(&self) -> Option<u16> {
         let home = self.home();
@@ -204,17 +204,17 @@ impl<T> Arena<T> {
 
     /// Where this thread starts its scans: threads number themselves on first use, and
     /// successive threads start 67 indices apart, which is a different word and a different
-    /// bit of it. In a spread arena, successive threads take successive words instead, and the
-    /// next bit of each once every word has one. Worked out once per thread and arena and
+    /// bit of it. In a spread slab, successive threads take successive words instead, and the
+    /// next bit of each once every word has one. Worked out once per thread and slab and
     /// kept, so a claim pays one thread-local read for it, and no division. A thread keeps
-    /// four, by the low two bits of the arena's number; one that claims from two arenas of the
+    /// four, by the low two bits of the slab's number; one that claims from two slabs of the
     /// same bits in turn works its home out each time, a division.
     #[inline]
     pub(crate) fn home(&self) -> u16 {
         HOMES.with(|homes| {
             let kept = &homes[self.id & 3];
             match kept.get() {
-                (arena, home) if arena == self.id => home,
+                (slab, home) if slab == self.id => home,
                 _ => {
                     let home = self.home_of(thread_ordinal());
                     kept.set((self.id, home));
@@ -224,7 +224,7 @@ impl<T> Arena<T> {
         })
     }
 
-    /// The home of the thread numbered `ordinal`; see [`home`](Arena::home).
+    /// The home of the thread numbered `ordinal`; see [`home`](Slab::home).
     fn home_of(&self, ordinal: usize) -> u16 {
         let capacity = self.capacity() as usize;
         let words = self.claimed.len();
@@ -259,8 +259,8 @@ impl<T> Arena<T> {
         debug_assert!(prior & (1 << bit) != 0, "released an index nobody held");
     }
 
-    /// [`release`](Arena::release), by a thread that may claim again soon: the index becomes
-    /// this thread's home, so its next [`claim_home`](Arena::claim_home) tries it first. A
+    /// [`release`](Slab::release), by a thread that may claim again soon: the index becomes
+    /// this thread's home, so its next [`claim_home`](Slab::claim_home) tries it first. A
     /// task that holds an index across an await leaves its thread's home taken, and the tasks
     /// that run there meanwhile scan for another; the index a thread has just given back is
     /// the one it knows is free. One thread-local store beside the `fetch_and`.

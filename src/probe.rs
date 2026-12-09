@@ -1,5 +1,5 @@
-//! Counters for the cost study, compiled in only under `--cfg probe`: what the scheduler and
-//! the drivers did, per thread, so counting moves no shared line. Not an API.
+//! Counters for the cost study, compiled in only under `--cfg gateline_probe`: what the scheduler
+//! and the drivers did, per thread, so counting moves no shared line. Not an API.
 
 use std::{
     cell::Cell,
@@ -18,20 +18,20 @@ use std::{
 #[repr(usize)]
 #[allow(missing_docs)]
 pub enum Event {
-    /// A `Scheduler::pass`.
-    Pass,
-    /// A pass that retired, admitted and sent nothing.
-    PassIdle,
-    /// A pass made by the driver's own task or thread.
-    PassDriver,
-    /// A pass made by a caller in the driver's place.
-    PassCaller,
+    /// A `Scheduler::tick`.
+    Tick,
+    /// A tick that retired, attached and sent nothing.
+    TickIdle,
+    /// A tick made by the driver's own task or thread.
+    TickDriver,
+    /// A tick made by a caller in the driver's place.
+    TickCaller,
     Retired,
-    Admitted,
-    Departed,
-    Ring,
-    /// A ring that found the bell parked.
-    RingParked,
+    Attached,
+    Dispatched,
+    Notify,
+    /// A notification that found the scheduler parked.
+    NotifyParked,
     /// A wake of the driver's task.
     DriverWake,
     /// A wake of the driver's task that was polled on another thread.
@@ -42,16 +42,16 @@ pub enum Event {
     WakeFinish,
     /// A caller's waker woken by the scheduler: a grant.
     WakeGrant,
-    LeaseFast,
-    LeaseQueued,
-    /// A caller found the scheduler's seat taken, and woke the task instead.
+    AcquireFast,
+    AcquireQueued,
+    /// A caller found the scheduler's lock taken, and woke the task instead.
     CombineBusy,
-    /// A request decided on its caller's own thread, with no pass.
+    /// A request decided on its caller's own thread, with no tick.
     Direct,
-    /// A departure its caller formed, given a trip by the scheduler: for an explicit ride of
-    /// it, or as a flight lost with somebody aboard.
+    /// A dispatch its caller formed, given a group by the scheduler: for an explicit follower of
+    /// it, or as a flight lost after somebody joined.
     Adopted,
-    /// A request that joined its key's flight on its caller's own thread, with no pass.
+    /// A request that joined its key's flight on its caller's own thread, with no tick.
     Joined,
 }
 
@@ -60,22 +60,22 @@ pub const EVENTS: usize = 20;
 
 /// Their names, by index.
 pub const NAMES: [&str; EVENTS] = [
-    "pass",
-    "pass_idle",
-    "pass_driver",
-    "pass_caller",
+    "tick",
+    "tick_idle",
+    "tick_driver",
+    "tick_caller",
     "retired",
-    "admitted",
-    "departed",
-    "ring",
-    "ring_parked",
+    "attached",
+    "dispatched",
+    "notify",
+    "notify_parked",
     "driver_wake",
     "driver_wake_crossed",
     "driver_resumed",
     "wake_finish",
     "wake_grant",
-    "lease_fast",
-    "lease_queued",
+    "acquire_fast",
+    "acquire_queued",
     "combine_busy",
     "direct",
     "adopted",

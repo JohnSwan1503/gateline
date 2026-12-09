@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
 """Run a bench of several trees alternately and compare medians.
 
-    benches/study/ab.py [--runs N] [--bench models|words] [--features F] label=dir ... [-- words]
+    benches/study/ab.py [--runs N] [--bench workloads|primitives] [--features F]
+                        label=dir ... [-- words]
 
     mkdir /tmp/base && git archive <commit> | tar -x -C /tmp/base   # the tree to compare against
-    benches/study/ab.py --runs 5 base=/tmp/base new=. -- "=lease" 16/16
+    benches/study/ab.py --runs 5 base=/tmp/base new=. -- "=acquire" 16/16
 
 Each run goes round the trees once, in order, so every tree sees the same drift. For each row
 the figure is the median over runs of that run's median ns/op, with the least and the most run
 beside it, and the last tree's median over the first's. The words after `--` go to the bench:
-for `models`, parts of row names, a whole name after `=`, and columns like `16/4`.
+for `workloads`, parts of row names, a whole name after `=`, and columns like `16/4`.
 
 Rows are matched by name, so both trees want the same rows: copy this tree's bench files into
 the base if it lacks some, less any row that uses what the base's library has not.
 
-Read a difference under about 15% on a `models` row as code layout until a single-thread row
-in `words` shows it too: the semaphore row, which has none of this crate's code in it, has
+Read a difference under about 15% on a `workloads` row as code layout until a single-thread row
+in `primitives` shows it too: the semaphore row, which has none of this crate's code in it, has
 moved 4 to 17% between two builds. Run nothing else heavy meanwhile.
 """
 import os, re, statistics, subprocess, sys
@@ -26,7 +27,7 @@ def main():
     if "--" in args:
         at = args.index("--")
         args, rest = args[:at], args[at + 1:]
-    runs, bench, features, trees = 5, "models", None, []
+    runs, bench, features, trees = 5, "workloads", None, []
     i = 0
     while i < len(args):
         if args[i] == "--runs":
@@ -39,7 +40,7 @@ def main():
             label, path = args[i].split("=", 1)
             trees.append((label, path)); i += 1
     if features is None:
-        features = "tokio" if bench == "models" else "internals"
+        features = "tokio" if bench == "workloads" else "internals"
     # Build everything first, so no run waits on a compile.
     for label, path in trees:
         built = subprocess.run(["cargo", "bench", "--bench", bench, "--features", features, "--no-run"],
@@ -83,7 +84,7 @@ def main():
         print(line)
 
 def parse(bench, line):
-    if bench == "models":
+    if bench == "workloads":
         m = re.match(r"^(.{30}) +(\d+) +(\d+) +([\d.]+) +([\d.]+) +([\d.]+)", line)
         if not m:
             # The bench as the base has it: name, tasks, slots, ns/op, Mops/s.

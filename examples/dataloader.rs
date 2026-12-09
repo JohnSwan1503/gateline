@@ -28,7 +28,7 @@ use gateline::{
     profile::Profile,
 };
 
-/// The database. It counts its round trips.
+/// The database. It counts its queries.
 #[derive(Default)]
 struct Database {
     queries: AtomicUsize,
@@ -51,25 +51,25 @@ impl Database {
 /// user.
 type Users = Pool<u64, Option<String>>;
 
-/// No query answered the lookup: the pool had no room for it or turned it away, or the
-/// query's task ended before it had an answer.
+/// No query responded to the lookup: the pool had no room for it or rejected it, or the
+/// query's task ended before it had a response.
 #[derive(Debug, PartialEq)]
 struct Unavailable;
 
 /// The name of user `id`, or `None` if there is no such user.
 async fn load(users: &Users, id: u64) -> Result<Option<String>, Unavailable> {
-    // A read that may share a round trip with other reads, each with an answer of its own.
+    // A read that may share a query with other reads, each with a response of its own.
     let asked = Submission::new(Profile::read_batched(), id)
         // Everything with this key may go in one batch.
-        .keyed_by("users")
+        .with_hashed_key("users")
         // A hundred ids to a query at most.
-        .sharing_at_most(100);
+        .with_max_batch_size(100);
     match users.submit(asked).await {
         // The query ran, and this is what it had for this id: a name, or no row.
         Outcome::Done(name) => Ok(Option::clone(&name)),
         // Nothing was said of this id, which is not the same as no such user. Nor is a
-        // lookup the pool turned away, or had no room for.
-        Outcome::Unanswered | Outcome::Refused | Outcome::Full => Err(Unavailable),
+        // lookup the pool rejected, or had no room for.
+        Outcome::NoResponse | Outcome::Rejected | Outcome::Full => Err(Unavailable),
     }
 }
 
@@ -84,14 +84,14 @@ fn main() {
         let queried = database.clone();
         let (users, scheduler) = Pool::builder(4)
             // A batch waits up to a millisecond for more lookups to join it.
-            .batch_hold(Duration::from_millis(1))
+            .batch_linger(Duration::from_millis(1))
             // The pool calls this with each batch, once it has a slot. It starts a task
             // that runs the one query and gives every lookup its own row.
-            .spawn_tokio_with(move |users: &Users, departure| {
+            .spawn_tokio_with(move |users: &Users, dispatch| {
                 let (users, database) = (users.clone(), queried.clone());
                 tokio::spawn(async move {
-                    let batch = users.job(departure);
-                    // Each lookup aboard, with the id it asked for.
+                    let batch = users.job(dispatch);
+                    // Each lookup that joined, with the id it asked for.
                     let lookups: Vec<_> = batch
                         .members()
                         .filter_map(|lookup| Some((lookup.payload()?, lookup)))
@@ -101,9 +101,9 @@ fn main() {
                     ids.sort_unstable();
                     ids.dedup();
                     let names = database.users_by_id(&ids).await;
-                    // Every lookup is answered: with its row, or with none.
+                    // Every lookup is responded to: with its row, or with none.
                     for (id, lookup) in &lookups {
-                        let _ = lookup.answer(names.get(id).cloned());
+                        let _ = lookup.respond(names.get(id).cloned());
                     }
                     // As `batch` is dropped every lookup is told, and the slot goes back:
                     // here, or if the query panics.

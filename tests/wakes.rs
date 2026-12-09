@@ -5,9 +5,9 @@
 //! check of the slot's read with no atomic against the release's take, for Miri; and a
 //! promotion after a finish. `GATELINE_ITERS` and `GATELINE_RACE_ITERS` lengthen the hunt.
 //!
-//! And callers on plain threads ringing the tokio driver at once, which a driver slot that
-//! woke in place could lose a ring to: the first wake still held the slot when a second ring
-//! found the task parked again, and that wake did nothing.
+//! And callers on plain threads notifying the tokio driver at once, which a driver slot that
+//! woke in place could lose a notification to: the first wake still held the slot when a second
+//! notification found the task parked again, and that wake did nothing.
 
 use std::{
     sync::{
@@ -33,26 +33,26 @@ use std::{
 };
 
 use gateline::{
-    Departure,
+    Dispatch,
     Outcome,
     Policy,
     Pool,
     State,
     Submission,
     profile::{
+        Priority,
         Profile,
-        Urgency,
     },
 };
 
-/// Answer every member with its payload plus one, then complete.
-fn run(pool: &Pool<u64, u64>, departure: &Departure) {
-    for member in pool.members(departure) {
+/// Respond to every member with its payload plus one, then complete.
+fn run(pool: &Pool<u64, u64>, dispatch: &Dispatch) {
+    for member in pool.members(dispatch) {
         if let Some(payload) = pool.payload(member) {
-            let _ = pool.answer(member, payload.wrapping_add(1));
+            let _ = pool.respond(member, payload.wrapping_add(1));
         }
     }
-    pool.complete(departure);
+    pool.complete(dispatch);
 }
 
 /// A waker that unparks the thread that made it, and counts.
@@ -89,7 +89,7 @@ struct Tally {
 /// One caller: `iters` requests, each awaited by parking, with a 2 s timeout that counts as a
 /// lost wake, and a 20 s one that fails the test outright. `fresh`: a new waker per request, so
 /// the registration always writes; otherwise one waker for the thread. `keyed`: every other
-/// request a keyed read, riding others.
+/// request a keyed read, following others.
 fn park_caller(
     pool: &Pool<u64, u64>,
     id: u64,
@@ -101,9 +101,9 @@ fn park_caller(
     let kept = unparker();
     for i in 0..iters {
         let payload = (id << 32) | i;
-        let riding = keyed && i % 2 == 0;
-        let submission = if riding {
-            Submission::new(Profile::read(), payload).keyed(1 + (i % 3))
+        let following = keyed && i % 2 == 0;
+        let submission = if following {
+            Submission::new(Profile::read(), payload).with_key(1 + (i % 3))
         } else {
             Submission::new(Profile::write(), payload)
         };
@@ -120,14 +120,18 @@ fn park_caller(
         let began = Instant::now();
         loop {
             match ticket.poll(&mut cx) {
-                Poll::Ready(Outcome::Done(answer)) => {
-                    if !riding {
-                        assert_eq!(*answer, payload.wrapping_add(1), "someone else's answer");
+                Poll::Ready(Outcome::Done(response)) => {
+                    if !following {
+                        assert_eq!(
+                            *response,
+                            payload.wrapping_add(1),
+                            "someone else's response"
+                        );
                     }
                     break;
                 }
-                Poll::Ready(Outcome::Unanswered) => panic!("unanswered"),
-                Poll::Ready(Outcome::Refused) => panic!("refused"),
+                Poll::Ready(Outcome::NoResponse) => panic!("no response"),
+                Poll::Ready(Outcome::Rejected) => panic!("rejected"),
                 Poll::Ready(Outcome::Full) => panic!("the pool had room"),
                 Poll::Pending => {
                     let start = Instant::now();
@@ -172,7 +176,7 @@ fn iters() -> u64 {
 
 /// A spinning scheduler thread, eight parking callers on six request indices, so indices move
 /// between threads all the time: half the callers register a fresh waker per request, half keep
-/// one; some ride keys.
+/// one; some follow by key.
 #[test]
 #[cfg_attr(miri, ignore)]
 fn spinning_scheduler_parking_callers_lose_no_wake() {
@@ -184,7 +188,7 @@ fn spinning_scheduler_parking_callers_lose_no_wake() {
         let (pool, tally, stop) = (&pool, &tally, &stop);
         scope.spawn(move || {
             while !stop.load(Ordering::Acquire) {
-                scheduler.pass(Instant::now, &mut |departure| run(pool, &departure));
+                scheduler.tick(Instant::now, &mut |dispatch| run(pool, &dispatch));
             }
         });
         let callers: Vec<_> = (0..8u64)
@@ -206,8 +210,8 @@ fn spinning_scheduler_parking_callers_lose_no_wake() {
 fn std_driver_parking_callers_lose_no_wake() {
     let (pool, scheduler) = Pool::<u64, u64>::new(4, 6, Policy::for_slots(4));
     let runner = pool.clone();
-    let handle = gateline::driver::spawn(pool.clone(), scheduler, move |departure| {
-        run(&runner, &departure)
+    let handle = gateline::driver::spawn(pool.clone(), scheduler, move |dispatch| {
+        run(&runner, &dispatch)
     });
     let tally = Tally::default();
     let iters = iters() / 2;
@@ -244,8 +248,8 @@ fn tokio_driver_tasks_lose_no_wake() {
     runtime.block_on(async {
         let (pool, scheduler) = Pool::<u64, u64>::new(4, 16, Policy::for_slots(4));
         let runner = pool.clone();
-        let handle = gateline::driver::tokio::spawn(pool.clone(), scheduler, move |departure| {
-            run(&runner, &departure)
+        let handle = gateline::driver::tokio::spawn(pool.clone(), scheduler, move |dispatch| {
+            run(&runner, &dispatch)
         });
         let tasks: Vec<_> = (0..64u64)
             .map(|id| {
@@ -262,7 +266,7 @@ fn tokio_driver_tasks_lose_no_wake() {
                             tokio::task::yield_now().await;
                         };
                         match tokio::time::timeout(Duration::from_secs(2), ticket).await {
-                            Ok(Outcome::Done(answer)) => assert_eq!(*answer, payload + 1),
+                            Ok(Outcome::Done(response)) => assert_eq!(*response, payload + 1),
                             Ok(_) => panic!("not done"),
                             Err(_) => {
                                 timeouts.fetch_add(1, Ordering::Relaxed);
@@ -287,17 +291,17 @@ fn tokio_driver_tasks_lose_no_wake() {
     assert_eq!(timeouts.load(Ordering::Relaxed), 0);
 }
 
-/// The tokio driver on a current-thread runtime, rung by callers on plain
-/// threads that spin on their tickets and submit again at once, so rings that find the task
-/// parked come from several threads close together, while the last one's wake may still be
-/// under way: a wake from a plain thread unparks the runtime's thread, a syscall. Every ring
-/// that finds the task parked must wake it; a lost one leaves the task asleep and every caller
-/// spinning until its deadline. With the slot woken in place, this lost a ring within a few
+/// The tokio driver on a current-thread runtime, notified by callers on plain threads that spin
+/// on their tickets and submit again at once, so notifications that find the task parked come
+/// from several threads close together, while the last one's wake may still be under way: a wake
+/// from a plain thread unparks the runtime's thread, a syscall. Every notification that finds
+/// the task parked must wake it; a lost one leaves the task asleep and every caller spinning
+/// until its deadline. With the slot woken in place, this lost a notification within a few
 /// hundred requests.
 #[cfg(feature = "tokio")]
 #[test]
 #[cfg_attr(miri, ignore)]
-fn tokio_driver_rung_by_plain_threads_at_once_loses_no_ring() {
+fn tokio_driver_notified_by_plain_threads_at_once_loses_no_notification() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -307,8 +311,8 @@ fn tokio_driver_rung_by_plain_threads_at_once_loses_no_ring() {
     runtime.block_on(async {
         let (pool, scheduler) = Pool::<u64, u64>::new(2, 64, Policy::for_slots(2));
         let runner = pool.clone();
-        let handle = gateline::driver::tokio::spawn(pool.clone(), scheduler, move |departure| {
-            run(&runner, &departure)
+        let handle = gateline::driver::tokio::spawn(pool.clone(), scheduler, move |dispatch| {
+            run(&runner, &dispatch)
         });
         let callers: Vec<_> = (0..4u64)
             .map(|id| {
@@ -321,15 +325,16 @@ fn tokio_driver_rung_by_plain_threads_at_once_loses_no_ring() {
                         let deadline = Instant::now() + Duration::from_secs(10);
                         loop {
                             match ticket.poll(&mut cx) {
-                                Poll::Ready(Outcome::Done(answer)) => {
-                                    assert_eq!(*answer, payload + 1);
+                                Poll::Ready(Outcome::Done(response)) => {
+                                    assert_eq!(*response, payload + 1);
                                     break;
                                 }
                                 Poll::Ready(_) => panic!("not done"),
                                 Poll::Pending => {
                                     assert!(
                                         Instant::now() < deadline,
-                                        "request {i} of caller {id} never settled: a ring lost"
+                                        "request {i} of caller {id} never settled: a \
+                                         notification lost"
                                     );
                                     thread::yield_now();
                                 }
@@ -370,7 +375,7 @@ impl Wake for Count {
 }
 
 /// For Miri's race detector: two callers spin-poll on two request indices while the scheduler
-/// thread passes, so indices move between the callers, each registering kept and fresh wakers in
+/// thread ticks, so indices move between the callers, each registering kept and fresh wakers in
 /// turn, the second poll of each ticket reading the slot with no atomic, while the scheduler wakes
 /// in place and the last reader out takes the waker as it frees the index.
 #[test]
@@ -385,7 +390,7 @@ fn cross_claim_race_check() {
         let (pool, stop) = (&pool, &stop);
         scope.spawn(move || {
             while !stop.load(Ordering::Acquire) {
-                scheduler.pass(Instant::now, &mut |departure| run(pool, &departure));
+                scheduler.tick(Instant::now, &mut |dispatch| run(pool, &dispatch));
                 thread::yield_now();
             }
         });
@@ -411,8 +416,8 @@ fn cross_claim_race_check() {
                         let mut spins = 0u64;
                         loop {
                             match ticket.poll(&mut cx) {
-                                Poll::Ready(Outcome::Done(answer)) => {
-                                    assert_eq!(*answer, payload + 1);
+                                Poll::Ready(Outcome::Done(response)) => {
+                                    assert_eq!(*response, payload + 1);
                                     break;
                                 }
                                 Poll::Ready(_) => panic!("not done"),
@@ -435,23 +440,23 @@ fn cross_claim_race_check() {
 }
 
 /// A promotion after the ticket saw its request finished does nothing: a finished request goes
-/// nowhere, and the word keeps the urgency it finished with.
+/// nowhere, and the word keeps the priority it finished with.
 #[test]
 fn promote_after_a_finish_is_a_no_op() {
     let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 2, Policy::for_slots(1));
     let now = Instant::now();
     let mut ticket = pool.submit(Submission::new(
-        Profile::write().with_urgency(Urgency::Deferred),
+        Profile::write().with_priority(Priority::Background),
         1,
     ));
-    scheduler.pass(now, &mut |departure| run(&pool, &departure));
-    scheduler.pass(now, &mut |departure| run(&pool, &departure));
+    scheduler.tick(now, &mut |dispatch| run(&pool, &dispatch));
+    scheduler.tick(now, &mut |dispatch| run(&pool, &dispatch));
     assert!(matches!(
         ticket.poll(&mut Context::from_waker(Waker::noop())),
         Poll::Ready(Outcome::Done(_))
     ));
-    ticket.promote(Urgency::Critical);
-    assert_eq!(ticket.profile().urgency(), Urgency::Deferred);
+    ticket.promote(Priority::Critical);
+    assert_eq!(ticket.profile().priority(), Priority::Background);
     assert_eq!(ticket.state(), State::Done);
     drop(ticket);
 }

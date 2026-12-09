@@ -29,18 +29,18 @@ use crate::{
     Scheduler,
     Submission,
     profile::{
+        Priority,
         Profile,
-        Urgency,
     },
 };
 
 type Pooled = Pool<(), u32>;
 
-/// A request rides a trip for its key however long ago it left, so no test leans on how fast
-/// it runs.
+/// A request follows a group for its key however long ago it started, so no test leans on how
+/// fast it runs.
 fn policy(slots: u16) -> Policy {
     Policy {
-        ride_window: [Duration::from_secs(3_600); 4],
+        coalesce_window: [Duration::from_secs(3_600); 4],
         ..Policy::for_slots(slots)
     }
 }
@@ -49,22 +49,22 @@ fn pool(slots: u16, requests: u16) -> (Pooled, Scheduler<(), u32>) {
     Pool::new(slots, requests, policy(slots))
 }
 
-fn pass(scheduler: &mut Scheduler<(), u32>) {
-    scheduler.pass(Instant::now(), &mut |_| {
+fn tick(scheduler: &mut Scheduler<(), u32>) {
+    scheduler.tick(Instant::now(), &mut |_| {
         unreachable!("a layer enters: nothing is dispatched")
     });
 }
 
 /// What a request asks: a read, keyed by its tens, so forty to forty-nine are one piece of
-/// work. A thousand and over carries no key, and nine hundred and over is opportunistic.
-fn describe(request: &u32) -> Submission<()> {
+/// work. A thousand and over carries no key, and nine hundred and over is best-effort.
+fn classify(request: &u32) -> Submission<()> {
     let profile = match *request {
-        900..1_000 => Profile::read().with_urgency(Urgency::Opportunistic),
+        900..1_000 => Profile::read().with_priority(Priority::BestEffort),
         _ => Profile::read(),
     };
     match *request {
         1_000.. => Submission::from(profile),
-        _ => Submission::from(profile).keyed(u64::from(request / 10) + 1),
+        _ => Submission::from(profile).with_key(u64::from(request / 10) + 1),
     }
 }
 
@@ -77,8 +77,8 @@ fn share(pool: &Pooled) -> (Sharing, Arc<Seen>) {
         seen: Arc::clone(&seen),
         ready: false,
     };
-    let describe: fn(&u32) -> Submission<()> = describe;
-    (ShareLayer::new(pool.clone(), describe).layer(inner), seen)
+    let classify: fn(&u32) -> Submission<()> = classify;
+    (ShareLayer::new(pool.clone(), classify).layer(inner), seen)
 }
 
 #[test]
@@ -90,20 +90,20 @@ fn requests_with_one_key_share_one_call() {
     let mut first = call(&mut service, 42);
     let mut second = call(&mut service, 44);
     let mut third = call(&mut service, 46);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert!(first.as_mut().poll(&mut cx()).is_pending());
     assert!(second.as_mut().poll(&mut cx()).is_pending());
     assert!(third.as_mut().poll(&mut cx()).is_pending());
     assert_eq!(*seen.called.lock().unwrap(), [42], "the first leads");
-    assert_eq!(pool.ledger().busy(), 1, "and one slot does for the three");
+    assert_eq!(pool.status().busy(), 1, "and one slot does for the three");
 
     seen.held.store(false, Ordering::SeqCst);
     assert_eq!(first.as_mut().poll(&mut cx()), Poll::Ready(Ok(84)));
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(second.as_mut().poll(&mut cx()), Poll::Ready(Ok(84)));
     assert_eq!(third.as_mut().poll(&mut cx()), Poll::Ready(Ok(84)));
     assert_eq!(*seen.called.lock().unwrap(), [42], "called once");
-    assert_eq!(pool.ledger().busy(), 0);
+    assert_eq!(pool.status().busy(), 0);
 }
 
 #[test]
@@ -113,18 +113,18 @@ fn a_request_that_comes_while_the_leader_is_under_way_reads_its_response() {
     seen.held.store(true, Ordering::SeqCst);
 
     let mut first = call(&mut service, 42);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert!(first.as_mut().poll(&mut cx()).is_pending());
     assert_eq!(*seen.called.lock().unwrap(), [42]);
 
     let mut late = call(&mut service, 44);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert!(late.as_mut().poll(&mut cx()).is_pending());
-    assert_eq!(pool.ledger().busy(), 1, "aboard the trip in flight");
+    assert_eq!(pool.status().busy(), 1, "joined the group in flight");
 
     seen.held.store(false, Ordering::SeqCst);
     assert_eq!(first.as_mut().poll(&mut cx()), Poll::Ready(Ok(84)));
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(late.as_mut().poll(&mut cx()), Poll::Ready(Ok(84)));
     assert_eq!(*seen.called.lock().unwrap(), [42]);
 }
@@ -139,7 +139,7 @@ fn requests_with_different_keys_or_none_each_call() {
     // No key: the same request twice is two pieces of work.
     let mut one = call(&mut service, 1_000);
     let mut other = call(&mut service, 1_000);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(forties.as_mut().poll(&mut cx()), Poll::Ready(Ok(84)));
     assert_eq!(fifties.as_mut().poll(&mut cx()), Poll::Ready(Ok(104)));
     assert_eq!(one.as_mut().poll(&mut cx()), Poll::Ready(Ok(2_000)));
@@ -147,8 +147,8 @@ fn requests_with_different_keys_or_none_each_call() {
     let mut called = seen.called.lock().unwrap().clone();
     called.sort_unstable();
     assert_eq!(called, [42, 52, 1_000, 1_000]);
-    pass(&mut scheduler);
-    assert_eq!(pool.ledger().busy(), 0);
+    tick(&mut scheduler);
+    assert_eq!(pool.status().busy(), 0);
 }
 
 #[test]
@@ -159,20 +159,20 @@ fn when_the_leaders_call_fails_the_rest_ask_again() {
     // `Double` fails an odd request.
     let mut first = call(&mut service, 41);
     let mut second = call(&mut service, 42);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(
         first.as_mut().poll(&mut cx()),
         Poll::Ready(Err(Error::Service("odd"))),
         "the error is the leader's own"
     );
-    pass(&mut scheduler);
-    // Nothing to read, so it enters again, and leads at the next pass.
+    tick(&mut scheduler);
+    // Nothing to read, so it enters again, and leads at the next tick.
     assert!(second.as_mut().poll(&mut cx()).is_pending());
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(second.as_mut().poll(&mut cx()), Poll::Ready(Ok(84)));
     assert_eq!(*seen.called.lock().unwrap(), [41, 42]);
-    pass(&mut scheduler);
-    assert_eq!(pool.ledger().busy(), 0);
+    tick(&mut scheduler);
+    assert_eq!(pool.status().busy(), 0);
 }
 
 #[test]
@@ -183,22 +183,22 @@ fn when_the_leader_goes_away_the_next_request_leads() {
 
     let mut first = call(&mut service, 42);
     let mut second = call(&mut service, 44);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert!(first.as_mut().poll(&mut cx()).is_pending());
     assert!(second.as_mut().poll(&mut cx()).is_pending());
     assert_eq!(*seen.called.lock().unwrap(), [42]);
 
-    // A read's trip is led again when its leader goes, by the policy's default.
+    // A read's group is led again when its leader goes, by the policy's default.
     drop(first);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert!(second.as_mut().poll(&mut cx()).is_pending());
     assert_eq!(*seen.called.lock().unwrap(), [42, 44], "the second calls");
-    assert_eq!(pool.ledger().busy(), 1, "on the slot the trip held");
+    assert_eq!(pool.status().busy(), 1, "on the slot the group held");
 
     seen.held.store(false, Ordering::SeqCst);
     assert_eq!(second.as_mut().poll(&mut cx()), Poll::Ready(Ok(88)));
-    pass(&mut scheduler);
-    assert_eq!(pool.ledger().busy(), 0);
+    tick(&mut scheduler);
+    assert_eq!(pool.status().busy(), 0);
 }
 
 #[test]
@@ -208,20 +208,20 @@ fn a_response_dropped_while_it_waits_leaves_the_queue() {
     seen.held.store(true, Ordering::SeqCst);
 
     let mut holder = call(&mut service, 42);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert!(holder.as_mut().poll(&mut cx()).is_pending());
-    // Another key, so it waits for the slot and rides nothing.
+    // Another key, so it waits for the slot and follows nothing.
     let mut waiting = call(&mut service, 52);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert!(waiting.as_mut().poll(&mut cx()).is_pending());
     drop(waiting);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
 
     seen.held.store(false, Ordering::SeqCst);
     assert_eq!(holder.as_mut().poll(&mut cx()), Poll::Ready(Ok(84)));
-    pass(&mut scheduler);
-    pass(&mut scheduler);
-    assert_eq!(pool.ledger().busy(), 0, "nobody was granted the slot");
+    tick(&mut scheduler);
+    tick(&mut scheduler);
+    assert_eq!(pool.status().busy(), 0, "nobody was granted the slot");
     assert_eq!(
         *seen.called.lock().unwrap(),
         [42],
@@ -231,9 +231,9 @@ fn a_response_dropped_while_it_waits_leaves_the_queue() {
     // Both places in the table are free again.
     let mut one = call(&mut service, 62);
     let mut two = call(&mut service, 72);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(one.as_mut().poll(&mut cx()), Poll::Ready(Ok(124)));
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(two.as_mut().poll(&mut cx()), Poll::Ready(Ok(144)));
 }
 
@@ -242,15 +242,15 @@ fn a_response_never_polled_gives_up_what_it_was_given() {
     let (pool, mut scheduler) = pool(1, 8);
     let (mut service, seen) = share(&pool);
 
-    // Granted the lead of its trip, and dropped unpolled: the trip is lost, and nobody else
-    // is aboard to lead it.
+    // Made the leader of its group, and dropped unpolled: the group is lost, and nobody else
+    // has joined to lead it.
     let unpolled = call(&mut service, 42);
-    pass(&mut scheduler);
-    assert_eq!(pool.ledger().busy(), 1);
+    tick(&mut scheduler);
+    assert_eq!(pool.status().busy(), 1);
     drop(unpolled);
-    pass(&mut scheduler);
-    pass(&mut scheduler);
-    assert_eq!(pool.ledger().busy(), 0);
+    tick(&mut scheduler);
+    tick(&mut scheduler);
+    assert_eq!(pool.status().busy(), 0);
     assert!(
         seen.called.lock().unwrap().is_empty(),
         "never called for it"
@@ -265,7 +265,7 @@ fn a_pool_with_no_room_for_the_request_says_so() {
     seen.held.store(true, Ordering::SeqCst);
 
     let mut holder = call(&mut service, 42);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert!(holder.as_mut().poll(&mut cx()).is_pending());
     let mut second = call(&mut service, 52);
     assert_eq!(
@@ -276,20 +276,20 @@ fn a_pool_with_no_room_for_the_request_says_so() {
 }
 
 #[test]
-fn work_the_pool_turns_away_says_so() {
+fn work_the_pool_rejects_says_so() {
     let (pool, mut scheduler) = pool(1, 8);
     let (mut service, seen) = share(&pool);
     seen.held.store(true, Ordering::SeqCst);
 
     let mut holder = call(&mut service, 42);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert!(holder.as_mut().poll(&mut cx()).is_pending());
-    // Opportunistic work is not queued: with no room it is turned away.
+    // Best-effort work is not queued: with no room it is rejected.
     let mut spare = call(&mut service, 950);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(
         spare.as_mut().poll(&mut cx()),
-        Poll::Ready(Err(Error::Refused))
+        Poll::Ready(Err(Error::Rejected))
     );
     assert_eq!(*seen.called.lock().unwrap(), [42], "never called for it");
 }
@@ -306,7 +306,7 @@ fn the_service_polled_ready_is_the_one_called() {
         !service.get_ref().ready,
         "what is left behind was not polled"
     );
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert_eq!(first.as_mut().poll(&mut cx()), Poll::Ready(Ok(84)));
     assert_eq!(second.as_mut().poll(&mut cx()), Poll::Ready(Ok(104)));
 }
@@ -317,7 +317,7 @@ fn a_response_polled_after_it_resolved_panics() {
     let (pool, mut scheduler) = pool(1, 8);
     let (mut service, _seen) = share(&pool);
     let mut response = call(&mut service, 42);
-    pass(&mut scheduler);
+    tick(&mut scheduler);
     assert!(response.as_mut().poll(&mut cx()).is_ready());
     let _ = response.as_mut().poll(&mut cx());
 }

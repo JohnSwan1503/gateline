@@ -1,32 +1,32 @@
-//! The models side by side, through the tokio driver: `cargo bench --bench models --features
+//! The workloads side by side, through the tokio driver: `cargo bench --bench workloads --features
 //! tokio`. Tasks on a multi-thread runtime each take a slot, hold it across one yield, and give
 //! it back, as work that awaits something under its slot does.
 //!
 //! The pool's three ways in, each under both tokio drivers:
 //!
-//! - `lease`: `Pool::lease`; the caller runs under the slot.
+//! - `acquire`: `Pool::acquire`; the caller runs under the slot.
 //! - `enter`: `Pool::enter` with a key of the caller's own, so every caller leads.
-//! - `dispatch`: `Pool::submit`, and a runner task the dispatch closure spawns per departure.
+//! - `dispatch`: `Pool::submit`, and a runner task the dispatch closure spawns per dispatch.
 //!
 //! What each is read against:
 //!
 //! - `bare`: the loop with no primitive in it, one yield an operation: the column's floor.
-//! - `semaphore`: `tokio::sync::Semaphore`, which orders nothing by urgency.
+//! - `semaphore`: `tokio::sync::Semaphore`, which orders nothing by priority.
 //! - `baton`: a fair permit at its least, a counter and a lock-free queue of waiters: what a
 //!   handover costs on this runtime with nothing else decided.
 //! - `stack: flight`: what a user writes in place of `enter`: a semaphore, and a map of keys in
 //!   flight behind a mutex, each a shared once-cell. `stack: flight, sharded` is the same with
 //!   the map in sixty-four parts, a mutex each, as a concurrent map has.
 //! - `stack: oneshot` and `stack: join`: what a user writes in place of `submit`: a semaphore, a
-//!   task spawned to do the work under the permit, and its answer back through a oneshot channel
+//!   task spawned to do the work under the permit, and its response back through a oneshot channel
 //!   or the task's own handle.
 //! - `spawn, join`: a task spawned to do the work and awaited, with no permit: the floor for
 //!   work that a runner performs.
 //!
 //! And rows whose callers share: `enter, pairs`, `stack: flight, pairs` and `stack: flight,
 //! sharded, pairs` are the same loops with two tasks for each key, so a caller finds its key in
-//! flight about as often as not, and then waits for that flight's answer in place of running
-//! the work. The pool gives a caller that leads at once no trip, and the scheduler gives it
+//! flight about as often as not, and then waits for that flight's response in place of running
+//! the work. The pool gives a caller that leads at once no group, and the scheduler gives it
 //! one when the other comes to share: a counting build says how often, as `adopted`. The
 //! `fours` rows have four tasks for each key, and the `herd` rows every task on one key.
 //! `dispatch, pairs` is two tasks for each key under `Pool::submit`, a runner doing the work
@@ -34,34 +34,34 @@
 //! in a spawned task.
 //!
 //! And batched reads, the dataloader shape: every task asks for an id of its own under one
-//! group key, with a profile that batches, and a runner answers everyone aboard after one
-//! yield. `batch` leaves the policy's hold at zero, so a batch is whoever came while a trip
-//! waited for a slot; `batch, full` holds a trip until every task is aboard or a millisecond
-//! has gone. `stack: batcher` is what a user writes instead: a channel into one task that
-//! takes what is waiting, and runs it under a permit in a task of its own, with a oneshot back
-//! to each caller; `stack: batcher, full` waits for every task or a millisecond.
+//! group key, with a profile that batches, and after one yield a runner responds to everyone who
+//! joined. `batch` leaves the policy's linger at zero, so a batch is whoever came while a group
+//! waited for a slot; `batch, full` lets a group linger until every task has joined or a
+//! millisecond has gone. `stack: batcher` is what a user writes instead: a channel into one task
+//! that takes what is waiting, and runs it under a permit in a task of its own, with a oneshot
+//! back to each caller; `stack: batcher, full` waits for every task or a millisecond.
 //!
-//! The last column, `aboard`, is operations for each time the work ran, for the rows that
+//! The last column, `joined`, is operations for each time the work ran, for the rows that
 //! share it: callers a flight, members a batch.
 //!
 //! And rows that switch a part of a pool row off: `enter, unkeyed` shares nothing, `dispatch,
-//! inline` completes each trip inside the dispatch closure with no runner, and `dispatch,
-//! runners` hands departures to tasks that live as long as the pool. `dispatch, shared` is the
+//! inline` completes each group inside the dispatch closure with no runner, and `dispatch,
+//! runners` hands dispatches to tasks that live as long as the pool. `dispatch, shared` is the
 //! combining driver with a dispatch closure any number of callers may call at once.
 //!
 //! `share` and `share, pairs` are `enter` and `enter, pairs` through `Pool::share`, which takes
-//! the turns for the caller and hands each a clone of the answer.
+//! what each enter resolves to for the caller and hands each a clone of the response.
 //!
-//! With the `tower` feature too, `lease, tower layer` and `enter, tower layer`: the same loops
+//! With the `tower` feature too, `acquire, tower layer` and `enter, tower layer`: the same loops
 //! through `gateline::tower::Admit` and `gateline::tower::Share` around a service that yields
 //! once.
 //!
-//! In a build made with `--cfg rivals`, the crates a user would reach for, each in the same
-//! loop: `crate: async-lock`, `crate: asyncband`, `crate: saa` and `crate: tower limit` in
-//! place of `lease`, and `crate: asyncband flight` in place of `enter`, with `crate: asyncband
-//! flight, pairs`, `fours` and `herd` for callers that share a key, and `crate: dataloader` in
-//! place of a batched `submit`. No other build compiles them; `models/rivals.rs` has the rows,
-//! and what each crate does with a waiter.
+//! In a build made with `--cfg gateline_baselines`, the crates a user would reach for, each in
+//! the same loop: `crate: async-lock`, `crate: asyncband`, `crate: saa` and `crate: tower limit`
+//! in place of `acquire`, and `crate: asyncband flight` in place of `enter`, with
+//! `crate: asyncband flight, pairs`, `fours` and `herd` for callers that share a key, and
+//! `crate: dataloader` in place of a batched `submit`. No other build compiles them;
+//! `workloads/baselines.rs` has the rows, and what each crate does with a waiter.
 //!
 //! With one caller, where the scheduler sleeps between requests; with two callers for one slot;
 //! and with sixteen, for a slot each and for four. `ns/op` is wall time over operations, all
@@ -74,10 +74,11 @@
 //! Words after `--` pick rows by a part of their name, or all of it after `=`; a word like
 //! `16/4` picks a column. `WORKERS`, `ROUNDS` and `OPS` in the environment change the defaults.
 //!
-//! Built with `--cfg probe`, against a tokio that counts, a second line gives what happened per
-//! operation; see `probe`. `benches/study/counted.sh` makes that build, and
-//! `benches/study/README.md` says what the rows were made to find out. `benches/study/variants.py
-//! plain rivals=rivals` builds this file with and without the crates and runs the two in turn.
+//! Built with `--cfg gateline_probe`, against a tokio that counts, a second line gives what
+//! happened per operation; see `probe`. `benches/study/counted.sh` makes that build, and
+//! `benches/study/README.md` says what the rows were made to find out.
+//! `benches/study/variants.py plain baselines=gateline_baselines` builds this file with and
+//! without the crates and runs the two in turn.
 
 use std::{
     collections::HashMap,
@@ -109,21 +110,21 @@ use std::{
 };
 
 use gateline::{
-    Departure,
+    Dispatch,
+    Entered,
     Error,
     Outcome,
     Policy,
     Pool,
     Scheduler,
     Submission,
-    Turn,
     driver,
     profile::{
-        Effect,
+        Access,
         Hold,
+        Priority,
         Profile,
         Sharing,
-        Urgency,
     },
 };
 use tokio::{
@@ -220,8 +221,8 @@ fn usage() -> Usage {
 }
 
 /// What happened, counted: by the pool, by the runtime, and by the tasks themselves. Only in a
-/// build made with `--cfg probe`, against a tokio patched to count.
-#[cfg(probe)]
+/// build made with `--cfg gateline_probe`, against a tokio patched to count.
+#[cfg(gateline_probe)]
 mod probe {
     use std::{
         future::Future,
@@ -384,11 +385,11 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    #[cfg(probe)]
+    #[cfg(gateline_probe)]
     {
         tokio::spawn(probe::Probed::new(future))
     }
-    #[cfg(not(probe))]
+    #[cfg(not(gateline_probe))]
     {
         tokio::spawn(future)
     }
@@ -402,17 +403,17 @@ struct Round {
     cpu: Duration,
     sys: Duration,
     sleeps: u64,
-    /// How many times the work ran, for a row whose callers share it: flights, trips or
+    /// How many times the work ran, for a row whose callers share it: flights, groups or
     /// batches. Zero for a row that does not say.
     ran: u64,
-    #[cfg(probe)]
+    #[cfg(gateline_probe)]
     counts: probe::Counts,
 }
 
 /// The span of a round, begun.
 struct Meter {
     usage: Usage,
-    #[cfg(probe)]
+    #[cfg(gateline_probe)]
     counts: probe::Counts,
     began: Instant,
 }
@@ -421,7 +422,7 @@ impl Meter {
     fn begin() -> Meter {
         Meter {
             usage: usage(),
-            #[cfg(probe)]
+            #[cfg(gateline_probe)]
             counts: probe::snapshot(),
             began: Instant::now(),
         }
@@ -437,7 +438,7 @@ impl Meter {
             sys: after.sys.saturating_sub(self.usage.sys),
             sleeps: after.sleeps - self.usage.sleeps,
             ran: 0,
-            #[cfg(probe)]
+            #[cfg(gateline_probe)]
             counts: probe::snapshot().since(&self.counts),
         }
     }
@@ -473,11 +474,11 @@ where
 
 /// The tokio driver, of one kind or the other. The combining one's callers call `dispatch`
 /// too, at once, so it is a closure any thread may call.
-fn drive<P: Send + 'static, A: Send + 'static>(
+fn drive<Req: Send + 'static, Res: Send + 'static>(
     combining: bool,
-    pool: Pool<P, A>,
-    scheduler: Scheduler<P, A>,
-    dispatch: impl Fn(Departure) + Send + Sync + 'static,
+    pool: Pool<Req, Res>,
+    scheduler: Scheduler<Req, Res>,
+    dispatch: impl Fn(Dispatch) + Send + Sync + 'static,
 ) -> driver::tokio::Handle {
     if combining {
         driver::tokio::spawn_combining(pool, scheduler, dispatch)
@@ -592,7 +593,7 @@ impl Fifo {
 /// A fair permit at its least. The count of permits goes below zero by the number of waiters;
 /// a waiter leaves its waker in a cell of its own and queues its number; whoever gives a permit
 /// back to a count below zero takes the first waiter off the queue and hands it the permit.
-/// Two atomic instructions with room, as a lease's fast path is, and one wake a handover.
+/// Two atomic instructions with room, as an acquire's fast path is, and one wake a handover.
 struct Baton {
     permits: AtomicIsize,
     waiting: Fifo,
@@ -680,14 +681,14 @@ type Part = Mutex<HashMap<u64, Arc<OnceCell<u64>>>>;
 struct Flights {
     permits: Semaphore,
     /// The keys in flight, in as many parts as the row asks: one, or a part by key.
-    flying: Box<[Part]>,
+    in_flight: Box<[Part]>,
 }
 
 impl Flights {
     fn new(slots: u16, parts: usize) -> Flights {
         Flights {
             permits: Semaphore::new(usize::from(slots)),
-            flying: (0..parts).map(|_| Mutex::new(HashMap::new())).collect(),
+            in_flight: (0..parts).map(|_| Mutex::new(HashMap::new())).collect(),
         }
     }
 
@@ -699,10 +700,16 @@ impl Flights {
     /// task spawned for it, and awaited under the permit, if `spawned`.
     async fn lookup_noting(&self, key: u64, spawned: bool, ran: &mut u64) -> u64 {
         // By the key's high bits after a multiply, as a hash map picks a bucket.
-        let part = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize % self.flying.len();
-        let flying = &self.flying[part];
-        let flight = Arc::clone(flying.lock().expect("unpoisoned").entry(key).or_default());
-        let answer = *flight
+        let part = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize % self.in_flight.len();
+        let in_flight = &self.in_flight[part];
+        let flight = Arc::clone(
+            in_flight
+                .lock()
+                .expect("unpoisoned")
+                .entry(key)
+                .or_default(),
+        );
+        let response = *flight
             .get_or_init(|| async {
                 let _permit = self.permits.acquire().await.expect("open");
                 *ran += 1;
@@ -719,15 +726,15 @@ impl Flights {
                 key
             })
             .await;
-        // Landed: the next caller for the key flies again.
-        let mut flying = flying.lock().expect("unpoisoned");
-        if flying
+        // Finished: the next caller for the key leads a flight again.
+        let mut in_flight = in_flight.lock().expect("unpoisoned");
+        if in_flight
             .get(&key)
             .is_some_and(|now| Arc::ptr_eq(now, &flight))
         {
-            flying.remove(&key);
+            in_flight.remove(&key);
         }
-        answer
+        response
     }
 }
 
@@ -789,8 +796,8 @@ fn share_pairs(tasks: u64, slots: u16, combining: bool) -> Round {
     share_sharing(tasks, slots, combining, 2)
 }
 
-/// `Pool::share` in the loop of `enter`, with `per` tasks for each key: the same turns, taken
-/// by the pool, and a clone of the answer for each caller.
+/// `Pool::share` in the loop of `enter`, with `per` tasks for each key: what the same enters
+/// resolve to, taken by the pool, and a clone of the response for each caller.
 fn share_sharing(tasks: u64, slots: u16, combining: bool, per: u64) -> Round {
     runtime().block_on(async {
         let (pool, scheduler) = Pool::<u64, u64>::new(slots, 256, Policy::for_slots(slots));
@@ -806,7 +813,7 @@ fn share_sharing(tasks: u64, slots: u16, combining: bool, per: u64) -> Round {
                 let mut led = 0;
                 for _ in 0..ops() {
                     loop {
-                        let asked = Submission::new(Profile::read(), key).keyed(key);
+                        let asked = Submission::new(Profile::read(), key).with_key(key);
                         let work = |_| {
                             led += 1;
                             async move {
@@ -815,12 +822,12 @@ fn share_sharing(tasks: u64, slots: u16, combining: bool, per: u64) -> Round {
                             }
                         };
                         match pool.share(asked, work).await {
-                            Ok(answer) => {
-                                assert_eq!(answer, key);
+                            Ok(response) => {
+                                assert_eq!(response, key);
                                 break;
                             }
                             Err(Error::Full) => yield_now().await,
-                            Err(Error::Refused) => panic!("a read is not refused"),
+                            Err(Error::Rejected) => panic!("a read is not rejected"),
                         }
                     }
                 }
@@ -896,7 +903,7 @@ fn spawn_join(tasks: u64, _: u16, _: bool) -> Round {
 }
 
 /// What a user writes in place of `Pool::submit`: take a permit, spawn a task to do the work
-/// under it, and await the answer it sends back.
+/// under it, and await the response it sends back.
 fn stack_oneshot(tasks: u64, slots: u16, _: bool) -> Round {
     runtime().block_on(async {
         let permits = Arc::new(Semaphore::new(usize::from(slots)));
@@ -905,13 +912,13 @@ fn stack_oneshot(tasks: u64, slots: u16, _: bool) -> Round {
             async move {
                 for _ in 0..ops() {
                     let permit = Arc::clone(&permits).acquire_owned().await.expect("open");
-                    let (answer, answered) = oneshot::channel();
+                    let (response, responded) = oneshot::channel();
                     tokio::spawn(async move {
                         yield_now().await;
-                        let _ = answer.send(task);
+                        let _ = response.send(task);
                         drop(permit);
                     });
-                    assert_eq!(answered.await.expect("answered"), task);
+                    assert_eq!(responded.await.expect("responded to"), task);
                 }
             }
         })
@@ -919,7 +926,7 @@ fn stack_oneshot(tasks: u64, slots: u16, _: bool) -> Round {
     })
 }
 
-/// The same, with the answer back through the task's own handle.
+/// The same, with the response back through the task's own handle.
 fn stack_join(tasks: u64, slots: u16, _: bool) -> Round {
     runtime().block_on(async {
         let permits = Arc::new(Semaphore::new(usize::from(slots)));
@@ -941,14 +948,14 @@ fn stack_join(tasks: u64, slots: u16, _: bool) -> Round {
     })
 }
 
-/// How a `dispatch` row runs its trips.
+/// How a `dispatch` row runs its groups.
 #[derive(Clone, Copy)]
 enum Runner {
-    /// A task spawned per departure, which yields under the slot.
+    /// A task spawned per dispatch, which yields under the slot.
     Spawned,
-    /// No runner: the dispatch closure answers and completes, with no yield.
+    /// No runner: the dispatch closure responds and completes, with no yield.
     Inline,
-    /// Tasks that live as long as the pool, a departure sent to each in turn.
+    /// Tasks that live as long as the pool, a dispatch sent to each in turn.
     Kept,
 }
 
@@ -956,23 +963,23 @@ fn dispatch_with(tasks: u64, slots: u16, combining: bool, runner: Runner) -> Rou
     runtime().block_on(async {
         let (pool, scheduler) = Pool::<u64, u64>::new(slots, 256, Policy::for_slots(slots));
         let run = pool.clone();
-        let perform = |pool: &Pool<u64, u64>, departure: &Departure| {
-            for member in pool.members(departure) {
+        let perform = |pool: &Pool<u64, u64>, dispatch: &Dispatch| {
+            for member in pool.members(dispatch) {
                 if let Some(payload) = pool.payload(member) {
-                    let _ = pool.answer(member, payload);
+                    let _ = pool.respond(member, payload);
                 }
             }
-            pool.complete(departure);
+            pool.complete(dispatch);
         };
-        let mut kept: Vec<mpsc::UnboundedSender<Departure>> = Vec::new();
+        let mut kept: Vec<mpsc::UnboundedSender<Dispatch>> = Vec::new();
         if let Runner::Kept = runner {
             for _ in 0..usize::from(slots).min(workers()) {
-                let (send, mut departures) = mpsc::unbounded_channel::<Departure>();
+                let (send, mut dispatches) = mpsc::unbounded_channel::<Dispatch>();
                 let pool = pool.clone();
                 tokio::spawn(async move {
-                    while let Some(departure) = departures.recv().await {
+                    while let Some(dispatch) = dispatches.recv().await {
                         yield_now().await;
-                        perform(&pool, &departure);
+                        perform(&pool, &dispatch);
                     }
                 });
                 kept.push(send);
@@ -983,18 +990,18 @@ fn dispatch_with(tasks: u64, slots: u16, combining: bool, runner: Runner) -> Rou
             combining,
             pool.clone(),
             scheduler,
-            move |departure| match runner {
+            move |dispatch| match runner {
                 Runner::Spawned => {
                     let pool = run.clone();
                     tokio::spawn(async move {
                         yield_now().await;
-                        perform(&pool, &departure);
+                        perform(&pool, &dispatch);
                     });
                 }
-                Runner::Inline => perform(&run, &departure),
+                Runner::Inline => perform(&run, &dispatch),
                 Runner::Kept => {
                     let turn = turn.fetch_add(1, Ordering::Relaxed) % kept.len();
-                    let _ = kept[turn].send(departure);
+                    let _ = kept[turn].send(dispatch);
                 }
             },
         );
@@ -1034,7 +1041,7 @@ fn dispatch_kept(tasks: u64, slots: u16, combining: bool) -> Round {
     dispatch_with(tasks, slots, combining, Runner::Kept)
 }
 
-fn lease(tasks: u64, slots: u16, combining: bool) -> Round {
+fn acquire(tasks: u64, slots: u16, combining: bool) -> Round {
     runtime().block_on(async {
         let (pool, scheduler) = Pool::<(), ()>::new(slots, 256, Policy::for_slots(slots));
         let handle = drive(combining, pool.clone(), scheduler, |_| {
@@ -1044,15 +1051,15 @@ fn lease(tasks: u64, slots: u16, combining: bool) -> Round {
             let pool = pool.clone();
             async move {
                 for _ in 0..ops() {
-                    let lease = loop {
-                        match pool.lease(Profile::write()).await {
-                            Ok(lease) => break lease,
+                    let permit = loop {
+                        match pool.acquire(Profile::write()).await {
+                            Ok(permit) => break permit,
                             Err(Error::Full) => yield_now().await,
-                            Err(Error::Refused) => panic!("not refused"),
+                            Err(Error::Rejected) => panic!("not rejected"),
                         }
                     };
                     yield_now().await;
-                    drop(lease);
+                    drop(permit);
                 }
             }
         })
@@ -1076,15 +1083,15 @@ fn enter_with(tasks: u64, slots: u16, combining: bool, keyed: bool) -> Round {
                 for _ in 0..ops() {
                     loop {
                         let asked = Submission::new(Profile::read(), key);
-                        let asked = if keyed { asked.keyed(key) } else { asked };
+                        let asked = if keyed { asked.with_key(key) } else { asked };
                         match pool.enter(asked).await {
-                            Turn::Lead(lead) => {
+                            Entered::Leader(leader) => {
                                 yield_now().await;
-                                let _ = lead.answer(key);
-                                lead.finish();
+                                let _ = leader.respond(key);
+                                leader.finish();
                                 break;
                             }
-                            Turn::Full => yield_now().await,
+                            Entered::Full => yield_now().await,
                             _ => panic!("a key of its own: it leads"),
                         }
                     }
@@ -1115,8 +1122,8 @@ fn enter_herd(tasks: u64, slots: u16, combining: bool) -> Round {
 }
 
 /// `Pool::enter` with `per` tasks for each key. A caller whose key is not in flight leads, as
-/// in `enter`; one whose key is in flight is seated on that trip, and reads its leader's
-/// answer.
+/// in `enter`; one whose key is in flight is attached to that group, and reads its leader's
+/// response.
 fn enter_sharing(tasks: u64, slots: u16, combining: bool, per: u64) -> Round {
     runtime().block_on(async {
         let (pool, scheduler) = Pool::<u64, u64>::new(slots, 256, Policy::for_slots(slots));
@@ -1133,22 +1140,22 @@ fn enter_sharing(tasks: u64, slots: u16, combining: bool, per: u64) -> Round {
                 for _ in 0..ops() {
                     loop {
                         match pool
-                            .enter(Submission::new(Profile::read(), key).keyed(key))
+                            .enter(Submission::new(Profile::read(), key).with_key(key))
                             .await
                         {
-                            Turn::Lead(lead) => {
+                            Entered::Leader(leader) => {
                                 led += 1;
                                 yield_now().await;
-                                let _ = lead.answer(key);
-                                lead.finish();
+                                let _ = leader.respond(key);
+                                leader.finish();
                                 break;
                             }
-                            Turn::Done(answer) => {
-                                assert_eq!(*answer, key);
+                            Entered::Done(response) => {
+                                assert_eq!(*response, key);
                                 break;
                             }
-                            Turn::Full => yield_now().await,
-                            other => panic!("led or answered: {other:?}"),
+                            Entered::Full => yield_now().await,
+                            other => panic!("led or responded to: {other:?}"),
                         }
                     }
                 }
@@ -1162,24 +1169,24 @@ fn enter_sharing(tasks: u64, slots: u16, combining: bool, per: u64) -> Round {
     })
 }
 
-/// `Pool::submit` with two tasks for each key: a runner does the work once for whoever is
-/// aboard, and a caller that finds its key in flight reads that answer.
+/// `Pool::submit` with two tasks for each key: a runner does the work once for whoever has
+/// joined, and a caller that finds its key in flight reads that response.
 fn dispatch_pairs(tasks: u64, slots: u16, combining: bool) -> Round {
     runtime().block_on(async {
         let (pool, scheduler) = Pool::<u64, u64>::new(slots, 256, Policy::for_slots(slots));
         let run = pool.clone();
         let ran = Ran::default();
-        let trips = ran.clone();
-        let handle = drive(combining, pool.clone(), scheduler, move |departure| {
-            trips.add(1);
+        let groups = ran.clone();
+        let handle = drive(combining, pool.clone(), scheduler, move |dispatch| {
+            groups.add(1);
             let pool = run.clone();
             tokio::spawn(async move {
                 yield_now().await;
-                // One answer, in the leader's cell, which its riders read.
-                if let Some(key) = pool.payload(departure.leader) {
-                    let _ = pool.answer(departure.leader, key);
+                // One response, in the leader's cell, which its followers read.
+                if let Some(key) = pool.payload(dispatch.leader) {
+                    let _ = pool.respond(dispatch.leader, key);
                 }
-                pool.complete(&departure);
+                pool.complete(&dispatch);
             });
         });
         let round = timed(tasks, |task| {
@@ -1188,7 +1195,8 @@ fn dispatch_pairs(tasks: u64, slots: u16, combining: bool) -> Round {
                 let key = shared_key(task, 2);
                 for _ in 0..ops() {
                     let ticket = loop {
-                        let ticket = pool.submit(Submission::new(Profile::read(), key).keyed(key));
+                        let ticket =
+                            pool.submit(Submission::new(Profile::read(), key).with_key(key));
                         if ticket.index() != 0 {
                             break ticket;
                         }
@@ -1197,8 +1205,8 @@ fn dispatch_pairs(tasks: u64, slots: u16, combining: bool) -> Round {
                         yield_now().await;
                     };
                     match ticket.await {
-                        Outcome::Done(answer) => assert_eq!(*answer, key),
-                        other => panic!("answered: {other:?}"),
+                        Outcome::Done(response) => assert_eq!(*response, key),
+                        other => panic!("responded to: {other:?}"),
                     }
                 }
             }
@@ -1210,20 +1218,20 @@ fn dispatch_pairs(tasks: u64, slots: u16, combining: bool) -> Round {
     })
 }
 
-/// What a batched read asks for: read-only and brief, batched with whatever shares its key,
+/// What a batched read asks for: read and brief, batched with whatever shares its key,
 /// and waited on.
 const BATCHED: Profile = Profile::new(
-    Effect::ReadOnly,
+    Access::Read,
     Hold::Brief,
-    Sharing::Batchable,
-    Urgency::Interactive,
+    Sharing::Batch,
+    Priority::Interactive,
 );
 
 /// The one group every batched read here belongs to.
 const GROUP: u64 = 1;
 
-/// How long a `full` row holds a batch that is not full yet.
-const HOLD: Duration = Duration::from_millis(1);
+/// How long a `full` row lets a batch that is not full yet linger.
+const LINGER: Duration = Duration::from_millis(1);
 
 fn batch(tasks: u64, slots: u16, combining: bool) -> Round {
     batch_with(tasks, slots, combining, false)
@@ -1234,39 +1242,39 @@ fn batch_full(tasks: u64, slots: u16, combining: bool) -> Round {
 }
 
 /// Batched reads through `Pool::submit`: every task asks for an id of its own, under one group
-/// key, and a runner answers everyone aboard after one yield. With nothing held, a batch is
-/// whoever came while its trip waited for a slot. If `full`, the policy holds a trip until
-/// every task is aboard, or [`HOLD`] has gone.
+/// key, and after one yield a runner responds to everyone who joined. With no linger, a batch is
+/// whoever came while its group waited for a slot. If `full`, the policy lets a group linger until
+/// every task has joined, or [`LINGER`] has gone.
 fn batch_with(tasks: u64, slots: u16, combining: bool, full: bool) -> Round {
     runtime().block_on(async {
         let mut policy = Policy::for_slots(slots);
         if full {
-            policy.batch_hold = HOLD;
+            policy.batch_linger = LINGER;
         }
         let (pool, scheduler) = Pool::<u64, u64>::new(slots, 256, policy);
         let run = pool.clone();
         let ran = Ran::default();
-        let trips = ran.clone();
-        let handle = drive(combining, pool.clone(), scheduler, move |departure| {
-            trips.add(1);
+        let groups = ran.clone();
+        let handle = drive(combining, pool.clone(), scheduler, move |dispatch| {
+            groups.add(1);
             let pool = run.clone();
             tokio::spawn(async move {
-                // The one read, for everyone aboard.
+                // The one read, for everyone who joined.
                 yield_now().await;
-                for member in pool.members(&departure) {
+                for member in pool.members(&dispatch) {
                     if let Some(id) = pool.payload(member) {
-                        let _ = pool.answer(member, id);
+                        let _ = pool.respond(member, id);
                     }
                 }
-                pool.complete(&departure);
+                pool.complete(&dispatch);
             });
         });
         let round = timed(tasks, |task| {
             let pool = pool.clone();
             async move {
-                let asked = Submission::new(BATCHED, task).keyed(GROUP);
+                let asked = Submission::new(BATCHED, task).with_key(GROUP);
                 let asked = if full {
-                    asked.sharing_at_most(tasks as u16)
+                    asked.with_max_batch_size(tasks as u16)
                 } else {
                     asked
                 };
@@ -1281,8 +1289,8 @@ fn batch_with(tasks: u64, slots: u16, combining: bool, full: bool) -> Round {
                         yield_now().await;
                     };
                     match ticket.await {
-                        Outcome::Done(answer) => assert_eq!(*answer, task),
-                        other => panic!("answered: {other:?}"),
+                        Outcome::Done(response) => assert_eq!(*response, task),
+                        other => panic!("responded to: {other:?}"),
                     }
                 }
             }
@@ -1305,8 +1313,8 @@ fn stack_batcher_full(tasks: u64, slots: u16, _: bool) -> Round {
 /// What a user writes in place of a batched `Pool::submit`: a channel into one task, which
 /// takes a permit, then whatever is waiting by then, and runs that as one batch in a task of
 /// its own, with a oneshot back to each caller. So a batch grows while it waits for its
-/// permit, as a trip does while it waits for a slot. If `full`, it waits for every task to
-/// ask, or for [`HOLD`].
+/// permit, as a group does while it waits for a slot. If `full`, it waits for every task to
+/// ask, or for [`LINGER`].
 fn stack_batcher_with(tasks: u64, slots: u16, full: bool) -> Round {
     runtime().block_on(async {
         let (ask, mut asked) = mpsc::unbounded_channel::<(u64, oneshot::Sender<u64>)>();
@@ -1319,7 +1327,7 @@ fn stack_batcher_with(tasks: u64, slots: u16, full: bool) -> Round {
                 let permit = Arc::clone(&permits).acquire_owned().await.expect("open");
                 let mut batch = vec![first];
                 if full {
-                    let mut held = std::pin::pin!(tokio::time::sleep(HOLD));
+                    let mut held = std::pin::pin!(tokio::time::sleep(LINGER));
                     while batch.len() < tasks as usize {
                         let next = poll_fn(|cx| match asked.poll_recv(cx) {
                             Poll::Ready(next) => Poll::Ready(next),
@@ -1339,8 +1347,8 @@ fn stack_batcher_with(tasks: u64, slots: u16, full: bool) -> Round {
                 tokio::spawn(async move {
                     // The one read, for everyone in the batch.
                     yield_now().await;
-                    for (id, answer) in batch {
-                        let _ = answer.send(id);
+                    for (id, response) in batch {
+                        let _ = response.send(id);
                     }
                     drop(permit);
                 });
@@ -1351,9 +1359,9 @@ fn stack_batcher_with(tasks: u64, slots: u16, full: bool) -> Round {
             let ask = ask.clone();
             async move {
                 for _ in 0..ops() {
-                    let (answer, answered) = oneshot::channel();
-                    ask.send((task, answer)).expect("the batcher runs");
-                    assert_eq!(answered.await.expect("answered"), task);
+                    let (response, responded) = oneshot::channel();
+                    ask.send((task, response)).expect("the batcher runs");
+                    assert_eq!(responded.await.expect("responded to"), task);
                 }
             }
         })
@@ -1370,7 +1378,7 @@ fn enter_unkeyed(tasks: u64, slots: u16, combining: bool) -> Round {
 
 /// The pool as a tower layer: `gateline::tower::Admit` around a service that yields once,
 /// each task with a clone of it, as `crate: tower limit` has tower's own limit around the same
-/// service. A lease, a clone of the pool's handle a request, and the service's future inside
+/// service. An acquire, a clone of the pool's handle a request, and the service's future inside
 /// the layer's.
 #[cfg(feature = "tower")]
 fn layered(tasks: u64, slots: u16, combining: bool) -> Round {
@@ -1433,7 +1441,7 @@ fn layered_share(tasks: u64, slots: u16, combining: bool) -> Round {
                 Ok::<u64, std::convert::Infallible>(key)
             }),
             pool.clone(),
-            |key: &u64| Submission::new(Profile::read(), ()).keyed(*key),
+            |key: &u64| Submission::new(Profile::read(), ()).with_key(*key),
         );
         let round = timed(tasks, |task| {
             let mut service = service.clone();
@@ -1443,7 +1451,7 @@ fn layered_share(tasks: u64, slots: u16, combining: bool) -> Round {
                     loop {
                         let ready = service.ready().await.expect("ready");
                         match ready.call(key).await {
-                            Ok(answer) => break assert_eq!(answer, key),
+                            Ok(response) => break assert_eq!(response, key),
                             Err(gateline::tower::Error::Full) => yield_now().await,
                             Err(other) => panic!("{other:?}"),
                         }
@@ -1458,20 +1466,20 @@ fn layered_share(tasks: u64, slots: u16, combining: bool) -> Round {
     })
 }
 
-/// The crates a user would reach for, in a build made with `--cfg rivals`.
-#[cfg(rivals)]
-#[path = "models/rivals.rs"]
-mod rivals;
+/// The crates a user would reach for, in a build made with `--cfg gateline_baselines`.
+#[cfg(gateline_baselines)]
+#[path = "workloads/baselines.rs"]
+mod baselines;
 
-type Model = fn(u64, u16, bool) -> Round;
+type Workload = fn(u64, u16, bool) -> Round;
 
 /// Every row: its name, whether it runs under the combining driver, and what it runs.
-const ROWS: [(&str, bool, Model); 23] = [
+const ROWS: [(&str, bool, Workload); 23] = [
     ("bare", false, bare),
     ("semaphore", false, semaphore),
     ("baton", false, baton),
-    ("lease", false, lease),
-    ("lease, combining", true, lease),
+    ("acquire", false, acquire),
+    ("acquire, combining", true, acquire),
     ("stack: flight", false, stack_flight),
     ("stack: flight, sharded", false, stack_flight_sharded),
     ("enter", false, enter),
@@ -1490,40 +1498,44 @@ const ROWS: [(&str, bool, Model); 23] = [
     // Kept last, so the rows above stand where they stood in a build without them.
     ("bare, again", false, bare),
     ("semaphore, again", false, semaphore),
-    ("lease, again", false, lease),
+    ("acquire, again", false, acquire),
 ];
 
 /// More rows with the `tower` feature: the pool as a tower layer.
 #[cfg(feature = "tower")]
-const LAYERED: [(&str, bool, Model); 4] = [
-    ("lease, tower layer", false, layered),
-    ("lease, tower layer, combining", true, layered),
+const LAYERED: [(&str, bool, Workload); 4] = [
+    ("acquire, tower layer", false, layered),
+    ("acquire, tower layer combining", true, layered),
     ("enter, tower layer", false, layered_share),
     ("enter, tower layer, combining", true, layered_share),
 ];
 #[cfg(not(feature = "tower"))]
-const LAYERED: [(&str, bool, Model); 0] = [];
+const LAYERED: [(&str, bool, Workload); 0] = [];
 
-/// More rows in a build made with `--cfg rivals`: a crate in place of a way in.
-#[cfg(rivals)]
-const RIVALS: [(&str, bool, Model); 6] = [
-    ("crate: async-lock", false, rivals::async_lock),
-    ("crate: asyncband", false, rivals::asyncband),
-    ("crate: saa", false, rivals::saa),
-    ("crate: tower limit", false, rivals::tower_limit),
-    ("crate: asyncband flight", false, rivals::asyncband_flight),
+/// More rows in a build made with `--cfg gateline_baselines`: a crate in place of a way in.
+#[cfg(gateline_baselines)]
+const BASELINES: [(&str, bool, Workload); 6] = [
+    ("crate: async-lock", false, baselines::async_lock),
+    ("crate: asyncband", false, baselines::asyncband),
+    ("crate: saa", false, baselines::saa),
+    ("crate: tower limit", false, baselines::tower_limit),
+    (
+        "crate: asyncband flight",
+        false,
+        baselines::asyncband_flight,
+    ),
     (
         "crate: asyncband flight, pairs",
         false,
-        rivals::asyncband_flight_pairs,
+        baselines::asyncband_flight_pairs,
     ),
 ];
-#[cfg(not(rivals))]
-const RIVALS: [(&str, bool, Model); 0] = [];
+#[cfg(not(gateline_baselines))]
+const BASELINES: [(&str, bool, Workload); 0] = [];
 
 /// Rows whose callers share, two tasks to a key. After every other row, so that each of those
 /// runs where it ran in a build without these.
-const PAIRS: [(&str, bool, Model); 4] = [
+const PAIRS: [(&str, bool, Workload); 4] = [
     ("stack: flight, pairs", false, stack_flight_pairs),
     (
         "stack: flight, sharded, pairs",
@@ -1536,7 +1548,7 @@ const PAIRS: [(&str, bool, Model); 4] = [
 
 /// More rows whose callers share: four tasks to a key, every task on one key, two to a key
 /// under `submit`, and batched reads. After the pairs, for the same reason.
-const SHARED: [(&str, bool, Model); 16] = [
+const SHARED: [(&str, bool, Workload); 16] = [
     ("stack: flight, fours", false, stack_flight_fours),
     (
         "stack: flight, sharded, fours",
@@ -1563,48 +1575,48 @@ const SHARED: [(&str, bool, Model); 16] = [
     ("batch, full, combining", true, batch_full),
 ];
 
-/// The crates in those shapes, in a build made with `--cfg rivals`.
-#[cfg(rivals)]
-const RIVALS_SHARED: [(&str, bool, Model); 4] = [
+/// The crates in those shapes, in a build made with `--cfg gateline_baselines`.
+#[cfg(gateline_baselines)]
+const BASELINES_SHARED: [(&str, bool, Workload); 4] = [
     (
         "crate: asyncband flight, fours",
         false,
-        rivals::asyncband_flight_fours,
+        baselines::asyncband_flight_fours,
     ),
     (
         "crate: asyncband flight, herd",
         false,
-        rivals::asyncband_flight_herd,
+        baselines::asyncband_flight_herd,
     ),
-    ("crate: dataloader", false, rivals::dataloader),
-    ("crate: dataloader, full", false, rivals::dataloader_full),
+    ("crate: dataloader", false, baselines::dataloader),
+    ("crate: dataloader, full", false, baselines::dataloader_full),
 ];
-#[cfg(not(rivals))]
-const RIVALS_SHARED: [(&str, bool, Model); 0] = [];
+#[cfg(not(gateline_baselines))]
+const BASELINES_SHARED: [(&str, bool, Workload); 0] = [];
 
 /// `Pool::share`, the pool's own single-flight, in the loops of `enter` and `enter, pairs`.
 /// After every other row, so that each of those runs where it ran in a build without these.
-const HELPERS: [(&str, bool, Model); 2] = [
+const HELPERS: [(&str, bool, Workload); 2] = [
     ("share", false, share),
     ("share, pairs", false, share_pairs),
 ];
 
-/// The median over rounds of the time `model` takes, per operation, with the spread.
-fn measure(name: &str, tasks: u64, slots: u16, combining: bool, model: Model, rounds: usize) {
+/// The median over rounds of the time `workload` takes, per operation, with the spread.
+fn measure(name: &str, tasks: u64, slots: u16, combining: bool, workload: Workload, rounds: usize) {
     let mut rounds: Vec<Round> = (0..rounds)
-        .map(|_| model(tasks, slots, combining))
+        .map(|_| workload(tasks, slots, combining))
         .collect();
     rounds.sort_unstable_by_key(|round| round.wall);
     let total = tasks * ops();
     let per = |time: Duration| time.as_nanos() as f64 / total as f64;
     let median = &rounds[rounds.len() / 2];
-    let aboard = match median.ran {
+    let joined = match median.ran {
         0 => String::from("-"),
         ran => format!("{:.2}", total as f64 / ran as f64),
     };
     println!(
         "{name:<30} {tasks:>5} {slots:>5} {:>8.1} {:>8.1} {:>8.1} {:>8.1} {:>7.1} {:>7.3} {:>6.2} \
-         {aboard:>6}",
+         {joined:>6}",
         per(median.wall),
         per(rounds[0].wall),
         per(rounds[rounds.len() - 1].wall),
@@ -1613,7 +1625,7 @@ fn measure(name: &str, tasks: u64, slots: u16, combining: bool, model: Model, ro
         median.sleeps as f64 / total as f64,
         median.first.as_secs_f64() / median.wall.as_secs_f64(),
     );
-    #[cfg(probe)]
+    #[cfg(gateline_probe)]
     median.counts.print(total);
 }
 
@@ -1640,7 +1652,7 @@ fn main() {
     );
     println!(
         "{:<30} {:>5} {:>5} {:>8} {:>8} {:>8} {:>8} {:>7} {:>7} {:>6} {:>6}",
-        "model",
+        "workload",
         "tasks",
         "slots",
         "ns/op",
@@ -1650,7 +1662,7 @@ fn main() {
         "sys",
         "vcsw",
         "first",
-        "aboard"
+        "joined"
     );
     // One caller, so the scheduler sleeps between requests; two for one slot; then a slot per
     // task and a quarter as many, under load.
@@ -1662,14 +1674,14 @@ fn main() {
         let rows = ROWS
             .into_iter()
             .chain(LAYERED)
-            .chain(RIVALS)
+            .chain(BASELINES)
             .chain(PAIRS)
             .chain(SHARED)
-            .chain(RIVALS_SHARED)
+            .chain(BASELINES_SHARED)
             .chain(HELPERS);
-        for (name, combining, model) in rows {
+        for (name, combining, workload) in rows {
             if picked(name) {
-                measure(name, tasks, slots, combining, model, rounds);
+                measure(name, tasks, slots, combining, workload, rounds);
             }
         }
         println!();

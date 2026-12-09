@@ -4,13 +4,13 @@
 //! back as the response comes: what a concurrency limit does with a semaphore, in the pool's
 //! order. A closure says what each request asks of the pool, so one limit sends a health check
 //! ahead of a report, counts an upload for more than a ping, holds background work back while
-//! the [floor](crate::Pool::raise_floor) is raised, and lets a migration fence everything else out.
+//! the [floor](crate::Pool::raise_floor) is raised, and lets a migration keep everything else out.
 //!
 //! [`Share`] does the same and shares the call: requests that carry the same key at once take
 //! one slot between them, the first calls the service, and the rest are handed its response.
 //!
-//! Neither is another way in. `Admit` is [`Pool::lease`](crate::Pool::lease) and `Share` is
-//! [`Pool::enter`](crate::Pool::enter), so a request waits in the one order every lease, entry
+//! Neither is another way in. `Admit` is [`Pool::acquire`](crate::Pool::acquire) and `Share` is
+//! [`Pool::enter`](crate::Pool::enter), so a request waits in the one order every acquire, entry
 //! and submission waits in, and a pool may stand behind a service and be used by hand at once.
 //!
 //! ```
@@ -19,8 +19,8 @@
 //! use gateline::{
 //!     Pool,
 //!     profile::{
+//!         Priority,
 //!         Profile,
-//!         Urgency,
 //!     },
 //!     tower::AdmitLayer,
 //! };
@@ -31,12 +31,12 @@
 //!
 //! # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
 //! // Eight requests at once. The scheduler runs on a thread here; with the `tokio` feature,
-//! // `spawn_tokio` makes it a task. A layer leases, so the pool needs no runner.
+//! // `spawn_tokio` makes it a task. A layer acquires, so the pool needs no runner.
 //! let (pool, scheduler) = Pool::<(), ()>::builder(8).spawn();
 //!
 //! // A health check goes ahead of whatever else is waiting.
 //! let admit = AdmitLayer::new(pool, |path: &&'static str| match *path {
-//!     "/health" => Profile::read().with_urgency(Urgency::Critical),
+//!     "/health" => Profile::read().with_priority(Priority::Critical),
 //!     _ => Profile::read(),
 //! });
 //! let service = ServiceBuilder::new()
@@ -54,17 +54,17 @@
 //!
 //! The closure is handed each request by reference and returns what the pool is told: a
 //! [`Profile`], or a profile and a weight, or a [`Submission`], which names both and a key.
-//! [`Admit`] reads no key: a lease shares nothing.
+//! [`Admit`] reads no key: an acquire shares nothing.
 //!
 //! ## Sharing a call
 //!
-//! [`Share`] is for work that is the same whoever asks: a lookup, a page to render. The
-//! closure gives each request a key, with [`Submission::keyed`] or
-//! [`keyed_by`](Submission::keyed_by), and requests that carry the same key at once are one
-//! trip of the pool. The first to be admitted leads: it takes the slot and calls the service.
-//! The rest wait, and are handed clones of its response out of the one cell the leader put it
-//! in, so a response must be `Clone` and `Sync`. The pool's answers are those responses: a
-//! `Pool<(), R>` stands behind a service that responds with `R`.
+//! [`Share`] is for work that is the same whoever asks: a lookup, a page to render. The closure
+//! gives each request a key, with [`Submission::with_key`] or
+//! [`with_hashed_key`](Submission::with_hashed_key), and requests that carry the same key at
+//! once are one group of the pool. The first to be admitted leads: it takes the slot and calls
+//! the service. The rest wait, and are handed clones of its response out of the one cell the
+//! leader put it in, so a response must be `Clone` and `Sync`. The pool's responses are those
+//! responses: a `Pool<(), Res>` stands behind a service that responds with `Res`.
 //!
 //! ```
 //! use std::convert::Infallible;
@@ -85,7 +85,7 @@
 //!
 //! // The same path, asked for at the same moment, is looked up once.
 //! let share = ShareLayer::new(pool, |path: &&'static str| {
-//!     Submission::from(Profile::read()).keyed_by(path)
+//!     Submission::from(Profile::read()).with_hashed_key(path)
 //! });
 //! let service = ServiceBuilder::new()
 //!     .layer(share)
@@ -100,18 +100,18 @@
 //! # });
 //! ```
 //!
-//! - A request may join a trip that has left, for as long after as the policy's
-//!   [`ride_window`](crate::Policy::ride_window) says, a millisecond by default. Its response
-//!   may be that much older than its asking.
+//! - A request may join a group that has started, for as long after as the policy's
+//!   [`coalesce_window`](crate::Policy::coalesce_window) says, a millisecond by default. Its
+//!   response may be that much older than its asking.
 //! - If the leader's call fails, the error is the leader's alone. The rest ask again, and one
 //!   of them leads.
 //! - If the leader's future is dropped under way, the policy's
-//!   [`on_lost`](crate::Policy::on_lost) says what becomes of the trip. By default the next
-//!   request aboard leads a read, on the slot the trip holds; a trip that changes state ends,
-//!   and its requests ask again.
+//!   [`on_leader_lost`](crate::Policy::on_leader_lost) says what becomes of the group. By
+//!   default the next request in the group leads a read, on the slot the group holds; a group
+//!   that changes state ends, and its requests ask again.
 //! - A request with no key shares nothing. Neither does one whose profile does not
-//!   [ride](crate::profile::Sharing::Rideable): a write runs once for each request, and work
-//!   that batches is called for one request a trip, since a layer has one request to call the
+//!   [coalesce](crate::profile::Sharing::Coalesce): a write runs once for each request, and work
+//!   that batches is called for one request a group, since a layer has one request to call the
 //!   service with.
 //!
 //! ## Readiness
@@ -124,8 +124,8 @@
 //!
 //! ## What it costs
 //!
-//! [`Admit`] costs a lease, and one count on the pool's handle: a response's future owns a
-//! clone of the handle, where a [`Lease`](crate::Lease) borrows it. With sixteen tasks on four
+//! [`Admit`] costs an acquire, and one count on the pool's handle: a response's future owns a
+//! clone of the handle, where a [`Permit`](crate::Permit) borrows it. With sixteen tasks on four
 //! workers sharing one pool that count is the whole difference: 67 ns a request to 85 with a
 //! slot for each task, where `tower::limit::ConcurrencyLimit` around the same service reads
 //! 212, and 324 to 358 against 585 with four slots for the sixteen. [`Share`] costs an entry,
@@ -162,15 +162,15 @@ use crate::{
 /// Why a request behind [`Admit`] got no response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error<E> {
-    /// The pool has no room for another request in flight:
-    /// [`Error::Full`](crate::Error::Full), as a lease that has to wait is told. A request's place in the pool's table is its own until
-    /// the scheduler has retired it, a pass after it is done, so a pool hard pressed can be
-    /// full of requests that are over. Give it room for several times the requests expected
+    /// The pool has no room for another request in flight: [`Error::Full`](crate::Error::Full),
+    /// as an acquire that has to wait is told. A request's place in the pool's table is its own
+    /// until the scheduler has retired it, a tick after it is done, so a pool hard pressed can
+    /// be full of requests that are over. Give it room for several times the requests expected
     /// at once, and take this as the moment to shed load, or to ask again.
     Full,
-    /// The pool turned the request away: opportunistic work that found no room, or work the
+    /// The pool rejected the request: best-effort work that found no room, or work the
     /// policy will not take.
-    Refused,
+    Rejected,
     /// The service's own error.
     Service(E),
 }
@@ -179,7 +179,7 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Full => f.write_str("no room for another request in flight"),
-            Error::Refused => f.write_str("turned away by the pool"),
+            Error::Rejected => f.write_str("rejected by the pool"),
             Error::Service(error) => error.fmt(f),
         }
     }
@@ -188,7 +188,7 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
 impl<E: std::error::Error + 'static> std::error::Error for Error<E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Error::Full | Error::Refused => None,
+            Error::Full | Error::Rejected => None,
             Error::Service(error) => Some(error),
         }
     }
@@ -199,13 +199,14 @@ impl<E> From<crate::Error> for Error<E> {
     fn from(error: crate::Error) -> Error<E> {
         match error {
             crate::Error::Full => Error::Full,
-            crate::Error::Refused => Error::Refused,
+            crate::Error::Rejected => Error::Rejected,
         }
     }
 }
 
 impl From<Profile> for Submission<()> {
-    /// `profile`, weighing one and keyed to nothing: what [`Pool::lease`](crate::Pool::lease) is told.
+    /// `profile`, weighing one and keyed to nothing: what
+    /// [`Pool::acquire`](crate::Pool::acquire) is told.
     fn from(profile: Profile) -> Submission<()> {
         Submission::new(profile, ())
     }
@@ -213,8 +214,8 @@ impl From<Profile> for Submission<()> {
 
 impl From<(Profile, u16)> for Submission<()> {
     /// `profile`, weighing `weight`: what
-    /// [`Pool::lease_weighing`](crate::Pool::lease_weighing) is told.
+    /// [`Pool::acquire_weighted`](crate::Pool::acquire_weighted) is told.
     fn from((profile, weight): (Profile, u16)) -> Submission<()> {
-        Submission::new(profile, ()).weighing(weight)
+        Submission::new(profile, ()).with_weight(weight)
     }
 }

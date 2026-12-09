@@ -1,8 +1,8 @@
 //! A semaphore that knows what matters.
 //!
 //! One slot, and six callers that want it at once. A plain semaphore would serve them in the
-//! order they came. This one serves the health check first, then the people waiting on an
-//! answer, then the background jobs, and tells the nice-to-have work to go away, since there
+//! order they came. This one serves the health check first, then the people waiting on a
+//! response, then the background jobs, and tells the nice-to-have work to go away, since there
 //! is no room for it.
 //!
 //! ```sh
@@ -18,21 +18,26 @@ use gateline::{
     Error,
     Pool,
     profile::{
+        Priority,
         Profile,
-        Urgency,
     },
 };
 use tokio::sync::Barrier;
 
-/// One piece of work: take a place in line at `urgency`, wait for the slot, note that it ran.
-async fn work(pool: Pool, urgency: Urgency, in_line: Arc<Barrier>, ran: Arc<Mutex<Vec<Urgency>>>) {
+/// One piece of work: take a place in line at `priority`, wait for the slot, note that it ran.
+async fn work(
+    pool: Pool,
+    priority: Priority,
+    in_line: Arc<Barrier>,
+    ran: Arc<Mutex<Vec<Priority>>>,
+) {
     // Asking takes the place in line. Awaiting waits for the turn.
-    let asking = pool.lease(Profile::write().with_urgency(urgency));
+    let asking = pool.acquire(Profile::write().with_priority(priority));
     in_line.wait().await;
-    let lease = asking.await.expect("not turned away");
-    ran.lock().unwrap().push(urgency);
-    // The slot goes back when the lease is dropped.
-    drop(lease);
+    let permit = asking.await.expect("not rejected");
+    ran.lock().unwrap().push(priority);
+    // The slot goes back when the permit is dropped.
+    drop(permit);
 }
 
 fn main() {
@@ -46,30 +51,30 @@ fn main() {
 
         // Take the slot, so that everyone after has to wait.
         let held = pool
-            .lease(Profile::write())
+            .acquire(Profile::write())
             .await
             .expect("the pool is empty");
 
-        // Nice-to-have work does not wait for a busy pool: it is turned away at once. This
+        // Nice-to-have work does not wait for a busy pool: it is rejected at once. This
         // is `try_acquire`.
-        let prefetch = Profile::read().with_urgency(Urgency::Opportunistic);
-        assert_eq!(pool.lease(prefetch).await.err(), Some(Error::Refused));
+        let prefetch = Profile::read().with_priority(Priority::BestEffort);
+        assert_eq!(pool.acquire(prefetch).await.err(), Some(Error::Rejected));
 
         // Five callers get in line, the least urgent first.
         let arrivals = [
-            Urgency::Deferred,
-            Urgency::Deferred,
-            Urgency::Interactive,
-            Urgency::Interactive,
-            Urgency::Critical,
+            Priority::Background,
+            Priority::Background,
+            Priority::Interactive,
+            Priority::Interactive,
+            Priority::Critical,
         ];
         let in_line = Arc::new(Barrier::new(arrivals.len() + 1));
         let ran = Arc::new(Mutex::new(Vec::new()));
         let mut callers = Vec::new();
-        for urgency in arrivals {
+        for priority in arrivals {
             callers.push(tokio::spawn(work(
                 pool.clone(),
-                urgency,
+                priority,
                 in_line.clone(),
                 ran.clone(),
             )));
@@ -82,18 +87,18 @@ fn main() {
             caller.await.unwrap();
         }
 
-        // They ran in order of urgency, not of arrival.
+        // They ran in order of priority, not of arrival.
         let ran = ran.lock().unwrap().clone();
         println!("arrived: {arrivals:?}");
         println!("ran:     {ran:?}");
         assert_eq!(
             ran,
             [
-                Urgency::Critical,
-                Urgency::Interactive,
-                Urgency::Interactive,
-                Urgency::Deferred,
-                Urgency::Deferred,
+                Priority::Critical,
+                Priority::Interactive,
+                Priority::Interactive,
+                Priority::Background,
+                Priority::Background,
             ]
         );
 

@@ -47,6 +47,7 @@
 //! hands out, and never by a bare index.
 
 use core::{
+    convert::Infallible,
     fmt,
     future::Future,
     mem,
@@ -73,6 +74,7 @@ use crate::{
         leader_lost,
         leave,
     },
+    profile::Sharing,
     request::State,
     scheduler::Dispatch,
 };
@@ -300,6 +302,138 @@ impl<Req, Res> fmt::Debug for Member<'_, Req, Res> {
     }
 }
 
+/// Why work that may fail gave a caller nothing: the pool's reasons, as [`Error`] has them, or
+/// the work's own. What [`Pool::try_share`] and [`Pool::try_batch`] resolve to in place of a
+/// response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkError<E> {
+    /// The pool had no room for another request in flight: [`Error::Full`].
+    Full,
+    /// The pool rejected the request: [`Error::Rejected`].
+    Rejected,
+    /// The work failed, with this. Only the caller that ran it is told: whoever else it ran
+    /// for reads no response, asks again, and one of them runs it.
+    Work(E),
+}
+
+impl<E> WorkError<E> {
+    /// The work's own error, or the pool's reason if the work never failed: for a caller that
+    /// handles the two apart.
+    ///
+    /// ```
+    /// use gateline::{
+    ///     Error,
+    ///     WorkError,
+    /// };
+    ///
+    /// assert_eq!(
+    ///     WorkError::Work("no such row").into_work(),
+    ///     Ok("no such row")
+    /// );
+    /// assert_eq!(WorkError::<&str>::Full.into_work(), Err(Error::Full));
+    /// ```
+    pub fn into_work(self) -> Result<E, Error> {
+        match self {
+            WorkError::Full => Err(Error::Full),
+            WorkError::Rejected => Err(Error::Rejected),
+            WorkError::Work(error) => Ok(error),
+        }
+    }
+
+    /// The same, with the work's error passed through `map`.
+    pub fn map_work<F>(self, map: impl FnOnce(E) -> F) -> WorkError<F> {
+        match self {
+            WorkError::Full => WorkError::Full,
+            WorkError::Rejected => WorkError::Rejected,
+            WorkError::Work(error) => WorkError::Work(map(error)),
+        }
+    }
+}
+
+impl<E> From<Error> for WorkError<E> {
+    /// What the pool said of a request it gave no response.
+    fn from(error: Error) -> WorkError<E> {
+        match error {
+            Error::Full => WorkError::Full,
+            Error::Rejected => WorkError::Rejected,
+        }
+    }
+}
+
+impl<E: fmt::Display> fmt::Display for WorkError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WorkError::Full => fmt::Display::fmt(&Error::Full, f),
+            WorkError::Rejected => fmt::Display::fmt(&Error::Rejected, f),
+            WorkError::Work(error) => error.fmt(f),
+        }
+    }
+}
+
+impl<E: core::error::Error + 'static> core::error::Error for WorkError<E> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            WorkError::Full | WorkError::Rejected => None,
+            WorkError::Work(error) => Some(error),
+        }
+    }
+}
+
+/// A batch, as the caller that leads it sees it: the slot it holds, and the members to do the
+/// work for, its own request among them. What [`Pool::batch`] and [`Pool::try_batch`] hand
+/// `work`.
+pub struct Batch<'a, Req, Res> {
+    leader: &'a Leader<'a, Req, Res>,
+}
+
+impl<'a, Req, Res> Batch<'a, Req, Res> {
+    /// The slot held, `1..=slots`: which connection, say, the one query goes through.
+    pub fn slot(&self) -> u16 {
+        self.leader.slot()
+    }
+
+    /// The members, in the order they joined; see [`Leader::members`]. Each lends what it
+    /// asked for and takes a response of its own, for work that responds to them one by one.
+    pub fn members(&self) -> impl Iterator<Item = Member<'a, Req, Res>> + 'a {
+        self.leader.members()
+    }
+
+    /// What each member asked for, lent, in the order they joined: the ids for the one query.
+    pub fn payloads(&self) -> impl Iterator<Item = &'a Req> + 'a
+    where
+        Req: Sync,
+    {
+        self.leader.members().filter_map(|member| member.payload())
+    }
+
+    /// A response for each member, made from what it asked for. A member that has one already,
+    /// put by a caller that led the batch before and went away, keeps it and is not asked
+    /// about.
+    pub fn respond_each(&self, mut respond: impl FnMut(&Req) -> Res)
+    where
+        Req: Sync,
+    {
+        let requests = &self.leader.pool.shared().requests;
+        for member in self.leader.members() {
+            if requests.response(member.index()).is_full() {
+                continue;
+            }
+            if let Some(asked) = member.payload() {
+                let _ = member.respond(respond(asked));
+            }
+        }
+    }
+}
+
+impl<Req, Res> fmt::Debug for Batch<'_, Req, Res> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Batch")
+            .field("slot", &self.slot())
+            .field("members", &self.leader.members().count())
+            .finish()
+    }
+}
+
 impl<Req, Res> Pool<Req, Res> {
     /// Work that is the same whoever asks, done once however many ask at once: the first
     /// caller for a key runs `work`, holding a slot, and everyone who asks for that key while
@@ -414,6 +548,328 @@ impl<Req, Res> Pool<Req, Res> {
                     Entered::Full => return Err(Error::Full),
                 }
             }
+        }
+    }
+
+    /// [`share`](Pool::share), for work that may fail. What `work` returns in `Ok` is shared as
+    /// `share` shares it. An `Err` is not: the caller that ran the work is handed it, as
+    /// [`WorkError::Work`], and whoever waited on that run asks again, so one of them runs the
+    /// work itself. A failure is never handed to a caller that did not see it happen.
+    ///
+    /// ```
+    /// use gateline::{
+    ///     Pool,
+    ///     Submission,
+    ///     WorkError,
+    ///     profile::Profile,
+    /// };
+    /// # fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    /// #     use std::{pin::pin, sync::Arc, task::{Context, Poll, Wake, Waker}, thread};
+    /// #     struct Unpark(thread::Thread);
+    /// #     impl Wake for Unpark {
+    /// #         fn wake(self: Arc<Self>) {
+    /// #             self.0.unpark();
+    /// #         }
+    /// #     }
+    /// #     let waker = Waker::from(Arc::new(Unpark(thread::current())));
+    /// #     let mut cx = Context::from_waker(&waker);
+    /// #     let mut future = pin!(future);
+    /// #     loop {
+    /// #         if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+    /// #             return output;
+    /// #         }
+    /// #         thread::park();
+    /// #     }
+    /// # }
+    ///
+    /// let (pool, scheduler) = Pool::<(), u64>::builder(4).spawn();
+    /// let row = |id: u64| {
+    ///     pool.try_share(
+    ///         Submission::new(Profile::read(), ()).with_key(id),
+    ///         move |_slot| async move {
+    ///             if id < 100 {
+    ///                 Ok(id * 2)
+    ///             } else {
+    ///                 Err("no such row")
+    ///             }
+    ///         },
+    ///     )
+    /// };
+    /// assert_eq!(block_on(row(7)), Ok(14));
+    /// assert_eq!(block_on(row(700)), Err(WorkError::Work("no such row")));
+    ///
+    /// scheduler.stop();
+    /// scheduler.join().unwrap();
+    /// ```
+    pub fn try_share<E, F, Fut>(
+        &self,
+        asked: Submission<Req>,
+        work: F,
+    ) -> impl Future<Output = Result<Res, WorkError<E>>>
+    where
+        Req: Clone,
+        Res: Clone + Sync,
+        F: FnOnce(u16) -> Fut,
+        Fut: Future<Output = Result<Res, E>>,
+    {
+        // Entered here, so callers wait in the order they asked.
+        let enter = self.enter(asked.clone());
+        share_as(
+            self,
+            enter,
+            move || asked.clone(),
+            work,
+            Res::clone,
+            |response| Some(Res::clone(response)),
+        )
+    }
+
+    /// Work of one kind for many callers at once, each with a question and a response of its
+    /// own: lookups by id that one query serves together. The callers that ask for a key
+    /// while they wait for a slot form a [`Batch`]; the first runs `work` for all of them,
+    /// under one slot, and puts a response for each; and every caller is handed its own, by
+    /// value. The dataloader pattern, in the pool's order and within its slots.
+    ///
+    /// This is [`enter`](Pool::enter) with each [`Entered`] handled for the caller, for work
+    /// that [batches](Sharing::Batch): `asked` carries this caller's question as its payload,
+    /// and the key that says which questions may share a query. A batch gathers while it waits
+    /// for a slot, and for the policy's [`batch_linger`](crate::Policy::batch_linger) if it
+    /// has one; [`with_max_batch_size`](Submission::with_max_batch_size) caps it.
+    ///
+    /// - `work` is told the slot it holds and handed the [`Batch`]. It responds to the members
+    ///   all alike, by [`Batch::respond_each`], or one by one, by [`Batch::members`].
+    /// - A response is moved to its caller, not cloned, so `Res` need not be `Clone`. That
+    ///   takes a response nobody else reads, so a batch never coalesces: asked for with a
+    ///   profile that would, as [`Sharing::Any`] does, the work batches only.
+    /// - A member `work` puts no response for asks again, and is in the next batch.
+    /// - If the caller running the work goes away before it is done, one of those waiting
+    ///   runs its own `work` for the batch, or they all ask again, as the policy's
+    ///   [`on_leader_lost`](crate::Policy::on_leader_lost) says.
+    ///
+    /// The future resolves to the caller's own response, or to why the pool gave none.
+    ///
+    /// ```
+    /// use std::{
+    ///     sync::atomic::{
+    ///         AtomicUsize,
+    ///         Ordering,
+    ///     },
+    ///     time::Duration,
+    /// };
+    ///
+    /// use gateline::{
+    ///     Pool,
+    ///     Submission,
+    ///     profile::Profile,
+    /// };
+    /// # fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    /// #     use std::{pin::pin, sync::Arc, task::{Context, Poll, Wake, Waker}, thread};
+    /// #     struct Unpark(thread::Thread);
+    /// #     impl Wake for Unpark {
+    /// #         fn wake(self: Arc<Self>) {
+    /// #             self.0.unpark();
+    /// #         }
+    /// #     }
+    /// #     let waker = Waker::from(Arc::new(Unpark(thread::current())));
+    /// #     let mut cx = Context::from_waker(&waker);
+    /// #     let mut future = pin!(future);
+    /// #     loop {
+    /// #         if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+    /// #             return output;
+    /// #         }
+    /// #         thread::park();
+    /// #     }
+    /// # }
+    ///
+    /// let (pool, scheduler) = Pool::<u64, String>::builder(4)
+    ///     // A batch waits for more to join it, here until it is full.
+    ///     .batch_linger(Duration::from_secs(60))
+    ///     .spawn();
+    /// let queries = &AtomicUsize::new(0);
+    /// let name = |id: u64| {
+    ///     pool.batch(
+    ///         // Every lookup of a user's name may share a query, two to a query at most.
+    ///         Submission::new(Profile::read_batched(), id)
+    ///             .with_hashed_key("users by id")
+    ///             .with_max_batch_size(2),
+    ///         async move |_slot, batch| {
+    ///             // One query for every id asked for, and each caller its own row.
+    ///             queries.fetch_add(1, Ordering::Relaxed);
+    ///             batch.respond_each(|id| format!("user {id}"));
+    ///         },
+    ///     )
+    /// };
+    ///
+    /// // Two callers ask at once. Both are in line before either is polled.
+    /// let (first, second) = (name(7), name(8));
+    /// assert_eq!(block_on(first).unwrap(), "user 7");
+    /// assert_eq!(block_on(second).unwrap(), "user 8");
+    /// assert_eq!(queries.load(Ordering::Relaxed), 1, "one query for both");
+    ///
+    /// scheduler.stop();
+    /// scheduler.join().unwrap();
+    /// ```
+    ///
+    /// ## Panics
+    ///
+    /// The future panics if `work` returns having put no response for the caller that ran it.
+    /// The batch is finished first: the other members read what was put for them.
+    pub fn batch<F>(
+        &self,
+        asked: Submission<Req>,
+        work: F,
+    ) -> impl Future<Output = Result<Res, Error>>
+    where
+        Req: Clone + Sync,
+        Res: Sync,
+        F: AsyncFnOnce(u16, &Batch<'_, Req, Res>),
+    {
+        let batched = self.try_batch(asked, async move |slot, batch: &Batch<'_, Req, Res>| {
+            work(slot, batch).await;
+            Ok::<(), Infallible>(())
+        });
+        async move {
+            batched.await.map_err(|error| match error {
+                WorkError::Full => Error::Full,
+                WorkError::Rejected => Error::Rejected,
+                WorkError::Work(never) => match never {},
+            })
+        }
+    }
+
+    /// [`batch`](Pool::batch), for work that may fail. An `Err` from `work` is handed to the
+    /// caller that ran it, as [`WorkError::Work`]. The members it had put responses for read
+    /// them; the rest ask again, and are in the next batch.
+    ///
+    /// ## Panics
+    ///
+    /// The future panics if `work` returns `Ok` having put no response for the caller that ran
+    /// it. The batch is finished first: the other members read what was put for them.
+    pub fn try_batch<E, F>(
+        &self,
+        asked: Submission<Req>,
+        work: F,
+    ) -> impl Future<Output = Result<Res, WorkError<E>>>
+    where
+        Req: Clone + Sync,
+        Res: Sync,
+        F: AsyncFnOnce(u16, &Batch<'_, Req, Res>) -> Result<(), E>,
+    {
+        let asked = batched_only(asked);
+        // Entered here, so callers wait in the order they asked.
+        let enter = self.enter(asked.clone());
+        batch_as(self, enter, move || asked.clone(), work, Some)
+    }
+}
+
+/// `asked`, giving up coalescing. A batch hands each response to its caller by value, so
+/// nobody else may read one: the work batches, and never follows another's.
+pub(crate) fn batched_only<Req>(asked: Submission<Req>) -> Submission<Req> {
+    Submission {
+        profile: asked.profile.narrowed(Sharing::Coalesce),
+        ..asked
+    }
+}
+
+/// The caller's side of shared work that may fail, from its entry on: what
+/// [`Pool::try_share`] is, and what a pool that erases its types builds its own on.
+///
+/// `asked` is what to enter with again, if whoever ran the work put no response. `put` makes
+/// what goes in the cell the others read, from what the work returned, and `read` a caller's
+/// own copy of what it finds there: `None` if that is not the kind of response it asked for,
+/// which only a pool that erases its types can find, and which asks again.
+pub(crate) async fn share_as<Req, Res, T, E, Fut>(
+    pool: &Pool<Req, Res>,
+    mut enter: Enter<'_, Req, Res>,
+    asked: impl Fn() -> Submission<Req>,
+    work: impl FnOnce(u16) -> Fut,
+    put: impl FnOnce(&T) -> Res,
+    read: impl Fn(&Res) -> Option<T>,
+) -> Result<T, WorkError<E>>
+where
+    Res: Sync,
+    Fut: Future<Output = Result<T, E>>,
+{
+    loop {
+        match enter.await {
+            Entered::Leader(leader) => {
+                let worked = work(leader.slot()).await;
+                if let Ok(response) = &worked {
+                    // Rejected only if a caller that ran this before responded and then went
+                    // away: what it put is what the others read.
+                    let _ = leader.respond(put(response));
+                }
+                // With nothing put, whoever waited on this run reads no response.
+                leader.finish();
+                return worked.map_err(WorkError::Work);
+            }
+            Entered::Done(response) => {
+                if let Some(own) = read(&response) {
+                    return Ok(own);
+                }
+                // Another kind of response under this key: left, and asked for again.
+                drop(response);
+                enter = pool.enter(asked());
+            }
+            // Whoever ran it failed, or went away before responding: ask again, and perhaps
+            // run it.
+            Entered::NoResponse => enter = pool.enter(asked()),
+            Entered::Rejected => return Err(WorkError::Rejected),
+            Entered::Full => return Err(WorkError::Full),
+        }
+    }
+}
+
+/// The caller's side of batched work that may fail, from its entry on: what
+/// [`Pool::try_batch`] is, and what a pool that erases its types builds its own on.
+///
+/// `asked` is what to enter with again, for a member nothing was put for. `own` makes the
+/// caller's response of what was put for it, taken out of its cell: `None` if that is not the
+/// kind it asked for, as for [`share_as`].
+///
+/// ## Panics
+///
+/// Panics if `work` returns `Ok` having put nothing its own caller can take. The batch is
+/// finished first.
+pub(crate) async fn batch_as<Req, Res, Own, E>(
+    pool: &Pool<Req, Res>,
+    mut enter: Enter<'_, Req, Res>,
+    asked: impl Fn() -> Submission<Req>,
+    work: impl AsyncFnOnce(u16, &Batch<'_, Req, Res>) -> Result<(), E>,
+    own: impl Fn(Res) -> Option<Own>,
+) -> Result<Own, WorkError<E>>
+where
+    Res: Sync,
+{
+    loop {
+        match enter.await {
+            Entered::Leader(leader) => {
+                let worked = work(leader.slot(), &Batch { leader: &leader }).await;
+                // Its own response, out of its own cell before the batch is finished: nobody
+                // else reads a member's, and nothing reads this one after.
+                let put = pool.shared().requests.response(leader.index()).take();
+                leader.finish();
+                return match worked {
+                    Ok(()) => Ok(put
+                        .and_then(&own)
+                        .expect("the work put a response for its own caller")),
+                    Err(error) => Err(WorkError::Work(error)),
+                };
+            }
+            Entered::Done(response) => {
+                // By value if nobody else reads it, which work that only batches does not
+                // let happen. Otherwise, or if it is another kind of response, it is left and
+                // asked for again.
+                if let Some(own) = response.try_unwrap().ok().and_then(&own) {
+                    return Ok(own);
+                }
+                enter = pool.enter(asked());
+            }
+            // Whoever ran the batch put nothing for this caller, or went away: ask again, and
+            // perhaps run the next.
+            Entered::NoResponse => enter = pool.enter(asked()),
+            Entered::Rejected => return Err(WorkError::Rejected),
+            Entered::Full => return Err(WorkError::Full),
         }
     }
 }
@@ -637,7 +1093,7 @@ mod tests {
         },
     };
 
-    fn tick(scheduler: &mut Scheduler<u64, u64>) {
+    fn tick<Req, Res>(scheduler: &mut Scheduler<Req, Res>) {
         scheduler.tick(Instant::now, &mut |_| {
             unreachable!("callers run their own work")
         });
@@ -1159,6 +1615,317 @@ mod tests {
         assert_eq!(*response, 31);
         drop((response, b, c));
         assert_eq!(pool.status(), crate::PoolStatus::new(1));
+    }
+
+    #[test]
+    fn work_that_fails_is_told_only_to_the_caller_that_ran_it() {
+        let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
+        let asked = Submission::new(Profile::read(), 0).with_key(7);
+        let runs = &Cell::new(0);
+        let mut first = pin!(pool.try_share(asked, |_| async move {
+            runs.set(runs.get() + 1);
+            Err::<u64, _>("the connection dropped")
+        }));
+        let mut second = pin!(pool.try_share(asked, |slot| async move {
+            runs.set(runs.get() + 1);
+            Ok::<_, &str>(u64::from(slot) + 41)
+        }));
+        tick(&mut scheduler);
+        assert_eq!(
+            first.as_mut().poll(&mut cx()),
+            Poll::Ready(Err(WorkError::Work("the connection dropped")))
+        );
+        tick(&mut scheduler);
+        // No response to read, and nobody else's failure to be handed: it asks again.
+        assert!(second.as_mut().poll(&mut cx()).is_pending());
+        tick(&mut scheduler);
+        assert_eq!(second.as_mut().poll(&mut cx()), Poll::Ready(Ok(42)));
+        assert_eq!(runs.get(), 2, "each ran its own");
+        tick(&mut scheduler);
+        assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
+    }
+
+    #[test]
+    fn work_that_may_fail_and_does_not_is_shared_as_any_is() {
+        let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
+        let asked = Submission::new(Profile::read(), 0).with_key(7);
+        let runs = &Cell::new(0);
+        let work = |_| async move {
+            runs.set(runs.get() + 1);
+            Ok::<u64, ()>(42)
+        };
+        let mut first = pin!(pool.try_share(asked, work));
+        let mut second = pin!(pool.try_share(asked, work));
+        tick(&mut scheduler);
+        assert_eq!(first.as_mut().poll(&mut cx()), Poll::Ready(Ok(42)));
+        tick(&mut scheduler);
+        assert_eq!(second.as_mut().poll(&mut cx()), Poll::Ready(Ok(42)));
+        assert_eq!(runs.get(), 1, "run by the first, read by the second");
+
+        // And the pool's own reasons come through as they are.
+        let (pool, _scheduler) = Pool::<u64, u64>::new(1, 1, Policy::for_slots(1));
+        let _held = pool.try_share(asked, work);
+        let mut full = pin!(pool.try_share(asked, work));
+        assert_eq!(
+            full.as_mut().poll(&mut cx()),
+            Poll::Ready(Err(WorkError::Full))
+        );
+    }
+
+    #[test]
+    fn a_work_error_is_the_pools_reason_or_the_works_own() {
+        #[derive(Debug, PartialEq)]
+        struct Refused;
+        impl fmt::Display for Refused {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("refused")
+            }
+        }
+        impl core::error::Error for Refused {}
+
+        assert_eq!(WorkError::<Refused>::from(Error::Full), WorkError::Full);
+        assert_eq!(
+            WorkError::<Refused>::from(Error::Rejected),
+            WorkError::Rejected
+        );
+        assert_eq!(WorkError::Work(Refused).into_work(), Ok(Refused));
+        assert_eq!(
+            WorkError::<Refused>::Rejected.into_work(),
+            Err(Error::Rejected)
+        );
+        assert_eq!(
+            WorkError::Work(2).map_work(|n: u8| n * 2),
+            WorkError::Work(4)
+        );
+        assert_eq!(
+            WorkError::<u8>::Full.map_work(|n| n * 2),
+            WorkError::<u8>::Full
+        );
+        // Said as the pool says it, or as the work does; and only the work's is a source.
+        assert_eq!(
+            WorkError::<Refused>::Full.to_string(),
+            Error::Full.to_string()
+        );
+        assert_eq!(
+            WorkError::<Refused>::Rejected.to_string(),
+            Error::Rejected.to_string()
+        );
+        assert_eq!(WorkError::Work(Refused).to_string(), "refused");
+        let source =
+            |error: &WorkError<Refused>| core::error::Error::source(error).map(ToString::to_string);
+        assert_eq!(source(&WorkError::Work(Refused)), Some("refused".into()));
+        assert_eq!(source(&WorkError::Full), None);
+    }
+
+    /// A response that is nobody's to copy.
+    #[derive(Debug, PartialEq)]
+    struct Row(u64);
+
+    fn lookup(id: u64) -> Submission<u64> {
+        Submission::new(Profile::read_batched(), id).with_key(5)
+    }
+
+    #[test]
+    fn a_batch_runs_once_and_hands_each_caller_its_own_response_by_value() {
+        let (pool, mut scheduler) = Pool::<u64, Row>::new(1, 8, Policy::for_slots(1));
+        let runs = &Cell::new(0);
+        let work = async move |slot: u16, batch: &Batch<'_, u64, Row>| {
+            assert_eq!((slot, batch.slot()), (1, 1), "told the slot it holds");
+            runs.set(runs.get() + 1);
+            assert_eq!(batch.payloads().copied().collect::<Vec<_>>(), [10, 20, 30]);
+            assert_eq!(batch.members().count(), 3);
+            assert_eq!(format!("{batch:?}"), "Batch { slot: 1, members: 3 }");
+            batch.respond_each(|id| Row(id + 1));
+        };
+        // All three are in line before any is polled.
+        let mut a = pin!(pool.batch(lookup(10), work));
+        let mut b = pin!(pool.batch(lookup(20), work));
+        let mut c = pin!(pool.batch(lookup(30), work));
+        tick(&mut scheduler);
+        assert_eq!(a.as_mut().poll(&mut cx()), Poll::Ready(Ok(Row(11))));
+        tick(&mut scheduler);
+        assert_eq!(b.as_mut().poll(&mut cx()), Poll::Ready(Ok(Row(21))));
+        assert_eq!(c.as_mut().poll(&mut cx()), Poll::Ready(Ok(Row(31))));
+        assert_eq!(runs.get(), 1, "one run for the three");
+        tick(&mut scheduler);
+        assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
+        assert!(
+            (1..=8).all(|index| !pool.shared().requests.is_claimed(index)),
+            "every request given back"
+        );
+    }
+
+    #[test]
+    fn a_batch_asked_for_with_a_profile_that_would_coalesce_batches_only() {
+        let (pool, mut scheduler) = Pool::<u64, Row>::new(1, 8, Policy::for_slots(1));
+        // A keyed idempotent write: it would follow an identical one in flight, and read its
+        // response, which here is nobody's to share.
+        let either = Profile::new(
+            Access::Write,
+            Hold::Brief,
+            Sharing::Any,
+            Priority::Interactive,
+        );
+        let work = async |_, batch: &Batch<'_, u64, Row>| batch.respond_each(|id| Row(*id));
+        let asked = Submission::new(either, 10).with_key(5);
+        // The same question twice: two members, and a response each.
+        let mut a = pin!(pool.batch(asked, work));
+        let mut b = pin!(pool.batch(asked, work));
+        tick(&mut scheduler);
+        assert_eq!(a.as_mut().poll(&mut cx()), Poll::Ready(Ok(Row(10))));
+        tick(&mut scheduler);
+        assert_eq!(b.as_mut().poll(&mut cx()), Poll::Ready(Ok(Row(10))));
+    }
+
+    #[test]
+    fn a_member_the_work_put_nothing_for_asks_again_and_is_in_the_next_batch() {
+        let (pool, mut scheduler) = Pool::<u64, Row>::new(1, 8, Policy::for_slots(1));
+        // Work that responds to its own caller and nobody else.
+        let selfish = async |_, batch: &Batch<'_, u64, Row>| {
+            let own = batch.members().next().expect("the first to join leads");
+            let _ = own.respond(Row(*own.payload().expect("its own")));
+        };
+        let mut a = pin!(pool.batch(lookup(10), selfish));
+        let mut b = pin!(pool.batch(lookup(20), selfish));
+        tick(&mut scheduler);
+        assert_eq!(a.as_mut().poll(&mut cx()), Poll::Ready(Ok(Row(10))));
+        tick(&mut scheduler);
+        assert!(b.as_mut().poll(&mut cx()).is_pending(), "asked again");
+        tick(&mut scheduler);
+        assert_eq!(b.as_mut().poll(&mut cx()), Poll::Ready(Ok(Row(20))));
+        tick(&mut scheduler);
+        assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
+    }
+
+    #[test]
+    fn a_batch_whose_work_fails_tells_its_runner_and_keeps_what_was_put() {
+        let (pool, mut scheduler) = Pool::<u64, Row>::new(1, 8, Policy::for_slots(1));
+        // The query came back short: one row, and then an error.
+        let short = async |_, batch: &Batch<'_, u64, Row>| {
+            let second = batch.members().nth(1).expect("two joined");
+            let _ = second.respond(Row(*second.payload().expect("lent")));
+            Err("the query was cut off")
+        };
+        let whole = async |_, batch: &Batch<'_, u64, Row>| {
+            batch.respond_each(|id| Row(*id));
+            Ok::<(), &str>(())
+        };
+        let mut a = pin!(pool.try_batch(lookup(10), short));
+        let mut b = pin!(pool.try_batch(lookup(20), whole));
+        let mut c = pin!(pool.try_batch(lookup(30), whole));
+        tick(&mut scheduler);
+        assert_eq!(
+            a.as_mut().poll(&mut cx()),
+            Poll::Ready(Err(WorkError::Work("the query was cut off")))
+        );
+        tick(&mut scheduler);
+        assert_eq!(b.as_mut().poll(&mut cx()), Poll::Ready(Ok(Row(20))));
+        // Nothing was put for the third: it asks again, and runs the next batch itself.
+        assert!(c.as_mut().poll(&mut cx()).is_pending());
+        tick(&mut scheduler);
+        assert_eq!(c.as_mut().poll(&mut cx()), Poll::Ready(Ok(Row(30))));
+        tick(&mut scheduler);
+        assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
+    }
+
+    #[test]
+    fn work_that_puts_nothing_for_its_own_caller_panics_once_the_batch_is_finished() {
+        let (pool, mut scheduler) = Pool::<u64, Row>::new(1, 8, Policy::for_slots(1));
+        let forgetful = async |_, batch: &Batch<'_, u64, Row>| {
+            let second = batch.members().nth(1).expect("two joined");
+            let _ = second.respond(Row(*second.payload().expect("lent")));
+        };
+        let mut a = Box::pin(pool.batch(lookup(10), forgetful));
+        let mut b = pin!(pool.batch(lookup(20), forgetful));
+        tick(&mut scheduler);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = a.as_mut().poll(&mut cx());
+        }));
+        assert!(
+            panicked.is_err(),
+            "nothing was put for the caller that ran it"
+        );
+        // The batch was finished all the same: the other member reads its response, and the
+        // slot is back.
+        tick(&mut scheduler);
+        assert_eq!(b.as_mut().poll(&mut cx()), Poll::Ready(Ok(Row(20))));
+        tick(&mut scheduler);
+        assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
+    }
+
+    #[test]
+    fn a_batch_whose_runner_goes_away_is_run_by_the_next_member() {
+        let (pool, mut scheduler) = Pool::<u64, Row>::new(1, 8, Policy::for_slots(1));
+        let never = async |_, _: &Batch<'_, u64, Row>| std::future::pending::<()>().await;
+        let whole = async |_, batch: &Batch<'_, u64, Row>| {
+            // The one that went is a member still, and its question is still lent.
+            assert_eq!(batch.payloads().copied().collect::<Vec<_>>(), [10, 20]);
+            batch.respond_each(|id| Row(*id));
+        };
+        let mut a = Box::pin(pool.batch(lookup(10), never));
+        let mut b = pin!(pool.batch(lookup(20), whole));
+        tick(&mut scheduler);
+        assert!(a.as_mut().poll(&mut cx()).is_pending(), "running");
+        assert!(b.as_mut().poll(&mut cx()).is_pending(), "waiting on it");
+        drop(a);
+        tick(&mut scheduler);
+        // A read: led again, on the slot the batch holds.
+        assert_eq!(b.as_mut().poll(&mut cx()), Poll::Ready(Ok(Row(20))));
+        tick(&mut scheduler);
+        assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
+    }
+
+    /// The futures are `Send` when what they carry is, so a task on any runtime can own one.
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn shared_and_batched_work_runs_in_tasks_of_a_multi_thread_runtime() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (pool, scheduler) = Pool::<u64, Row>::builder(2)
+                .batch_linger(std::time::Duration::from_millis(1))
+                .spawn_tokio();
+            let lookups: Vec<_> = (0..32u64)
+                .map(|id| {
+                    let pool = pool.clone();
+                    tokio::spawn(async move {
+                        pool.try_batch(lookup(id), async |_, batch: &Batch<'_, u64, Row>| {
+                            tokio::task::yield_now().await;
+                            batch.respond_each(|id| Row(*id));
+                            Ok::<(), ()>(())
+                        })
+                        .await
+                    })
+                })
+                .collect();
+            for (id, lookup) in lookups.into_iter().enumerate() {
+                assert_eq!(lookup.await.unwrap(), Ok(Row(id as u64)));
+            }
+            let (shared, scheduler_too) = Pool::<(), u64>::builder(2).spawn_tokio();
+            let reads: Vec<_> = (0..32u64)
+                .map(|_| {
+                    let pool = shared.clone();
+                    tokio::spawn(async move {
+                        let asked = Submission::new(Profile::read(), ()).with_key(9);
+                        pool.try_share(asked, |_| async {
+                            tokio::task::yield_now().await;
+                            Ok::<u64, ()>(9)
+                        })
+                        .await
+                    })
+                })
+                .collect();
+            for read in reads {
+                assert_eq!(read.await.unwrap(), Ok(9));
+            }
+            for handle in [scheduler, scheduler_too] {
+                handle.stop();
+                handle.join().await.unwrap();
+            }
+        });
     }
 
     /// Callers on a multi-thread runtime crowd onto a few keys, and leaders go away mid-flight

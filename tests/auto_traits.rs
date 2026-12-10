@@ -16,6 +16,7 @@ use gateline::{
     Response,
     Scheduler,
     Ticket,
+    WorkError,
     internals::Shared,
 };
 
@@ -78,6 +79,8 @@ fn auto_traits_table() {
     matrix!(out, u64, Rc<u8>, "u64,Rc");
     matrix!(out, u64, MutexGuard<'static, u8>, "u64,MutexGuard");
     matrix!(out, String, String, "String,String");
+    row!(out, "WorkError<u64>", WorkError<u64>);
+    row!(out, "WorkError<Rc>", WorkError<Rc<u8>>);
     let table = out.join("\n");
     println!("{table}");
     // What each type's fields make it, by intent: the record layout, and the response's value as
@@ -138,4 +141,6 @@ Response<String,String>                          send=true sync=true\n\
 Outcome<String,String>                           send=true sync=true\n\
 Scheduler<String,String>                         send=true sync=true\n\
 Shared<String,String>                            send=true sync=true\n\
+WorkError<u64>                                   send=true sync=true\n\
+WorkError<Rc>                                    send=false sync=false\n\
 ";

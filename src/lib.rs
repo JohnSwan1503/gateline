@@ -179,10 +179,12 @@ pub use acquire::{
 };
 pub use builder::Builder;
 pub use enter::{
+    Batch,
     Enter,
     Entered,
     Leader,
     Member,
+    WorkError,
 };
 pub use job::{
     Job,

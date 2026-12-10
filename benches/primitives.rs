@@ -17,10 +17,12 @@ use std::{
         Layout,
         System,
     },
+    future::Future,
     hint::{
         black_box,
         spin_loop,
     },
+    pin::pin,
     sync::{
         Arc,
         Barrier,
@@ -47,6 +49,7 @@ use std::{
 
 use gateline::{
     Dispatch,
+    DynamicPool,
     Entered,
     Limit,
     Policy,
@@ -995,6 +998,98 @@ fn measure_direct() -> Vec<Row> {
         .collect()
 }
 
+/// Shared work nobody else asks for, in one call, under a driver whose thread sleeps:
+/// [`enters_directly`] with the entry, the response and the finish made for the caller. `share`
+/// is handed the key and the work, and resolves at its first poll unless its key is with the
+/// scheduler.
+fn shares_alone<F: Future<Output = Result<u64, gateline::Error>>>(
+    cx: &mut Context<'_>,
+    share: impl Fn() -> F,
+) -> usize {
+    for _ in 0..CALLS {
+        let mut shared = pin!(share());
+        loop {
+            match shared.as_mut().poll(cx) {
+                Poll::Ready(response) => {
+                    assert_eq!(black_box(response), Ok(7));
+                    break;
+                }
+                Poll::Pending => std::hint::spin_loop(),
+            }
+        }
+    }
+    CALLS
+}
+
+/// What erasing a pool's types costs a caller: the same shared work through a pool that carries
+/// a `u64` and through one that carries anything, each alone on a thread under a driver.
+fn measure_shared() -> Vec<Row> {
+    const BATCHES: usize = 200;
+    let rows: [(&'static str, bool, bool); 4] = [
+        ("Pool: share, alone (a driver, no tick)", false, true),
+        ("DynamicPool: share, alone (a driver, no tick)", true, true),
+        ("Pool: share with no key (a driver, no tick)", false, false),
+        (
+            "DynamicPool: share with no key (a driver, no tick)",
+            true,
+            false,
+        ),
+    ];
+    rows.into_iter()
+        .filter(|(name, ..)| picked(name))
+        .map(|(name, erased, keyed)| {
+            let mut rounds = Vec::with_capacity(ROUNDS);
+            let mut ops = 0;
+            for _ in 0..ROUNDS {
+                let mut cx = Context::from_waker(Waker::noop());
+                let asked = Submission::new(Profile::read(), ());
+                let asked = if keyed { asked.with_key(7) } else { asked };
+                let work = |_| async { 7u64 };
+                let mut round = |batch: &mut dyn FnMut(&mut Context<'_>) -> usize| {
+                    batch(&mut cx);
+                    let before = tally();
+                    let start = Instant::now();
+                    ops = 0;
+                    for _ in 0..BATCHES {
+                        ops += batch(&mut cx);
+                    }
+                    rounds.push(Round {
+                        wall: start.elapsed(),
+                        allocated: tally().since(before),
+                    });
+                };
+                let handle = if erased {
+                    let (pool, scheduler) = DynamicPool::builder(4).max_requests(4096).build();
+                    let handle =
+                        gateline::driver::spawn(Pool::from(pool.clone()), scheduler, |_| {
+                            unreachable!("callers run their own work")
+                        });
+                    round(&mut |cx| shares_alone(cx, || pool.share(asked, work)));
+                    handle
+                } else {
+                    let (pool, scheduler) = Pool::<(), u64>::new(4, 4096, Policy::for_slots(4));
+                    let handle = gateline::driver::spawn(pool.clone(), scheduler, |_| {
+                        unreachable!("callers run their own work")
+                    });
+                    round(&mut |cx| shares_alone(cx, || pool.share(asked, work)));
+                    handle
+                };
+                handle.stop();
+                handle.join().expect("stopped");
+            }
+            let round = median(rounds);
+            Row {
+                name,
+                threads: 1,
+                ns_per_op: round.wall.as_nanos() as f64 / ops as f64,
+                mops: ops as f64 / round.wall.as_secs_f64() / 1e6,
+                allocations_per_op: round.allocated.allocations as f64 / ops as f64,
+                bytes_per_op: round.allocated.bytes as f64 / ops as f64,
+            }
+        })
+        .collect()
+}
+
 /// Between rounds, leave the word as it is.
 fn nothing<S>(_: &mut S) {}
 
@@ -1172,6 +1267,7 @@ fn main() {
     rows.extend(measure_follows());
     rows.extend(measure_callers());
     rows.extend(measure_direct());
+    rows.extend(measure_shared());
 
     println!(
         "cpus {cpus}, rounds {ROUNDS}, iterations per thread {ITERS} (group joins {group_iters})"

@@ -118,6 +118,40 @@ impl<Req> Submission<Req> {
         self.with_key(hashed(key))
     }
 
+    /// The same asked of the pool, carrying `payload` in place of its own: how a pool that
+    /// erases its types turns what a caller wrote into what it enters with.
+    pub(crate) fn carrying<Other>(self, payload: Other) -> Submission<Other> {
+        Submission {
+            profile: self.profile,
+            key: self.key,
+            weight: self.weight,
+            max_batch_size: self.max_batch_size,
+            max_batch_weight: self.max_batch_weight,
+            payload,
+        }
+    }
+
+    /// What is asked, apart from what it carries; and what it carries.
+    pub(crate) fn parted(self) -> (Submission<()>, Req) {
+        let Submission {
+            profile,
+            key,
+            weight,
+            max_batch_size,
+            max_batch_weight,
+            payload,
+        } = self;
+        let asked = Submission {
+            profile,
+            key,
+            weight,
+            max_batch_size,
+            max_batch_weight,
+            payload: (),
+        };
+        (asked, payload)
+    }
+
     /// Weighing `weight` rather than one.
     pub fn with_weight(self, weight: u16) -> Submission<Req> {
         Submission { weight, ..self }
@@ -171,7 +205,7 @@ impl From<Priority> for Submission<()> {
 /// What `key` hashes to under the process's own hasher, the one every
 /// [`Submission::with_hashed_key`] goes through, so equal keys agree whichever thread hashes them.
 /// Never zero, which is no key.
-fn hashed<K: Hash + ?Sized>(key: &K) -> u64 {
+pub(crate) fn hashed<K: Hash + ?Sized>(key: &K) -> u64 {
     static HASHER: OnceLock<RandomState> = OnceLock::new();
     match HASHER.get_or_init(RandomState::new).hash_one(key) {
         0 => 1,

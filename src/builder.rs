@@ -7,8 +7,12 @@ use core::{
 
 use crate::{
     driver,
+    erased::Erased,
     policy::Policy,
-    pool::Pool,
+    pool::{
+        DynamicPool,
+        Pool,
+    },
     profile::Priority,
     scheduler::{
         Dispatch,
@@ -323,6 +327,113 @@ where
             dispatch(&handed, work);
         });
         (pool, handle)
+    }
+}
+
+/// A [`DynamicPool`] being set up, from [`DynamicPool::builder`]. It is a [`Builder`], with
+/// the same settings and the same defaults; see each there.
+///
+/// It finishes by [`build`](DynamicBuilder::build), [`spawn`](DynamicBuilder::spawn) or
+/// [`spawn_tokio`](DynamicBuilder::spawn_tokio): a dynamic pool's callers run their own work,
+/// under [`DynamicPool::share`], [`DynamicPool::batch`] and [`DynamicPool::acquire`], so
+/// there is no dispatch to hand it.
+#[must_use = "a builder makes nothing until `build` or one of the `spawn` methods is called"]
+pub struct DynamicBuilder {
+    inner: Builder<Erased, Erased>,
+}
+
+impl DynamicPool {
+    /// Start setting up a dynamic pool of `slots` slots: the most work that runs at once. See
+    /// [`Builder`] for the settings, all optional.
+    ///
+    /// ```
+    /// use gateline::DynamicPool;
+    ///
+    /// let (pool, scheduler) = DynamicPool::builder(8).max_requests(1_000).spawn();
+    /// assert_eq!(pool.status().slots(), 8);
+    ///
+    /// scheduler.stop();
+    /// scheduler.join().unwrap();
+    /// ```
+    pub fn builder(slots: u16) -> DynamicBuilder {
+        DynamicBuilder {
+            inner: Pool::builder(slots),
+        }
+    }
+}
+
+impl DynamicBuilder {
+    /// How many requests the pool has room for at once; see [`Builder::max_requests`].
+    pub fn max_requests(self, requests: u16) -> DynamicBuilder {
+        self.with(|builder| builder.max_requests(requests))
+    }
+
+    /// Let work at `priority` in only while fewer than `slots` slots are busy; see
+    /// [`Builder::slot_limit`].
+    pub fn slot_limit(self, priority: Priority, slots: u16) -> DynamicBuilder {
+        self.with(|builder| builder.slot_limit(priority, slots))
+    }
+
+    /// Let work at `priority` in only while the work that holds slots weighs less than
+    /// `weight`; see [`Builder::weight_limit`].
+    pub fn weight_limit(self, priority: Priority, weight: u32) -> DynamicBuilder {
+        self.with(|builder| builder.weight_limit(priority, weight))
+    }
+
+    /// How long interactive work can keep background work waiting; see
+    /// [`Builder::starvation_timeout`].
+    pub fn starvation_timeout(self, starvation_timeout: Duration) -> DynamicBuilder {
+        self.with(|builder| builder.starvation_timeout(starvation_timeout))
+    }
+
+    /// How long after shared work has started a caller may still be handed its response;
+    /// see [`Builder::coalesce_window`].
+    pub fn coalesce_window(self, window: Duration) -> DynamicBuilder {
+        self.with(|builder| builder.coalesce_window(window))
+    }
+
+    /// How long a batch that could still grow is kept back; see [`Builder::batch_linger`].
+    pub fn batch_linger(self, linger: Duration) -> DynamicBuilder {
+        self.with(|builder| builder.batch_linger(linger))
+    }
+
+    /// Change anything else of the [`Policy`]; see [`Builder::policy`].
+    pub fn policy(self, change: impl FnOnce(&mut Policy)) -> DynamicBuilder {
+        self.with(|builder| builder.policy(change))
+    }
+
+    /// The pool, and its scheduler with nothing driving it; see [`Builder::build`].
+    pub fn build(self) -> (DynamicPool, Scheduler<Erased, Erased>) {
+        let (pool, scheduler) = self.inner.build();
+        (DynamicPool::from_pool(pool), scheduler)
+    }
+
+    /// The pool, with its scheduler running on a thread of its own; see [`Builder::spawn`].
+    pub fn spawn(self) -> (DynamicPool, driver::Handle) {
+        let (pool, handle) = self.inner.spawn();
+        (DynamicPool::from_pool(pool), handle)
+    }
+
+    /// The pool, with its scheduler as a task on the tokio runtime this is called from; see
+    /// [`Builder::spawn_tokio`].
+    ///
+    /// ## Panics
+    ///
+    /// Panics if called from outside a tokio runtime.
+    #[cfg(feature = "tokio")]
+    pub fn spawn_tokio(self) -> (DynamicPool, driver::tokio::Handle) {
+        let (pool, handle) = self.inner.spawn_tokio();
+        (DynamicPool::from_pool(pool), handle)
+    }
+
+    /// The same, with one setting of the builder underneath made.
+    fn with(
+        self,
+        set: impl FnOnce(Builder<Erased, Erased>) -> Builder<Erased, Erased>,
+    ) -> DynamicBuilder {
+        DynamicBuilder {
+            inner: set(self.inner),
+        }
     }
 }
 

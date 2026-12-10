@@ -150,6 +150,7 @@ mod builder;
 mod cache_padded;
 pub mod driver;
 mod enter;
+mod erased;
 mod flights;
 mod group;
 mod handoff;
@@ -177,15 +178,21 @@ pub use acquire::{
     Acquire,
     Permit,
 };
-pub use builder::Builder;
+pub use builder::{
+    Builder,
+    DynamicBuilder,
+};
 pub use enter::{
     Batch,
+    DynamicBatch,
+    DynamicMember,
     Enter,
     Entered,
     Leader,
     Member,
     WorkError,
 };
+pub use erased::Erased;
 pub use job::{
     Job,
     JobMember,
@@ -196,6 +203,7 @@ pub use policy::{
     Policy,
 };
 pub use pool::{
+    DynamicPool,
     Error,
     Outcome,
     Pool,

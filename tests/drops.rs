@@ -1,10 +1,17 @@
 //! Every payload and response the pool is handed is dropped exactly once: across unshared
 //! requests, ones left with no response, keyed followers, an explicit follow, a cancellation, and
 //! a ticket that is forgotten (its cells must go with the pool), for a plain response, an
-//! over-aligned response, and ZSTs. Meant for Miri, which also checks alignment of the in-place
+//! over-aligned response, and ZSTs. And the same of a pool that erases its types, where each
+//! value lies inline or in a box by its size and alignment: shared, batched, failed, given up,
+//! left unread and forgotten. Meant for Miri, which also checks alignment of the in-place
 //! references and leaks.
 use std::{
+    future::Future,
     mem,
+    pin::{
+        Pin,
+        pin,
+    },
     sync::{
         Arc,
         atomic::{
@@ -21,10 +28,15 @@ use std::{
 };
 
 use gateline::{
+    DynamicBatch,
+    DynamicPool,
+    Erased,
     Outcome,
     Policy,
     Pool,
+    Scheduler,
     Submission,
+    WorkError,
     profile::Profile,
 };
 
@@ -253,4 +265,271 @@ fn drops_zst() {
         drop(t);
     }
     assert_eq!(ZP.load(SeqCst), 2);
+}
+
+// A pool that erases its types: every value handed to a `DynamicPool` goes in as an `Erased`,
+// inline or boxed by its size and alignment, and is dropped exactly once all the same.
+
+impl Clone for Pay {
+    fn clone(&self) -> Pay {
+        Pay::new(&self.c, *self.v)
+    }
+}
+
+impl Clone for Resp {
+    fn clone(&self) -> Resp {
+        Resp::make(&self.c, *self.v)
+    }
+}
+
+impl Clone for OverResp {
+    fn clone(&self) -> OverResp {
+        OverResp::make(&self.c, *self.v)
+    }
+}
+
+/// A response of five words: past what lies inline, at a word's alignment, so it is boxed.
+struct BigResp {
+    c: Arc<Counts>,
+    v: Box<u64>,
+    _more: [usize; 3],
+}
+impl MakeResp for BigResp {
+    fn make(c: &Arc<Counts>, v: u64) -> Self {
+        c.resp_made.fetch_add(1, SeqCst);
+        BigResp {
+            c: Arc::clone(c),
+            v: Box::new(v),
+            _more: [0; 3],
+        }
+    }
+    fn value(&self) -> u64 {
+        *self.v
+    }
+}
+impl Clone for BigResp {
+    fn clone(&self) -> BigResp {
+        BigResp::make(&self.c, *self.v)
+    }
+}
+impl Drop for BigResp {
+    fn drop(&mut self) {
+        self.c.resp_dropped.fetch_add(1, SeqCst);
+    }
+}
+
+/// What a future that needs no more ticks resolves to.
+fn ready<F: Future>(future: Pin<&mut F>) -> F::Output {
+    match future.poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => output,
+        Poll::Pending => panic!("still pending"),
+    }
+}
+
+fn dynamic_scenario<Res: MakeResp + Clone>() {
+    let c = Arc::new(Counts::default());
+    {
+        let (pool, mut scheduler) = DynamicPool::builder(2).max_requests(16).build();
+        let now = Instant::now();
+        let tick = |scheduler: &mut Scheduler<Erased, Erased>| {
+            scheduler.tick(now, &mut |_| unreachable!("callers run their own work"));
+        };
+        let read = Submission::new(Profile::read(), ()).with_key(7);
+
+        // One response for two callers: made once, put in the cell as a clone, and cloned out
+        // again for the caller that waited.
+        {
+            let mut leader = pin!(pool.share(read, |_| async { Res::make(&c, 1) }));
+            let mut follower = pin!(pool.share(read, |_| async { Res::make(&c, 2) }));
+            tick(&mut scheduler);
+            assert_eq!(ready(leader.as_mut()).expect("ran").value(), 1);
+            tick(&mut scheduler);
+            assert_eq!(ready(follower.as_mut()).expect("read").value(), 1);
+            tick(&mut scheduler);
+        }
+        assert_eq!(
+            c.resp_made.load(SeqCst),
+            3,
+            "the work's, the cell's, the follower's"
+        );
+        assert_eq!(c.resp_dropped.load(SeqCst), 3);
+
+        // Work that fails puts nothing, and what it made on the way is its own to drop.
+        {
+            let mut failing = pin!(pool.try_share(read, |_| async {
+                drop(Res::make(&c, 3));
+                Err::<Res, _>("no")
+            }));
+            tick(&mut scheduler);
+            assert!(matches!(
+                ready(failing.as_mut()),
+                Err(WorkError::Work("no"))
+            ));
+            tick(&mut scheduler);
+        }
+
+        // A batch whose questions are counted too. Each caller is handed its own response
+        // by value; one caller gives up before the batch runs, and its question goes then.
+        let lookup = |v: u64| Submission::new(Profile::read_batched(), Pay::new(&c, v)).with_key(5);
+        let work = async |_slot: u16, batch: &DynamicBatch<'_, Pay, Res>| {
+            batch.respond_each(|pay| Res::make(&c, *pay.v + 100));
+        };
+        {
+            let mut a = pin!(pool.batch(lookup(10), work));
+            let mut b = pin!(pool.batch(lookup(20), work));
+            drop(Box::pin(pool.batch(lookup(30), work)));
+            tick(&mut scheduler);
+            assert_eq!(ready(a.as_mut()).expect("ran").value(), 110);
+            tick(&mut scheduler);
+            assert_eq!(ready(b.as_mut()).expect("read").value(), 120);
+            tick(&mut scheduler);
+        }
+        // And one whose caller goes after the batch has run and before it reads: the response
+        // put for it is dropped where it lies.
+        {
+            let mut a = pin!(pool.batch(lookup(10), work));
+            let unread = Box::pin(pool.batch(lookup(20), work));
+            tick(&mut scheduler);
+            assert_eq!(ready(a.as_mut()).expect("ran").value(), 110);
+            tick(&mut scheduler);
+            drop(unread);
+            tick(&mut scheduler);
+        }
+        assert_eq!(
+            c.pay_dropped.load(SeqCst),
+            c.pay_made.load(SeqCst),
+            "every question, and every clone of one"
+        );
+        assert_eq!(c.resp_dropped.load(SeqCst), c.resp_made.load(SeqCst));
+
+        // A caller that is forgotten. What it asked and what was put for it stay in their
+        // cells, and go with the pool. Its question is a number, so forgetting it leaks
+        // nothing of the caller's own.
+        {
+            let ids = |id: u64| Submission::new(Profile::read_batched(), id).with_key(6);
+            let work = async |_slot: u16, batch: &DynamicBatch<'_, u64, Res>| {
+                batch.respond_each(|id| Res::make(&c, *id));
+            };
+            let mut a = pin!(pool.batch(ids(1), work));
+            mem::forget(pool.batch(ids(2), work));
+            tick(&mut scheduler);
+            assert_eq!(ready(a.as_mut()).expect("ran").value(), 1);
+            tick(&mut scheduler);
+        }
+        assert_eq!(
+            c.resp_dropped.load(SeqCst) + 1,
+            c.resp_made.load(SeqCst),
+            "all but the one put for the forgotten caller"
+        );
+        drop(scheduler);
+        drop(pool);
+    }
+    assert_eq!(
+        c.pay_dropped.load(SeqCst),
+        c.pay_made.load(SeqCst),
+        "payloads"
+    );
+    assert_eq!(
+        c.resp_dropped.load(SeqCst),
+        c.resp_made.load(SeqCst),
+        "responses"
+    );
+    assert_eq!(Arc::strong_count(&c), 1);
+}
+
+#[test]
+fn drops_erased_inline_response() {
+    scenario_is_inline::<Resp>(true);
+    dynamic_scenario::<Resp>();
+}
+
+#[test]
+fn drops_erased_boxed_response() {
+    scenario_is_inline::<BigResp>(false);
+    dynamic_scenario::<BigResp>();
+}
+
+#[test]
+fn drops_erased_over_aligned_response() {
+    scenario_is_inline::<OverResp>(false);
+    dynamic_scenario::<OverResp>();
+}
+
+/// The scenarios are named for where the response lies; this keeps the names honest. Three
+/// words at a word's alignment is what lies inline.
+fn scenario_is_inline<Res>(inline: bool) {
+    let fits =
+        size_of::<Res>() <= 3 * size_of::<usize>() && align_of::<Res>() <= align_of::<usize>();
+    assert_eq!(fits, inline);
+}
+
+static ZQ_MADE: AtomicUsize = AtomicUsize::new(0);
+static ZQ_DROPPED: AtomicUsize = AtomicUsize::new(0);
+static ZR_MADE: AtomicUsize = AtomicUsize::new(0);
+static ZR_DROPPED: AtomicUsize = AtomicUsize::new(0);
+
+struct ZQuestion;
+impl ZQuestion {
+    fn new() -> ZQuestion {
+        ZQ_MADE.fetch_add(1, SeqCst);
+        ZQuestion
+    }
+}
+impl Clone for ZQuestion {
+    fn clone(&self) -> ZQuestion {
+        ZQuestion::new()
+    }
+}
+impl Drop for ZQuestion {
+    fn drop(&mut self) {
+        ZQ_DROPPED.fetch_add(1, SeqCst);
+    }
+}
+
+struct ZResponse;
+impl ZResponse {
+    fn new() -> ZResponse {
+        ZR_MADE.fetch_add(1, SeqCst);
+        ZResponse
+    }
+}
+impl Drop for ZResponse {
+    fn drop(&mut self) {
+        ZR_DROPPED.fetch_add(1, SeqCst);
+    }
+}
+
+#[test]
+fn drops_erased_zst() {
+    {
+        let (pool, mut scheduler) = DynamicPool::builder(1).max_requests(4).build();
+        let now = Instant::now();
+        let asked = || Submission::new(Profile::read_batched(), ZQuestion::new()).with_key(1);
+        let work = async |_slot: u16, batch: &DynamicBatch<'_, ZQuestion, ZResponse>| {
+            batch.respond_each(|_| ZResponse::new());
+        };
+        {
+            let mut a = pin!(pool.batch(asked(), work));
+            let mut b = pin!(pool.batch(asked(), work));
+            // Forgotten with its question in hand: that one drop never runs, and nothing
+            // else is lost.
+            mem::forget(pool.batch(asked(), work));
+            scheduler.tick(now, &mut |_| unreachable!("callers run their own work"));
+            drop(ready(a.as_mut()).expect("ran"));
+            scheduler.tick(now, &mut |_| unreachable!("callers run their own work"));
+            drop(ready(b.as_mut()).expect("read"));
+            scheduler.tick(now, &mut |_| unreachable!("callers run their own work"));
+        }
+        drop(scheduler);
+        drop(pool);
+    }
+    assert_eq!(ZR_MADE.load(SeqCst), 3, "one for each member");
+    assert_eq!(ZR_DROPPED.load(SeqCst), 3);
+    // Each call makes one question and enters with a clone of it.
+    assert_eq!(ZQ_MADE.load(SeqCst), 6);
+    assert_eq!(
+        ZQ_DROPPED.load(SeqCst),
+        5,
+        "all but the one the forgotten future held"
+    );
 }

@@ -10,6 +10,7 @@ use std::{
         System,
     },
     cell::Cell,
+    pin::pin,
     time::Instant,
 };
 
@@ -225,6 +226,163 @@ fn a_warm_pool_allocates_nothing_per_permit_taken_at_once_or_granted() {
         tally().since(before),
         Tally::ZERO,
         "nothing per permit granted"
+    );
+    assert_eq!(pool.status(), PoolStatus::new(4));
+}
+
+/// A noop context, for futures polled by hand between ticks.
+fn noop() -> Context<'static> {
+    Context::from_waker(std::task::Waker::noop())
+}
+
+/// One keyed read that two callers share, start to finish, on this thread: both enter; a tick
+/// grants the first the slot; it runs the work and finishes; a tick finishes the second,
+/// which reads the first's response; a tick retires the group.
+fn shared(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Instant) {
+    let asked = Submission::new(Profile::read(), "shared").with_key(9);
+    let mut first = pin!(pool.share(asked, |_| async { 7 }));
+    let mut second = pin!(pool.share(asked, |_| async { 7 }));
+    scheduler.tick(now, &mut |_| unreachable!("callers run their own work"));
+    assert_eq!(first.as_mut().poll(&mut noop()), Poll::Ready(Ok(7)));
+    scheduler.tick(now, &mut |_| unreachable!("callers run their own work"));
+    assert_eq!(second.as_mut().poll(&mut noop()), Poll::Ready(Ok(7)));
+    scheduler.tick(now, &mut |_| unreachable!("nothing else waits"));
+}
+
+/// One batch of two lookups, start to finish, on this thread, as `shared` goes: the first
+/// runs the work for both, and each is handed its own response.
+fn batched(pool: &Pool<Req, Res>, scheduler: &mut Scheduler<Req, Res>, now: Instant) {
+    let asked = Submission::new(Profile::read_batched(), "batched").with_key(11);
+    let work = async |_, batch: &crate::Batch<'_, Req, Res>| batch.respond_each(|_| 7);
+    let mut first = pin!(pool.batch(asked, work));
+    let mut second = pin!(pool.batch(asked, work));
+    scheduler.tick(now, &mut |_| unreachable!("callers run their own work"));
+    assert_eq!(first.as_mut().poll(&mut noop()), Poll::Ready(Ok(7)));
+    scheduler.tick(now, &mut |_| unreachable!("callers run their own work"));
+    assert_eq!(second.as_mut().poll(&mut noop()), Poll::Ready(Ok(7)));
+    scheduler.tick(now, &mut |_| unreachable!("nothing else waits"));
+}
+
+/// Shared and batched work costs nothing on the heap either: the futures are the callers' own,
+/// and the retries they may make reuse what they hold.
+#[test]
+fn a_warm_pool_allocates_nothing_per_shared_or_batched_call() {
+    let (pool, mut scheduler) = Pool::<Req, Res>::new(4, 64, Policy::for_slots(4));
+    let now = Instant::now();
+    for _ in 0..4 {
+        shared(&pool, &mut scheduler, now);
+        batched(&pool, &mut scheduler, now);
+    }
+    let before = tally();
+    for _ in 0..8 {
+        shared(&pool, &mut scheduler, now);
+    }
+    assert_eq!(
+        tally().since(before),
+        Tally::ZERO,
+        "nothing per shared call"
+    );
+    let before = tally();
+    for _ in 0..8 {
+        batched(&pool, &mut scheduler, now);
+    }
+    assert_eq!(
+        tally().since(before),
+        Tally::ZERO,
+        "nothing per batched call"
+    );
+    assert_eq!(pool.status(), PoolStatus::new(4));
+}
+
+type Erasing = Scheduler<crate::Erased, crate::Erased>;
+
+/// `shared`, on a pool that erases its types, for a response `make` makes.
+fn shared_erased<T>(pool: &DynamicPool, scheduler: &mut Erasing, now: Instant, make: fn() -> T)
+where
+    T: Clone + PartialEq + fmt::Debug + Send + Sync + 'static,
+{
+    let asked = Submission::new(Profile::read(), ()).with_key(9);
+    let mut first = pin!(pool.share(asked, |_| async move { make() }));
+    let mut second = pin!(pool.share(asked, |_| async move { make() }));
+    scheduler.tick(now, &mut |_| unreachable!("callers run their own work"));
+    assert_eq!(first.as_mut().poll(&mut noop()), Poll::Ready(Ok(make())));
+    scheduler.tick(now, &mut |_| unreachable!("callers run their own work"));
+    assert_eq!(second.as_mut().poll(&mut noop()), Poll::Ready(Ok(make())));
+    scheduler.tick(now, &mut |_| unreachable!("nothing else waits"));
+}
+
+/// `batched`, on a pool that erases its types, for a response `make` makes of a question.
+fn batched_erased<R>(pool: &DynamicPool, scheduler: &mut Erasing, now: Instant, make: fn(u64) -> R)
+where
+    R: PartialEq + fmt::Debug + Send + Sync + 'static,
+{
+    let asked = |id: u64| Submission::new(Profile::read_batched(), id).with_key(11);
+    let work = async move |_, batch: &crate::DynamicBatch<'_, u64, R>| {
+        batch.respond_each(|id| make(*id));
+    };
+    let mut first = pin!(pool.batch(asked(1), work));
+    let mut second = pin!(pool.batch(asked(2), work));
+    scheduler.tick(now, &mut |_| unreachable!("callers run their own work"));
+    assert_eq!(first.as_mut().poll(&mut noop()), Poll::Ready(Ok(make(1))));
+    scheduler.tick(now, &mut |_| unreachable!("callers run their own work"));
+    assert_eq!(second.as_mut().poll(&mut noop()), Poll::Ready(Ok(make(2))));
+    scheduler.tick(now, &mut |_| unreachable!("nothing else waits"));
+}
+
+/// Forgetting a type costs nothing for a value that lies inline, three words at a word's
+/// alignment, and one allocation each time a larger one goes in, freed as it comes out. A
+/// `String` lies inline whatever it holds; an empty one is used so that the only heap in
+/// sight would be the pool's.
+#[test]
+fn a_warm_dynamic_pool_allocates_nothing_for_what_lies_inline_and_once_for_what_is_boxed() {
+    let (pool, mut scheduler) = DynamicPool::builder(4).max_requests(64).build();
+    let now = Instant::now();
+    for _ in 0..4 {
+        shared_erased(&pool, &mut scheduler, now, || 7u64);
+        batched_erased(&pool, &mut scheduler, now, |id| [id; 4]);
+    }
+
+    const CALLS: usize = 8;
+    let before = tally();
+    for _ in 0..CALLS {
+        shared_erased(&pool, &mut scheduler, now, || 7u64);
+        shared_erased(&pool, &mut scheduler, now, String::new);
+        batched_erased(&pool, &mut scheduler, now, |id| id + 1);
+        batched_erased(&pool, &mut scheduler, now, |_| String::new());
+    }
+    assert_eq!(
+        tally().since(before),
+        Tally::ZERO,
+        "nothing for a number or a string"
+    );
+
+    // Four words do not lie inline. Shared, the one response in the cell is boxed, and read
+    // in place by the caller that waited. Batched, each member's is.
+    let before = tally();
+    for _ in 0..CALLS {
+        shared_erased(&pool, &mut scheduler, now, || [7u64; 4]);
+    }
+    assert_eq!(
+        tally().since(before),
+        Tally {
+            allocations: CALLS,
+            deallocations: CALLS,
+            bytes: CALLS * size_of::<[u64; 4]>(),
+        },
+        "one box for each response shared"
+    );
+    let before = tally();
+    for _ in 0..CALLS {
+        batched_erased(&pool, &mut scheduler, now, |id| [id; 4]);
+    }
+    assert_eq!(
+        tally().since(before),
+        Tally {
+            allocations: 2 * CALLS,
+            deallocations: 2 * CALLS,
+            bytes: 2 * CALLS * size_of::<[u64; 4]>(),
+        },
+        "one box for each member's response"
     );
     assert_eq!(pool.status(), PoolStatus::new(4));
 }

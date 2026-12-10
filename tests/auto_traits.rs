@@ -11,6 +11,11 @@ use std::{
 
 use gateline::{
     Dispatch,
+    DynamicBatch,
+    DynamicBuilder,
+    DynamicMember,
+    DynamicPool,
+    Erased,
     Outcome,
     Pool,
     Response,
@@ -81,6 +86,21 @@ fn auto_traits_table() {
     matrix!(out, String, String, "String,String");
     row!(out, "WorkError<u64>", WorkError<u64>);
     row!(out, "WorkError<Rc>", WorkError<Rc<u8>>);
+    // A pool that erases its types takes only what is `Send` and `Sync`, so it is both
+    // whatever it carries; and what its batch's leader holds names types it never stores.
+    row!(out, "Erased", Erased);
+    row!(out, "DynamicPool", DynamicPool);
+    row!(out, "DynamicBuilder", DynamicBuilder);
+    row!(
+        out,
+        "DynamicBatch<u64,Rc>",
+        DynamicBatch<'static, u64, Rc<u8>>
+    );
+    row!(
+        out,
+        "DynamicMember<u64,Rc>",
+        DynamicMember<'static, u64, Rc<u8>>
+    );
     let table = out.join("\n");
     println!("{table}");
     // What each type's fields make it, by intent: the record layout, and the response's value as
@@ -143,4 +163,9 @@ Scheduler<String,String>                         send=true sync=true\n\
 Shared<String,String>                            send=true sync=true\n\
 WorkError<u64>                                   send=true sync=true\n\
 WorkError<Rc>                                    send=false sync=false\n\
+Erased                                           send=true sync=true\n\
+DynamicPool                                      send=true sync=true\n\
+DynamicBuilder                                   send=true sync=true\n\
+DynamicBatch<u64,Rc>                             send=true sync=true\n\
+DynamicMember<u64,Rc>                            send=true sync=true\n\
 ";

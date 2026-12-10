@@ -1,11 +1,6 @@
 # gateline
 
-A pool of slots and their scheduler that hands them out.
-
-A slot is whatever bounds how much runs at once: a connection, a worker, a permit. A caller
-says how its work behaves, and the pool decides who goes next. One admission decision does the
-work of a semaphore, a priority queue, a single-flight group and a batcher, so those four are
-not stacked on top of each other and kept in step by hand.
+Unified concurrency control for Rust services: priority & weighted admission, single-flight coalescing, request batching, exclusive drains, and load shedding — in one zero-allocation scheduler that's faster than tokio::sync::Semaphore
 
 > **Status:** pre-release, version 0.0.0. Not on crates.io yet, and the API may still change.
 

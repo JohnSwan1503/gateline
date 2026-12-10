@@ -22,7 +22,10 @@ use std::{
 
 use crate::{
     acquire::AtomicGrant,
-    profile::Profile,
+    profile::{
+        Priority,
+        Profile,
+    },
     readers::{
         AtomicReaders,
         Readers,
@@ -138,6 +141,30 @@ impl<Req> Submission<Req> {
             max_batch_weight,
             ..self
         }
+    }
+}
+
+impl From<Profile> for Submission<()> {
+    /// `profile`, weighing one and keyed to nothing: what
+    /// [`Pool::acquire`](crate::Pool::acquire) is told.
+    fn from(profile: Profile) -> Submission<()> {
+        Submission::new(profile, ())
+    }
+}
+
+impl From<(Profile, u16)> for Submission<()> {
+    /// `profile`, weighing `weight`: what
+    /// [`Pool::acquire_weighted`](crate::Pool::acquire_weighted) is told.
+    fn from((profile, weight): (Profile, u16)) -> Submission<()> {
+        Submission::new(profile, ()).with_weight(weight)
+    }
+}
+
+impl From<Priority> for Submission<()> {
+    /// A brief hold that shares nothing at `priority`, weighing one and keyed to nothing: the
+    /// profile named for the priority, [`Profile::interactive`] and its like.
+    fn from(priority: Priority) -> Submission<()> {
+        Submission::new(Profile::from(priority), ())
     }
 }
 

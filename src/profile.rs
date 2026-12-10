@@ -196,6 +196,54 @@ impl Profile {
         )
     }
 
+    /// The pool's own housekeeping, by a caller that takes a slot and does it: read, brief,
+    /// unshared, critical. A health check, a lease renewal. It queues behind nothing but other
+    /// critical work, and the default policy lets it past an exclusive job in a bypass slot.
+    #[inline]
+    pub const fn critical() -> Profile {
+        Profile::at(Priority::Critical)
+    }
+
+    /// Work someone is waiting on that shares nothing: read, brief, unshared, interactive. What
+    /// a permit is usually taken for.
+    #[inline]
+    pub const fn interactive() -> Profile {
+        Profile::at(Priority::Interactive)
+    }
+
+    /// Work nobody is waiting on, which must still run: read, brief, unshared, background. It
+    /// goes after interactive work until it has waited the policy's starvation timeout.
+    #[inline]
+    pub const fn background() -> Profile {
+        Profile::at(Priority::Background)
+    }
+
+    /// Work that need not run: read, brief, unshared, best-effort. It is rejected, not queued,
+    /// when it finds no room.
+    #[inline]
+    pub const fn best_effort() -> Profile {
+        Profile::at(Priority::BestEffort)
+    }
+
+    /// A job that needs the pool to itself, someone waiting on it: exclusive, long, unshared,
+    /// interactive. A migration, an index rebuild. The pool drains for it, and admits nothing
+    /// ordinary until it is done.
+    #[inline]
+    pub const fn exclusive() -> Profile {
+        Profile::new(
+            Access::Exclusive,
+            Hold::Long,
+            Sharing::Unshared,
+            Priority::Interactive,
+        )
+    }
+
+    /// A brief hold that shares nothing, at `priority`: what the four profiles named for a
+    /// priority are, and what a [`Priority`] turns into.
+    const fn at(priority: Priority) -> Profile {
+        Profile::new(Access::Read, Hold::Brief, Sharing::Unshared, priority)
+    }
+
     /// The same work at `priority`, higher or lower.
     #[inline]
     pub const fn with_priority(self, priority: Priority) -> Profile {
@@ -302,6 +350,15 @@ impl Profile {
     #[inline]
     pub const fn allows(&self) -> Sharing {
         self.access.allows().and(self.hold.allows())
+    }
+}
+
+impl From<Priority> for Profile {
+    /// A brief hold that shares nothing, at `priority`: [`Profile::critical`],
+    /// [`interactive`](Profile::interactive), [`background`](Profile::background) or
+    /// [`best_effort`](Profile::best_effort), by the priority.
+    fn from(priority: Priority) -> Profile {
+        Profile::at(priority)
     }
 }
 

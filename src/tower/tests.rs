@@ -26,7 +26,10 @@ use crate::{
     Policy,
     Pool,
     Scheduler,
-    profile::Priority,
+    profile::{
+        Priority,
+        Profile,
+    },
 };
 
 /// What the service behind the pool sees, shared by its clones.

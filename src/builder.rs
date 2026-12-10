@@ -108,8 +108,8 @@ impl<Req, Res> Pool<Req, Res> {
     /// Start setting up a pool of `slots` slots: the most work that runs at once. See
     /// [`Builder`] for the settings, all optional, and for the ways to finish.
     ///
-    /// A pool nothing is submitted to carries nothing, so its types are `()`: write
-    /// `Pool::<(), ()>::builder(8)`, or let a `&Pool` it is passed to say so.
+    /// A pool nothing is submitted to carries nothing, so its types are `()`:
+    /// [`Pool::slots`] says so for it.
     pub fn builder(slots: u16) -> Builder<Req, Res> {
         Builder {
             slots,
@@ -117,6 +117,21 @@ impl<Req, Res> Pool<Req, Res> {
             policy: Policy::for_slots(slots),
             _carries: PhantomData,
         }
+    }
+}
+
+impl Pool<(), ()> {
+    /// [`Pool::builder`] for a pool that carries nothing: one whose callers only take permits
+    /// ([`Pool::acquire`]), as they would of a semaphore, so there is no type to name.
+    ///
+    /// ```
+    /// use gateline::Pool;
+    ///
+    /// let (pool, _scheduler) = Pool::slots(8).max_requests(1_000).build();
+    /// assert_eq!(pool.status().slots(), 8);
+    /// ```
+    pub fn slots(slots: u16) -> Builder<(), ()> {
+        Pool::builder(slots)
     }
 }
 
@@ -402,6 +417,22 @@ mod tests {
             held.push(ticket);
         }
         u16::try_from(held.len()).expect("a pool's requests are counted in sixteen bits")
+    }
+
+    #[test]
+    fn a_pool_made_by_its_slots_carries_nothing_and_needs_no_type_named() {
+        let (pool, scheduler) = Pool::slots(3).build();
+        let _: &Pool<(), ()> = &pool;
+        assert_eq!(pool.status().slots(), 3);
+        assert_eq!(
+            scheduler.policy().slot_limits,
+            Policy::for_slots(3).slot_limits
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        // A priority says what is asked, where a whole profile is not needed.
+        let asked: Submission<()> = Priority::Critical.into();
+        assert_eq!(asked.profile, Profile::critical());
+        assert!(pool.acquire(asked.profile).poll(&mut cx).is_ready());
     }
 
     #[test]

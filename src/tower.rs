@@ -53,18 +53,19 @@
 //! ## What a request asks
 //!
 //! The closure is handed each request by reference and returns what the pool is told: a
-//! [`Profile`], or a profile and a weight, or a [`Submission`], which names both and a key.
-//! [`Admit`] reads no key: an acquire shares nothing.
+//! [`Profile`](crate::profile::Profile), or a profile and a weight, or a
+//! [`Submission`](crate::Submission), which names both and a key. [`Admit`] reads no key: an
+//! acquire shares nothing.
 //!
 //! ## Sharing a call
 //!
 //! [`Share`] is for work that is the same whoever asks: a lookup, a page to render. The closure
-//! gives each request a key, with [`Submission::with_key`] or
-//! [`with_hashed_key`](Submission::with_hashed_key), and requests that carry the same key at
-//! once are one group of the pool. The first to be admitted leads: it takes the slot and calls
-//! the service. The rest wait, and are handed clones of its response out of the one cell the
-//! leader put it in, so a response must be `Clone` and `Sync`. The pool's responses are those
-//! responses: a `Pool<(), Res>` stands behind a service that responds with `Res`.
+//! gives each request a key, with [`Submission::with_key`](crate::Submission::with_key) or
+//! [`with_hashed_key`](crate::Submission::with_hashed_key), and requests that carry the same
+//! key at once are one group of the pool. The first to be admitted leads: it takes the slot and
+//! calls the service. The rest wait, and are handed clones of its response out of the one cell
+//! the leader put it in, so a response must be `Clone` and `Sync`. The pool's responses are
+//! those responses: a `Pool<(), Res>` stands behind a service that responds with `Res`.
 //!
 //! ```
 //! use std::convert::Infallible;
@@ -154,11 +155,6 @@ pub use self::{
         ShareLayer,
     },
 };
-use crate::{
-    Submission,
-    profile::Profile,
-};
-
 /// Why a request behind [`Admit`] got no response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error<E> {
@@ -201,21 +197,5 @@ impl<E> From<crate::Error> for Error<E> {
             crate::Error::Full => Error::Full,
             crate::Error::Rejected => Error::Rejected,
         }
-    }
-}
-
-impl From<Profile> for Submission<()> {
-    /// `profile`, weighing one and keyed to nothing: what
-    /// [`Pool::acquire`](crate::Pool::acquire) is told.
-    fn from(profile: Profile) -> Submission<()> {
-        Submission::new(profile, ())
-    }
-}
-
-impl From<(Profile, u16)> for Submission<()> {
-    /// `profile`, weighing `weight`: what
-    /// [`Pool::acquire_weighted`](crate::Pool::acquire_weighted) is told.
-    fn from((profile, weight): (Profile, u16)) -> Submission<()> {
-        Submission::new(profile, ()).with_weight(weight)
     }
 }

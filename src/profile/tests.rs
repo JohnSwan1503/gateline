@@ -221,6 +221,41 @@ fn the_ready_made_profiles_are_what_they_say() {
 }
 
 #[test]
+fn the_profiles_named_for_a_priority_are_a_brief_unshared_read_at_it() {
+    let named = [
+        (Profile::best_effort(), Priority::BestEffort),
+        (Profile::background(), Priority::Background),
+        (Profile::interactive(), Priority::Interactive),
+        (Profile::critical(), Priority::Critical),
+    ];
+    for (profile, priority) in named {
+        assert_eq!(
+            profile,
+            Profile::new(Access::Read, Hold::Brief, Sharing::Unshared, priority)
+        );
+        assert_eq!(Profile::from(priority), profile);
+    }
+    // The default policy lets the critical one past an exclusive job, and nothing else here.
+    let policy = crate::Policy::for_slots(4);
+    assert!(policy.bypasses_exclusive(Profile::critical()));
+    assert!(!policy.bypasses_exclusive(Profile::interactive()));
+}
+
+#[test]
+fn the_exclusive_profile_is_a_long_exclusive_job_someone_waits_on() {
+    assert_eq!(
+        Profile::exclusive(),
+        Profile::new(
+            Access::Exclusive,
+            Hold::Long,
+            Sharing::Unshared,
+            Priority::Interactive
+        )
+    );
+    assert!(crate::Policy::for_slots(4).accepts(Profile::exclusive()));
+}
+
+#[test]
 fn new_panics_exactly_where_try_new_is_none() {
     for (access, hold, sharing) in triples() {
         let strict = Profile::try_new(access, hold, sharing, Priority::Critical);

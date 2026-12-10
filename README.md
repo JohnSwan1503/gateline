@@ -1,6 +1,6 @@
 # gateline
 
-A pool of slots and the scheduler that hands them out.
+A pool of slots and their scheduler that hands them out.
 
 A slot is whatever bounds how much runs at once: a connection, a worker, a permit. A caller
 says how its work behaves, and the pool decides who goes next. One admission decision does the

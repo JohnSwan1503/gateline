@@ -774,6 +774,22 @@ fn acquires_with_room(
     CALLS
 }
 
+/// The same, for a permit that holds a handle to the pool: the fast path, and a clone of the
+/// handle made before it and dropped after it.
+fn acquires_owned_with_room(
+    pool: &Pool<u64, u64>,
+    _: &mut Scheduler<u64, u64>,
+    cx: &mut Context<'_>,
+) -> usize {
+    for _ in 0..CALLS {
+        let Poll::Ready(Ok(permit)) = pool.acquire_owned(Profile::write()).poll(cx) else {
+            panic!("room")
+        };
+        drop(black_box(permit));
+    }
+    CALLS
+}
+
 /// One slot, held by one permit while the next acquire waits for it, over and over: each
 /// give-back hands the slot to the acquire that waits, and a new one queues behind. A handover is
 /// an acquire that queues, the tick that attaches it, a give-back, the tick that retires that and
@@ -846,8 +862,13 @@ fn enters_as(
 /// a row is what the path costs with nobody else on its lines and no task woken.
 fn measure_callers() -> Vec<Row> {
     const BATCHES: usize = 200;
-    let rows: [(&'static str, u16, Calls); 4] = [
+    let rows: [(&'static str, u16, Calls); 5] = [
         ("Pool: acquire with room, give back", 4, acquires_with_room),
+        (
+            "Pool: acquire owned with room, give back",
+            4,
+            acquires_owned_with_room,
+        ),
         (
             "Pool: acquire handed over (ticks inline)",
             1,

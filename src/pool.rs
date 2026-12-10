@@ -131,6 +131,7 @@ use crate::{
     acquire::{
         self,
         Acquire,
+        OwnedAcquire,
         PublishedPolicy,
     },
     cache_padded::CachePadded,
@@ -531,6 +532,23 @@ impl DynamicPool {
     /// [`Pool::acquire_weighted`].
     pub fn acquire_weighted(&self, profile: Profile, weight: u16) -> Acquire<'_, Erased, Erased> {
         self.inner.acquire_weighted(profile, weight)
+    }
+
+    /// [`acquire`](DynamicPool::acquire), for a permit that holds a handle to the pool where a
+    /// permit borrows it; see [`Pool::acquire_owned`]. The handle is to the pool underneath,
+    /// which is what [`OwnedPermit::pool`](crate::OwnedPermit::pool) gives.
+    pub fn acquire_owned(&self, profile: Profile) -> OwnedAcquire<Erased, Erased> {
+        self.inner.acquire_owned(profile)
+    }
+
+    /// [`acquire_owned`](DynamicPool::acquire_owned), for work that weighs `weight` rather
+    /// than one; see [`Pool::acquire_owned_weighted`].
+    pub fn acquire_owned_weighted(
+        &self,
+        profile: Profile,
+        weight: u16,
+    ) -> OwnedAcquire<Erased, Erased> {
+        self.inner.acquire_owned_weighted(profile, weight)
     }
 
     /// The pool as it stands; see [`Pool::status`].
@@ -1154,6 +1172,58 @@ impl<Req, Res> Pool<Req, Res> {
         Acquire::queued(self, index)
     }
 
+    /// [`acquire`](Pool::acquire), for a permit that holds a handle to the pool where a
+    /// [`Permit`](crate::Permit) borrows it: an [`OwnedPermit`](crate::OwnedPermit), which has
+    /// no lifetime, so it goes into a spawned task, or into a struct beside what it guards.
+    ///
+    /// It costs what `acquire` costs and one clone of the handle, made here: the permit takes
+    /// the handle its acquire had. That is a write to the pool's count of handles as the slot
+    /// is asked for and another as the permit drops, on a line every caller that takes an owned
+    /// permit writes. Where a borrow will do, `acquire` makes neither.
+    ///
+    /// ```
+    /// use std::{
+    ///     task::{
+    ///         Context,
+    ///         Poll,
+    ///         Waker,
+    ///     },
+    ///     thread,
+    /// };
+    ///
+    /// use gateline::{
+    ///     Pool,
+    ///     profile::Profile,
+    /// };
+    ///
+    /// let (pool, _scheduler) = Pool::slots(2).build();
+    /// let mut cx = Context::from_waker(Waker::noop());
+    ///
+    /// let Poll::Ready(Ok(permit)) = pool.acquire_owned(Profile::write()).poll(&mut cx) else {
+    ///     panic!("taken at once")
+    /// };
+    /// assert_eq!(pool.status().busy(), 1);
+    ///
+    /// // It borrows nothing, so it goes to another thread, which works under the slot and
+    /// // gives it back.
+    /// let worker = thread::spawn(move || {
+    ///     let slot = permit.slot();
+    ///     drop(permit);
+    ///     slot
+    /// });
+    /// assert!((1..=2).contains(&worker.join().unwrap()));
+    /// assert_eq!(pool.status().busy(), 0);
+    /// ```
+    pub fn acquire_owned(&self, profile: Profile) -> OwnedAcquire<Req, Res> {
+        self.acquire_owned_weighted(profile, 1)
+    }
+
+    /// [`acquire_owned`](Pool::acquire_owned), for work that weighs `weight` rather than one;
+    /// see [`acquire_weighted`](Pool::acquire_weighted).
+    pub fn acquire_owned_weighted(&self, profile: Profile, weight: u16) -> OwnedAcquire<Req, Res> {
+        OwnedAcquire::new(self.clone(), profile, weight)
+    }
+
     /// Another ticket for the response `of` will get: a follower of it, with no payload and no
     /// weight of its own. One slab claim, one reader added, a few stores, one push, one
     /// notification.
@@ -1307,6 +1377,13 @@ impl<Req, Res> Pool<Req, Res> {
     #[cfg(test)]
     pub(crate) fn park_state(&self) -> &AtomicParkState {
         &self.shared.park_state
+    }
+
+    /// How many hold the pool: its handles, the scheduler, and whatever holds a handle of its
+    /// own.
+    #[cfg(test)]
+    pub(crate) fn holders(&self) -> usize {
+        Arc::strong_count(&self.shared)
     }
 
     pub(crate) fn shared(&self) -> &Shared<Req, Res> {

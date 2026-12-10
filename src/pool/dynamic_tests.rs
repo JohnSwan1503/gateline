@@ -392,6 +392,29 @@ fn a_dynamic_pool_gives_permits_and_reads_its_status_as_the_pool_it_is() {
     assert!(held_back.poll(&mut cx()).is_ready());
 }
 
+/// An owned permit of a dynamic pool holds the pool underneath, and keeps it alive as it would
+/// any other.
+#[test]
+fn a_dynamic_pool_gives_owned_permits_of_the_pool_underneath() {
+    let (pool, scheduler) = dynamic(4);
+    let inner: Pool<Erased, Erased> = pool.clone().into();
+    let Poll::Ready(Ok(permit)) = pool.acquire_owned(Profile::write()).poll(&mut cx()) else {
+        panic!("room")
+    };
+    let mut asking = pool.acquire_owned_weighted(Profile::write(), 3);
+    let Poll::Ready(Ok(heavy)) = asking.poll(&mut cx()) else {
+        panic!("room")
+    };
+    assert!(core::ptr::eq(permit.pool().shared(), inner.shared()));
+    assert_eq!(pool.status().busy(), 2);
+    assert_eq!(pool.status().weight(), 4);
+    drop(heavy);
+    assert_eq!(pool.status().busy(), 1);
+    drop((pool, inner, scheduler, asking));
+    assert_eq!(permit.pool().status().busy(), 1, "kept by its permit");
+    drop(permit);
+}
+
 /// A value of `N` words and a counter, which counts its drops.
 struct Counted<const N: usize>(Arc<AtomicUsize>, [usize; N]);
 

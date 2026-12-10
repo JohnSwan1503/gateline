@@ -25,6 +25,8 @@
 //! - [`Pool::acquire`] takes a slot for the caller to work under, as a semaphore permit is held,
 //!   but in priority order with everything else, and behind a drain. With room and nothing
 //!   waiting it is two atomic instructions and never reaches the scheduler.
+//!   [`Pool::acquire_owned`] is the same, for a permit that borrows nothing and so goes into a
+//!   spawned task.
 //! - [`Pool::enter`] is keyed work the callers run themselves: the first caller for a key leads
 //!   and runs it once for everyone waiting on that key, and the rest read its response. With
 //!   room, nothing waiting and no group open for its key, the caller leads at once, as an acquire
@@ -176,6 +178,8 @@ mod waker;
 
 pub use acquire::{
     Acquire,
+    OwnedAcquire,
+    OwnedPermit,
     Permit,
 };
 pub use builder::{

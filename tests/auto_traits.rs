@@ -17,6 +17,8 @@ use gateline::{
     DynamicPool,
     Erased,
     Outcome,
+    OwnedAcquire,
+    OwnedPermit,
     Pool,
     Response,
     Scheduler,
@@ -69,6 +71,8 @@ macro_rules! matrix {
         row!($out, format!("Outcome<{}>", $label), Outcome<'static, $req, $res>);
         row!($out, format!("Scheduler<{}>", $label), Scheduler<$req, $res>);
         row!($out, format!("Shared<{}>", $label), Shared<$req, $res>);
+        row!($out, format!("OwnedAcquire<{}>", $label), OwnedAcquire<$req, $res>);
+        row!($out, format!("OwnedPermit<{}>", $label), OwnedPermit<$req, $res>);
     };
 }
 
@@ -119,48 +123,64 @@ Response<u64,u64>                                send=true sync=true\n\
 Outcome<u64,u64>                                 send=true sync=true\n\
 Scheduler<u64,u64>                               send=true sync=true\n\
 Shared<u64,u64>                                  send=true sync=true\n\
+OwnedAcquire<u64,u64>                            send=true sync=true\n\
+OwnedPermit<u64,u64>                             send=true sync=true\n\
 Pool<Cell,u64>                                   send=true sync=true\n\
 Ticket<Cell,u64>                                 send=true sync=true\n\
 Response<Cell,u64>                               send=true sync=true\n\
 Outcome<Cell,u64>                                send=true sync=true\n\
 Scheduler<Cell,u64>                              send=true sync=true\n\
 Shared<Cell,u64>                                 send=true sync=true\n\
+OwnedAcquire<Cell,u64>                           send=true sync=true\n\
+OwnedPermit<Cell,u64>                            send=true sync=true\n\
 Pool<Rc,u64>                                     send=false sync=false\n\
 Ticket<Rc,u64>                                   send=false sync=false\n\
 Response<Rc,u64>                                 send=false sync=false\n\
 Outcome<Rc,u64>                                  send=false sync=false\n\
 Scheduler<Rc,u64>                                send=false sync=false\n\
 Shared<Rc,u64>                                   send=false sync=false\n\
+OwnedAcquire<Rc,u64>                             send=false sync=false\n\
+OwnedPermit<Rc,u64>                              send=false sync=false\n\
 Pool<MutexGuard,u64>                             send=false sync=false\n\
 Ticket<MutexGuard,u64>                           send=false sync=false\n\
 Response<MutexGuard,u64>                         send=false sync=false\n\
 Outcome<MutexGuard,u64>                          send=false sync=false\n\
 Scheduler<MutexGuard,u64>                        send=false sync=false\n\
 Shared<MutexGuard,u64>                           send=false sync=false\n\
+OwnedAcquire<MutexGuard,u64>                     send=false sync=false\n\
+OwnedPermit<MutexGuard,u64>                      send=false sync=false\n\
 Pool<u64,Cell>                                   send=true sync=true\n\
 Ticket<u64,Cell>                                 send=true sync=true\n\
 Response<u64,Cell>                               send=false sync=false\n\
 Outcome<u64,Cell>                                send=false sync=false\n\
 Scheduler<u64,Cell>                              send=true sync=true\n\
 Shared<u64,Cell>                                 send=true sync=true\n\
+OwnedAcquire<u64,Cell>                           send=true sync=true\n\
+OwnedPermit<u64,Cell>                            send=true sync=true\n\
 Pool<u64,Rc>                                     send=false sync=false\n\
 Ticket<u64,Rc>                                   send=false sync=false\n\
 Response<u64,Rc>                                 send=false sync=false\n\
 Outcome<u64,Rc>                                  send=false sync=false\n\
 Scheduler<u64,Rc>                                send=false sync=false\n\
 Shared<u64,Rc>                                   send=false sync=false\n\
+OwnedAcquire<u64,Rc>                             send=false sync=false\n\
+OwnedPermit<u64,Rc>                              send=false sync=false\n\
 Pool<u64,MutexGuard>                             send=false sync=false\n\
 Ticket<u64,MutexGuard>                           send=false sync=false\n\
 Response<u64,MutexGuard>                         send=false sync=false\n\
 Outcome<u64,MutexGuard>                          send=false sync=false\n\
 Scheduler<u64,MutexGuard>                        send=false sync=false\n\
 Shared<u64,MutexGuard>                           send=false sync=false\n\
+OwnedAcquire<u64,MutexGuard>                     send=false sync=false\n\
+OwnedPermit<u64,MutexGuard>                      send=false sync=false\n\
 Pool<String,String>                              send=true sync=true\n\
 Ticket<String,String>                            send=true sync=true\n\
 Response<String,String>                          send=true sync=true\n\
 Outcome<String,String>                           send=true sync=true\n\
 Scheduler<String,String>                         send=true sync=true\n\
 Shared<String,String>                            send=true sync=true\n\
+OwnedAcquire<String,String>                      send=true sync=true\n\
+OwnedPermit<String,String>                       send=true sync=true\n\
 WorkError<u64>                                   send=true sync=true\n\
 WorkError<Rc>                                    send=false sync=false\n\
 Erased                                           send=true sync=true\n\

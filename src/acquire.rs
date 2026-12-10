@@ -110,6 +110,8 @@
 //! ```
 
 #[cfg(all(test, not(loom)))]
+mod owned_tests;
+#[cfg(all(test, not(loom)))]
 mod regression_tests;
 #[cfg(all(test, not(loom)))]
 mod sole_waiter_tests;
@@ -1896,17 +1898,15 @@ impl<Req, Res> fmt::Debug for Permit<'_, Req, Res> {
 }
 
 /// A [`Permit`] with its borrow of the pool taken off: what it holds, as plain data, for a
-/// holder that owns its pool handle and so cannot also borrow it, as the response of a
-/// [tower service](crate::tower) does. The slot stays held until the permit is put back
-/// together, by [`Permit::from_raw`], and dropped.
-#[cfg(feature = "tower")]
+/// holder that owns its pool handle and so cannot also borrow it, as an [`OwnedPermit`] does.
+/// The slot stays held until the permit is put back together, by [`Permit::from_raw`], and
+/// dropped.
 pub(crate) struct RawPermit {
     slot: u16,
     weight: u16,
     granted: Option<Dispatch>,
 }
 
-#[cfg(feature = "tower")]
 impl<'a, Req, Res> Permit<'a, Req, Res> {
     /// Take the borrow off. Nothing is given back: whoever has the raw permit owes it.
     pub(crate) fn into_raw(self) -> RawPermit {
@@ -1940,14 +1940,12 @@ impl<'a, Req, Res> Permit<'a, Req, Res> {
 }
 
 /// An [`Acquire`] with its borrow of the pool taken off, as a [`RawPermit`] is a permit's.
-#[cfg(feature = "tower")]
 pub(crate) struct RawAcquire {
     ready: Option<RawPermit>,
     index: u16,
     full: bool,
 }
 
-#[cfg(feature = "tower")]
 impl<'a, Req, Res> Acquire<'a, Req, Res> {
     /// Take the borrow off. Nothing is given up: the request keeps its place, and whoever has
     /// the raw acquire owes its poll or its drop.
@@ -2179,12 +2177,180 @@ impl<Req, Res> fmt::Debug for Acquire<'_, Req, Res> {
     }
 }
 
+/// A [`Permit`] that holds a handle to its pool where a permit borrows it. It has no lifetime,
+/// so it goes where a borrow cannot: into a spawned task, into a struct beside what it guards,
+/// down a channel. From [`Pool::acquire_owned`].
+///
+/// Dropping it gives the slot back, as dropping a permit does, a panic's unwinding included,
+/// and forgetting it keeps the slot for ever, as forgetting a permit does. It keeps the pool
+/// alive while it is held: the slot is a slot of that pool, and goes back to it.
+#[must_use = "dropping a permit gives its slot back at once"]
+pub struct OwnedPermit<Req = (), Res = ()> {
+    /// The handle its [`OwnedAcquire`] was made with, moved in as that resolved.
+    pool: Pool<Req, Res>,
+    // What a `Permit` holds beside its borrow, each as it is there.
+    slot: u16,
+    weight: u16,
+    granted: Option<Dispatch>,
+}
+
+impl<Req, Res> OwnedPermit<Req, Res> {
+    /// The permit `raw` was, with `pool` for the borrow it had.
+    ///
+    /// ## Safety
+    ///
+    /// As [`Permit::from_raw`]: `raw` came from a permit of `pool`, and is put back together
+    /// once, here.
+    unsafe fn from_raw(pool: Pool<Req, Res>, raw: RawPermit) -> OwnedPermit<Req, Res> {
+        OwnedPermit {
+            pool,
+            slot: raw.slot,
+            weight: raw.weight,
+            granted: raw.granted,
+        }
+    }
+
+    /// The slot held, `1..=slots`; see [`Permit::slot`].
+    pub fn slot(&self) -> u16 {
+        self.slot
+    }
+
+    /// The pool the slot is of.
+    pub fn pool(&self) -> &Pool<Req, Res> {
+        &self.pool
+    }
+
+    /// Did the scheduler grant this permit, rather than the fast path take it?
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> bool {
+        self.granted.is_some()
+    }
+}
+
+impl<Req, Res> Drop for OwnedPermit<Req, Res> {
+    /// Gives the slot back as a [`Permit`] does, and then lets the handle go.
+    fn drop(&mut self) {
+        let raw = RawPermit {
+            slot: self.slot,
+            weight: self.weight,
+            granted: self.granted,
+        };
+        // SAFETY: the fields are a permit's of `self.pool`, by `from_raw`'s contract, and are
+        // put back together here alone: a drop runs once.
+        drop(unsafe { Permit::from_raw(&self.pool, raw) });
+    }
+}
+
+impl<Req, Res> fmt::Debug for OwnedPermit<Req, Res> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnedPermit")
+            .field("slot", &self.slot)
+            .field("queued", &self.granted.is_some())
+            .finish()
+    }
+}
+
+/// An [`Acquire`] that holds a handle to its pool where an acquire borrows it: an
+/// [`OwnedPermit`] on its way, with no lifetime, as that has none. From
+/// [`Pool::acquire_owned`].
+///
+/// What an [`Acquire`] says of itself holds here. The slot is asked for as this is made, not
+/// at its first poll. Dropping it gives up. Forgetting one that waits is forgetting the permit
+/// it would have become. And it spends nothing of tokio's cooperative budget.
+#[must_use = "an acquire does nothing unless polled; dropping it gives up"]
+pub struct OwnedAcquire<Req = (), Res = ()> {
+    /// The handle, and the acquire with its borrow of the handle taken off; `None` once it
+    /// resolved. The permit it resolves to takes the handle, so resolving clones nothing.
+    asking: Option<(Pool<Req, Res>, RawAcquire)>,
+}
+
+impl<Req, Res> OwnedAcquire<Req, Res> {
+    /// Ask `pool` for a slot for `profile` and `weight`, and keep the handle it was asked of.
+    pub(crate) fn new(pool: Pool<Req, Res>, profile: Profile, weight: u16) -> Self {
+        let raw = pool.acquire_weighted(profile, weight).into_raw();
+        OwnedAcquire {
+            asking: Some((pool, raw)),
+        }
+    }
+
+    /// The request that waits, or zero if the fast path took a slot or the acquire resolved.
+    #[cfg(test)]
+    pub(crate) fn index(&self) -> u16 {
+        self.asking.as_ref().map_or(0, |(_, raw)| raw.index)
+    }
+
+    /// [`Acquire::poll`], for the permit that owns its handle.
+    ///
+    /// ## Panics
+    ///
+    /// Panics if polled again after it resolved.
+    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<OwnedPermit<Req, Res>, Error>> {
+        let (pool, raw) = self.asking.take().expect("polled after it resolved");
+        // SAFETY: `raw` came from an `Acquire` of this pool, in `new` or below, and is put back
+        // on here once: `asking` was emptied of it above. A poll that unwinds drops the
+        // acquire it put together, which gives up, and leaves nothing here to give up again.
+        let mut acquire = unsafe { Acquire::from_raw(&pool, raw) };
+        // Its permit comes apart at once, so that nothing borrows the handle but the acquire.
+        let polled = acquire
+            .poll(cx)
+            .map(|resolved| resolved.map(Permit::into_raw));
+        match polled {
+            Poll::Pending => {
+                let raw = acquire.into_raw();
+                self.asking = Some((pool, raw));
+                Poll::Pending
+            }
+            Poll::Ready(resolved) => {
+                // Resolved: it holds nothing, and its drop does nothing.
+                drop(acquire);
+                // SAFETY: the raw permit is of the acquire's permit, of `pool`, taken apart
+                // just above and put back together nowhere else.
+                Poll::Ready(resolved.map(|raw| unsafe { OwnedPermit::from_raw(pool, raw) }))
+            }
+        }
+    }
+}
+
+impl<Req, Res> Future for OwnedAcquire<Req, Res> {
+    type Output = Result<OwnedPermit<Req, Res>, Error>;
+
+    fn poll(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<OwnedPermit<Req, Res>, Error>> {
+        OwnedAcquire::poll(self.get_mut(), cx)
+    }
+}
+
+impl<Req, Res> Drop for OwnedAcquire<Req, Res> {
+    /// Gives up as an [`Acquire`] does, and then lets the handle go.
+    fn drop(&mut self) {
+        if let Some((pool, raw)) = self.asking.take() {
+            // SAFETY: as in `poll`: from an `Acquire` of this pool, and put back on once.
+            drop(unsafe { Acquire::from_raw(&pool, raw) });
+        }
+    }
+}
+
+impl<Req, Res> fmt::Debug for OwnedAcquire<Req, Res> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let asking = self.asking.as_ref().map(|(_, raw)| raw);
+        f.debug_struct("OwnedAcquire")
+            .field("ready", &asking.is_some_and(|raw| raw.ready.is_some()))
+            .field("index", &asking.map_or(0, |raw| raw.index))
+            .field("full", &asking.is_some_and(|raw| raw.full))
+            .finish()
+    }
+}
+
 /// An `Acquire` and a `Permit` cross threads as a ticket does: they hold a shared pool, and what
-/// they touch is atomic.
+/// they touch is atomic. The owned ones hold a handle to it, and cross as the handle does.
 const _: () = {
     const fn crosses<T: Send + Sync>() {}
     crosses::<Permit<'static, core::cell::Cell<u8>, u64>>();
     crosses::<Acquire<'static, core::cell::Cell<u8>, u64>>();
+    crosses::<OwnedPermit<core::cell::Cell<u8>, u64>>();
+    crosses::<OwnedAcquire<core::cell::Cell<u8>, u64>>();
 };
 
 #[cfg(all(test, loom))]

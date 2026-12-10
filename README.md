@@ -1,6 +1,6 @@
 # gateline
 
-Unified concurrency control for Rust services: priority & weighted admission, single-flight coalescing, request batching, exclusive drains, and load shedding — in one zero-allocation scheduler that's faster than tokio::sync::Semaphore
+Unified concurrency control for Rust services: priority & weighted admission, single-flight coalescing, request batching, exclusive drains, and load shedding. These features and more interoperate with a zero-allocation scheduler that's faster than `tokio::sync::Semaphore`
 
 > **Status:** pre-release, version 0.0.0. Not on crates.io yet, and the API may still change.
 

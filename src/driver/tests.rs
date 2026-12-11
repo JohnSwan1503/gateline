@@ -137,13 +137,29 @@ fn an_idle_driver_parks_and_a_stop_wakes_it() {
     );
 }
 
+/// Wait until the driver sleeps with nothing to see: parked, and not notified since. Unlike
+/// [`wait_until_parked`], not while a wake is on its way to it.
+fn wait_until_asleep(pool: &Pool<u64, u64>) {
+    // Under Miri the clock moves with the code that runs, the other threads' too.
+    let patience = if cfg!(miri) { 600 } else { 5 };
+    let deadline = Instant::now() + Duration::from_secs(patience);
+    while !pool.park_state().is_asleep() {
+        assert!(Instant::now() < deadline, "the driver never slept");
+        thread::yield_now();
+    }
+}
+
 /// Of `requests` requests in a closed loop, how many had to wake the driver. Only a notification
 /// that finds it parked wakes it, and that notification stamps `notified_at` first, so a request
-/// across which the stamp moved had one.
-fn woken_across(pool: &Pool<u64, u64>, handle: &Handle, requests: u64) -> u64 {
+/// across which the stamp moved had one. With `once_asleep`, each request waits for the driver to
+/// sleep before it is submitted, where a closed loop comes straight back.
+fn woken_across(pool: &Pool<u64, u64>, handle: &Handle, requests: u64, once_asleep: bool) -> u64 {
     let stamp = || handle.control.notified_at.load(Ordering::Relaxed);
     let (mut woken, mut last) = (0, stamp());
     for i in 0..requests {
+        if once_asleep {
+            wait_until_asleep(pool);
+        }
         let mut ticket = pool.submit(Submission::new(Profile::write(), i));
         assert_eq!(response(settled(&mut ticket)), 2 * i);
         drop(ticket);
@@ -158,24 +174,24 @@ fn woken_across(pool: &Pool<u64, u64>, handle: &Handle, requests: u64) -> u64 {
 #[test]
 fn a_closed_loop_keeps_the_driver_awake_and_a_ceiling_of_zero_parks_it() {
     let (pool, handle) = serve(1);
-    // Under Miri the loops run for what they touch and count nothing: its clock moves with
-    // the code it runs, so how long a spin lasts there says nothing about a processor.
+    // Under Miri the first loop runs for what it touches and counts nothing: its clock moves
+    // with the code it runs, so how long a spin lasts there says nothing about a processor.
     let (many, few) = if cfg!(miri) { (30, 10) } else { (1000, 200) };
     // Spinning, it is woken by nobody: a caller straight back finds the park state idle, not
     // parked, and wakes nothing. A loaded machine may preempt the caller past the spin now and
     // then.
-    let woken = woken_across(&pool, &handle, many);
+    let woken = woken_across(&pool, &handle, many, false);
     assert!(
         woken < many / 2 || cfg!(miri),
         "{woken} of {many} requests woke a spinning driver"
     );
-    // Parking at once, as it did before it spun: nearly every request wakes it.
+    // Parking at once, as it did before it spun: a request that comes once it sleeps wakes it,
+    // every time. One that comes straight back, as above, may find it still on its way to
+    // sleep and wake nobody, and how often is the machine's to say: on a busy one, most of the
+    // time. So each request here waits for the sleep, and the count is exact.
     handle.spin_up_to(Duration::ZERO);
-    let woken = woken_across(&pool, &handle, few);
-    assert!(
-        woken > few / 2 || cfg!(miri),
-        "only {woken} of {few} requests woke a driver that parks at once"
-    );
+    let woken = woken_across(&pool, &handle, few, true);
+    assert_eq!(woken, few, "every request to a driver that slept woke it");
     handle.stop();
     handle.join().unwrap();
 }

@@ -134,6 +134,7 @@ impl<Req, Res> Records<Req, Res> {
     }
 
     /// How many indices are claimed; see [`Slab::in_use`].
+    #[cfg(feature = "metrics")]
     pub(crate) fn in_use(&self) -> u16 {
         self.slab.in_use()
     }

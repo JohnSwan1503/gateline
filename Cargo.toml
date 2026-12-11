@@ -12,6 +12,9 @@ publish = false
 tokio = ["dep:tokio"]
 # The layer in `tower`: a slot for each request of a tower service.
 tower = ["dep:pin-project-lite", "dep:tower-layer", "dep:tower-service"]
+# What a pool counts of itself: `Pool::metrics` and `PoolMetrics`. Without it the pool keeps
+# no counter and counts nothing.
+metrics = []
 # Opens the crate's own modules as `gateline::internals`, for the benchmarks and the tests
 # that pin layout and auto traits. Not an API.
 internals = []
@@ -40,7 +43,7 @@ required-features = ["tokio"]
 
 [[test]]
 name = "auto_traits"
-required-features = ["internals"]
+required-features = ["internals", "metrics"]
 
 [[test]]
 name = "tower"

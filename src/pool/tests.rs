@@ -3821,3 +3821,21 @@ fn a_batch_capped_by_weight_is_joined_through_the_scheduler() {
     assert_eq!(dispatches.len(), 1, "full, by weight");
     assert_eq!(pool.members(&dispatches[0]).count(), 2);
 }
+
+/// The counters of the `metrics` feature are kept out of the state every party shares, in an
+/// allocation of their own. Inside it they were laid out ahead of the words a caller reads on
+/// its way in, and put those words past a page from the status: a caller that led its own
+/// flight paid for it. This pins what that undid, with the feature and without: the shared
+/// state is within a page, whatever it comes to count.
+#[test]
+fn what_callers_read_is_within_a_page() {
+    use core::mem::{
+        offset_of,
+        size_of,
+    };
+    type Whole = Shared<u64, u64>;
+    assert!(size_of::<Whole>() <= 2048, "{} bytes", size_of::<Whole>());
+    assert!(offset_of!(Whole, shed_floor) < 2048);
+    assert!(offset_of!(Whole, flights) < 2048);
+    assert!(offset_of!(Whole, requests) < 2048);
+}

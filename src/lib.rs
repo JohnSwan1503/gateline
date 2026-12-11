@@ -158,6 +158,11 @@ mod flights;
 mod group;
 mod handoff;
 mod job;
+#[cfg(feature = "metrics")]
+mod metrics;
+// The same names with nothing in them: what counts calls them, and they compile to nothing.
+#[cfg(not(feature = "metrics"))]
+#[path = "metrics/off.rs"]
 mod metrics;
 mod node;
 mod policy;
@@ -203,6 +208,7 @@ pub use job::{
     Job,
     JobMember,
 };
+#[cfg(feature = "metrics")]
 pub use metrics::PoolMetrics;
 pub use node::Submission;
 pub use policy::{

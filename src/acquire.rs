@@ -584,6 +584,7 @@ impl SoleWaiter {
     }
 
     /// The priority of the acquire that waits here, if one does. One load.
+    #[cfg(feature = "metrics")]
     pub(crate) fn waits_at(&self) -> Option<Priority> {
         match self.waiter() {
             0 => None,

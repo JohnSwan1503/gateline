@@ -114,6 +114,11 @@ pub(crate) struct SchedulerCounters {
 }
 
 impl SchedulerCounters {
+    /// Nothing counted yet.
+    pub(crate) fn new() -> SchedulerCounters {
+        SchedulerCounters::default()
+    }
+
     /// A group has come to wait for a slot at `priority`.
     #[inline]
     pub(crate) fn waits(&mut self, priority: Priority) {
@@ -136,7 +141,7 @@ impl SchedulerCounters {
 
     /// How many groups wait at `priority`.
     #[inline]
-    pub(crate) fn waiting_at(&self, priority: Priority) -> u16 {
+    fn waiting_at(&self, priority: Priority) -> u16 {
         self.waiting[priority.index()]
     }
 
@@ -160,11 +165,14 @@ impl SchedulerCounters {
         self.moved = true;
     }
 
-    /// Overdue background work was sent ahead of interactive work that waited.
+    /// Overdue background work went: ahead of interactive work, if any waits, and that is
+    /// counted.
     #[inline]
-    pub(crate) fn starvation_promotion(&mut self) {
-        self.starvation_promotions += 1;
-        self.moved = true;
+    pub(crate) fn overdue_went(&mut self) {
+        if self.waiting_at(Priority::Interactive) != 0 {
+            self.starvation_promotions += 1;
+            self.moved = true;
+        }
     }
 
     /// A drain began.
@@ -382,7 +390,7 @@ mod tests {
         counters.moved_up(Priority::Background, Priority::Critical);
         counters.waits_no_longer(Priority::Interactive);
         assert_eq!(counters.waiting_at(Priority::Critical), 1);
-        counters.starvation_promotion();
+        counters.overdue_went();
         counters.exclusive_drain();
         counters.drain_timeout();
         metrics.flush(&mut counters);

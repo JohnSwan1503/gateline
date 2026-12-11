@@ -31,17 +31,22 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: rustup toolchain install
+      # With no counters, which is how the crate builds unless asked, and with them.
       - run: cargo test
+      - run: cargo test --features metrics
       - run: cargo test --features tokio
       - run: cargo test --features tower
       - run: cargo test --features tokio,tower,internals
+      - run: cargo test --features tokio,tower,internals,metrics
       # Three tests pin exact words, and only in release.
-      - run: cargo test --release --features tokio,tower,internals
+      - run: cargo test --release --features tokio,tower,internals,metrics
       # The examples check their own results. `overload` compares timings, and is only built.
       - run: cargo run --example priority_semaphore --features tokio
       - run: cargo run --example single_flight --features tokio
       - run: cargo run --example dataloader --features tokio
       - run: cargo run --example database --features tokio
+      # And what the pool counted of them, where an example reads it.
+      - run: cargo run --example database --features tokio,metrics
 
   lint:
     runs-on: ubuntu-latest
@@ -55,7 +60,11 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --all-targets --features tower -- -D warnings
       - run: cargo clippy --all-targets --features tokio,tower,internals -- -D warnings
+      - run: cargo clippy --all-targets --features tokio,tower,internals,metrics -- -D warnings
       - run: cargo doc --no-deps --features tokio,tower
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: cargo doc --no-deps --features tokio,tower,metrics
         env:
           RUSTDOCFLAGS: -D warnings
       - run: cargo bench --features tokio,tower,internals --no-run
@@ -65,14 +74,16 @@ jobs:
           RUSTFLAGS: --cfg gateline_baselines
 
   # The models of the words' interleavings: twelve minutes on the machine they were written
-  # on. No optional features: tokio reads the cfg as its own and does not build under it.
+  # on. Neither `tokio` nor `tower`: tokio reads the cfg as its own and does not build under
+  # it. With `metrics`, so that the scheduler counts as it goes and every tick of every model
+  # checks the count.
   loom:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v6
       - run: rustup toolchain install
-      - run: cargo test --lib loom_
+      - run: cargo test --lib --features metrics loom_
         env:
           RUSTFLAGS: --cfg loom
 
@@ -86,14 +97,14 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: rustup toolchain install nightly --profile minimal --component miri --component rust-src
-      # Leaks are errors here.
-      - run: cargo +nightly miri test --lib
+      # Leaks are errors here. With the counters, which is the larger build.
+      - run: cargo +nightly miri test --lib --features metrics
       # The tokio drivers and the tower layers. Not for leaks: under `spawn_combining` the pool
       # keeps the dispatch, so a dispatch that owns a handle to its pool, as most of these
       # tests' do, keeps the pool, and Miri calls that a leak. What the driver itself keeps is
       # tested without Miri, in `a_task_that_ends_leaves_nothing_that_keeps_the_pool`.
       - run: >-
-          cargo +nightly miri test --lib --features tokio,tower --
+          cargo +nightly miri test --lib --features tokio,tower,metrics --
           driver::tokio:: tower:: stress_leaders_that_go_away
         env:
           MIRIFLAGS: -Zmiri-ignore-leaks
@@ -106,4 +117,4 @@ jobs:
       - uses: actions/checkout@v6
       - run: rustup toolchain install 1.95.0 --profile minimal
       - run: cargo +1.95.0 test
-      - run: cargo +1.95.0 test --features tokio,tower,internals
+      - run: cargo +1.95.0 test --features tokio,tower,internals,metrics

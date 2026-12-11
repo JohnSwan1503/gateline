@@ -400,7 +400,7 @@ pub struct Scheduler<Req, Res> {
     tight: bool,
     /// What was last published to callers, to see the policy change.
     published: Published,
-    /// What this scheduler counts, for [`Pool::metrics`](crate::Pool::metrics): in fields of
+    /// What this scheduler counts, for `Pool::metrics`: in fields of
     /// its own, stored for readers as a tick ends.
     counters: SchedulerCounters,
     /// Has the policy been lent out to be changed since it was last looked at for
@@ -456,7 +456,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             queued: 0,
             tight: false,
             spare,
-            counters: SchedulerCounters::default(),
+            counters: SchedulerCounters::new(),
             policy_lent: false,
             published: (
                 policy.every_limit(),
@@ -535,7 +535,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             self.shared.published.publish_open_batches(has_open_batches);
         }
         self.shared.metrics.flush(&mut self.counters);
-        #[cfg(test)]
+        #[cfg(all(test, feature = "metrics"))]
         self.check_waiting();
         #[cfg(gateline_probe)]
         if did() == before {
@@ -2046,8 +2046,8 @@ impl<Req, Res> Scheduler<Req, Res> {
                         // Overdue background work that goes while interactive work waits
                         // went ahead of it. Not asked of a flight above: none waits as
                         // background work ([`leads_flights`](Scheduler::leads_flights)).
-                        if overdue_here && self.counters.waiting_at(Priority::Interactive) != 0 {
-                            self.counters.starvation_promotion();
+                        if overdue_here {
+                            self.counters.overdue_went();
                         }
                     }
                     // Best-effort work, which leads no flight: nobody joined it to be shed.
@@ -2090,7 +2090,7 @@ impl<Req, Res> Scheduler<Req, Res> {
 
     /// The groups counted as waiting are the groups that wait: a look at every group, for
     /// the end of every tick a test makes.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "metrics"))]
     fn check_waiting(&self) {
         let mut waiting = [0u16; 4];
         for info in self.groups.iter().flatten() {

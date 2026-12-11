@@ -365,6 +365,7 @@ impl<T> Slab<T> {
     /// How many indices are claimed, as near as a look at each bitmap word in turn can say
     /// while claims and releases go on: for a gauge. One relaxed load a word, and nothing
     /// that a claim or a release pays for.
+    #[cfg(any(test, feature = "metrics"))]
     pub fn in_use(&self) -> u16 {
         let set: usize = self
             .claimed

@@ -163,6 +163,7 @@ fn services_of_different_response_types_share_one_pool_and_never_a_call() {
         "and one of its own here"
     );
     assert_eq!(pool.status().busy(), 2, "a slot of the one pool for each");
+    #[cfg(feature = "metrics")]
     assert_eq!(pool.metrics().coalesced, 2);
 
     doubled.held.store(false, Ordering::SeqCst);
@@ -183,6 +184,7 @@ fn services_of_different_response_types_share_one_pool_and_never_a_call() {
     assert_eq!(*named.called.lock().unwrap(), [42]);
     tick(&mut scheduler);
     assert_eq!(pool.status().busy(), 0);
+    #[cfg(feature = "metrics")]
     assert_eq!(pool.metrics().requests_in_use, 0);
 }
 
@@ -304,6 +306,7 @@ fn when_the_leader_goes_away_the_next_request_leads() {
     );
     tick(&mut scheduler);
     assert_eq!(pool.status().busy(), 0);
+    #[cfg(feature = "metrics")]
     assert_eq!(pool.metrics().requests_in_use, 0);
 }
 
@@ -362,6 +365,6 @@ fn a_pool_with_no_room_or_one_that_sheds_says_so() {
         third.as_mut().poll(&mut cx()),
         Poll::Ready(Err(Error::Rejected))
     );
-    let metrics = pool.metrics();
-    assert_eq!((metrics.full, metrics.rejected), (1, 1));
+    #[cfg(feature = "metrics")]
+    assert_eq!((pool.metrics().full, pool.metrics().rejected), (1, 1));
 }

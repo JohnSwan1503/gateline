@@ -99,7 +99,7 @@ mod alloc_tests;
 mod dynamic_tests;
 #[cfg(all(test, not(loom)))]
 mod headroom_tests;
-#[cfg(all(test, not(loom)))]
+#[cfg(all(test, not(loom), feature = "metrics"))]
 mod metrics_tests;
 #[cfg(all(test, not(loom)))]
 mod shed_tests;
@@ -148,10 +148,7 @@ use crate::{
         AtomicGroup,
         Group,
     },
-    metrics::{
-        Metrics,
-        PoolMetrics,
-    },
+    metrics::Metrics,
     node::Submission,
     policy::Policy,
     profile::{
@@ -199,12 +196,13 @@ pub struct Shared<Req, Res> {
     pub(crate) epoch: Instant,
     /// The scheduler's limits and `accepts`, for permits taken without it.
     pub(crate) published: PublishedPolicy,
-    /// What the pool counts of itself, for [`Pool::metrics`]: no protocol reads it. In an
+    /// What the pool counts of itself, for `Pool::metrics`: no protocol reads it. In an
     /// allocation of its own, made with the pool: the counters are twenty-five cache lines,
     /// and a field so aligned is laid out ahead of every word here that a caller reads on its
     /// way in, which put those words three kilobytes on, across a page, and cost a caller
     /// that leads its own flight a nanosecond and a half. Whoever counts was off the fast
-    /// path already, and pays one load of this pointer.
+    /// path already, and pays one load of this pointer. In a build without the `metrics`
+    /// feature there is nothing in the box, which is then no allocation, and nobody loads it.
     pub(crate) metrics: Box<Metrics>,
     /// The floor below which work is rejected, where under the pool status's floor alone it
     /// waits: a priority's discriminant, as the floor's field there is. Never above that
@@ -620,8 +618,10 @@ impl DynamicPool {
         self.inner.status()
     }
 
-    /// The pool as it stands and what it has done so far; see [`Pool::metrics`].
-    pub fn metrics(&self) -> PoolMetrics {
+    /// The pool as it stands and what it has done so far; see [`Pool::metrics`]. Only in a
+    /// build with the `metrics` feature.
+    #[cfg(feature = "metrics")]
+    pub fn metrics(&self) -> crate::PoolMetrics {
         self.inner.metrics()
     }
 
@@ -1525,7 +1525,10 @@ impl<Req, Res> Pool<Req, Res> {
     /// The pool as it stands and what it has done so far: its status, how much of its room
     /// for requests is in use, how many groups wait at each priority, and running totals of
     /// what was coalesced, batched, rejected and turned away for want of room. For a
-    /// dashboard or a log line; see [`PoolMetrics`].
+    /// dashboard or a log line; see [`PoolMetrics`](crate::PoolMetrics).
+    ///
+    /// Only in a build with the `metrics` feature. A build without it keeps no counter and
+    /// counts nothing.
     ///
     /// Counting costs the paths that succeed nothing: a permit taken with room and work that
     /// leads at once count nothing, and the scheduler counts in fields of its own and
@@ -1559,7 +1562,8 @@ impl<Req, Res> Pool<Req, Res> {
     /// assert_eq!((metrics.rejected, metrics.full), (0, 0));
     /// # drop(held);
     /// ```
-    pub fn metrics(&self) -> PoolMetrics {
+    #[cfg(feature = "metrics")]
+    pub fn metrics(&self) -> crate::PoolMetrics {
         let shared = &*self.shared;
         let counted = shared.metrics.read();
         let mut waiting = counted.waiting;
@@ -1567,7 +1571,7 @@ impl<Req, Res> Pool<Req, Res> {
         if let Some(priority) = shared.sole_waiter.waits_at() {
             waiting[priority.index()] = waiting[priority.index()].saturating_add(1);
         }
-        PoolMetrics {
+        crate::PoolMetrics {
             status: shared.status.load(),
             max_requests: shared.requests.capacity(),
             requests_in_use: shared.requests.in_use(),

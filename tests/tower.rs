@@ -463,6 +463,7 @@ fn two_services_share_a_dynamic_pool(combining: bool) {
         );
         // Counted by the pool as by the services: every request that made no call of its own
         // read another's response, or asked again after a leader that went without one.
+        #[cfg(feature = "metrics")]
         assert!(pool.metrics().coalesced >= u64::from(2 * 16 * EACH) - calls as u64);
         assert_drained(&inside).await;
         handle.stop();

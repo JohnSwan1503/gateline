@@ -14,11 +14,11 @@
 //! - a health check bypasses a migration, so the database does not look dead meanwhile;
 //! - a subscription, which would keep its connection for good, is rejected.
 //!
-//! At the end the pool says what it did.
-//!
 //! ```sh
 //! cargo run --example database --features tokio
 //! ```
+//!
+//! Built with the `metrics` feature as well, the pool says at the end what it did.
 
 use std::{
     collections::HashMap,
@@ -337,22 +337,26 @@ fn main() {
         println!("a subscription was rejected: {}", listen.is_err());
         assert!(matches!(listen, Err(Error::Rejected)));
 
+        assert_eq!(database.pool.status().busy(), 0, "every connection is back");
+
         // What the pool did, in its own count.
-        let metrics = database.pool.metrics();
-        println!(
-            "the pool: {} requests shared a run, {} joined a batch, {} rejected, {} told it \
-             was full, {} drain, {} waiting now",
-            metrics.coalesced,
-            metrics.batched,
-            metrics.rejected,
-            metrics.full,
-            metrics.exclusive_drains,
-            metrics.total_waiting(),
-        );
-        assert!(metrics.coalesced > 0 && metrics.batched > 0);
-        assert_eq!((metrics.rejected, metrics.full), (1, 0));
-        assert_eq!((metrics.exclusive_drains, metrics.drain_timeouts), (1, 0));
-        assert_eq!(metrics.status.busy(), 0, "every connection is back");
+        #[cfg(feature = "metrics")]
+        {
+            let metrics = database.pool.metrics();
+            println!(
+                "the pool: {} requests shared a run, {} joined a batch, {} rejected, {} told \
+                 it was full, {} drain, {} waiting now",
+                metrics.coalesced,
+                metrics.batched,
+                metrics.rejected,
+                metrics.full,
+                metrics.exclusive_drains,
+                metrics.total_waiting(),
+            );
+            assert!(metrics.coalesced > 0 && metrics.batched > 0);
+            assert_eq!((metrics.rejected, metrics.full), (1, 0));
+            assert_eq!((metrics.exclusive_drains, metrics.drain_timeouts), (1, 0));
+        }
 
         scheduler.stop();
         scheduler.join().await.unwrap();

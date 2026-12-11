@@ -11,13 +11,13 @@
 //! 3. the same, and the pool is told to shed load: whatever is less urgent than a user's
 //!    page is turned away as it arrives, and told so at once, where it would have waited.
 //!
-//! After each run the pool says what it counted.
-//!
 //! The layer goes on any tower service the same way, an axum `Router` among them.
 //!
 //! ```sh
 //! cargo run --release --example overload --features tokio,tower
 //! ```
+//!
+//! Built with the `metrics` feature as well, the pool says after each run what it counted.
 
 use std::{
     convert::Infallible,
@@ -34,9 +34,10 @@ use std::{
     },
 };
 
+#[cfg(feature = "metrics")]
+use gateline::PoolMetrics;
 use gateline::{
     Pool,
-    PoolMetrics,
     profile::{
         Priority,
         Profile,
@@ -80,12 +81,13 @@ const RUN: Duration = Duration::from_millis(600);
 
 /// What one run measured: how long each health check and each page took, the wait
 /// included, how many reports were served and how many turned away, and what the pool
-/// counted of it all.
+/// counted of it all, in a build that counts.
 struct Measured {
     health: Vec<Duration>,
     pages: Vec<Duration>,
     reports: usize,
     turned_away: usize,
+    #[cfg(feature = "metrics")]
     metrics: PoolMetrics,
 }
 
@@ -152,6 +154,7 @@ async fn run(classify: fn(&Request) -> Profile, shed: bool) -> Measured {
         reporter.await.unwrap();
     }
     // What the pool counted, once everyone has their answer.
+    #[cfg(feature = "metrics")]
     let metrics = pool.metrics();
 
     scheduler.stop();
@@ -161,6 +164,7 @@ async fn run(classify: fn(&Request) -> Profile, shed: bool) -> Measured {
         pages,
         reports: reports.load(Ordering::Relaxed),
         turned_away: turned_away.load(Ordering::Relaxed),
+        #[cfg(feature = "metrics")]
         metrics,
     }
 }
@@ -198,21 +202,27 @@ fn main() {
                 measured.turned_away,
             );
         }
-        println!();
-        println!("what the pool counted         rejected    full    reports sent ahead");
-        for (name, measured) in [
-            ("all alike", &alike),
-            ("by priority", &urgent),
-            ("by priority, shedding", &shed),
-        ] {
-            let metrics = &measured.metrics;
-            println!(
-                "{name:<24} {:>13} {:>7} {:>21}",
-                metrics.rejected, metrics.full, metrics.starvation_promotions,
-            );
-            // Nothing is left behind: no request waits, and every slot is back.
-            assert_eq!(metrics.total_waiting(), 0);
-            assert_eq!(metrics.status.busy(), 0);
+        #[cfg(feature = "metrics")]
+        {
+            println!();
+            println!("what the pool counted         rejected    full    reports sent ahead");
+            for (name, measured) in [
+                ("all alike", &alike),
+                ("by priority", &urgent),
+                ("by priority, shedding", &shed),
+            ] {
+                let metrics = &measured.metrics;
+                println!(
+                    "{name:<24} {:>13} {:>7} {:>21}",
+                    metrics.rejected, metrics.full, metrics.starvation_promotions,
+                );
+                // Nothing is left behind: no request waits, and every slot is back.
+                assert_eq!(metrics.total_waiting(), 0);
+                assert_eq!(metrics.status.busy(), 0);
+            }
+            // The pool counted every report it turned away, and turned none away before.
+            assert_eq!(shed.metrics.rejected, shed.turned_away as u64);
+            assert_eq!((alike.metrics.rejected, urgent.metrics.rejected), (0, 0));
         }
 
         // Described alike, a health check waits behind every report in line. By priority it
@@ -226,11 +236,9 @@ fn main() {
         assert!(urgent.pages.len() > alike.pages.len());
         assert!(urgent.reports > 0);
         // Shedding turns them away: none is served, and each is told at once, so none
-        // waits in the pool for a turn that is not coming. The pool counted every one.
+        // waits in the pool for a turn that is not coming.
         assert_eq!(shed.reports, 0);
         assert!(shed.turned_away > 0);
-        assert_eq!(shed.metrics.rejected, shed.turned_away as u64);
-        assert_eq!((alike.metrics.rejected, urgent.metrics.rejected), (0, 0));
         // And users are served no worse for it than when reports waited behind them.
         assert!(p99(&mut shed.pages) * 2 < p99(&mut alike.pages));
     });

@@ -11,6 +11,7 @@ use std::{
 use super::*;
 use crate::{
     Entered,
+    PoolMetrics,
     profile::{
         Access,
         Hold,
@@ -482,23 +483,12 @@ fn a_pool_that_erases_its_types_counts_as_the_pool_it_is() {
     assert_eq!(metrics.status.floor(), Priority::Critical);
 }
 
-/// The counters are kept out of the state every party shares, in an allocation of their own.
-/// Inside it they were laid out ahead of the words a caller reads on its way in, and put those
-/// words past a page from the status: a caller that led its own flight paid for it. This pins
-/// what that undid: the shared state is within a page, whatever it comes to count.
+/// The counters are lines of their own, many of them, which is why the pool keeps them in an
+/// allocation of their own; see `what_callers_read_is_within_a_page`, in the pool's tests.
 #[test]
-fn the_counters_keep_what_callers_read_within_a_page() {
-    use core::mem::{
-        offset_of,
-        size_of,
-    };
-    type Whole = Shared<u64, u64>;
-    assert!(size_of::<Whole>() <= 2048, "{} bytes", size_of::<Whole>());
-    assert!(offset_of!(Whole, shed_floor) < 2048);
-    assert!(offset_of!(Whole, flights) < 2048);
-    assert!(offset_of!(Whole, requests) < 2048);
+fn the_counters_are_lines_of_their_own() {
     assert!(
-        size_of::<crate::metrics::Metrics>() >= 25 * 64,
+        core::mem::size_of::<crate::metrics::Metrics>() >= 25 * 64,
         "lines of their own"
     );
 }

@@ -37,10 +37,14 @@ pub struct AdmitLayer<C, Req, Res> {
 }
 
 impl<C, Req, Res> AdmitLayer<C, Req, Res> {
-    /// A layer over `pool`. `classify` is asked of each request what it asks of the pool: a
-    /// [`Profile`], a profile and a weight, or a [`Submission`].
-    pub fn new(pool: Pool<Req, Res>, classify: C) -> AdmitLayer<C, Req, Res> {
-        AdmitLayer { pool, classify }
+    /// A layer over `pool`: a [`Pool`], or what turns into one, as a
+    /// [`DynamicPool`](crate::DynamicPool) does. `classify` is asked of each request what it
+    /// asks of the pool: a [`Profile`], a profile and a weight, or a [`Submission`].
+    pub fn new(pool: impl Into<Pool<Req, Res>>, classify: C) -> AdmitLayer<C, Req, Res> {
+        AdmitLayer {
+            pool: pool.into(),
+            classify,
+        }
     }
 }
 
@@ -77,12 +81,13 @@ pub struct Admit<S, C, Req, Res> {
 }
 
 impl<S, C, Req, Res> Admit<S, C, Req, Res> {
-    /// `inner` behind `pool`. `classify` is asked of each request what it asks of the pool: a
-    /// [`Profile`], a profile and a weight, or a [`Submission`].
-    pub fn new(inner: S, pool: Pool<Req, Res>, classify: C) -> Admit<S, C, Req, Res> {
+    /// `inner` behind `pool`: a [`Pool`], or what turns into one, as a
+    /// [`DynamicPool`](crate::DynamicPool) does. `classify` is asked of each request what it
+    /// asks of the pool: a [`Profile`], a profile and a weight, or a [`Submission`].
+    pub fn new(inner: S, pool: impl Into<Pool<Req, Res>>, classify: C) -> Admit<S, C, Req, Res> {
         Admit {
             inner,
-            pool,
+            pool: pool.into(),
             classify,
         }
     }

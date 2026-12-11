@@ -115,6 +115,58 @@
 //!   that batches is called for one request a group, since a layer has one request to call the
 //!   service with.
 //!
+//! ## One pool behind several services
+//!
+//! A [`DynamicPool`](crate::DynamicPool) goes wherever a pool does. [`AdmitLayer::new`] takes
+//! one as it takes a pool, and [`ShareLayer::new`] takes one for a service that responds with
+//! any type that is `Clone`, `Send`, `Sync` and `'static` ([`SharePool`]). The response's type
+//! is mixed into each key, as [`DynamicPool::share`](crate::DynamicPool::share) mixes it. So
+//! services that respond with different types stand behind the one pool, share its slots and
+//! its order, and never a call.
+//!
+//! ```
+//! use std::convert::Infallible;
+//!
+//! use gateline::{
+//!     DynamicPool,
+//!     Submission,
+//!     profile::Profile,
+//!     tower::{
+//!         AdmitLayer,
+//!         ShareLayer,
+//!     },
+//! };
+//! use tower::{
+//!     ServiceBuilder,
+//!     ServiceExt,
+//! };
+//!
+//! # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+//! // Eight things at once, whatever they are.
+//! let (pool, scheduler) = DynamicPool::builder(8).spawn();
+//!
+//! // Two lookups by number, of different things: user 7 and order 7 are never confused.
+//! let by_id = |id: &u64| Submission::from(Profile::read()).with_key(*id);
+//! let users = ServiceBuilder::new()
+//!     .layer(ShareLayer::new(pool.clone(), by_id))
+//!     .service_fn(|id: u64| async move { Ok::<_, Infallible>(format!("user {id}")) });
+//! let orders = ServiceBuilder::new()
+//!     .layer(ShareLayer::new(pool.clone(), by_id))
+//!     .service_fn(|id: u64| async move { Ok::<_, Infallible>(id * 100) });
+//! // And a write, which shares nothing, admitted through the same eight slots.
+//! let writes = ServiceBuilder::new()
+//!     .layer(AdmitLayer::new(pool, |_: &u64| Profile::write()))
+//!     .service_fn(|id: u64| async move { Ok::<_, Infallible>(id) });
+//!
+//! assert_eq!(users.oneshot(7).await, Ok("user 7".to_owned()));
+//! assert_eq!(orders.oneshot(7).await, Ok(700));
+//! assert_eq!(writes.oneshot(7).await, Ok(7));
+//!
+//! scheduler.stop();
+//! scheduler.join().unwrap();
+//! # });
+//! ```
+//!
 //! ## Readiness
 //!
 //! A layer is ready when the service it wraps is. What a request asks is not known until it
@@ -135,6 +187,8 @@
 //! allocates.
 
 mod admit;
+#[cfg(all(test, not(loom)))]
+mod dynamic_tests;
 mod share;
 #[cfg(all(test, not(loom)))]
 mod share_tests;
@@ -153,6 +207,7 @@ pub use self::{
         Share,
         ShareFuture,
         ShareLayer,
+        SharePool,
     },
 };
 /// Why a request behind [`Admit`] got no response.
@@ -164,8 +219,8 @@ pub enum Error<E> {
     /// be full of requests that are over. Give it room for several times the requests expected
     /// at once, and take this as the moment to shed load, or to ask again.
     Full,
-    /// The pool rejected the request: best-effort work that found no room, or work the
-    /// policy will not take.
+    /// The pool rejected the request: best-effort work that found no room, work the policy
+    /// will not take, or work below a floor that [sheds](crate::Pool::shed_below).
     Rejected,
     /// The service's own error.
     Service(E),

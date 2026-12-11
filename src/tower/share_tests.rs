@@ -68,7 +68,7 @@ fn classify(request: &u32) -> Submission<()> {
     }
 }
 
-type Sharing = Share<Double, fn(&u32) -> Submission<()>, u32>;
+type Sharing = Share<Double, fn(&u32) -> Submission<()>, Pooled>;
 
 /// The service behind `pool`, and what it sees.
 fn share(pool: &Pooled) -> (Sharing, Arc<Seen>) {

@@ -398,6 +398,10 @@ pub struct Scheduler<Req, Res> {
     tight: bool,
     /// What was last published to callers, to see the policy change.
     published: Published,
+    /// Has the policy been lent out to be changed since it was last looked at for
+    /// publishing? [`policy_mut`](Scheduler::policy_mut) is the only way to it, and says so
+    /// here, so a tick that finds this down works nothing out.
+    policy_lent: bool,
     /// The keys of the batches this scheduler has said are open, in their keys' words, since
     /// its last tick began; see `open_batch`.
     open_batches: Vec<u64>,
@@ -447,6 +451,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             queued: 0,
             tight: false,
             spare,
+            policy_lent: false,
             published: (
                 policy.every_limit(),
                 policy.accepts,
@@ -472,6 +477,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// and `accepts` for [permits taken without the scheduler](crate::pool::Pool::acquire),
     /// which go by the old ones until then.
     pub fn policy_mut(&mut self) -> &mut Policy {
+        self.policy_lent = true;
         &mut self.policy
     }
 
@@ -600,14 +606,27 @@ impl<Req, Res> Scheduler<Req, Res> {
     }
 
     /// Permits taken without the scheduler go by its limits and `accepts`: store them again if
-    /// the policy has changed since. Two compares when it has not.
+    /// the policy has changed since. One test of a flag when nobody has had the policy to
+    /// change, as on nearly every tick.
+    #[inline]
+    fn publish_policy(&mut self) {
+        if self.policy_lent {
+            self.policy_lent = false;
+            self.publish_changes();
+        }
+    }
+
+    /// [`publish_policy`](Scheduler::publish_policy), once the policy has been lent out: what
+    /// callers go by is worked out again, and stored if it is not what was stored last.
     ///
     /// A give-back decides whether to notify the scheduler by the limits, read after the pool
     /// status word it moved; see `acquire::wanted`. So once new limits are stored, the marks
     /// already in the pool status are marked again, one `fetch_or` that changes no bit: a
     /// give-back whose word comes after it reads the new limits, and one whose word came before
     /// is in the word this tick takes by.
-    fn publish_policy(&mut self) {
+    #[cold]
+    #[inline(never)]
+    fn publish_changes(&mut self) {
         let (limits, may_take) = (self.policy.every_limit(), self.policy.accepts);
         let windows = self.policy.coalesce_windows();
         let lingers = self.policy.batch_linger != Duration::ZERO;

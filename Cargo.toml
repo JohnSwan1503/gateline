@@ -28,7 +28,7 @@ metrics = []
 internals = []
 
 [dependencies]
-pin-project-lite = { version = "0.2.17", optional = true }
+pin-project-lite = { version = "0.2.19", optional = true }
 tokio = { version = "1.54.1", optional = true, features = ["rt", "time"] }
 tower-layer = { version = "0.3.3", optional = true }
 tower-service = { version = "0.3.3", optional = true }

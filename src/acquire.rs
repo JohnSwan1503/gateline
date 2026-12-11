@@ -348,6 +348,14 @@ impl AtomicGrant {
         decode(self.0.load(Ordering::Acquire), leader)
     }
 
+    /// The last request that had joined the group the word grants, for the caller that leads
+    /// it and has read its grant: nothing moves the grant word of a request that leads a
+    /// group, so this is what [`granted`](AtomicGrant::granted) told it. One load.
+    #[inline]
+    pub(crate) fn last(&self) -> u16 {
+        (self.0.load(Ordering::Acquire) >> 48) as u16
+    }
+
     /// The caller gives up before taking a grant. One swap. Returns the dispatch the
     /// scheduler granted meanwhile, which the caller then completes; `None` if there was none,
     /// and the scheduler will complete whatever it grants from now on.
@@ -1190,9 +1198,9 @@ pub(crate) fn dispatch_direct<Req, Res>(
     }
 }
 
-/// What [`dispatch_direct`] does once a driver drives the pool. Out of line: [`take`] is an
-/// acquire's fast path first, and is inlined there.
-#[inline(never)]
+/// What [`dispatch_direct`] does once a driver drives the pool: [`take`], which is small now
+/// that all it does without room is a call, and two stores.
+#[inline]
 fn dispatch_direct_by<Req, Res>(
     shared: &Shared<Req, Res>,
     index: u16,
@@ -1642,6 +1650,7 @@ pub(crate) fn share_response(cell: &Node, follower: &Node, leader: u16) -> crate
 ///
 /// Work that shares nothing has no flight. The scheduler gives its dispatch a group only
 /// for an explicit follow of it, by its grant word, and then ends it, on a word put here.
+#[inline]
 pub(crate) fn end_direct<Req, Res>(
     shared: &Shared<Req, Res>,
     dispatch: &Dispatch,
@@ -1650,8 +1659,15 @@ pub(crate) fn end_direct<Req, Res>(
     notifier: Notifier,
 ) {
     let node = shared.requests.get(dispatch.leader);
-    if let Some(ended) = node.grant().conclude(runner) {
+    let Some(ended) = node.grant().conclude(runner) else {
+        return;
+    };
+    if ended.adopted || ended.flight || runner {
         end_concluded(shared, dispatch, runner, leader_lost, notifier, ended);
+    } else {
+        // Nobody joined it, and the scheduler never gave it a group: all there is to end is
+        // its slot and its own request, lost or not, and that is compiled into its caller.
+        end_held(shared, dispatch, 0, node.weight(), 0, false, notifier);
     }
 }
 
@@ -1702,7 +1718,26 @@ pub(crate) fn end_concluded<Req, Res>(
         shared.notify_as(notifier);
         return;
     }
+    end_held(shared, dispatch, key, weight, followers, runner, notifier);
+}
+
+/// The rest of [`end_concluded`], for a dispatch that is not handed to the scheduler: its
+/// slot back, whoever joined its flight finished, its own request finished, and the
+/// notification a slot given back may owe. Always inline: [`end_direct`] compiles it into a
+/// caller whose dispatch nobody joined, with no followers and no runner, and what is left of
+/// it there is the give-back and the request's two moves.
+#[inline(always)]
+fn end_held<Req, Res>(
+    shared: &Shared<Req, Res>,
+    dispatch: &Dispatch,
+    key: u64,
+    weight: u16,
+    followers: u16,
+    runner: bool,
+    notifier: Notifier,
+) {
     probe!(Direct);
+    let leader = dispatch.leader;
     let prior = if dispatch.bypass {
         // Admitted to bypass the exclusive state, which the scheduler waits behind.
         shared.slots.release(dispatch.slot);
@@ -1720,7 +1755,7 @@ pub(crate) fn end_concluded<Req, Res>(
     } else {
         // The leader's claim is the one left of its own: finished, then out, which frees the
         // index once nobody reads its response.
-        node.readers().finish();
+        shared.requests.get(leader).readers().finish();
         leave(shared, leader);
     }
     if prior.is_some_and(|prior| owed(shared, prior, weight)) {

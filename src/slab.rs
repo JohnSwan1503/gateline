@@ -287,24 +287,26 @@ impl<T> Slab<T> {
     /// kept, so a claim pays one thread-local read for it, and no division. A thread keeps
     /// four, by the low two bits of the slab's number; one that claims from two slabs of the
     /// same bits in turn works its home out each time, a division.
-    #[inline]
+    ///
+    /// Always inline, and by `try_with`, which the standard library marks for inlining where
+    /// it does not mark `with`: a caller that claims from two slabs, as an entry does, was
+    /// left with a call for the second read. The cells have nothing to drop, so the read
+    /// never fails, and the error is matched only because the type has one.
+    #[inline(always)]
     pub(crate) fn home(&self) -> u16 {
-        HOMES.with(|homes| {
-            let kept = &homes[self.id & 3];
-            match kept.get() {
-                (slab, home) if slab == self.id => home,
-                _ => self.find_home(kept),
-            }
-        })
+        match HOMES.try_with(|homes| homes[self.id & 3].get()) {
+            Ok((slab, home)) if slab == self.id => home,
+            _ => self.find_home(),
+        }
     }
 
-    /// Work this thread's home out and keep it in `kept`: a thread's first claim from this
-    /// slab, or its first since it claimed from another of the same low bits.
+    /// Work this thread's home out and keep it: a thread's first claim from this slab, or
+    /// its first since it claimed from another of the same low bits.
     #[cold]
     #[inline(never)]
-    fn find_home(&self, kept: &Cell<(usize, u16)>) -> u16 {
+    fn find_home(&self) -> u16 {
         let home = self.home_of(thread_ordinal());
-        kept.set((self.id, home));
+        let _ = HOMES.try_with(|homes| homes[self.id & 3].set((self.id, home)));
         home
     }
 
@@ -354,7 +356,8 @@ impl<T> Slab<T> {
     #[inline]
     pub fn release_home(&self, index: u16) {
         self.release(index);
-        HOMES.with(|homes| {
+        // By `try_with`, as `home` reads it, and as there it never fails.
+        let _ = HOMES.try_with(|homes| {
             let kept = &homes[self.id & 3];
             if kept.get() != (self.id, index) {
                 kept.set((self.id, index));

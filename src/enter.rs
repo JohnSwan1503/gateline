@@ -51,6 +51,10 @@ use core::{
     convert::Infallible,
     fmt,
     future::Future,
+    hash::{
+        Hash,
+        Hasher,
+    },
     marker::PhantomData,
     mem,
     pin::Pin,
@@ -67,7 +71,6 @@ use crate::{
         give_up,
     },
     erased::Erased,
-    node::hashed,
     pool::{
         DynamicPool,
         Error,
@@ -126,24 +129,127 @@ impl<Req, Res: fmt::Debug> fmt::Debug for Entered<'_, Req, Res> {
 #[must_use = "dropping a leader without `finish` loses the group"]
 pub struct Leader<'a, Req, Res> {
     pool: &'a Pool<Req, Res>,
-    /// The group as granted. Its `leader` is this caller's own request.
-    dispatch: Dispatch,
-    /// The group's first member, whose cell its followers read. This caller's own request unless
-    /// the group was led before.
-    head: u16,
-    finished: bool,
+    /// The group as granted.
+    held: RawLeader,
+}
+
+/// What a [`Leader`] holds beside its borrow of the pool, in one word, as a
+/// [`RawPermit`](crate::acquire::RawPermit) is a permit's: the leader is then a pointer and a
+/// word, and is made, handed over and finished in two registers.
+///
+/// The slot, the group, the leader's own request, and whether the group is exclusive or
+/// bypasses: what ends the group. Who joined first and who last, which only a walk of the
+/// members and a response for them ask, are read where the scheduler wrote them when one is
+/// asked for; see [`Leader::head`]. A caller that led as it entered has no group, and is both.
+///
+/// It is also a leader with its borrow taken off, for a holder that owns its pool handle and
+/// so cannot also borrow it. The group stays led until the leader is put back together, by
+/// [`Leader::from_raw`], and finished or dropped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RawLeader(u64);
+
+impl RawLeader {
+    const EXCLUSIVE: u64 = 1;
+    const BYPASS: u64 = 1 << 1;
+    const SLOT: u32 = 16;
+    const GROUP: u32 = 32;
+    const LEADER: u32 = 48;
+
+    /// The group `dispatch` grants its leader.
+    #[inline(always)]
+    fn leading(dispatch: &Dispatch) -> RawLeader {
+        RawLeader(
+            if dispatch.exclusive {
+                Self::EXCLUSIVE
+            } else {
+                0
+            } | if dispatch.bypass { Self::BYPASS } else { 0 }
+                | u64::from(dispatch.slot) << Self::SLOT
+                | u64::from(dispatch.group) << Self::GROUP
+                | u64::from(dispatch.leader) << Self::LEADER,
+        )
+    }
+
+    #[inline(always)]
+    const fn slot(self) -> u16 {
+        (self.0 >> Self::SLOT) as u16
+    }
+
+    /// The group, or zero for a dispatch its own caller formed.
+    #[inline(always)]
+    const fn group(self) -> u16 {
+        (self.0 >> Self::GROUP) as u16
+    }
+
+    /// The leader's own request.
+    #[inline(always)]
+    const fn leader(self) -> u16 {
+        (self.0 >> Self::LEADER) as u16
+    }
+
+    /// The dispatch, for whoever ends it. Its `last` is the leader: no ending by a leader reads
+    /// who joined last, neither [`end_direct`] nor a completion from the leader's side.
+    #[inline(always)]
+    const fn dispatch(self) -> Dispatch {
+        Dispatch {
+            group: self.group(),
+            slot: self.slot(),
+            leader: self.leader(),
+            last: self.leader(),
+            exclusive: self.0 & Self::EXCLUSIVE != 0,
+            bypass: self.0 & Self::BYPASS != 0,
+        }
+    }
+}
+
+impl<'a, Req, Res> Leader<'a, Req, Res> {
+    /// The leader of the group `dispatch` grants, which is this caller's to finish or lose.
+    #[inline(always)]
+    fn of(pool: &'a Pool<Req, Res>, dispatch: &Dispatch) -> Leader<'a, Req, Res> {
+        Leader {
+            pool,
+            held: RawLeader::leading(dispatch),
+        }
+    }
 }
 
 impl<Req, Res> Leader<'_, Req, Res> {
     /// The slot held, `1..=slots`: which connection, say, the work goes through. Nothing else
     /// holds it until the group is finished, however many times it is led.
+    #[inline]
     pub fn slot(&self) -> u16 {
-        self.dispatch.slot
+        self.held.slot()
     }
 
     /// This caller's own request: which of the [`members`](Leader::members) it is.
+    #[inline]
     pub fn index(&self) -> u16 {
-        self.dispatch.leader
+        self.held.leader()
+    }
+
+    /// The group's first member, whose cell its followers read. This caller's own request
+    /// for a dispatch it formed itself, which has no group, and then nothing is read. For a
+    /// group it is where the scheduler noted it as the group started, since the group may
+    /// have been led before: one load.
+    #[inline]
+    fn head(&self) -> u16 {
+        match self.held.group() {
+            0 => self.held.leader(),
+            group => self.pool.shared().heads[usize::from(group)]
+                .load(core::sync::atomic::Ordering::Relaxed) as u16,
+        }
+    }
+
+    /// The last member that had joined when the group was granted. This caller's own request
+    /// for a dispatch it formed itself. For a group it is in this caller's own grant word,
+    /// which nothing moves while it leads: one load.
+    #[inline]
+    fn last(&self) -> u16 {
+        let leader = self.held.leader();
+        match self.held.group() {
+            0 => leader,
+            _ => self.pool.shared().requests.get(leader).grant().last(),
+        }
     }
 
     /// The members, the first first, in the order they joined, this caller's own
@@ -152,8 +258,9 @@ impl<Req, Res> Leader<'_, Req, Res> {
     pub fn members(&self) -> impl Iterator<Item = Member<'_, Req, Res>> + '_ {
         let pool = self.pool;
         pool.members(&Dispatch {
-            leader: self.head,
-            ..self.dispatch
+            leader: self.head(),
+            last: self.last(),
+            ..self.held.dispatch()
         })
         .map(move |index| Member { pool, index })
     }
@@ -172,43 +279,43 @@ impl<Req, Res> Leader<'_, Req, Res> {
     /// The response the group's followers read, in the first member's cell: for work that
     /// coalesces, every member's response. `Err` hands it back if one is there already, as when a
     /// leader before this one responded and then went away.
+    #[inline]
     pub fn respond(&self, response: Res) -> Result<(), Res> {
-        self.pool.respond(self.head, response)
+        self.pool.respond(self.head(), response)
     }
 
     /// The group is done: its members read their responses, and the slot goes back. A member
     /// nothing was put for reads no response.
-    pub fn finish(mut self) {
-        self.finished = true;
-        let shared = self.pool.shared();
-        if self.dispatch.group == 0 {
-            end_direct(shared, &self.dispatch, false, false, Notifier::RunsOn);
-            return;
+    #[inline]
+    pub fn finish(self) {
+        let (pool, dispatch) = (self.pool, self.held.dispatch());
+        // Finished from here, whatever comes: no drop follows, to lose the group.
+        mem::forget(self);
+        let shared = pool.shared();
+        if dispatch.group == 0 {
+            end_direct(shared, &dispatch, false, false, Notifier::RunsOn);
+        } else {
+            finish_group(shared, &dispatch);
         }
-        // Out of the request first, as a permit is; see `Permit`'s drop.
-        leave(shared, self.dispatch.leader);
-        complete(shared, &self.dispatch, Notifier::RunsOn);
     }
 }
 
-/// A [`Leader`] with its borrow of the pool taken off, as a
-/// [`RawPermit`](crate::acquire::RawPermit) is a permit's: the group stays led until the leader is
-/// put back together, by [`Leader::from_raw`], and finished or dropped.
-#[cfg(feature = "tower")]
-pub(crate) struct RawLeader {
-    dispatch: Dispatch,
-    head: u16,
+/// A leader the scheduler granted a group finishes it. Out of line, so that a leader that
+/// led as it entered, with no group, finishes into its caller.
+#[inline(never)]
+fn finish_group<Req, Res>(shared: &crate::pool::Shared<Req, Res>, dispatch: &Dispatch) {
+    // Out of the request first, as a permit is; see `Permit`'s drop.
+    leave(shared, dispatch.leader);
+    complete(shared, dispatch, Notifier::RunsOn);
 }
 
 #[cfg(feature = "tower")]
 impl<'a, Req, Res> Leader<'a, Req, Res> {
     /// Take the borrow off. The group is neither finished nor lost: whoever has the raw leader
     /// owes one or the other.
+    #[inline]
     pub(crate) fn into_raw(self) -> RawLeader {
-        let raw = RawLeader {
-            dispatch: self.dispatch,
-            head: self.head,
-        };
+        let raw = self.held;
         mem::forget(self);
         raw
     }
@@ -219,42 +326,48 @@ impl<'a, Req, Res> Leader<'a, Req, Res> {
     ///
     /// `raw` came from [`into_raw`](Leader::into_raw) on a leader of `pool`, and is put back
     /// together once: a group is finished or lost once.
+    #[inline]
     pub(crate) unsafe fn from_raw(
         pool: &'a Pool<Req, Res>,
         raw: RawLeader,
     ) -> Leader<'a, Req, Res> {
-        Leader {
-            pool,
-            dispatch: raw.dispatch,
-            head: raw.head,
-            finished: false,
-        }
+        Leader { pool, held: raw }
     }
 }
 
 impl<Req, Res> Drop for Leader<'_, Req, Res> {
+    /// The group is lost: a leader that finishes is forgotten, and never comes here.
+    #[inline]
     fn drop(&mut self) {
-        if self.finished {
-            return;
-        }
+        self.lose();
+    }
+}
+
+impl<Req, Res> Leader<'_, Req, Res> {
+    /// The drop of a leader, which did not finish. Out of line: a caller that finishes has
+    /// this only where it unwinds.
+    #[cold]
+    #[inline(never)]
+    fn lose(&mut self) {
         // Gone mid-flight. Cancelled first, so the scheduler passes this request over as it
         // looks for the next leader.
+        let dispatch = self.held.dispatch();
         let shared = self.pool.shared();
-        shared.requests.get(self.dispatch.leader).word().cancel();
-        if self.dispatch.group == 0 {
-            end_direct(shared, &self.dispatch, false, true, Notifier::RunsOn);
+        shared.requests.get(dispatch.leader).word().cancel();
+        if dispatch.group == 0 {
+            end_direct(shared, &dispatch, false, true, Notifier::RunsOn);
             return;
         }
-        leave(shared, self.dispatch.leader);
-        leader_lost(shared, self.dispatch.group, Notifier::RunsOn);
+        leave(shared, dispatch.leader);
+        leader_lost(shared, dispatch.group, Notifier::RunsOn);
     }
 }
 
 impl<Req, Res> fmt::Debug for Leader<'_, Req, Res> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Leader")
-            .field("slot", &self.dispatch.slot)
-            .field("index", &self.dispatch.leader)
+            .field("slot", &self.slot())
+            .field("index", &self.index())
             .finish()
     }
 }
@@ -892,11 +1005,50 @@ fn pool_error(error: WorkError<Infallible>) -> Error {
 /// that erases its types a key alone does not say what the work is: two calls that name
 /// different types are different work, and must share nothing, whatever keys their callers
 /// chose. With no key there is nothing to share, and nothing to mix.
+///
+/// Mixed by an exclusive or with the type's identifier, which is a hash already and a
+/// constant where this is compiled: one instruction, where hashing the pair anew was the
+/// process's hasher run for every keyed call. Two keys of one type stay two keys. Two types
+/// come to one key only if their callers' keys differ by exactly what the two identifiers
+/// do, and work that meets another type's by such an accident finds a response it cannot
+/// read as its own, reads none, and asks again, as it always did.
+#[inline]
 pub(crate) fn keyed_for<Kind: 'static, Req>(asked: Submission<Req>) -> Submission<Req> {
     match asked.key {
         0 => asked,
-        key => asked.with_key(hashed(&(key, TypeId::of::<Kind>()))),
+        key => asked.with_key(match key ^ kind_of::<Kind>() {
+            // Zero is no key.
+            0 => 1,
+            mixed => mixed,
+        }),
     }
+}
+
+/// `Kind`'s identifier as one word: what its [`TypeId`] gives a hasher, kept as it is given.
+#[inline]
+fn kind_of<Kind: 'static>() -> u64 {
+    /// Keeps the words it is fed, folded together if there are several.
+    struct Kept(u64);
+    impl Hasher for Kept {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+
+        fn write(&mut self, bytes: &[u8]) {
+            for chunk in bytes.chunks(8) {
+                let mut word = [0; 8];
+                word[..chunk.len()].copy_from_slice(chunk);
+                self.write_u64(u64::from_ne_bytes(word));
+            }
+        }
+
+        fn write_u64(&mut self, word: u64) {
+            self.0 = self.0.rotate_left(5) ^ word;
+        }
+    }
+    let mut kept = Kept(0);
+    TypeId::of::<Kind>().hash(&mut kept);
+    kept.finish()
 }
 
 /// A [`Batch`] of a [`DynamicPool`], as the caller that leads it sees it: the slot it holds,
@@ -1170,6 +1322,31 @@ impl DynamicPool {
     }
 }
 
+/// What [`Enter::poll_waiting`] found, with the word that goes with it: two scalars, so that
+/// they come back in two registers, where an [`Entered`] would come back through memory.
+struct Polled(Found, u64);
+
+/// What a poll found of a request that did not lead as it entered.
+#[derive(Clone, Copy)]
+enum Found {
+    /// Nothing yet.
+    Pending,
+    /// A group to lead: the word is its [`RawLeader`].
+    Leader,
+    /// A response, in the cell of the request the word names, with a claim on that cell.
+    Done,
+    NoResponse,
+    Rejected,
+    Full,
+}
+
+/// A poll of an entered request that has resolved already.
+#[cold]
+#[inline(never)]
+fn resolved() -> ! {
+    panic!("polled after it resolved")
+}
+
 /// An entered request, until it resolves: poll it, or await it, for its [`Entered`]. Dropping it
 /// gives up: a request still waiting is cancelled, and a group granted to it meanwhile is lost,
 /// to be led by the next member or ended, by the policy.
@@ -1199,7 +1376,48 @@ impl<'a, Req, Res> Enter<'a, Req, Res> {
     /// ## Panics
     ///
     /// Panics if polled again after it resolved, or if the response has 2^30 readers already.
+    #[inline(always)]
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Entered<'a, Req, Res>>
+    where
+        Res: Sync,
+    {
+        let Some(ticket) = &self.ticket else {
+            resolved()
+        };
+        let (pool, index) = (ticket.pool(), ticket.index());
+        // A caller that led as it entered, with no group: its grant has been in the word
+        // since before it had a ticket, and it leads here and now, with nothing registered
+        // and nothing else looked at. Everything else is `poll_waiting`'s, out of line.
+        if index != 0
+            && let Some(dispatch) = pool.shared().requests.get(index).grant().granted(index)
+            && dispatch.group == 0
+        {
+            // The leader holds the request's claim from here.
+            mem::forget(self.ticket.take());
+            return Poll::Ready(Entered::Leader(Leader::of(pool, &dispatch)));
+        }
+        let Polled(found, word) = self.poll_waiting(cx);
+        Poll::Ready(match found {
+            Found::Pending => return Poll::Pending,
+            Found::Leader => Entered::Leader(Leader {
+                pool,
+                held: RawLeader(word),
+            }),
+            // SAFETY: `poll_waiting` found a response in the cell of the request `word` names,
+            // and hands over the claim it held on it.
+            Found::Done => Entered::Done(unsafe { Response::claimed(pool.shared(), word as u16) }),
+            Found::NoResponse => Entered::NoResponse,
+            Found::Rejected => Entered::Rejected,
+            Found::Full => Entered::Full,
+        })
+    }
+
+    /// [`poll`](Enter::poll), of a request that did not lead as it entered: it waits, or was
+    /// granted a group, or is finished, or was never taken. Out of line, so that what a
+    /// caller with room compiles in is the read of its grant, and what it found comes back in
+    /// two registers.
+    #[inline(never)]
+    fn poll_waiting(&mut self, cx: &mut Context<'_>) -> Polled
     where
         Res: Sync,
     {
@@ -1210,11 +1428,14 @@ impl<'a, Req, Res> Enter<'a, Req, Res> {
             // none, and goes with nothing to give up.
             let rejected = ticket.is_rejected();
             self.ticket = None;
-            return Poll::Ready(if rejected {
-                Entered::Rejected
-            } else {
-                Entered::Full
-            });
+            return Polled(
+                if rejected {
+                    Found::Rejected
+                } else {
+                    Found::Full
+                },
+                0,
+            );
         }
         let node = pool.shared().requests.get(index);
         // A grant that is there already needs no waker: a caller that led at once, or one
@@ -1228,18 +1449,7 @@ impl<'a, Req, Res> Enter<'a, Req, Res> {
         if let Some(dispatch) = granted {
             // The leader holds the request's claim from here.
             mem::forget(self.ticket.take());
-            // A dispatch the caller formed itself has no group, and nobody led it before.
-            let head = match dispatch.group {
-                0 => index,
-                group => pool.shared().heads[usize::from(group)]
-                    .load(core::sync::atomic::Ordering::Relaxed) as u16,
-            };
-            return Poll::Ready(Entered::Leader(Leader {
-                pool,
-                dispatch,
-                head,
-                finished: false,
-            }));
+            return Polled(Found::Leader, RawLeader::leading(&dispatch).0);
         }
         // Finished, the request has nothing left to cancel and nothing granted to lose, so
         // it is left as a ticket that saw it finished is: with no word of going. And the
@@ -1247,38 +1457,38 @@ impl<'a, Req, Res> Enter<'a, Req, Res> {
         // its own or its leader's, so that a caller that reads its leader's response costs
         // that leader's line no reader in and none out.
         let shared = pool.shared();
-        let entered = match node.state() {
-            State::Queued | State::Scheduled => return Poll::Pending,
-            State::Rejected => Entered::Rejected,
+        let found = match node.state() {
+            State::Queued | State::Scheduled => return Polled(Found::Pending, 0),
+            State::Rejected => Found::Rejected,
             State::Done => {
                 let leader = node.leader();
                 let at = if leader == 0 { index } else { leader };
-                // SAFETY: the request holds a claim on its own cell, by its ticket, and one
-                // on its leader's, given it by whoever finished it, before the finish that
-                // `state` acquired. Whichever it reads goes to the response, and the other,
-                // if there is one, is left below.
-                match unsafe { Response::inheriting(shared, at) } {
-                    Some(response) => {
-                        mem::forget(self.ticket.take());
-                        if leader != 0 {
-                            // Its own index reads no leader's cell any more, and is free
-                            // as soon as nobody reads its own.
-                            node.set_leader(0);
-                            leave(shared, index);
-                        }
-                        return Poll::Ready(Entered::Done(response));
+                if shared.requests.response(at).is_full() {
+                    // The request holds a claim on its own cell, by its ticket, and one on
+                    // its leader's, given it by whoever finished it, before the finish that
+                    // `state` acquired. Whichever it reads goes to the response the caller
+                    // makes of this, and the other, if there is one, is left here.
+                    mem::forget(self.ticket.take());
+                    if leader != 0 {
+                        // Its own index reads no leader's cell any more, and is free
+                        // as soon as nobody reads its own.
+                        node.set_leader(0);
+                        leave(shared, index);
                     }
-                    None => Entered::NoResponse,
+                    return Polled(Found::Done, u64::from(at));
                 }
+                Found::NoResponse
             }
         };
         mem::forget(self.ticket.take());
         leave(shared, index);
-        Poll::Ready(entered)
+        Polled(found, 0)
     }
 
     /// Give the request up. A grant this finds was never run: the group is lost, and the
-    /// scheduler leads it again or ends it.
+    /// scheduler leads it again or ends it. Out of line: an enter that resolved, as nearly
+    /// every one has when it drops, has no ticket and is not sent here.
+    #[inline(never)]
     fn release(&mut self) {
         let Some(ticket) = self.ticket.take() else {
             return;
@@ -1306,17 +1516,24 @@ impl<'a, Req, Res> Enter<'a, Req, Res> {
 }
 
 /// An [`Enter`] with its borrow of the pool taken off, as a
-/// [`RawPermit`](crate::acquire::RawPermit) is a permit's. `None` inside if it had resolved.
+/// [`RawPermit`](crate::acquire::RawPermit) is a permit's: its ticket's word, or zero if it
+/// had resolved.
 #[cfg(feature = "tower")]
-pub(crate) struct RawEnter(Option<crate::pool::RawTicket>);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RawEnter(u64);
 
 #[cfg(feature = "tower")]
 impl<'a, Req, Res> Enter<'a, Req, Res> {
     /// Take the borrow off. Nothing is given up: the request keeps its place, and whoever has
     /// the raw enter owes its poll or its drop.
+    #[inline]
     pub(crate) fn into_raw(mut self) -> RawEnter {
         // With the ticket out, the drop that follows gives nothing up.
-        RawEnter(self.ticket.take().map(Ticket::into_raw))
+        RawEnter(
+            self.ticket
+                .take()
+                .map_or(0, |ticket| ticket.into_raw().word()),
+        )
     }
 
     /// Put the borrow back on.
@@ -1325,12 +1542,12 @@ impl<'a, Req, Res> Enter<'a, Req, Res> {
     ///
     /// `raw` came from [`into_raw`](Enter::into_raw) on an enter of `pool`, and is put
     /// back together once.
+    #[inline]
     pub(crate) unsafe fn from_raw(pool: &'a Pool<Req, Res>, raw: RawEnter) -> Enter<'a, Req, Res> {
         Enter {
             // SAFETY: a raw ticket inside a raw enter came from that enter's own, of
             // `pool`.
-            ticket: raw
-                .0
+            ticket: crate::pool::RawTicket::of_word(raw.0)
                 .map(|ticket| unsafe { Ticket::from_raw(pool, ticket) }),
         }
     }
@@ -1339,14 +1556,18 @@ impl<'a, Req, Res> Enter<'a, Req, Res> {
 impl<'a, Req, Res: Sync> Future for Enter<'a, Req, Res> {
     type Output = Entered<'a, Req, Res>;
 
+    #[inline(always)]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Entered<'a, Req, Res>> {
         Enter::poll(self.get_mut(), cx)
     }
 }
 
 impl<Req, Res> Drop for Enter<'_, Req, Res> {
+    #[inline]
     fn drop(&mut self) {
-        self.release();
+        if self.ticket.is_some() {
+            self.release();
+        }
     }
 }
 
@@ -1418,6 +1639,92 @@ mod tests {
     /// A noop context, for futures polled by hand between ticks.
     fn cx() -> Context<'static> {
         Context::from_waker(Waker::noop())
+    }
+
+    /// A leader and an entered request are a pointer and a word each, and what a poll found
+    /// is two scalars, so that a caller with room enters, leads and finishes in registers;
+    /// see [`RawLeader`]. A field added to any of them puts it back in memory, in pieces
+    /// that are then read whole, and costs every such caller a few nanoseconds.
+    #[test]
+    fn a_leader_and_an_entry_are_two_words_each() {
+        use core::mem::size_of;
+        let two_words = 2 * size_of::<usize>();
+        assert_eq!(size_of::<Leader<'static, u64, u64>>(), two_words);
+        assert_eq!(size_of::<Enter<'static, u64, u64>>(), two_words);
+        assert_eq!(size_of::<Polled>(), two_words);
+        assert_eq!(size_of::<RawLeader>(), size_of::<u64>());
+    }
+
+    #[test]
+    fn a_leaders_word_keeps_what_ends_its_group() {
+        let widest = u16::MAX;
+        for exclusive in [false, true] {
+            for bypass in [false, true] {
+                for (group, slot, leader, last) in [
+                    (0, 1, 1, 1),
+                    (1, 2, 3, 9),
+                    (widest, 1, 2, 2),
+                    (1, widest, widest, 1),
+                    (widest, widest, widest, widest),
+                ] {
+                    let dispatch = Dispatch {
+                        group,
+                        slot,
+                        leader,
+                        last,
+                        exclusive,
+                        bypass,
+                    };
+                    let held = RawLeader::leading(&dispatch);
+                    assert_eq!(
+                        (held.slot(), held.group(), held.leader()),
+                        (slot, group, leader)
+                    );
+                    // Who joined last is not kept: the leader reads it where it lies.
+                    assert_eq!(
+                        held.dispatch(),
+                        Dispatch {
+                            last: leader,
+                            ..dispatch
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    /// A group led a second time: its new leader is neither the first member nor the last,
+    /// and reads both where the scheduler wrote them, the first for the cell its response
+    /// goes in and the two for the walk of its members.
+    #[test]
+    fn a_leader_of_a_group_led_before_finds_its_first_member_and_its_last() {
+        // A read, which the default policy leads again when its leader goes.
+        let (pool, mut scheduler) = Pool::<u64, u64>::new(1, 8, Policy::for_slots(1));
+        let mut entries: Vec<_> = (0..3).map(|_| pool.enter(read())).collect();
+        tick(&mut scheduler);
+        let first = lead(&mut entries[0]);
+        let members: Vec<u16> = first.members().map(|member| member.index()).collect();
+        assert_eq!(members.len(), 3);
+        assert_eq!(
+            (first.index(), first.head(), first.last()),
+            (members[0], members[0], members[2])
+        );
+        // The first leader goes, and the second member leads what it left.
+        drop(first);
+        tick(&mut scheduler);
+        let second = lead(&mut entries[1]);
+        assert_eq!(second.index(), members[1]);
+        assert_eq!((second.head(), second.last()), (members[0], members[2]));
+        let again: Vec<u16> = second.members().map(|member| member.index()).collect();
+        assert_eq!(again, members);
+        // Its response goes in the first member's cell, where every member reads it.
+        second.respond(11).unwrap();
+        second.finish();
+        tick(&mut scheduler);
+        let Poll::Ready(Entered::Done(response)) = poll(&mut entries[2]) else {
+            panic!("responded to")
+        };
+        assert_eq!(*response, 11);
     }
 
     #[test]

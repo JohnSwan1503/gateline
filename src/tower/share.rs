@@ -246,15 +246,14 @@ where
         // place, as in `Admit`: this request may be the one that calls it.
         let clone = self.inner.clone();
         let service = mem::replace(&mut self.inner, clone);
-        let mut guard = ShareGuard {
-            pool: self.pool.inner().clone(),
-            held: Held::Nothing,
-        };
+        let pool = self.pool.inner().clone();
         // Entered here, not at the first poll, so requests wait in the order they were made.
-        guard.enter(P::enters(asked));
+        // And the guard is made where it is kept, of what the entry came back as: one made
+        // empty and then entered through is written in halves and moved whole.
+        let held = Held::Entered(pool.enter(P::enters(asked)).into_raw());
         ShareFuture {
             state: State::Entered { service, request },
-            guard,
+            guard: ShareGuard { pool, held },
             asked,
         }
     }

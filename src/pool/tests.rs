@@ -3822,6 +3822,55 @@ fn a_batch_capped_by_weight_is_joined_through_the_scheduler() {
     assert_eq!(pool.members(&dispatches[0]).count(), 2);
 }
 
+/// A ticket is a pointer and a word, so that a submission hands it back in two registers,
+/// and whoever awaits it moves it as two; see [`RawTicket`]. A field added puts it back in
+/// memory, in pieces that are then read whole.
+#[test]
+fn a_ticket_is_two_words() {
+    use core::mem::size_of;
+    let two_words = 2 * size_of::<usize>();
+    assert_eq!(size_of::<Ticket<'static, u64, u64>>(), two_words);
+    assert_eq!(size_of::<Option<Ticket<'static, u64, u64>>>(), two_words);
+    assert_eq!(size_of::<RawTicket>(), size_of::<u64>());
+}
+
+#[test]
+fn a_tickets_word_keeps_its_request_and_what_it_has_seen() {
+    for index in [1, 7, u16::MAX] {
+        let live = RawTicket::live(index);
+        assert_eq!((live.index(), live.phase()), (index, TicketPhase::Live));
+        assert!(live.is_live());
+        let finished = RawTicket(live.0 | RawTicket::FINISHED);
+        assert_eq!(
+            (finished.index(), finished.phase()),
+            (index, TicketPhase::Finished)
+        );
+        assert!(!finished.is_live());
+    }
+    // A ticket of no request keeps the profile that was asked for, whatever it is.
+    let profiles = [
+        Profile::read(),
+        Profile::read_batched(),
+        Profile::exclusive(),
+        Profile::critical(),
+        Profile::background(),
+        Profile::best_effort(),
+    ];
+    for profile in profiles {
+        let full = RawTicket::none(RawTicket::FULL, profile);
+        assert_eq!(
+            (full.index(), full.phase()),
+            (0, TicketPhase::Full(profile))
+        );
+        let rejected = RawTicket::none(RawTicket::REJECTED, profile);
+        assert_eq!(
+            (rejected.index(), rejected.phase()),
+            (0, TicketPhase::Rejected(profile))
+        );
+        assert!(!full.is_live() && !rejected.is_live());
+    }
+}
+
 /// The counters of the `metrics` feature are kept out of the state every party shares, in an
 /// allocation of their own. Inside it they were laid out ahead of the words a caller reads on
 /// its way in, and put those words past a page from the status: a caller that led its own

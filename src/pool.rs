@@ -770,10 +770,95 @@ where
 /// ticket; a task that owns a clone of the pool can hold a ticket across its awaits.
 pub struct Ticket<'a, Req, Res> {
     pool: &'a Pool<Req, Res>,
-    /// The request, or zero if the pool had no room for one.
-    index: u16,
-    /// What the ticket has seen of its request, which says what dropping it owes.
-    phase: TicketPhase,
+    /// The request, and what the ticket has seen of it.
+    held: RawTicket,
+}
+
+/// What a [`Ticket`] holds beside its borrow of the pool, in one word, as a
+/// [`RawPermit`](crate::acquire::RawPermit) is a permit's: the ticket is then a pointer and a
+/// word, and comes back from a submission, and is moved to wherever it is awaited, in two
+/// registers.
+///
+/// The request's index, or zero if the pool took none; what the ticket has seen of the
+/// request, which says what dropping it owes; and, for a ticket of no request, the profile
+/// that was asked for.
+///
+/// It is also a ticket with its borrow taken off, for a holder that owns its pool handle and
+/// so cannot also borrow it. The request stays claimed until the ticket is put back together,
+/// by [`Ticket::from_raw`], and dropped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RawTicket(u64);
+
+impl RawTicket {
+    /// The ticket has seen its request finished: a poll returned ready.
+    const FINISHED: u64 = 1 << 16;
+    /// There is no request: the pool had no room for one.
+    const FULL: u64 = 1 << 17;
+    /// There is no request: the pool was shedding work of its priority.
+    const REJECTED: u64 = 1 << 18;
+    /// Where the profile of a ticket of no request is kept, by its bits.
+    const PROFILE: u32 = 32;
+
+    /// The ticket of the request at `index`, which has seen nothing final of it.
+    #[inline(always)]
+    const fn live(index: u16) -> RawTicket {
+        RawTicket(index as u64)
+    }
+
+    /// A ticket of no request, for want of room or because the pool shed it: `why`.
+    #[inline(always)]
+    const fn none(why: u64, profile: Profile) -> RawTicket {
+        RawTicket(why | (profile.to_bits() as u64) << Self::PROFILE)
+    }
+
+    /// The request, or zero if the pool took none.
+    #[inline(always)]
+    const fn index(self) -> u16 {
+        self.0 as u16
+    }
+
+    /// What the ticket has seen of its request.
+    #[inline]
+    fn phase(self) -> TicketPhase {
+        if self.0 & (Self::FULL | Self::REJECTED) != 0 {
+            // SAFETY: only `none` sets either mark, and it writes a profile's own bits here.
+            let profile = unsafe { Profile::from_bits_unchecked((self.0 >> Self::PROFILE) as u32) };
+            if self.0 & Self::FULL != 0 {
+                TicketPhase::Full(profile)
+            } else {
+                TicketPhase::Rejected(profile)
+            }
+        } else if self.0 & Self::FINISHED != 0 {
+            TicketPhase::Finished
+        } else {
+            TicketPhase::Live
+        }
+    }
+
+    /// Has the ticket seen nothing final of a request it holds?
+    #[inline(always)]
+    const fn is_live(self) -> bool {
+        self.0 >> 16 == 0
+    }
+
+    /// The word itself, which is never zero: a ticket names a request, or says why it names
+    /// none. So zero is free to mean no ticket, to whoever keeps one or none in a word.
+    #[cfg(feature = "tower")]
+    #[inline(always)]
+    pub(crate) const fn word(self) -> u64 {
+        self.0
+    }
+
+    /// The ticket whose [`word`](RawTicket::word) this is, or none for zero.
+    #[cfg(feature = "tower")]
+    #[inline(always)]
+    pub(crate) const fn of_word(word: u64) -> Option<RawTicket> {
+        if word == 0 {
+            None
+        } else {
+            Some(RawTicket(word))
+        }
+    }
 }
 
 /// What a ticket has seen of its request.
@@ -1419,7 +1504,7 @@ impl<Req, Res> Pool<Req, Res> {
             Arc::ptr_eq(shared, &of.pool.shared),
             "a ticket from another pool"
         );
-        if of.index == 0 {
+        if of.index() == 0 {
             // The pool had no room for `of`, or was shedding it, and `of` has no response to
             // come: nor has this, for the same reason.
             return if of.is_rejected() {
@@ -1429,7 +1514,7 @@ impl<Req, Res> Pool<Req, Res> {
             };
         }
         let requests = &shared.requests;
-        let of_node = requests.get(of.index);
+        let of_node = requests.get(of.index());
         let word = of_node.word().load();
         // `of` holds a claim on the cell it reads until `of` is released, so that cell cannot be
         // released under this add. But the scheduler moves an explicit follower's claim when it
@@ -1442,7 +1527,7 @@ impl<Req, Res> Pool<Req, Res> {
         // released under it either way.
         let target = match of_node.leader() {
             leader if leader != 0 && word.role().in_group() => leader,
-            _ => of.index,
+            _ => of.index(),
         };
         requests.get(target).readers().add();
         let Some(index) = shared.claim_request(word.profile().priority()) else {
@@ -1872,24 +1957,12 @@ fn finish_sent<Req, Res>(
     }
 }
 
-/// A [`Ticket`] with its borrow of the pool taken off: what it holds, as plain data, for a
-/// holder that owns its pool handle and so cannot also borrow it; see
-/// [`RawPermit`](crate::acquire::RawPermit). The request stays claimed until the ticket is put
-/// back together, by [`Ticket::from_raw`], and dropped.
-#[cfg(feature = "tower")]
-pub(crate) struct RawTicket {
-    index: u16,
-    phase: TicketPhase,
-}
-
 #[cfg(feature = "tower")]
 impl<'a, Req, Res> Ticket<'a, Req, Res> {
     /// Take the borrow off. Nothing is cancelled or left: whoever has the raw ticket owes it.
+    #[inline]
     pub(crate) fn into_raw(self) -> RawTicket {
-        let raw = RawTicket {
-            index: self.index,
-            phase: self.phase,
-        };
+        let raw = self.held;
         core::mem::forget(self);
         raw
     }
@@ -1900,15 +1973,12 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
     ///
     /// `raw` came from [`into_raw`](Ticket::into_raw) on a ticket of `pool`, and is put back
     /// together once: the request it names has one poller, and is left once.
+    #[inline]
     pub(crate) unsafe fn from_raw(
         pool: &'a Pool<Req, Res>,
         raw: RawTicket,
     ) -> Ticket<'a, Req, Res> {
-        Ticket {
-            pool,
-            index: raw.index,
-            phase: raw.phase,
-        }
+        Ticket { pool, held: raw }
     }
 }
 
@@ -1918,8 +1988,7 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
     fn live(pool: &'a Pool<Req, Res>, index: u16) -> Ticket<'a, Req, Res> {
         Ticket {
             pool,
-            index,
-            phase: TicketPhase::Live,
+            held: RawTicket::live(index),
         }
     }
 
@@ -1929,8 +1998,7 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
         pool.shared.metrics.full();
         Ticket {
             pool,
-            index: 0,
-            phase: TicketPhase::Full(profile),
+            held: RawTicket::none(RawTicket::FULL, profile),
         }
     }
 
@@ -1941,16 +2009,16 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
         pool.shared.metrics.rejected();
         Ticket {
             pool,
-            index: 0,
-            phase: TicketPhase::Rejected(profile),
+            held: RawTicket::none(RawTicket::REJECTED, profile),
         }
     }
 
     /// Was the request rejected before it was claimed, which the first poll is yet to say?
     pub(crate) fn is_rejected(&self) -> bool {
-        matches!(self.phase, TicketPhase::Rejected(_))
+        self.held.0 & RawTicket::REJECTED != 0
     }
 
+    #[inline]
     pub(crate) fn pool(&self) -> &'a Pool<Req, Res> {
         self.pool
     }
@@ -1963,24 +2031,25 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
     /// [`Pool::members`], [`Pool::payload`] and [`Pool::respond`]. The pool hands the index out
     /// again once the request is finished and nothing reads it. Zero, which names no request,
     /// if the pool had no room for this one.
+    #[inline]
     pub fn index(&self) -> u16 {
-        self.index
+        self.held.index()
     }
 
     #[cfg(test)]
     pub(crate) fn request(&self) -> crate::request::Request {
-        self.shared().requests.get(self.index).word().load()
+        self.shared().requests.get(self.index()).word().load()
     }
 
     /// The request's profile as it stands: as submitted, at the priority it has been promoted
     /// to since. One load.
     pub fn profile(&self) -> Profile {
-        if let TicketPhase::Full(profile) | TicketPhase::Rejected(profile) = self.phase {
+        if let TicketPhase::Full(profile) | TicketPhase::Rejected(profile) = self.held.phase() {
             return profile;
         }
         self.shared()
             .requests
-            .get(self.index)
+            .get(self.index())
             .word()
             .load()
             .profile()
@@ -1991,24 +2060,24 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
     /// act on it at once. Queued and scheduled may be a moment old. A request the pool had no
     /// room for reads rejected: it was rejected before any group.
     pub fn state(&self) -> State {
-        if self.index == 0 {
+        if self.index() == 0 {
             return State::Rejected;
         }
-        self.shared().requests.get(self.index).state()
+        self.shared().requests.get(self.index()).state()
     }
 
     /// Raise the request's priority. If this call is the one that raised it, the request is
     /// pushed again at the new priority and the scheduler notified. Nothing, if the ticket has seen
     /// the request finished: a finished request goes nowhere.
     pub fn promote(&self, priority: Priority) {
-        if !matches!(self.phase, TicketPhase::Live) {
+        if !self.held.is_live() {
             return;
         }
         let shared = self.shared();
-        let node = shared.requests.get(self.index);
+        let node = shared.requests.get(self.index());
         let prior = node.word().promote(priority);
         if prior.profile().priority() < priority {
-            shared.push(self.index, priority);
+            shared.push(self.index(), priority);
         }
     }
 
@@ -2054,7 +2123,7 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
     where
         Res: Sync,
     {
-        if self.index == 0 {
+        if self.index() == 0 {
             return Poll::Ready(if self.is_rejected() {
                 Outcome::Rejected
             } else {
@@ -2062,7 +2131,7 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
             });
         }
         let shared = self.shared();
-        let node = shared.requests.get(self.index);
+        let node = shared.requests.get(self.index());
         // SAFETY: the ticket is the request's one poller: it holds the index until it is
         // dropped, and polling takes `&mut self`, so its own registrations come one after
         // another. What wrote the slot before them, the index's last release, freed the index
@@ -2070,9 +2139,9 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
         unsafe { node.register(cx.waker()) };
         match node.state() {
             State::Done => {
-                self.phase = TicketPhase::Finished;
+                self.held.0 |= RawTicket::FINISHED;
                 let at = match node.leader() {
-                    0 => self.index,
+                    0 => self.index(),
                     leader => leader,
                 };
                 // SAFETY: the ticket holds its own index, which holds a claim on `at` until it
@@ -2093,7 +2162,7 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
                 })
             }
             State::Rejected => {
-                self.phase = TicketPhase::Finished;
+                self.held.0 |= RawTicket::FINISHED;
                 Poll::Ready(Outcome::Rejected)
             }
             State::Queued | State::Scheduled => Poll::Pending,
@@ -2116,42 +2185,43 @@ impl<Req, Res> Drop for Ticket<'_, Req, Res> {
     /// leave that was the last out of a finished request releases it; if the request is not
     /// finished, the scheduler's finish will, or the last reader out after it. See `release`.
     fn drop(&mut self) {
-        let shared = self.shared();
-        match self.phase {
-            TicketPhase::Live => {
-                shared.requests.get(self.index).word().cancel();
-            }
-            TicketPhase::Finished => {}
+        let index = self.index();
+        if index == 0 {
             // No request, and so nothing to cancel or to leave.
-            TicketPhase::Full(_) | TicketPhase::Rejected(_) => return,
+            return;
         }
-        leave(shared, self.index);
+        let shared = self.shared();
+        if self.held.is_live() {
+            shared.requests.get(index).word().cancel();
+        }
+        leave(shared, index);
     }
 }
 
 impl<'a, Req, Res> Response<'a, Req, Res> {
-    /// The response in the cell of the finished request at `index`, if one was put: read on
-    /// the strength of a claim on that cell which the caller hands over to it, so that no
-    /// reader is counted in and none out. `None`, and the claim is still the caller's, if
-    /// the cell is empty.
+    /// The response in the cell of the finished request at `index`, which the caller has
+    /// read as full: read on the strength of a claim on that cell which the caller hands
+    /// over to it, so that no reader is counted in and none out. No load.
     ///
     /// ## Safety
     ///
-    /// The caller holds one claim on the cell at `index`, of a finished request, and gives
-    /// it up to the response returned: it leaves that cell no more on its own account.
-    pub(crate) unsafe fn inheriting(shared: &'a Shared<Req, Res>, index: u16) -> Option<Self>
+    /// The caller holds one claim on the cell at `index`, of a finished request, has read
+    /// that cell as full since it held the claim, and gives the claim up to the response
+    /// returned: it leaves that cell no more on its own account.
+    #[inline]
+    pub(crate) unsafe fn claimed(shared: &'a Shared<Req, Res>, index: u16) -> Self
     where
         Res: Sync,
     {
-        // SAFETY: the caller's claim keeps the cell full and untaken, and the response holds
-        // that claim from here.
-        let value = unsafe { shared.requests.response(index).peek() }?;
-        Some(Response {
+        // SAFETY: full, by the caller's word, and its claim keeps the cell so and untaken;
+        // the response holds that claim from here.
+        let value = unsafe { shared.requests.response(index).full() };
+        Response {
             value: NonNull::from(value),
             shared,
             index,
             _value: PhantomData,
-        })
+        }
     }
 }
 

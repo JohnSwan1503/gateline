@@ -202,6 +202,23 @@ impl<T> Handoff<T> {
         Some(self.value.with(|slot| unsafe { (*slot).assume_init_ref() }))
     }
 
+    /// [`peek`](Handoff::peek), for a caller that has already read the cell as full: no load.
+    ///
+    /// ## Safety
+    ///
+    /// As for `peek`, and the cell is full: this thread has read it so, since it held
+    /// whatever keeps the cell full and untaken.
+    #[inline]
+    pub(crate) unsafe fn full(&self) -> &T
+    where
+        T: Sync,
+    {
+        debug_assert!(self.is_full(), "read as full by the caller");
+        // SAFETY: full means initialised, and the caller promises it is, and stays so, and
+        // untaken, while the reference lives.
+        self.value.with(|slot| unsafe { (*slot).assume_init_ref() })
+    }
+
     /// A reference to the value, if the cell is full, for reading it where it lies; and from
     /// then on the cell is lent: [`take`](Handoff::take) finds nothing in it, a later `lend`
     /// finds the value still, and [`clear`](Handoff::clear) drops it. One compare-and-swap. A

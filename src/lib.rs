@@ -15,7 +15,8 @@
 //!   each.
 //! - **Exclusion.** An exclusive job starts a drain: admission stops for all but what the policy
 //!   lets bypass it, the work in flight drains, the job runs, and the exclusive state ends.
-//! - **Shedding.** A floor holds back everything below a priority while it is raised.
+//! - **Shedding.** A floor holds back everything below a priority while it is raised, or
+//!   rejects it: what arrives is turned away where it arrives, and what waits is told so.
 //!
 //! ## Three ways to run work
 //!

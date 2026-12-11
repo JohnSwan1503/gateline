@@ -1111,6 +1111,73 @@ fn measure_shared() -> Vec<Row> {
         .collect()
 }
 
+/// What a caller pays to be told the pool is shedding its work: asked for below a floor that
+/// rejects, and told so by the first poll. No request is claimed and the scheduler is not
+/// met, so there is no driver here and no tick.
+fn measure_shed() -> Vec<Row> {
+    const BATCHES: usize = 200;
+    type Asks = fn(&Pool<u64, u64>, &mut Context<'_>) -> bool;
+    let rows: [(&'static str, Asks); 4] = [
+        ("Pool: acquire, rejected under shedding", |pool, cx| {
+            matches!(
+                pool.acquire(Profile::read()).poll(cx),
+                Poll::Ready(Err(gateline::Error::Rejected))
+            )
+        }),
+        ("Pool: enter, rejected under shedding", |pool, cx| {
+            let asked = Submission::new(Profile::read(), 7).with_key(7);
+            matches!(pool.enter(asked).poll(cx), Poll::Ready(Entered::Rejected))
+        }),
+        (
+            "Pool: enter with no key, rejected under shedding",
+            |pool, cx| {
+                let asked = Submission::new(Profile::read(), 7);
+                matches!(pool.enter(asked).poll(cx), Poll::Ready(Entered::Rejected))
+            },
+        ),
+        ("Pool: submit, rejected under shedding", |pool, cx| {
+            let mut ticket = pool.submit(Submission::new(Profile::read(), 7));
+            matches!(ticket.poll(cx), Poll::Ready(gateline::Outcome::Rejected))
+        }),
+    ];
+    rows.into_iter()
+        .filter(|(name, ..)| picked(name))
+        .map(|(name, asks)| {
+            let mut rounds = Vec::with_capacity(ROUNDS);
+            for _ in 0..ROUNDS {
+                let (pool, _scheduler) = Pool::<u64, u64>::new(4, 4096, Policy::for_slots(4));
+                let mut cx = Context::from_waker(Waker::noop());
+                pool.shed_below(Priority::Critical);
+                let mut batch = || {
+                    for _ in 0..CALLS {
+                        assert!(black_box(asks(&pool, &mut cx)), "shed");
+                    }
+                };
+                batch();
+                let before = tally();
+                let start = Instant::now();
+                for _ in 0..BATCHES {
+                    batch();
+                }
+                rounds.push(Round {
+                    wall: start.elapsed(),
+                    allocated: tally().since(before),
+                });
+            }
+            let ops = BATCHES * CALLS;
+            let round = median(rounds);
+            Row {
+                name,
+                threads: 1,
+                ns_per_op: round.wall.as_nanos() as f64 / ops as f64,
+                mops: ops as f64 / round.wall.as_secs_f64() / 1e6,
+                allocations_per_op: round.allocated.allocations as f64 / ops as f64,
+                bytes_per_op: round.allocated.bytes as f64 / ops as f64,
+            }
+        })
+        .collect()
+}
+
 /// Between rounds, leave the word as it is.
 fn nothing<S>(_: &mut S) {}
 
@@ -1289,6 +1356,7 @@ fn main() {
     rows.extend(measure_callers());
     rows.extend(measure_direct());
     rows.extend(measure_shared());
+    rows.extend(measure_shed());
 
     println!(
         "cpus {cpus}, rounds {ROUNDS}, iterations per thread {ITERS} (group joins {group_iters})"

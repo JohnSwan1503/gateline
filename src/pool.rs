@@ -97,6 +97,8 @@
 mod alloc_tests;
 #[cfg(all(test, not(loom)))]
 mod dynamic_tests;
+#[cfg(all(test, not(loom)))]
+mod shed_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -189,6 +191,11 @@ pub struct Shared<Req, Res> {
     pub(crate) epoch: Instant,
     /// The scheduler's limits and `accepts`, for permits taken without it.
     pub(crate) published: PublishedPolicy,
+    /// The floor below which work is rejected, where under the pool status's floor alone it
+    /// waits: a priority's discriminant, as the floor's field there is. Never above that
+    /// floor for long: see [`Shared::is_shed`]. Written by whoever raises or lowers the
+    /// floor, and by nobody else, so the line it is on stays in every reader's cache.
+    pub(crate) shed_floor: core::sync::atomic::AtomicU8,
     /// By group index: the first member of the group as it started, whose cell its followers
     /// read; the last; and whether it went to a runner that finishes them itself
     /// ([`sent_with`]). Written by the scheduler before the group's word says it has
@@ -412,6 +419,37 @@ impl<Req, Res> Shared<Req, Res> {
             && self.published.accepts(profile)
     }
 
+    /// Does the shed floor lie above `priority`? One load, of a byte that only raising and
+    /// lowering the floor write. Not yet that the pool sheds it: the pool status's floor says
+    /// whether work at `priority` is held back at all, and this whether what is held back is
+    /// rejected. Whoever has that word in hand asks this of it; see [`Shared::is_shed`] for
+    /// whoever has not.
+    #[inline(always)]
+    pub(crate) fn sheds(&self, priority: Priority) -> bool {
+        self.shed_floor.load(core::sync::atomic::Ordering::Relaxed) & !priority.discriminant() != 0
+    }
+
+    /// Is the pool shedding work at `priority`: would the scheduler reject it, were it sent
+    /// there? For a caller about to claim a request, which then claims none.
+    ///
+    /// One load of the shed floor's byte, and nothing more while that is down, as it nearly
+    /// always is. With it up, the pool status's floor is asked too. The two are raised and
+    /// lowered by two writes, so a floor raised and one lowered at the same moment may leave
+    /// the byte up over a floor that is down; work is shed only where both say so, and the
+    /// next lowering clears the byte.
+    #[inline(always)]
+    pub(crate) fn is_shed(&self, priority: Priority) -> bool {
+        self.sheds(priority) && self.below_floor(priority)
+    }
+
+    /// [`is_shed`](Shared::is_shed)'s second look. Out of line: a caller of a pool that sheds
+    /// nothing goes nowhere near it.
+    #[cold]
+    #[inline(never)]
+    fn below_floor(&self, priority: Priority) -> bool {
+        priority < self.status.load().floor()
+    }
+
     /// Notify the scheduler, and wake it if this notification is the one that should: the one that
     /// finds it parked. What waking it means is the driver's to say; see [`Pool::on_notify`].
     #[inline]
@@ -561,6 +599,11 @@ impl DynamicPool {
         self.inner.raise_floor(floor)
     }
 
+    /// Reject everything less urgent than `floor` from now on; see [`Pool::shed_below`].
+    pub fn shed_below(&self, floor: Priority) -> PoolStatus {
+        self.inner.shed_below(floor)
+    }
+
     /// Admit everything at least as urgent as `floor` from now on; see [`Pool::lower_floor`].
     pub fn lower_floor(&self, floor: Priority) -> PoolStatus {
         self.inner.lower_floor(floor)
@@ -576,8 +619,9 @@ pub enum Error {
     /// sets the room.
     Full,
     /// The pool will not give this work a slot: best-effort work that found none free,
-    /// which never waits, or work the policy does not take
-    /// ([`Policy::accepts`](crate::Policy::accepts)).
+    /// which never waits; work the policy does not take
+    /// ([`Policy::accepts`](crate::Policy::accepts)); or work below a floor that sheds
+    /// ([`Pool::shed_below`]).
     Rejected,
 }
 
@@ -598,7 +642,9 @@ pub enum Outcome<'a, Req, Res> {
     Done(Response<'a, Req, Res>),
     /// The group ran, and the runner gave no response for this request.
     NoResponse,
-    /// Rejected before any group.
+    /// Rejected before any group: by the scheduler, or as it was submitted, if the pool was
+    /// shedding work of its priority ([`Pool::shed_below`]). Then the pool never took it, and
+    /// its payload was dropped there.
     Rejected,
     /// The pool had no room for another request in flight, and never took this one: its
     /// payload was dropped as it was submitted. Said by the ticket's first poll.
@@ -710,6 +756,9 @@ enum TicketPhase {
     /// There is no request: the pool had no room for one, when this profile was submitted.
     /// Dropping it owes nothing.
     Full(Profile),
+    /// There is no request: the pool was shedding work of this profile's priority when it
+    /// was submitted. Dropping it owes nothing.
+    Rejected(Profile),
 }
 
 /// What crosses threads, pinned, since otherwise only the field types say. A payload is handed
@@ -795,7 +844,12 @@ impl<Req, Res> Pool<Req, Res> {
             retired,
             park_state: CachePadded(AtomicParkState::new()),
             epoch: Instant::now(),
-            published: PublishedPolicy::new(policy.every_limit(), policy.accepts),
+            published: {
+                let published = PublishedPolicy::new(policy.every_limit(), policy.accepts);
+                published.publish_reject_below_floor(policy.reject_below_floor);
+                published
+            },
+            shed_floor: core::sync::atomic::AtomicU8::new(0),
             heads: (0..=groups)
                 .map(|_| core::sync::atomic::AtomicU64::new(0))
                 .collect(),
@@ -892,6 +946,9 @@ impl<Req, Res> Pool<Req, Res> {
     /// ```
     pub fn enter(&self, submission: Submission<Req>) -> Enter<'_, Req, Res> {
         let shared = &*self.shared;
+        if shared.is_shed(submission.profile.priority()) {
+            return Enter::new(Ticket::rejected(self, submission.profile));
+        }
         let Some(index) = shared.requests.claim() else {
             return Enter::new(Ticket::full(self, submission.profile));
         };
@@ -962,7 +1019,9 @@ impl<Req, Res> Pool<Req, Res> {
     /// Await the [`Ticket`] for the request's [`Outcome`]. If the pool has no room for
     /// another request in flight, the payload is dropped here, the ticket holds no request,
     /// and it resolves to [`Outcome::Full`] the first time it is polled. A caller that means
-    /// to submit again keeps a clone of what it submits.
+    /// to submit again keeps a clone of what it submits. The same goes for work the pool is
+    /// shedding ([`shed_below`](Pool::shed_below)), which resolves to [`Outcome::Rejected`]:
+    /// one load of a byte says so, before anything is claimed.
     ///
     /// With no room for it while the scheduler sleeps, a request the scheduler would only hold
     /// until a slot comes back notifies nobody: it marks its rank in the pool status, as the
@@ -990,6 +1049,9 @@ impl<Req, Res> Pool<Req, Res> {
     /// a response no caller took. So the payload goes in with a load and two stores.
     pub fn submit(&self, submission: Submission<Req>) -> Ticket<'_, Req, Res> {
         let shared = &self.shared;
+        if shared.is_shed(submission.profile.priority()) {
+            return Ticket::rejected(self, submission.profile);
+        }
         let Some(index) = shared.requests.claim() else {
             return Ticket::full(self, submission.profile);
         };
@@ -1053,7 +1115,10 @@ impl<Req, Res> Pool<Req, Res> {
     /// priority, like any other, and its dispatch is granted to this caller rather than handed
     /// to the dispatch closure. If that route needs a request index and there is none, the
     /// [`Acquire`] holds nothing, and says [`Error::Full`](crate::Error::Full) the
-    /// first time it is polled.
+    /// first time it is polled. If the pool is shedding work of this priority
+    /// ([`shed_below`](Pool::shed_below)), it holds nothing either, takes no request index
+    /// and goes nowhere near the scheduler, and says
+    /// [`Error::Rejected`](crate::Error::Rejected).
     ///
     /// One request that waits is not the scheduler's to attach. Under a driver whose scheduler
     /// sleeps with nothing to order, interactive or critical work that finds no room waits
@@ -1174,7 +1239,8 @@ impl<Req, Res> Pool<Req, Res> {
                 probe!(AcquireFast);
                 return Acquire::ready(self, slot, weight);
             }
-            Err(owed) => owed,
+            Err(failed) if failed.rejected => return self.acquire_rejected(failed.owed),
+            Err(failed) => failed.owed,
         };
         probe!(AcquireQueued);
         let Some(index) = shared.requests.claim() else {
@@ -1204,6 +1270,18 @@ impl<Req, Res> Pool<Req, Res> {
             acquire::Wait::Queue => shared.push(index, profile.priority()),
         }
         Acquire::queued(self, index)
+    }
+
+    /// An acquire the pool is shedding: it claims no request and is never sent to the
+    /// scheduler, which would only reject it. The notification the fast path's undo owed is
+    /// made here, with no submission to make it.
+    #[cold]
+    #[inline(never)]
+    fn acquire_rejected(&self, owed: bool) -> Acquire<'_, Req, Res> {
+        if owed {
+            self.shared.notify_as(Notifier::RunsOn);
+        }
+        Acquire::rejected(self)
     }
 
     /// [`acquire`](Pool::acquire), for a permit that holds a handle to the pool where a
@@ -1286,8 +1364,13 @@ impl<Req, Res> Pool<Req, Res> {
             "a ticket from another pool"
         );
         if of.index == 0 {
-            // The pool had no room for `of`, which has no response to come: nor has this.
-            return Ticket::full(self, of.profile());
+            // The pool had no room for `of`, or was shedding it, and `of` has no response to
+            // come: nor has this, for the same reason.
+            return if of.is_rejected() {
+                Ticket::rejected(self, of.profile())
+            } else {
+                Ticket::full(self, of.profile())
+            };
         }
         let requests = &shared.requests;
         let of_node = requests.get(of.index);
@@ -1383,22 +1466,64 @@ impl<Req, Res> Pool<Req, Res> {
         self.shared.status.load()
     }
 
-    /// Shed load: admit nothing less urgent than `floor` from now on. One `fetch_or`; it never
-    /// lowers the floor. Returns the pool as it was.
+    /// Hold work back: admit nothing less urgent than `floor` from now on. One `fetch_or`; it
+    /// never lowers the floor. Returns the pool as it was.
     ///
     /// Work below the floor is not rejected for it. Background and interactive groups wait for the
     /// floor to come down, and the groups behind them at their priority wait with them;
     /// best-effort work is rejected, as it is whenever it finds no room. Critical work is
     /// never below the floor, and what already holds a slot keeps it.
+    ///
+    /// Unless the policy says a raised floor rejects
+    /// ([`Policy::reject_below_floor`](crate::Policy::reject_below_floor)): then this is
+    /// [`shed_below`](Pool::shed_below).
     pub fn raise_floor(&self, floor: Priority) -> PoolStatus {
+        if self.shared.published.reject_below_floor() {
+            return self.shed_below(floor);
+        }
         self.shared.status.raise_floor(floor)
     }
 
-    /// Let work back in: admit everything at least as urgent as `floor` from now on. One
-    /// `fetch_and`, which never raises the floor, and one notification, so the scheduler sends what
-    /// waited. Returns the pool as it was.
+    /// Shed load: reject everything less urgent than `floor` from now on, until
+    /// [`lower_floor`](Pool::lower_floor) lets it back in. It raises the floor, as
+    /// [`raise_floor`](Pool::raise_floor) does, and never lowers it. Returns the pool as it
+    /// was.
+    ///
+    /// Where a raised floor makes the work below it wait, this turns it away, so that an
+    /// overloaded service answers "not now" at once and spends nothing on what it will not
+    /// do. Work below the floor that arrives from here on is rejected where it arrives:
+    /// [`Outcome::Rejected`], [`Entered::Rejected`](crate::Entered::Rejected) or
+    /// [`Error::Rejected`], with no request claimed for it and nothing sent to the scheduler.
+    /// Work below the floor that already waits is rejected by the scheduler, which this
+    /// notifies: queued groups, a batch that lingers, an exclusive job that has not begun its
+    /// drain, a caller waiting to lead its key. What already holds a slot keeps it, and
+    /// critical work is never below the floor.
+    ///
+    /// Two writes, of two words, and a notification; and work is shed only where both words
+    /// say so. A floor raised here while another caller lowers it is left as one of them
+    /// would have it, or raised and not shedding: work below it then waits, as under
+    /// `raise_floor`, until the floor is raised or lowered again.
+    pub fn shed_below(&self, floor: Priority) -> PoolStatus {
+        self.shared
+            .shed_floor
+            .fetch_or(floor.discriminant(), core::sync::atomic::Ordering::Release);
+        let prior = self.shared.status.raise_floor(floor);
+        self.shared.notify();
+        prior
+    }
+
+    /// Let work back in: admit everything at least as urgent as `floor` from now on, and
+    /// shed nothing that urgent. One `fetch_and` on each of the two floors, which never
+    /// raises either, and one notification, so the scheduler sends what waited. Returns the
+    /// pool as it was.
     pub fn lower_floor(&self, floor: Priority) -> PoolStatus {
+        // The floor first, and then the byte that says what is below it is rejected, where
+        // `shed_below` writes the byte first: so the byte is never left up over a floor that
+        // came down, to turn the next floor raised into one that sheds.
         let prior = self.shared.status.lower_floor(floor);
+        self.shared
+            .shed_floor
+            .fetch_and(floor.discriminant(), core::sync::atomic::Ordering::Release);
         self.shared.notify();
         prior
     }
@@ -1688,6 +1813,22 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
         }
     }
 
+    /// A ticket for no request: the pool was shedding work of `profile`'s priority when it
+    /// was asked for. The scheduler never hears of it.
+    #[cold]
+    fn rejected(pool: &'a Pool<Req, Res>, profile: Profile) -> Ticket<'a, Req, Res> {
+        Ticket {
+            pool,
+            index: 0,
+            phase: TicketPhase::Rejected(profile),
+        }
+    }
+
+    /// Was the request rejected before it was claimed, which the first poll is yet to say?
+    pub(crate) fn is_rejected(&self) -> bool {
+        matches!(self.phase, TicketPhase::Rejected(_))
+    }
+
     pub(crate) fn pool(&self) -> &'a Pool<Req, Res> {
         self.pool
     }
@@ -1712,7 +1853,7 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
     /// The request's profile as it stands: as submitted, at the priority it has been promoted
     /// to since. One load.
     pub fn profile(&self) -> Profile {
-        if let TicketPhase::Full(profile) = self.phase {
+        if let TicketPhase::Full(profile) | TicketPhase::Rejected(profile) = self.phase {
             return profile;
         }
         self.shared()
@@ -1792,7 +1933,11 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
         Res: Sync,
     {
         if self.index == 0 {
-            return Poll::Ready(Outcome::Full);
+            return Poll::Ready(if self.is_rejected() {
+                Outcome::Rejected
+            } else {
+                Outcome::Full
+            });
         }
         let shared = self.shared();
         let node = shared.requests.get(self.index);
@@ -1856,7 +2001,7 @@ impl<Req, Res> Drop for Ticket<'_, Req, Res> {
             }
             TicketPhase::Finished => {}
             // No request, and so nothing to cancel or to leave.
-            TicketPhase::Full(_) => return,
+            TicketPhase::Full(_) | TicketPhase::Rejected(_) => return,
         }
         leave(shared, self.index);
     }

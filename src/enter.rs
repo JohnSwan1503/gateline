@@ -92,7 +92,9 @@ pub enum Entered<'a, Req, Res> {
     Done(Response<'a, Req, Res>),
     /// A leader ran it and gave no response for this request, or every leader went away.
     NoResponse,
-    /// Rejected before any group.
+    /// Rejected before any group: by the scheduler, or as it was entered, if the pool was
+    /// shedding work of its priority ([`Pool::shed_below`]). Then the pool never took it, and
+    /// its payload was dropped there.
     Rejected,
     /// The pool had no room for another request in flight, and never took this one: its
     /// payload was dropped as it was entered. Said by the first poll.
@@ -1188,7 +1190,7 @@ impl<'a, Req, Res> Enter<'a, Req, Res> {
     pub(crate) fn is_full(&self) -> bool {
         self.ticket
             .as_ref()
-            .is_some_and(|ticket| ticket.index() == 0)
+            .is_some_and(|ticket| ticket.index() == 0 && !ticket.is_rejected())
     }
 
     /// Register the waker, then read the grant, then the state, in that order, so a grant or
@@ -1204,10 +1206,15 @@ impl<'a, Req, Res> Enter<'a, Req, Res> {
         let ticket = self.ticket.as_mut().expect("polled after it resolved");
         let (pool, index) = (ticket.pool(), ticket.index());
         if index == 0 {
-            // The pool had no room for the request: the ticket holds none, and goes with
-            // nothing to give up.
+            // The pool had no room for the request, or was shedding it: the ticket holds
+            // none, and goes with nothing to give up.
+            let rejected = ticket.is_rejected();
             self.ticket = None;
-            return Poll::Ready(Entered::Full);
+            return Poll::Ready(if rejected {
+                Entered::Rejected
+            } else {
+                Entered::Full
+            });
         }
         let node = pool.shared().requests.get(index);
         // A grant that is there already needs no waker: a caller that led at once, or one

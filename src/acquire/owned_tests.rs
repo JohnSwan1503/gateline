@@ -158,7 +158,7 @@ fn the_handle_an_owned_acquire_was_made_with_goes_into_its_permit() {
     assert_eq!(pool.holders(), before + 3);
     assert_eq!(
         format!("{full:?}"),
-        "OwnedAcquire { ready: false, index: 0, full: true }"
+        "OwnedAcquire { ready: false, index: 0, unqueued: Full }"
     );
     assert!(matches!(
         full.poll(&mut cx()),
@@ -196,7 +196,7 @@ fn an_owned_acquire_with_no_room_is_granted_by_the_scheduler_and_wakes_its_calle
     let index = acquire.index();
     assert_eq!(
         format!("{acquire:?}"),
-        format!("OwnedAcquire {{ ready: false, index: {index}, full: false }}")
+        format!("OwnedAcquire {{ ready: false, index: {index}, unqueued: None }}")
     );
     tick(&mut scheduler);
     let [first, second] = held;
@@ -207,7 +207,7 @@ fn an_owned_acquire_with_no_room_is_granted_by_the_scheduler_and_wakes_its_calle
     assert!(permit.queued(), "the scheduler granted it");
     assert_eq!(
         format!("{acquire:?}"),
-        "OwnedAcquire { ready: false, index: 0, full: false }"
+        "OwnedAcquire { ready: false, index: 0, unqueued: None }"
     );
     drop(acquire);
     assert_eq!(pool.status().busy(), 2);
@@ -236,7 +236,7 @@ fn an_owned_acquire_dropped_gives_up_whatever_it_had() {
     assert_eq!(pool.status().busy(), 1);
     assert_eq!(
         format!("{unpolled:?}"),
-        "OwnedAcquire { ready: true, index: 0, full: false }"
+        "OwnedAcquire { ready: true, index: 0, unqueued: None }"
     );
     drop(unpolled);
     assert_eq!(pool.status().busy(), 0, "the slot went back");

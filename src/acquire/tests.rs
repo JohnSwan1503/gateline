@@ -709,7 +709,10 @@ fn an_undo_owes_a_notification_only_if_it_leaves_room_for_what_waits() {
     assert!(scheduler.try_park());
     // An interactive acquire finds no room, and its undo leaves four busy: background work cannot
     // use that, so no notification is owed.
-    assert_eq!(take(pool.shared(), Profile::write(), 1), Err(false));
+    assert_eq!(
+        take(pool.shared(), Profile::write(), 1).map_err(|failed| failed.owed),
+        Err(false)
+    );
     // One given back leaves three busy: still nothing for background work, and no notification.
     drop(held.pop());
     assert!(
@@ -724,7 +727,10 @@ fn an_undo_owes_a_notification_only_if_it_leaves_room_for_what_waits() {
     );
     // Before the scheduler looks, a background acquire is rejected by the mark; its undo leaves
     // the room it found, which the waiting background work could use, so it owes a notification.
-    assert_eq!(take(pool.shared(), at(Priority::Background), 1), Err(true));
+    assert_eq!(
+        take(pool.shared(), at(Priority::Background), 1).map_err(|failed| failed.owed),
+        Err(true)
+    );
     tick(&mut scheduler);
     let permit = granted(&mut background);
     drop((permit, background, held));

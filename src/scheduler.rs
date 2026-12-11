@@ -355,6 +355,7 @@ type Published = (
     fn(crate::profile::Profile) -> bool,
     [u64; 4],
     bool,
+    bool,
 );
 
 /// Owned by the one scheduler thread. Drive it with [`Scheduler::tick`], and between ticks
@@ -451,6 +452,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                 policy.accepts,
                 policy.coalesce_windows(),
                 policy.batch_linger != Duration::ZERO,
+                policy.reject_below_floor,
             ),
             open_batches: Vec::with_capacity(requests),
             had_open_batches: false,
@@ -609,15 +611,18 @@ impl<Req, Res> Scheduler<Req, Res> {
         let (limits, may_take) = (self.policy.every_limit(), self.policy.accepts);
         let windows = self.policy.coalesce_windows();
         let lingers = self.policy.batch_linger != Duration::ZERO;
+        let rejects = self.policy.reject_below_floor;
         if limits != self.published.0
             || !core::ptr::fn_addr_eq(may_take, self.published.1)
             || windows != self.published.2
             || lingers != self.published.3
+            || rejects != self.published.4
         {
             self.shared.published.publish(limits, may_take);
             self.shared.published.publish_coalesce_windows(windows);
             self.shared.published.publish_lingers(lingers);
-            self.published = (limits, may_take, windows, lingers);
+            self.shared.published.publish_reject_below_floor(rejects);
+            self.published = (limits, may_take, windows, lingers, rejects);
             if self.queued != 0 {
                 self.shared.status.queue(self.queued);
             }
@@ -1914,6 +1919,9 @@ impl<Req, Res> Scheduler<Req, Res> {
             ]
         };
         let linger = nanos(self.policy.batch_linger);
+        // What waits below this is rejected, not held: the lowest priority, which nothing is
+        // below, unless the pool sheds.
+        let shed = self.shed_floor();
         // The ranks left with a group waiting for a slot, to mark queued in the pool status.
         let mut blocked = 0;
         for priority in order {
@@ -1928,6 +1936,12 @@ impl<Req, Res> Scheduler<Req, Res> {
                 };
                 let (exclusive, since) = (info.exclusive, info.since);
                 let room = (info.cap, info.weight_cap);
+                if priority < shed {
+                    // Shed: whatever it is, a batch that lingers or an exclusive job that has
+                    // yet to begin its drain, it is not kept waiting for a floor to come down.
+                    self.reject_group(group, shed);
+                    continue;
+                }
                 if exclusive {
                     if self.exclusive.is_some() || exclusive_active {
                         let ranks = self.ranks(priority, overdue_here);
@@ -1979,7 +1993,8 @@ impl<Req, Res> Scheduler<Req, Res> {
                         hand_over(&self.shared, work, runs == RunBy::Caller, dispatch);
                         dispatched += 1;
                     }
-                    Attempt::Reject => self.reject_group(group),
+                    // Best-effort work, which leads no flight: nobody joined it to be shed.
+                    Attempt::Reject => self.reject_group(group, Priority::BestEffort),
                     Attempt::Blocked => {
                         blocked |= ranks;
                         self.scratch.push_back(group);
@@ -2014,6 +2029,23 @@ impl<Req, Res> Scheduler<Req, Res> {
             }
         }
         (dispatched, next)
+    }
+
+    /// The priority below which what waits is rejected: the pool's floor, if whoever raised
+    /// it said to shed what is below it ([`Pool::shed_below`](crate::Pool::shed_below)), and
+    /// otherwise the lowest priority, which nothing is below. One load of a byte nothing
+    /// writes but the raising and lowering of the floor, and the pool status only if it is up:
+    /// work is shed only where both say so; see [`Shared::is_shed`].
+    fn shed_floor(&self) -> Priority {
+        let byte = self
+            .shared
+            .shed_floor
+            .load(core::sync::atomic::Ordering::Relaxed);
+        if byte == 0 {
+            return Priority::BestEffort;
+        }
+        let shed = Priority::ALL[byte.count_ones() as usize];
+        shed.min(self.shared.status.load().floor())
     }
 
     /// The group, if it still waits in `priority`'s queue. An entry is stale, and `None`, once
@@ -2319,18 +2351,28 @@ impl<Req, Res> Scheduler<Req, Res> {
         Some((dispatch, runs))
     }
 
-    /// Best-effort work that found no room: the group is abandoned and each member taken
-    /// off it and rejected, so it reads as rejected, not done; the group's progress says it
-    /// never went. Detaching is the scheduler's alone, and comes first, so the finish that
-    /// follows reads rejected.
-    fn reject_group(&mut self, group: u16) {
+    /// Best-effort work that found no room, or work the pool sheds: the group is abandoned
+    /// and each member taken off it and rejected, so it reads as rejected, not done; the
+    /// group's progress says it never went. Detaching is the scheduler's alone, and comes
+    /// first, so the finish that follows reads rejected.
+    ///
+    /// Best-effort work leads no flight, but work that is shed may: then the flight is over
+    /// before it left, as for a leader found given up. Whoever had joined it is judged by its
+    /// own priority, against `shed`, the floor below which the pool rejects: one below it is
+    /// rejected here with its leader, and one at it or above is sent back to be attached
+    /// afresh, and leads a group of its own.
+    fn reject_group(&mut self, group: u16, shed: Priority) {
         let Some(gone) = self.groups[group as usize].take() else {
             return;
         };
-        debug_assert!(
-            !gone.flight,
-            "only work that is never rejected leads a flight"
-        );
+        if gone.flight {
+            self.leading[usize::from(gone.leader)] = 0;
+            let shared = &self.shared;
+            let key = shared.requests.get(gone.leader).key();
+            acquire::shed_on(shared, shared.flights.end(key), shed, |joined| {
+                reject(shared, joined);
+            });
+        }
         self.shared.groups.get(group).finish();
         each_member(&self.shared, gone.leader, gone.last, |member| {
             self.shared.requests.get(member).word().detach();

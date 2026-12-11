@@ -201,6 +201,14 @@ impl<Req, Res> Builder<Req, Res> {
         self
     }
 
+    /// Whether [`Pool::raise_floor`] rejects the work below the floor, as
+    /// [`Pool::shed_below`] does, where by default it holds that work back until the floor
+    /// comes down; see [`Policy::reject_below_floor`].
+    pub fn reject_below_floor(mut self, reject: bool) -> Builder<Req, Res> {
+        self.policy.reject_below_floor = reject;
+        self
+    }
+
     /// Change anything else: `change` is handed the [`Policy`] as set up so far, with every
     /// field open to it.
     pub fn policy(mut self, change: impl FnOnce(&mut Policy)) -> Builder<Req, Res> {
@@ -465,6 +473,12 @@ impl DynamicBuilder {
     /// How long a batch that could still grow is kept back; see [`Builder::batch_linger`].
     pub fn batch_linger(self, linger: Duration) -> DynamicBuilder {
         self.with(|builder| builder.batch_linger(linger))
+    }
+
+    /// Whether a raised floor rejects the work below it; see
+    /// [`Builder::reject_below_floor`].
+    pub fn reject_below_floor(self, reject: bool) -> DynamicBuilder {
+        self.with(|builder| builder.reject_below_floor(reject))
     }
 
     /// Change anything else of the [`Policy`]; see [`Builder::policy`].

@@ -628,6 +628,9 @@ pub(crate) struct PublishedPolicy {
     /// batches to go by before it looks at that word, which the scheduler moves for every
     /// group of the key: the scheduler stores it as a tick ends, when it has changed.
     open_batches: AtomicBool,
+    /// `Policy::reject_below_floor`: does raising the floor shed what is below it? Read by
+    /// whoever raises it.
+    reject_below_floor: core::sync::atomic::AtomicBool,
 }
 
 impl PublishedPolicy {
@@ -639,7 +642,20 @@ impl PublishedPolicy {
             windows: [const { core::sync::atomic::AtomicU64::new(0) }; 4],
             lingers: AtomicBool::new(true),
             open_batches: AtomicBool::new(false),
+            reject_below_floor: core::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Whether a raised floor rejects what is below it. Stored as the limits are.
+    pub(crate) fn publish_reject_below_floor(&self, reject: bool) {
+        self.reject_below_floor
+            .store(reject, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn reject_below_floor(&self) -> bool {
+        self.reject_below_floor
+            .load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether the policy lets batches linger. Stored as the limits are.
@@ -728,26 +744,53 @@ impl PublishedPolicy {
 /// or a count given back, that the scheduler may want; see [`wanted`]. The caller's submission
 /// notifies the scheduler anyway, after the undo, which settles it; a caller that cannot submit
 /// notifies the scheduler itself.
+///
+/// It says too whether the pool is shedding work of this priority, which the scheduler would
+/// only reject: the caller need not send it there. That is read from the word that refused
+/// the take, and nothing is read for it by a take that succeeds.
 #[inline(always)]
 pub(crate) fn take<Req, Res>(
     shared: &Shared<Req, Res>,
     profile: Profile,
     weight: u16,
-) -> Result<u16, bool> {
-    if matches!(profile.access(), Access::Exclusive) || !shared.published.accepts(profile) {
-        return Err(false);
-    }
+) -> Result<u16, TakeFailed> {
     let priority = profile.priority();
+    if matches!(profile.access(), Access::Exclusive) || !shared.published.accepts(profile) {
+        // Nothing was added and nothing undone, and the request is the scheduler's to
+        // decide, unless the pool is shedding it.
+        return Err(TakeFailed {
+            owed: false,
+            rejected: shared.is_shed(priority),
+        });
+    }
     let limit = shared.published.limit(priority);
     if let Err(undone) = shared.status.take_fast(priority, weight, limit) {
-        return Err(owed(shared, undone, weight));
+        return Err(TakeFailed {
+            owed: owed(shared, undone, weight),
+            // The byte first: it is down unless the pool sheds, and then the word that
+            // refused the take is not looked at again.
+            rejected: shared.sheds(priority) && priority < undone.floor(),
+        });
     }
     match shared.slots.claim_home() {
         Some(slot) => Ok(slot),
         // Counted, but no index free at this instant: a releaser between its two moves. Give
         // the count back, and queue.
-        None => Err(owed(shared, shared.status.release(weight), weight)),
+        None => Err(TakeFailed {
+            owed: owed(shared, shared.status.release(weight), weight),
+            rejected: false,
+        }),
     }
+}
+
+/// Why the fast path took no slot, as far as its caller goes by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TakeFailed {
+    /// A notification is owed: an add undone, or a count given back, that the scheduler may
+    /// want; see [`wanted`].
+    pub(crate) owed: bool,
+    /// The pool is shedding work of this priority: the scheduler would reject it.
+    pub(crate) rejected: bool,
 }
 
 /// Give back a slot the fast path took, and the `weight` it took it with. If an acquire waits
@@ -1118,7 +1161,7 @@ fn dispatch_direct_by<Req, Res>(
         }
     }
     // An undo that owes a notification gets it from the push that follows.
-    let slot = take(shared, profile, weight)?;
+    let slot = take(shared, profile, weight).map_err(|failed| failed.owed)?;
     let node = shared.requests.get(index);
     node.word()
         .reset(Request::new(profile).attached(Role::Leader, 0));
@@ -1301,7 +1344,9 @@ fn lead_flight<Req, Res>(
             node.grant().reset_flight(slot, index);
             Ok(())
         }
-        Err(owes) => wait_or_finish(shared, index, profile, key, weight, owes, clock),
+        // A leader the pool is shedding goes to the scheduler all the same, which rejects it
+        // and sends on whoever joined it meanwhile.
+        Err(failed) => wait_or_finish(shared, index, profile, key, weight, failed.owed, clock),
     }
 }
 
@@ -1403,6 +1448,34 @@ pub(crate) fn send_on<Req, Res>(shared: &Shared<Req, Res>, top: u16) {
     while follower != 0 {
         let next = shared.requests.get(follower).next();
         send_one_on(shared, follower);
+        follower = next;
+    }
+}
+
+/// [`send_on`], for a flight the pool sheds before it left. A request on the list that is
+/// below `floor` is rejected here, by `reject`: sent on, it would only come back a tick
+/// later to lead the rest and be rejected then, and a flight many had joined would be shed
+/// one caller a tick. A request at `floor` or above is sent on as ever, to lead a group of
+/// its own.
+#[cold]
+#[inline(never)]
+pub(crate) fn shed_on<Req, Res>(
+    shared: &Shared<Req, Res>,
+    top: u16,
+    floor: Priority,
+    mut reject: impl FnMut(u16),
+) {
+    let mut follower = reversed(shared, top);
+    while follower != 0 {
+        let node = shared.requests.get(follower);
+        let next = node.next();
+        node.set_next(0);
+        let priority = node.word().detach().profile().priority();
+        if priority < floor {
+            reject(follower);
+        } else {
+            shared.push(follower, priority);
+        }
         follower = next;
     }
 }
@@ -1943,7 +2016,7 @@ impl<'a, Req, Res> Permit<'a, Req, Res> {
 pub(crate) struct RawAcquire {
     ready: Option<RawPermit>,
     index: u16,
-    full: bool,
+    unqueued: Unqueued,
 }
 
 impl<'a, Req, Res> Acquire<'a, Req, Res> {
@@ -1953,7 +2026,7 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
         let raw = RawAcquire {
             ready: self.ready.take().map(Permit::into_raw),
             index: self.index,
-            full: self.full,
+            unqueued: self.unqueued,
         };
         core::mem::forget(self);
         raw
@@ -1976,15 +2049,27 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
                 .ready
                 .map(|permit| unsafe { Permit::from_raw(pool, permit) }),
             index: raw.index,
-            full: raw.full,
+            unqueued: raw.unqueued,
         }
     }
 }
 
+/// Why an acquire has neither a slot nor a request that waits, for its first poll to say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unqueued {
+    /// It has one or the other, or it has resolved.
+    None,
+    /// The pool had no room for a request to wait.
+    Full,
+    /// The pool was shedding work of its priority.
+    Rejected,
+}
+
 /// A permit on its way: ready at once if the fast path took a slot, otherwise a request the
 /// scheduler will grant a dispatch or reject. Poll it, or await it, for the [`Permit`], or
-/// for why there is none: the pool had no room for the request to wait, which the first poll
-/// says, or the scheduler rejected it; see [`Error`].
+/// for why there is none: the pool had no room for the request to wait, or was shedding work
+/// of its priority, either of which the first poll says, or the scheduler rejected it; see
+/// [`Error`].
 ///
 /// Dropping it gives up: a slot the fast path took goes back, a request still waiting is
 /// cancelled, and a dispatch granted meanwhile is completed, by whichever of the caller and
@@ -2005,8 +2090,8 @@ pub struct Acquire<'a, Req = (), Res = ()> {
     ready: Option<Permit<'a, Req, Res>>,
     /// The request that waits, with the scheduler or as the sole waiter, or zero.
     index: u16,
-    /// The pool had no room for a request to wait, and the caller has not been told yet.
-    full: bool,
+    /// Why there is neither, if the caller has not been told yet.
+    unqueued: Unqueued,
 }
 
 impl<'a, Req, Res> Acquire<'a, Req, Res> {
@@ -2015,7 +2100,7 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
             pool,
             ready: Some(Permit::fast(pool.shared(), slot, weight)),
             index: 0,
-            full: false,
+            unqueued: Unqueued::None,
         }
     }
 
@@ -2024,7 +2109,7 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
             pool,
             ready: None,
             index,
-            full: false,
+            unqueued: Unqueued::None,
         }
     }
 
@@ -2035,7 +2120,19 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
             pool,
             ready: None,
             index: 0,
-            full: true,
+            unqueued: Unqueued::Full,
+        }
+    }
+
+    /// A permit that will not come: the pool is shedding work of its priority. Its first poll
+    /// says so. No request was claimed for it, and the scheduler never hears of it.
+    #[cold]
+    pub(crate) fn rejected(pool: &'a Pool<Req, Res>) -> Acquire<'a, Req, Res> {
+        Acquire {
+            pool,
+            ready: None,
+            index: 0,
+            unqueued: Unqueued::Rejected,
         }
     }
 
@@ -2048,7 +2145,7 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
     /// Did the pool have no room for the request to wait, which the first poll is yet to say?
     #[cfg(test)]
     pub(crate) fn is_full(&self) -> bool {
-        self.full
+        self.unqueued == Unqueued::Full
     }
 
     /// Register the waker, then read the grant, then the state, in that order, so a grant or
@@ -2102,15 +2199,18 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
     }
 
     /// Polled with no slot taken and no request waiting: the pool was full when the permit was
-    /// asked for, which this poll says, once.
+    /// asked for, or was shedding work of its priority, which this poll says, once.
     ///
     /// ## Panics
     ///
     /// Panics if it has said so already, or the acquire resolved any other way.
     #[cold]
     fn unqueued(&mut self) -> Poll<Result<Permit<'a, Req, Res>, Error>> {
-        assert!(core::mem::take(&mut self.full), "polled after it resolved");
-        Poll::Ready(Err(Error::Full))
+        match core::mem::replace(&mut self.unqueued, Unqueued::None) {
+            Unqueued::Full => Poll::Ready(Err(Error::Full)),
+            Unqueued::Rejected => Poll::Ready(Err(Error::Rejected)),
+            Unqueued::None => panic!("polled after it resolved"),
+        }
     }
 }
 
@@ -2172,7 +2272,7 @@ impl<Req, Res> fmt::Debug for Acquire<'_, Req, Res> {
         f.debug_struct("Acquire")
             .field("ready", &self.ready)
             .field("index", &self.index)
-            .field("full", &self.full)
+            .field("unqueued", &self.unqueued)
             .finish()
     }
 }
@@ -2338,7 +2438,10 @@ impl<Req, Res> fmt::Debug for OwnedAcquire<Req, Res> {
         f.debug_struct("OwnedAcquire")
             .field("ready", &asking.is_some_and(|raw| raw.ready.is_some()))
             .field("index", &asking.map_or(0, |raw| raw.index))
-            .field("full", &asking.is_some_and(|raw| raw.full))
+            .field(
+                "unqueued",
+                &asking.map_or(Unqueued::None, |raw| raw.unqueued),
+            )
             .finish()
     }
 }

@@ -58,6 +58,13 @@ pub struct Policy {
     /// which is this policy's call to make: the job then runs alongside whatever had not
     /// finished. `Duration::MAX` waits for ever.
     pub drain_timeout: Duration,
+    /// Does a raised floor reject the work below it, where by default it holds it back?
+    /// `false` by default: [`Pool::raise_floor`](crate::Pool::raise_floor) makes work below
+    /// the floor wait, and it goes once the floor comes down. With `true`, `raise_floor` sheds
+    /// as [`Pool::shed_below`](crate::Pool::shed_below) does: work below the floor is told so
+    /// at once, and what waits already is rejected. Read as the floor is raised, by the policy
+    /// the scheduler last ticked with: a change leaves a floor that stands as it was raised.
+    pub reject_below_floor: bool,
     /// May this profile take a general slot at all? The default keeps open-ended holds out.
     pub accepts: fn(Profile) -> bool,
     /// May this profile bypass the exclusive state? The default lets brief critical work bypass it.
@@ -87,6 +94,7 @@ impl Policy {
             batch_linger: Duration::ZERO,
             bypass_slots: 1,
             drain_timeout: Duration::MAX,
+            reject_below_floor: false,
             accepts: |profile| !matches!(profile.hold(), Hold::OpenEnded),
             bypasses_exclusive: |profile| {
                 matches!(profile.priority(), Priority::Critical)

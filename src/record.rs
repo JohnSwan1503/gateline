@@ -126,10 +126,17 @@ impl<Req, Res> Records<Req, Res> {
         &self.record(index).response
     }
 
-    /// Claim a free index; see [`Slab::claim`].
-    #[inline]
+    /// Claim a free index; see [`Slab::claim`]. For tests that stand in for a caller: a
+    /// caller claims by its priority, [`claim_within`](Records::claim_within).
+    #[cfg(test)]
     pub(crate) fn claim(&self) -> Option<u16> {
         self.slab.claim()
+    }
+
+    /// Claim a free index no greater than `limit`; see [`Slab::claim_within`].
+    #[inline]
+    pub(crate) fn claim_within(&self, limit: u16) -> Option<u16> {
+        self.slab.claim_within(limit)
     }
 
     /// Give `index` back; see [`Slab::release`].

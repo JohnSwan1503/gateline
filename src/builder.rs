@@ -201,6 +201,15 @@ impl<Req, Res> Builder<Req, Res> {
         self
     }
 
+    /// How much of the pool's room for requests work at `priority` may use: it is taken only
+    /// while one of the first `requests` is free, and the rest is kept for more urgent work.
+    /// By default each priority's share is worked out from the room; see
+    /// [`Policy::request_limits`].
+    pub fn request_limit(mut self, priority: Priority, requests: u16) -> Builder<Req, Res> {
+        self.policy.request_limits[priority.index()] = Some(requests);
+        self
+    }
+
     /// Whether [`Pool::raise_floor`] rejects the work below the floor, as
     /// [`Pool::shed_below`] does, where by default it holds that work back until the floor
     /// comes down; see [`Policy::reject_below_floor`].
@@ -475,6 +484,12 @@ impl DynamicBuilder {
         self.with(|builder| builder.batch_linger(linger))
     }
 
+    /// How much of the pool's room for requests work at `priority` may use; see
+    /// [`Builder::request_limit`].
+    pub fn request_limit(self, priority: Priority, requests: u16) -> DynamicBuilder {
+        self.with(|builder| builder.request_limit(priority, requests))
+    }
+
     /// Whether a raised floor rejects the work below it; see
     /// [`Builder::reject_below_floor`].
     pub fn reject_below_floor(self, reject: bool) -> DynamicBuilder {
@@ -582,29 +597,85 @@ mod tests {
         assert_eq!(policy.starvation_timeout, default.starvation_timeout);
         assert_eq!(policy.coalesce_window, default.coalesce_window);
         assert_eq!(policy.batch_linger, default.batch_linger);
+        assert_eq!(policy.request_limits, [None; 4]);
+        assert!(!policy.reject_below_floor);
         assert_eq!(pool.status().slots(), 8);
-        assert_eq!(max_requests(&pool), 256);
+        // Room for 256, all of it for critical work, and less of it the less urgent the work:
+        // what is kept back is room a flood of lesser work cannot take.
+        let build = || Pool::<(), ()>::builder(8).build().0;
+        assert_eq!(room(&pool, Priority::Critical), 256);
+        assert_eq!(room(&build(), Priority::Interactive), 240);
+        assert_eq!(room(&build(), Priority::Background), 192);
+        assert_eq!(room(&build(), Priority::BestEffort), 128);
         // Never too little to be useful, and never past what an index can name.
-        assert_eq!(max_requests(&Pool::<(), ()>::builder(1).build().0), 64);
+        let least = || Pool::<(), ()>::builder(1).build().0;
+        assert_eq!(room(&least(), Priority::Critical), 64);
+        assert_eq!(room(&least(), Priority::Interactive), 60);
         // Not under Miri, where filling a pool takes time by the square of its size: forty
         // seconds for 2,048 requests, and so half a day for these 65,535.
         if !cfg!(miri) {
             assert_eq!(
-                max_requests(&Pool::<(), ()>::builder(4_000).build().0),
+                room(
+                    &Pool::<(), ()>::builder(4_000).build().0,
+                    Priority::Critical
+                ),
                 u16::MAX
             );
         }
-        assert_eq!(
-            max_requests(&Pool::<(), ()>::builder(8).max_requests(3).build().0),
-            3
-        );
+        // A pool with room for fewer than eight keeps none of it back.
+        for priority in Priority::ALL {
+            assert_eq!(
+                room(
+                    &Pool::<(), ()>::builder(8).max_requests(3).build().0,
+                    priority
+                ),
+                3
+            );
+        }
     }
 
-    /// How many requests `pool` takes before it says it is full.
-    fn max_requests(pool: &Pool<(), ()>) -> u16 {
+    #[test]
+    fn a_priority_s_share_of_the_room_is_as_set() {
+        let build = || {
+            Pool::<(), ()>::builder(8)
+                .max_requests(100)
+                .request_limit(Priority::Interactive, 10)
+                .request_limit(Priority::Background, 1_000)
+                .request_limit(Priority::BestEffort, 0)
+                .build()
+        };
+        let (pool, scheduler) = build();
+        assert_eq!(
+            scheduler.policy().request_limits,
+            [Some(0), Some(1_000), Some(10), None]
+        );
+        assert_eq!(
+            scheduler.policy().resolved_request_limits(100),
+            [0, 100, 10, 100],
+            "as set, and no more than the room"
+        );
+        assert_eq!(room(&pool, Priority::Interactive), 10);
+        assert_eq!(room(&build().0, Priority::Background), 100);
+        assert_eq!(room(&build().0, Priority::BestEffort), 0);
+        assert_eq!(room(&build().0, Priority::Critical), 100);
+        // A pool that erases its types takes the setting too.
+        let (dynamic, scheduler) = DynamicPool::builder(8)
+            .request_limit(Priority::Interactive, 10)
+            .build();
+        assert_eq!(scheduler.policy().request_limits[2], Some(10));
+        let held: Vec<_> = (0..11)
+            .map(|_| dynamic.acquire_weighted(Profile::write(), 1))
+            .collect();
+        drop(held);
+    }
+
+    /// How many requests at `priority` a pool nothing has been submitted to takes before it
+    /// says it is full.
+    fn room(pool: &Pool<(), ()>, priority: Priority) -> u16 {
         let mut held = Vec::new();
         loop {
-            let ticket = pool.submit(Submission::new(Profile::write(), ()));
+            let asked = Submission::new(Profile::write().with_priority(priority), ());
+            let ticket = pool.submit(asked);
             // A ticket for no request: the pool had no room for one.
             if ticket.index() == 0 {
                 break;

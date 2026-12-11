@@ -517,7 +517,11 @@ fn an_owned_permit_is_moved_into_a_spawned_task() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let (pool, scheduler) = Pool::<Req, Res>::builder(SLOTS).spawn_tokio();
+        // Room for every task to wait at once: by default a pool this small has room for
+        // sixty-four requests, and keeps four of them back from interactive work.
+        let (pool, scheduler) = Pool::<Req, Res>::builder(SLOTS)
+            .max_requests(128)
+            .spawn_tokio();
         let holding = Arc::new(AtomicUsize::new(0));
         let mut asked = Vec::new();
         for _ in 0..if cfg!(miri) { 8 } else { 64 } {

@@ -58,6 +58,19 @@ pub struct Policy {
     /// which is this policy's call to make: the job then runs alongside whatever had not
     /// finished. `Duration::MAX` waits for ever.
     pub drain_timeout: Duration,
+    /// How much of the pool's room for requests each priority may use, by
+    /// [`Priority::index`]: work at a priority is taken only while one of the pool's first
+    /// so many requests is free, and is told the pool is full otherwise. What lies past a
+    /// priority's limit is headroom for the priorities above it, which nothing at that
+    /// priority or below can use up: a flood of background work cannot leave the pool with no
+    /// room for a critical request to wait in.
+    ///
+    /// `None`, the default, takes the limit from the pool's room: half of it for best-effort
+    /// work, three quarters for background work, all but a sixteenth, and at least all but
+    /// two, for interactive work, and all of it for critical work; and all of it for every
+    /// priority in a pool with room for fewer than eight. A limit past the pool's room is
+    /// the pool's room. See [`resolved_request_limits`](Policy::resolved_request_limits).
+    pub request_limits: [Option<u16>; 4],
     /// Does a raised floor reject the work below it, where by default it holds it back?
     /// `false` by default: [`Pool::raise_floor`](crate::Pool::raise_floor) makes work below
     /// the floor wait, and it goes once the floor comes down. With `true`, `raise_floor` sheds
@@ -94,6 +107,7 @@ impl Policy {
             batch_linger: Duration::ZERO,
             bypass_slots: 1,
             drain_timeout: Duration::MAX,
+            request_limits: [None; 4],
             reject_below_floor: false,
             accepts: |profile| !matches!(profile.hold(), Hold::OpenEnded),
             bypasses_exclusive: |profile| {
@@ -115,6 +129,36 @@ impl Policy {
             self.slot_limits[priority.index()],
             self.weight_limits[priority.index()],
         )
+    }
+
+    /// [`request_limits`](Policy::request_limits) for a pool with room for `capacity`
+    /// requests, by [`Priority::index`]: each priority's limit as set, and no more than the
+    /// capacity; or, where none is set, half the capacity, three quarters of it, all but a
+    /// sixteenth and at least all but two, and all of it, from the least urgent up. A pool
+    /// with room for fewer than eight keeps none of it back.
+    pub const fn resolved_request_limits(&self, capacity: u16) -> [u16; 4] {
+        // In `u32`, where three times any capacity fits.
+        let room = capacity as u32;
+        let default = if capacity < 8 {
+            [capacity; 4]
+        } else {
+            let kept = if room / 16 > 2 { room / 16 } else { 2 };
+            [
+                (room / 2) as u16,
+                (room * 3 / 4) as u16,
+                (room - kept) as u16,
+                capacity,
+            ]
+        };
+        let mut limits = default;
+        let mut priority = 0;
+        while priority < 4 {
+            if let Some(limit) = self.request_limits[priority] {
+                limits[priority] = if limit < capacity { limit } else { capacity };
+            }
+            priority += 1;
+        }
+        limits
     }
 
     /// Every priority's limit, by [`Priority::index`].
@@ -228,5 +272,42 @@ mod tests {
             Duration::from_millis(1)
         );
         assert_eq!(policy.drain_timeout, Duration::MAX, "waits for the drain");
+        assert_eq!(policy.request_limits, [None; 4], "worked out from the room");
+        assert!(!policy.reject_below_floor, "a raised floor holds work back");
+    }
+
+    #[test]
+    fn each_priority_s_share_of_the_room_is_worked_out_from_the_room_unless_set() {
+        let policy = Policy::for_slots(4);
+        // Too little room to keep any back.
+        for room in 0..8 {
+            assert_eq!(policy.resolved_request_limits(room), [room; 4]);
+        }
+        // A half, three quarters, all but a sixteenth and at least all but two, and all.
+        assert_eq!(policy.resolved_request_limits(8), [4, 6, 6, 8]);
+        assert_eq!(policy.resolved_request_limits(32), [16, 24, 30, 32]);
+        assert_eq!(policy.resolved_request_limits(48), [24, 36, 45, 48]);
+        assert_eq!(policy.resolved_request_limits(64), [32, 48, 60, 64]);
+        assert_eq!(policy.resolved_request_limits(256), [128, 192, 240, 256]);
+        assert_eq!(
+            policy.resolved_request_limits(u16::MAX),
+            [32_767, 49_151, 61_440, u16::MAX],
+            "with no overflow on the way"
+        );
+        for room in 8..=u16::MAX {
+            let [best_effort, background, interactive, critical] =
+                policy.resolved_request_limits(room);
+            assert!(best_effort <= background && background <= interactive);
+            assert!(interactive + 2 <= critical && critical == room, "{room}");
+        }
+        // Set, a limit is as set, and never more than the room.
+        let set = Policy {
+            request_limits: [Some(0), None, Some(1_000), Some(50)],
+            ..policy
+        };
+        assert_eq!(set.resolved_request_limits(100), [0, 75, 100, 50]);
+        assert_eq!(set.resolved_request_limits(4), [0, 4, 4, 4]);
+        const AT_COMPILE_TIME: [u16; 4] = Policy::for_slots(4).resolved_request_limits(64);
+        assert_eq!(AT_COMPILE_TIME, [32, 48, 60, 64]);
     }
 }

@@ -148,14 +148,15 @@ where
 /// granted on its next tick; a request given up is released a tick after the scheduler comes
 /// to it, and one it had granted just as its caller went takes a slot for a moment and gives
 /// it back. So the pool is drained once it is seen with nothing busy and, with every slot
-/// held, a place in the table for every request it has room for.
+/// held, a place in the table for every request it has room for. Asked for as critical work,
+/// which may use all of the room: anything less urgent is kept out of a part of it.
 async fn assert_drained<Res>(pool: &Pool<(), Res>) {
     for _ in 0..2_000 {
         let status = pool.status();
         if (status.busy(), status.weight()) == (0, 0) {
             let held: Vec<_> = (0..SLOTS).map(|_| pool.acquire(Profile::write())).collect();
             let mut asked: Vec<_> = (0..REQUESTS)
-                .map(|_| pool.acquire(Profile::write()))
+                .map(|_| pool.acquire(Profile::critical()))
                 .collect();
             // An acquire the pool had no room for says so the first time it is polled.
             let cx = &mut Context::from_waker(Waker::noop());

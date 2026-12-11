@@ -1299,6 +1299,17 @@ fn main() {
         },
     ));
     rows.extend(measure(
+        "Slab::claim_within(960) + release",
+        ITERS,
+        &threads,
+        || Slab::new(1024, |_| ()),
+        nothing,
+        |slab, _| {
+            let index = slab.claim_within(960).expect("room");
+            slab.release(black_box(index));
+        },
+    ));
+    rows.extend(measure(
         "Slab::claim_from(1) + release (no offset)",
         ITERS,
         &threads,

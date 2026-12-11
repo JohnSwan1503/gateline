@@ -631,6 +631,9 @@ pub(crate) struct PublishedPolicy {
     /// `Policy::reject_below_floor`: does raising the floor shed what is below it? Read by
     /// whoever raises it.
     reject_below_floor: core::sync::atomic::AtomicBool,
+    /// `Policy::resolved_request_limits`: the last request index work at each priority may
+    /// claim, by the priority's index. Read by whoever claims one.
+    request_limits: [core::sync::atomic::AtomicU16; 4],
 }
 
 impl PublishedPolicy {
@@ -643,7 +646,22 @@ impl PublishedPolicy {
             lingers: AtomicBool::new(true),
             open_batches: AtomicBool::new(false),
             reject_below_floor: core::sync::atomic::AtomicBool::new(false),
+            request_limits: [const { core::sync::atomic::AtomicU16::new(u16::MAX) }; 4],
         }
+    }
+
+    /// How much of the pool's room for requests each priority may use. Stored as the limits
+    /// are.
+    pub(crate) fn publish_request_limits(&self, limits: [u16; 4]) {
+        for (stored, limit) in self.request_limits.iter().zip(limits) {
+            stored.store(limit, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The last request index work at `priority` may claim: one load.
+    #[inline(always)]
+    pub(crate) fn request_limit(&self, priority: Priority) -> u16 {
+        self.request_limits[priority.index()].load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether a raised floor rejects what is below it. Stored as the limits are.

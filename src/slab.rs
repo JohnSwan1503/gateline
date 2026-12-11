@@ -202,6 +202,76 @@ impl<T> Slab<T> {
         None
     }
 
+    /// [`claim`](Slab::claim), of an index no greater than `limit`: what lies past it is
+    /// left for claims with a higher limit, or with none.
+    #[inline]
+    pub fn claim_within(&self, limit: u16) -> Option<u16> {
+        self.claim_from_within(self.home(), limit)
+    }
+
+    /// [`claim_from`](Slab::claim_from), of an index no greater than `limit`. A limit at the
+    /// capacity or past it is no limit, and this is `claim_from`: one compare more. A limit
+    /// of zero claims nothing.
+    ///
+    /// Otherwise the scan goes round the words that hold `1..=limit`, and passes over the
+    /// bits past `limit` in the last of them. `near` is brought into that range first: a
+    /// thread's home may lie past the limit, and is folded back by a subtraction while the
+    /// limit is at least half the capacity, as the limits a policy sets by default are, so
+    /// that threads whose homes lie past it start apart as the rest do.
+    #[inline]
+    pub fn claim_from_within(&self, near: u16, limit: u16) -> Option<u16> {
+        if limit >= self.capacity() {
+            return self.claim_from(near);
+        }
+        if limit == 0 {
+            return None;
+        }
+        let (last_word, last_bit) = self.locate(limit);
+        let words = last_word + 1;
+        // The bits past `limit` in its word are not this claim's to take.
+        let past = if last_bit + 1 == BITS {
+            0
+        } else {
+            u64::MAX << (last_bit + 1)
+        };
+        let near = match near {
+            0 => 1,
+            near if near <= limit => near,
+            near if near - limit <= limit => near - limit,
+            near => (near - 1) % limit + 1,
+        };
+        let (first_word, first_bit) = self.locate(near);
+        let low = (1u64 << first_bit) - 1;
+        // As `claim_from` goes: one pass per word, then back to the first for the bits
+        // before `near`.
+        for step in 0..=words {
+            let word = match first_word + step {
+                round if round >= words => round - words,
+                word => word,
+            };
+            let mut skip = match step {
+                0 => low,
+                _ if step == words => !low,
+                _ => 0,
+            };
+            if word == last_word {
+                skip |= past;
+            }
+            let claimed = &self.claimed[word].0;
+            let mut seen = claimed.load(Ordering::Relaxed) | skip;
+            while seen != u64::MAX {
+                let bit = (!seen).trailing_zeros() as usize;
+                let mask = 1 << bit;
+                let prior = claimed.fetch_or(mask, Ordering::AcqRel);
+                if prior & mask == 0 {
+                    return Some(((word << self.shift) + bit + 1) as u16);
+                }
+                seen = prior | skip;
+            }
+        }
+        None
+    }
+
     /// Where this thread starts its scans: threads number themselves on first use, and
     /// successive threads start 67 indices apart, which is a different word and a different
     /// bit of it. In a spread slab, successive threads take successive words instead, and the

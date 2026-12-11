@@ -356,6 +356,7 @@ type Published = (
     [u64; 4],
     bool,
     bool,
+    [Option<u16>; 4],
 );
 
 /// Owned by the one scheduler thread. Drive it with [`Scheduler::tick`], and between ticks
@@ -458,6 +459,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                 policy.coalesce_windows(),
                 policy.batch_linger != Duration::ZERO,
                 policy.reject_below_floor,
+                policy.request_limits,
             ),
             open_batches: Vec::with_capacity(requests),
             had_open_batches: false,
@@ -631,17 +633,25 @@ impl<Req, Res> Scheduler<Req, Res> {
         let windows = self.policy.coalesce_windows();
         let lingers = self.policy.batch_linger != Duration::ZERO;
         let rejects = self.policy.reject_below_floor;
+        // As set, not as resolved: the pool's room does not change, so the limits as set say
+        // whether the resolved ones would.
+        let room = self.policy.request_limits;
         if limits != self.published.0
             || !core::ptr::fn_addr_eq(may_take, self.published.1)
             || windows != self.published.2
             || lingers != self.published.3
             || rejects != self.published.4
+            || room != self.published.5
         {
             self.shared.published.publish(limits, may_take);
             self.shared.published.publish_coalesce_windows(windows);
             self.shared.published.publish_lingers(lingers);
             self.shared.published.publish_reject_below_floor(rejects);
-            self.published = (limits, may_take, windows, lingers, rejects);
+            self.shared.published.publish_request_limits(
+                self.policy
+                    .resolved_request_limits(self.shared.requests.capacity()),
+            );
+            self.published = (limits, may_take, windows, lingers, rejects, room);
             if self.queued != 0 {
                 self.shared.status.queue(self.queued);
             }

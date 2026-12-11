@@ -98,6 +98,8 @@ mod alloc_tests;
 #[cfg(all(test, not(loom)))]
 mod dynamic_tests;
 #[cfg(all(test, not(loom)))]
+mod headroom_tests;
+#[cfg(all(test, not(loom)))]
 mod shed_tests;
 #[cfg(test)]
 mod tests;
@@ -417,6 +419,15 @@ impl<Req, Res> Shared<Req, Res> {
             && seen.exclusive() == ExclusiveState::Open
             && self.clock.get().is_some()
             && self.published.accepts(profile)
+    }
+
+    /// Claim a request for work at `priority`, among those its priority may use: the pool's
+    /// first so many, by the policy's request limits, the rest being kept for more urgent
+    /// work. One load of the limit, which only a change of policy writes, and the claim.
+    #[inline(always)]
+    pub(crate) fn claim_request(&self, priority: Priority) -> Option<u16> {
+        self.requests
+            .claim_within(self.published.request_limit(priority))
     }
 
     /// Does the shed floor lie above `priority`? One load, of a byte that only raising and
@@ -866,6 +877,9 @@ impl<Req, Res> Pool<Req, Res> {
         shared
             .published
             .publish_lingers(policy.batch_linger != Duration::ZERO);
+        shared
+            .published
+            .publish_request_limits(policy.resolved_request_limits(requests));
         let scheduler = Scheduler::new(Arc::clone(&shared), policy, consumer, retired_head);
         (Pool { shared }, scheduler)
     }
@@ -949,7 +963,7 @@ impl<Req, Res> Pool<Req, Res> {
         if shared.is_shed(submission.profile.priority()) {
             return Enter::new(Ticket::rejected(self, submission.profile));
         }
-        let Some(index) = shared.requests.claim() else {
+        let Some(index) = shared.claim_request(submission.profile.priority()) else {
             return Enter::new(Ticket::full(self, submission.profile));
         };
         let record = shared.requests.record(index);
@@ -1052,7 +1066,7 @@ impl<Req, Res> Pool<Req, Res> {
         if shared.is_shed(submission.profile.priority()) {
             return Ticket::rejected(self, submission.profile);
         }
-        let Some(index) = shared.requests.claim() else {
+        let Some(index) = shared.claim_request(submission.profile.priority()) else {
             return Ticket::full(self, submission.profile);
         };
         let record = shared.requests.record(index);
@@ -1243,7 +1257,7 @@ impl<Req, Res> Pool<Req, Res> {
             Err(failed) => failed.owed,
         };
         probe!(AcquireQueued);
-        let Some(index) = shared.requests.claim() else {
+        let Some(index) = shared.claim_request(profile.priority()) else {
             // The notification the fast path's undo owed, with no submission to make it; the caller
             // runs on with the error.
             if owed {
@@ -1389,7 +1403,7 @@ impl<Req, Res> Pool<Req, Res> {
             _ => of.index,
         };
         requests.get(target).readers().add();
-        let Some(index) = requests.claim() else {
+        let Some(index) = shared.claim_request(word.profile().priority()) else {
             // Not the last out: `of` still reads it.
             requests.get(target).readers().leave();
             return Ticket::full(self, word.profile());

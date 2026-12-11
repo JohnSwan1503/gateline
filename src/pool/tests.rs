@@ -2569,7 +2569,12 @@ fn a_follower_promoted_past_a_chain_of_waiting_followers_is_attached_after_them_
 fn a_follower_promoted_past_a_long_chain_is_attached_on_a_small_stack() {
     const LINKS: u16 = if cfg!(miri) { 500 } else { 60_000 };
     let chain = || {
-        let (pool, mut scheduler) = Pool::<(), Box<u64>>::new(1, LINKS + 1, Policy::for_slots(1));
+        // A chain as long as the pool has room for: none of the room is kept back.
+        let policy = Policy {
+            request_limits: [Some(u16::MAX); 4],
+            ..Policy::for_slots(1)
+        };
+        let (pool, mut scheduler) = Pool::<(), Box<u64>>::new(1, LINKS + 1, policy);
         let now = Instant::now();
         let mut cx = Context::from_waker(std::task::Waker::noop());
         let target = pool.submit(Submission::new(Profile::read(), ()));
@@ -2764,7 +2769,12 @@ fn a_follower_of_a_waiting_follower_of_a_member_reads_the_members_response() {
 fn a_long_chain_of_followers_drops_on_a_small_stack() {
     const LINKS: u16 = if cfg!(miri) { 500 } else { 60_000 };
     let chain = || {
-        let (pool, mut scheduler) = Pool::<(), Box<u64>>::new(1, LINKS + 1, Policy::for_slots(1));
+        // A chain as long as the pool has room for: none of the room is kept back.
+        let policy = Policy {
+            request_limits: [Some(u16::MAX); 4],
+            ..Policy::for_slots(1)
+        };
+        let (pool, mut scheduler) = Pool::<(), Box<u64>>::new(1, LINKS + 1, policy);
         let now = Instant::now();
         let mut cx = Context::from_waker(std::task::Waker::noop());
         let leader = pool.submit(Submission::new(Profile::read(), ()));

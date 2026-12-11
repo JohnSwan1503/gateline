@@ -244,3 +244,122 @@ fn threads_take_words_of_their_own_in_a_spread_slab() {
         "a packed slab keeps the old homes"
     );
 }
+
+/// Every claim within a limit, of every slab shape, limit and start: it takes an index no
+/// greater than the limit, takes each of those once, and then takes none, with whatever lies
+/// past the limit untouched and still there for a claim with no limit.
+#[test]
+fn a_claim_within_a_limit_takes_every_index_up_to_it_and_none_past_it() {
+    let shapes: &[(u16, usize)] = if cfg!(miri) {
+        &[(1, 64), (5, 64), (70, 64), (20, 4)]
+    } else {
+        &[
+            (1, 64),
+            (5, 64),
+            (64, 64),
+            (65, 64),
+            (130, 64),
+            (200, 64),
+            (20, 4),
+            (33, 8),
+            (64, 1),
+        ]
+    };
+    for &(capacity, per_word) in shapes {
+        let limits: Vec<u16> = if cfg!(miri) {
+            vec![0, 1, capacity / 2, capacity.saturating_sub(1), capacity]
+        } else {
+            (0..=capacity + 1).collect()
+        };
+        for limit in limits {
+            for near in [
+                0,
+                1,
+                limit / 2,
+                limit,
+                limit.saturating_add(1),
+                capacity,
+                capacity + 7,
+            ] {
+                let slab = Slab::spread(capacity, per_word, |_| ());
+                let within = limit.min(capacity);
+                let mut taken = HashSet::new();
+                for _ in 0..within {
+                    let index = slab
+                        .claim_from_within(near, limit)
+                        .unwrap_or_else(|| panic!("room: {capacity}/{per_word}, {limit}, {near}"));
+                    assert!((1..=within).contains(&index), "{index} of {limit}");
+                    assert!(taken.insert(index), "{index} twice");
+                }
+                assert_eq!(slab.claim_from_within(near, limit), None, "all taken");
+                assert!(
+                    (within + 1..=capacity).all(|index| !slab.is_claimed(index)),
+                    "{capacity}/{per_word}, {limit}, {near}: past the limit"
+                );
+                // What is past the limit is there for a claim with none, and only that.
+                let rest: HashSet<u16> = (within..capacity)
+                    .map(|_| slab.claim().expect("the rest"))
+                    .collect();
+                assert_eq!(rest, (within + 1..=capacity).collect());
+                assert_eq!(slab.claim(), None);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_claim_within_a_limit_starts_where_asked_and_wraps_at_the_limit() {
+    let slab = Slab::new(200, |_| ());
+    assert_eq!(slab.claim_from_within(70, 100), Some(70));
+    assert_eq!(slab.claim_from_within(70, 100), Some(71));
+    assert_eq!(slab.claim_from_within(100, 100), Some(100));
+    assert_eq!(slab.claim_from_within(100, 100), Some(1), "round, not on");
+    // A start past the limit is folded back into range, by as much as it is past.
+    assert_eq!(slab.claim_from_within(130, 100), Some(30));
+    assert_eq!(slab.claim_from_within(199, 100), Some(99));
+    assert_eq!(
+        slab.claim_from_within(190, 60),
+        Some(10),
+        "by a division, if far past"
+    );
+    // The index found is free again once it is released, for either kind of claim.
+    slab.release(30);
+    assert_eq!(slab.claim_from(30), Some(30));
+    // A limit at the capacity, or past it, is none.
+    assert_eq!(slab.claim_from_within(150, 200), Some(150));
+    assert_eq!(slab.claim_from_within(150, u16::MAX), Some(151));
+    assert_eq!(
+        slab.claim_from_within(1, 0),
+        None,
+        "and a limit of none claims none"
+    );
+    assert_eq!(Slab::new(0, |_| ()).claim_within(5), None);
+}
+
+/// Threads claim within a limit from homes of their own, some of them past it: every claim
+/// is distinct and within the limit.
+#[test]
+fn concurrent_claims_within_a_limit_are_distinct_and_within_it() {
+    const LIMIT: u16 = 48;
+    let slab = Arc::new(Slab::new(64, |_| ()));
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            let slab = Arc::clone(&slab);
+            thread::spawn(move || {
+                (0..LIMIT / 8)
+                    .map(|_| slab.claim_within(LIMIT).expect("room for all"))
+                    .collect::<Vec<u16>>()
+            })
+        })
+        .collect();
+    let mut all = HashSet::new();
+    for thread in threads {
+        for index in thread.join().unwrap() {
+            assert!((1..=LIMIT).contains(&index));
+            assert!(all.insert(index), "{index} twice");
+        }
+    }
+    assert_eq!(all.len(), usize::from(LIMIT));
+    assert_eq!(slab.claim_within(LIMIT), None);
+    assert!(slab.claim().is_some_and(|index| index > LIMIT));
+}

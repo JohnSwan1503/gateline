@@ -8,7 +8,10 @@
 //! 1. every request is described alike, so they are served in the order they came, as a
 //!    plain concurrency limit would serve them;
 //! 2. each request says how urgent it is;
-//! 3. the same, and the pool is told to shed load: nothing below interactive is let in.
+//! 3. the same, and the pool is told to shed load: whatever is less urgent than a user's
+//!    page is turned away as it arrives, and told so at once, where it would have waited.
+//!
+//! After each run the pool says what it counted.
 //!
 //! The layer goes on any tower service the same way, an axum `Router` among them.
 //!
@@ -33,11 +36,15 @@ use std::{
 
 use gateline::{
     Pool,
+    PoolMetrics,
     profile::{
         Priority,
         Profile,
     },
-    tower::AdmitLayer,
+    tower::{
+        AdmitLayer,
+        Error,
+    },
 };
 use tower::{
     ServiceBuilder,
@@ -53,18 +60,18 @@ enum Request {
 
 /// Every request alike: first come, first served.
 fn alike(_: &Request) -> Profile {
-    Profile::read()
+    Profile::interactive()
 }
 
 /// Each request by what it is.
 fn by_priority(request: &Request) -> Profile {
     match request {
         // Must never wait behind users, or a busy service looks like a dead one.
-        Request::Health => Profile::read().with_priority(Priority::Critical),
+        Request::Health => Profile::critical(),
         // Someone is waiting.
-        Request::Page => Profile::read(),
+        Request::Page => Profile::interactive(),
         // Nobody is waiting, but it has to run eventually.
-        Request::Report => Profile::read().with_priority(Priority::Background),
+        Request::Report => Profile::background(),
     }
 }
 
@@ -72,17 +79,21 @@ fn by_priority(request: &Request) -> Profile {
 const RUN: Duration = Duration::from_millis(600);
 
 /// What one run measured: how long each health check and each page took, the wait
-/// included, and how many reports were served.
+/// included, how many reports were served and how many turned away, and what the pool
+/// counted of it all.
 struct Measured {
     health: Vec<Duration>,
     pages: Vec<Duration>,
     reports: usize,
+    turned_away: usize,
+    metrics: PoolMetrics,
 }
 
 async fn run(classify: fn(&Request) -> Profile, shed: bool) -> Measured {
-    let (pool, scheduler) = Pool::<(), ()>::builder(4).max_requests(1_000).spawn_tokio();
+    let (pool, scheduler) = Pool::slots(4).max_requests(1_000).spawn_tokio();
     if shed {
-        pool.raise_floor(Priority::Interactive);
+        // Nothing less urgent than a page from here on: it is rejected, not held.
+        pool.shed_below(Priority::Interactive);
     }
 
     // The service: two milliseconds of work for whatever it is asked.
@@ -94,20 +105,30 @@ async fn run(classify: fn(&Request) -> Profile, shed: bool) -> Measured {
         });
 
     let until = Instant::now() + RUN;
+    let turned_away = Arc::new(AtomicUsize::new(0));
     // One caller: ask, wait for the response, rest, ask again. Returns how long each took.
     let caller = |request: Request, rest: Duration, served: Option<Arc<AtomicUsize>>| {
-        let service = service.clone();
+        let (service, turned_away) = (service.clone(), turned_away.clone());
         tokio::spawn(async move {
             let mut took = Vec::new();
             while Instant::now() < until {
                 let asked = Instant::now();
-                if service.clone().oneshot(request).await.is_ok() {
-                    took.push(asked.elapsed());
-                    if let Some(served) = &served {
-                        served.fetch_add(1, Ordering::Relaxed);
+                match service.clone().oneshot(request).await {
+                    Ok(()) => {
+                        took.push(asked.elapsed());
+                        if let Some(served) = &served {
+                            served.fetch_add(1, Ordering::Relaxed);
+                        }
+                        tokio::time::sleep(rest).await;
                     }
+                    // Shed: told at once, with nothing held for it. A caller that is
+                    // turned away comes back later, not straight away.
+                    Err(Error::Rejected) => {
+                        turned_away.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Err(other) => panic!("{other:?}"),
                 }
-                tokio::time::sleep(rest).await;
             }
             took
         })
@@ -127,20 +148,20 @@ async fn run(classify: fn(&Request) -> Profile, shed: bool) -> Measured {
     for user in users {
         pages.extend(user.await.unwrap());
     }
-    // The reports served during the run. With the floor raised they are still waiting:
-    // lower it, and they are served.
-    let served = reports.load(Ordering::Relaxed);
-    pool.lower_floor(Priority::BestEffort);
     for reporter in reporters {
         reporter.await.unwrap();
     }
+    // What the pool counted, once everyone has their answer.
+    let metrics = pool.metrics();
 
     scheduler.stop();
     scheduler.join().await.unwrap();
     Measured {
         health,
         pages,
-        reports: served,
+        reports: reports.load(Ordering::Relaxed),
+        turned_away: turned_away.load(Ordering::Relaxed),
+        metrics,
     }
 }
 
@@ -160,19 +181,38 @@ fn main() {
         let mut urgent = run(by_priority, false).await;
         let mut shed = run(by_priority, true).await;
 
-        println!("                         health p99    page p99    pages    reports");
+        println!(
+            "                         health p99    page p99    pages    reports    turned away"
+        );
         for (name, measured) in [
             ("all alike", &mut alike),
             ("by priority", &mut urgent),
             ("by priority, shedding", &mut shed),
         ] {
             println!(
-                "{name:<24} {:>10.1?} {:>11.1?} {:>8} {:>10}",
+                "{name:<24} {:>10.1?} {:>11.1?} {:>8} {:>10} {:>14}",
                 p99(&mut measured.health),
                 p99(&mut measured.pages),
                 measured.pages.len(),
                 measured.reports,
+                measured.turned_away,
             );
+        }
+        println!();
+        println!("what the pool counted         rejected    full    reports sent ahead");
+        for (name, measured) in [
+            ("all alike", &alike),
+            ("by priority", &urgent),
+            ("by priority, shedding", &shed),
+        ] {
+            let metrics = &measured.metrics;
+            println!(
+                "{name:<24} {:>13} {:>7} {:>21}",
+                metrics.rejected, metrics.full, metrics.starvation_promotions,
+            );
+            // Nothing is left behind: no request waits, and every slot is back.
+            assert_eq!(metrics.total_waiting(), 0);
+            assert_eq!(metrics.status.busy(), 0);
         }
 
         // Described alike, a health check waits behind every report in line. By priority it
@@ -185,7 +225,13 @@ fn main() {
         // is waiting. `Builder::slot_limit` moves that.
         assert!(urgent.pages.len() > alike.pages.len());
         assert!(urgent.reports > 0);
-        // Shedding stops them until the floor comes down.
+        // Shedding turns them away: none is served, and each is told at once, so none
+        // waits in the pool for a turn that is not coming. The pool counted every one.
         assert_eq!(shed.reports, 0);
+        assert!(shed.turned_away > 0);
+        assert_eq!(shed.metrics.rejected, shed.turned_away as u64);
+        assert_eq!((alike.metrics.rejected, urgent.metrics.rejected), (0, 0));
+        // And users are served no worse for it than when reports waited behind them.
+        assert!(p99(&mut shed.pages) * 2 < p99(&mut alike.pages));
     });
 }

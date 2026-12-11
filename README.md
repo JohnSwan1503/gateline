@@ -1,5 +1,13 @@
 # gateline
 
+[![CI](https://img.shields.io/github/actions/workflow/status/JohnSwan1503/gateline/ci.yml?branch=main&label=CI)](https://github.com/JohnSwan1503/gateline/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/gateline)](https://crates.io/crates/gateline)
+[![docs.rs](https://img.shields.io/docsrs/gateline)](https://docs.rs/gateline)
+[![MSRV](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2FJohnSwan1503%2Fgateline%2Fmain%2FCargo.toml&query=%24.package.rust-version&label=MSRV&color=blue)](https://github.com/JohnSwan1503/gateline/blob/main/Cargo.toml)
+[![Miri](https://img.shields.io/github/check-runs/JohnSwan1503/gateline/main?nameFilter=miri&label=Miri)](https://github.com/JohnSwan1503/gateline/actions/workflows/ci.yml)
+[![loom](https://img.shields.io/github/check-runs/JohnSwan1503/gateline/main?nameFilter=loom&label=loom)](https://github.com/JohnSwan1503/gateline/actions/workflows/ci.yml)
+[![license](https://img.shields.io/badge/license-MIT-blue)](https://github.com/JohnSwan1503/gateline/blob/main/LICENSE)
+
 Unified concurrency control for Rust services: priority & weighted admission, single-flight coalescing, request batching, exclusive drains, and load shedding. These features and more interoperate with a zero-allocation scheduler that's faster than `tokio::sync::Semaphore`
 
 > **Status:** version 0.1.0. Pre-1.0, so the API may still change.

@@ -1,11 +1,22 @@
 [package]
 name = "gateline"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 # The oldest Rust it builds with: `core::hint::cold_path` came in 1.95. Checked in CI, by the
 # whole test suite.
 rust-version = "1.95"
-publish = false
+description = "Unified concurrency control for Rust services: priority & weighted admission, single-flight coalescing, request batching, exclusive drains, and load shedding"
+license = "MIT"
+repository = "https://github.com/JohnSwan1503/gateline"
+readme = "README.md"
+keywords = ["semaphore", "single-flight", "dataloader", "scheduler", "load-shedding"]
+categories = ["concurrency", "asynchronous"]
+# Not needed to build or test the published crate.
+exclude = [".cargo/", ".github/", "benches/study/", "rust-toolchain.toml"]
+
+# docs.rs builds with the features that add public API, so their items are documented.
+[package.metadata.docs.rs]
+features = ["tokio", "tower", "metrics"]
 
 # The benches that set gateline beside other crates are a crate of their own, `compare`, so
 # that nothing here ever builds those crates: `cargo bench -p gateline-compare`.

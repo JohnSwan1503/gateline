@@ -2,7 +2,7 @@
 
 Unified concurrency control for Rust services: priority & weighted admission, single-flight coalescing, request batching, exclusive drains, and load shedding. These features and more interoperate with a zero-allocation scheduler that's faster than `tokio::sync::Semaphore`
 
-> **Status:** pre-release, version 0.0.0. Not on crates.io yet, and the API may still change.
+> **Status:** version 0.1.0. Pre-1.0, so the API may still change.
 
 ## Why one pool instead of four crates?
 
@@ -31,7 +31,7 @@ The FIFO row is what a plain `ConcurrencyLimit` does. The second row gives each 
 
 ```toml
 [dependencies]
-gateline = { git = "https://github.com/JohnSwan1503/gateline", features = ["tokio"] }
+gateline = { version = "0.1", features = ["tokio"] }
 ```
 
 | Feature | Adds |
@@ -220,3 +220,7 @@ cargo +nightly fmt --all
 ```
 
 CI also runs the loom models and the tests under Miri. See `.github/workflows/ci.yml` for the commands.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

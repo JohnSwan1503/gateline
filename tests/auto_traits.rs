@@ -20,6 +20,7 @@ use gateline::{
     OwnedAcquire,
     OwnedPermit,
     Pool,
+    PoolMetrics,
     Response,
     Scheduler,
     Ticket,
@@ -95,6 +96,7 @@ fn auto_traits_table() {
     row!(out, "Erased", Erased);
     row!(out, "DynamicPool", DynamicPool);
     row!(out, "DynamicBuilder", DynamicBuilder);
+    row!(out, "PoolMetrics", PoolMetrics);
     row!(
         out,
         "DynamicBatch<u64,Rc>",
@@ -186,6 +188,7 @@ WorkError<Rc>                                    send=false sync=false\n\
 Erased                                           send=true sync=true\n\
 DynamicPool                                      send=true sync=true\n\
 DynamicBuilder                                   send=true sync=true\n\
+PoolMetrics                                      send=true sync=true\n\
 DynamicBatch<u64,Rc>                             send=true sync=true\n\
 DynamicMember<u64,Rc>                            send=true sync=true\n\
 ";

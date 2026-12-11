@@ -340,6 +340,20 @@ impl<T> Slab<T> {
         HOMES.with(|homes| homes[self.id & 3].set((self.id, index)));
     }
 
+    /// How many indices are claimed, as near as a look at each bitmap word in turn can say
+    /// while claims and releases go on: for a gauge. One relaxed load a word, and nothing
+    /// that a claim or a release pays for.
+    pub fn in_use(&self) -> u16 {
+        let set: usize = self
+            .claimed
+            .iter()
+            .map(|word| word.0.load(Ordering::Relaxed).count_ones() as usize)
+            .sum();
+        // Less the bits past each word's share and past the capacity, claimed forever.
+        let forever = self.claimed.len() * BITS - self.capacity() as usize;
+        (set - forever) as u16
+    }
+
     /// Is `index` claimed right now?
     ///
     /// ## Panics
@@ -360,7 +374,7 @@ impl<T> Slab<T> {
 }
 
 /// This thread's number, handed out on first use.
-fn thread_ordinal() -> usize {
+pub(crate) fn thread_ordinal() -> usize {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     thread_local! {
         static ORDINAL: Cell<usize> = const { Cell::new(usize::MAX) };

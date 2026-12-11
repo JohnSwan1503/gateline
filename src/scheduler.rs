@@ -105,6 +105,7 @@ use crate::{
         FlightView,
     },
     group::Group,
+    metrics::SchedulerCounters,
     policy::Policy,
     pool::{
         DIRECT,
@@ -399,6 +400,9 @@ pub struct Scheduler<Req, Res> {
     tight: bool,
     /// What was last published to callers, to see the policy change.
     published: Published,
+    /// What this scheduler counts, for [`Pool::metrics`](crate::Pool::metrics): in fields of
+    /// its own, stored for readers as a tick ends.
+    counters: SchedulerCounters,
     /// Has the policy been lent out to be changed since it was last looked at for
     /// publishing? [`policy_mut`](Scheduler::policy_mut) is the only way to it, and says so
     /// here, so a tick that finds this down works nothing out.
@@ -452,6 +456,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             queued: 0,
             tight: false,
             spare,
+            counters: SchedulerCounters::default(),
             policy_lent: false,
             published: (
                 policy.every_limit(),
@@ -529,6 +534,9 @@ impl<Req, Res> Scheduler<Req, Res> {
             self.had_open_batches = has_open_batches;
             self.shared.published.publish_open_batches(has_open_batches);
         }
+        self.shared.metrics.flush(&mut self.counters);
+        #[cfg(test)]
+        self.check_waiting();
         #[cfg(gateline_probe)]
         if did() == before {
             probe!(TickIdle);
@@ -1464,6 +1472,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             debug_assert!(named, "a slot for every group");
         }
         self.waiting[profile.priority().index()].push_back(group);
+        self.counters.waits(profile.priority());
     }
 
     /// May a request with this profile lead the flight in its key's slot while it waits for a
@@ -1536,6 +1545,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         });
         self.leading[usize::from(index)] = group;
         self.waiting[priority.index()].push_back(group);
+        self.counters.waits(priority);
     }
 
     /// The request at `index` led the flight in its key's slot and is rejected before any
@@ -1792,6 +1802,12 @@ impl<Req, Res> Scheduler<Req, Res> {
             if started_at.is_none() && profile.priority() > priority {
                 info.move_up(profile.priority(), now, &self.shared);
                 self.waiting[profile.priority().index()].push_back(group);
+                self.counters.moved_up(priority, profile.priority());
+            }
+            if role == Role::Follower {
+                self.counters.coalesced();
+            } else {
+                self.counters.batched();
             }
             return true;
         }
@@ -1887,9 +1903,12 @@ impl<Req, Res> Scheduler<Req, Res> {
             // did nothing.
             let priority = word.profile().priority();
             if info.started_at.is_none() && priority > info.priority {
+                let from = info.priority;
                 info.move_up(priority, now, shared);
                 self.waiting[priority.index()].push_back(group);
+                self.counters.moved_up(from, priority);
             }
+            self.counters.coalesced();
         }
         true
     }
@@ -1900,8 +1919,10 @@ impl<Req, Res> Scheduler<Req, Res> {
             && info.started_at.is_none()
             && priority > info.priority
         {
+            let from = info.priority;
             info.move_up(priority, now, &self.shared);
             self.waiting[priority.index()].push_back(group);
+            self.counters.moved_up(from, priority);
         }
     }
 
@@ -1982,6 +2003,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                     self.exclusive = Some((group, now.get()));
                     exclusive_active = true;
                     self.shared.status.begin_drain();
+                    self.counters.exclusive_drain();
                     dispatched += self.drive_exclusive(now, dispatch, &mut next);
                     continue;
                 }
@@ -2021,6 +2043,12 @@ impl<Req, Res> Scheduler<Req, Res> {
                     Attempt::Dispatched(work, runs) => {
                         hand_over(&self.shared, work, runs == RunBy::Caller, dispatch);
                         dispatched += 1;
+                        // Overdue background work that goes while interactive work waits
+                        // went ahead of it. Not asked of a flight above: none waits as
+                        // background work ([`leads_flights`](Scheduler::leads_flights)).
+                        if overdue_here && self.counters.waiting_at(Priority::Interactive) != 0 {
+                            self.counters.starvation_promotion();
+                        }
                     }
                     // Best-effort work, which leads no flight: nobody joined it to be shed.
                     Attempt::Reject => self.reject_group(group, Priority::BestEffort),
@@ -2058,6 +2086,23 @@ impl<Req, Res> Scheduler<Req, Res> {
             }
         }
         (dispatched, next)
+    }
+
+    /// The groups counted as waiting are the groups that wait: a look at every group, for
+    /// the end of every tick a test makes.
+    #[cfg(test)]
+    fn check_waiting(&self) {
+        let mut waiting = [0u16; 4];
+        for info in self.groups.iter().flatten() {
+            if info.started_at.is_none() {
+                waiting[info.priority.index()] += 1;
+            }
+        }
+        assert_eq!(
+            self.counters.waiting(),
+            waiting,
+            "the count of groups that wait"
+        );
     }
 
     /// The priority below which what waits is rejected: the pool's floor, if whoever raised
@@ -2179,6 +2224,9 @@ impl<Req, Res> Scheduler<Req, Res> {
             return 0;
         }
         // Drained, out of drain timeout, or held already and short of a slot index last time.
+        if status.exclusive() == ExclusiveState::Draining && status.busy() != 0 {
+            self.counters.drain_timeout();
+        }
         self.shared.status.hold_exclusive();
         match self.start_group(group, now, true, false) {
             Some((work, runs)) => {
@@ -2368,6 +2416,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         );
         self.shared.groups.get(group).start(slot);
         info.started_at = Some(started_at);
+        self.counters.waits_no_longer(info.priority);
         let dispatch = Dispatch {
             group,
             slot,
@@ -2394,6 +2443,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         let Some(gone) = self.groups[group as usize].take() else {
             return;
         };
+        self.counters.waits_no_longer(gone.priority);
         if gone.flight {
             self.leading[usize::from(gone.leader)] = 0;
             let shared = &self.shared;
@@ -2630,9 +2680,14 @@ fn each_member<Req, Res>(
 /// scheduler is the one party that attaches or rejects, so nothing can attach it meanwhile, and
 /// no loop is needed to make sure.
 fn reject<Req, Res>(shared: &Shared<Req, Res>, index: u16) {
+    let word = shared.requests.get(index).word().load();
     debug_assert!(
-        !shared.requests.get(index).word().load().role().in_group(),
+        !word.role().in_group(),
         "a rejection is a finish with no attachment"
     );
+    // A request whose caller gave it up is finished this way too, and is told nothing.
+    if !word.history().cancelled() {
+        shared.metrics.rejected();
+    }
     finish(shared, index);
 }

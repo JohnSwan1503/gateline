@@ -363,3 +363,73 @@ fn concurrent_claims_within_a_limit_are_distinct_and_within_it() {
     assert_eq!(slab.claim_within(LIMIT), None);
     assert!(slab.claim().is_some_and(|index| index > LIMIT));
 }
+
+#[test]
+fn in_use_counts_what_is_claimed_and_none_of_the_bits_nobody_can_claim() {
+    let shapes = [
+        (0, 64),
+        (1, 64),
+        (63, 64),
+        (64, 64),
+        (65, 64),
+        (130, 64),
+        (64, 4),
+        (10, 4),
+        (100, 8),
+        (3, 2),
+        (64, 1),
+    ];
+    for (capacity, per_word) in shapes {
+        let slab = Slab::spread(capacity, per_word, |_| ());
+        assert_eq!(slab.in_use(), 0, "{capacity}/{per_word}");
+        let mut held = Vec::new();
+        while let Some(index) = slab.claim() {
+            held.push(index);
+            assert_eq!(
+                usize::from(slab.in_use()),
+                held.len(),
+                "{capacity}/{per_word}"
+            );
+        }
+        assert_eq!(slab.in_use(), capacity, "{capacity}/{per_word}");
+        for (given_back, index) in held.into_iter().enumerate() {
+            slab.release(index);
+            assert_eq!(slab.in_use(), capacity - 1 - given_back as u16);
+        }
+    }
+    // The most a slab holds, all of it claimed, is still a `u16`.
+    if !cfg!(miri) {
+        let slab = Slab::new(u16::MAX, |_| ());
+        for index in 1..=u16::MAX {
+            assert_eq!(slab.claim_from(index), Some(index));
+        }
+        assert_eq!(slab.in_use(), u16::MAX);
+    }
+}
+
+/// A look while claims and releases go on is of no one moment: an index given back and
+/// another claimed as the look passes may both be counted, or neither. It is never past the
+/// capacity nor short of nothing, since the bits nobody can claim are set in every look.
+#[test]
+fn in_use_read_beside_claims_and_releases_stays_within_the_capacity() {
+    let slab = Slab::spread(24, 4, |_| ());
+    let rounds = if cfg!(miri) { 50 } else { 20_000 };
+    thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                for _ in 0..rounds {
+                    let held = [slab.claim(), slab.claim_home()];
+                    for index in held.into_iter().flatten() {
+                        slab.release(index);
+                    }
+                }
+            });
+        }
+        scope.spawn(|| {
+            for _ in 0..rounds {
+                assert!(slab.in_use() <= slab.capacity());
+            }
+        });
+    });
+    assert_eq!(slab.in_use(), 0);
+}

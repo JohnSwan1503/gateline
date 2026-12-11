@@ -100,6 +100,8 @@ mod dynamic_tests;
 #[cfg(all(test, not(loom)))]
 mod headroom_tests;
 #[cfg(all(test, not(loom)))]
+mod metrics_tests;
+#[cfg(all(test, not(loom)))]
 mod shed_tests;
 #[cfg(test)]
 mod tests;
@@ -145,6 +147,10 @@ use crate::{
     group::{
         AtomicGroup,
         Group,
+    },
+    metrics::{
+        Metrics,
+        PoolMetrics,
     },
     node::Submission,
     policy::Policy,
@@ -193,6 +199,13 @@ pub struct Shared<Req, Res> {
     pub(crate) epoch: Instant,
     /// The scheduler's limits and `accepts`, for permits taken without it.
     pub(crate) published: PublishedPolicy,
+    /// What the pool counts of itself, for [`Pool::metrics`]: no protocol reads it. In an
+    /// allocation of its own, made with the pool: the counters are twenty-five cache lines,
+    /// and a field so aligned is laid out ahead of every word here that a caller reads on its
+    /// way in, which put those words three kilobytes on, across a page, and cost a caller
+    /// that leads its own flight a nanosecond and a half. Whoever counts was off the fast
+    /// path already, and pays one load of this pointer.
+    pub(crate) metrics: Box<Metrics>,
     /// The floor below which work is rejected, where under the pool status's floor alone it
     /// waits: a priority's discriminant, as the floor's field there is. Never above that
     /// floor for long: see [`Shared::is_shed`]. Written by whoever raises or lowers the
@@ -605,6 +618,11 @@ impl DynamicPool {
         self.inner.status()
     }
 
+    /// The pool as it stands and what it has done so far; see [`Pool::metrics`].
+    pub fn metrics(&self) -> PoolMetrics {
+        self.inner.metrics()
+    }
+
     /// Admit nothing less urgent than `floor` from now on; see [`Pool::raise_floor`].
     pub fn raise_floor(&self, floor: Priority) -> PoolStatus {
         self.inner.raise_floor(floor)
@@ -860,6 +878,7 @@ impl<Req, Res> Pool<Req, Res> {
                 published.publish_reject_below_floor(policy.reject_below_floor);
                 published
             },
+            metrics: Box::new(Metrics::new()),
             shed_floor: core::sync::atomic::AtomicU8::new(0),
             heads: (0..=groups)
                 .map(|_| core::sync::atomic::AtomicU64::new(0))
@@ -1480,6 +1499,66 @@ impl<Req, Res> Pool<Req, Res> {
         self.shared.status.load()
     }
 
+    /// The pool as it stands and what it has done so far: its status, how much of its room
+    /// for requests is in use, how many groups wait at each priority, and running totals of
+    /// what was coalesced, batched, rejected and turned away for want of room. For a
+    /// dashboard or a log line; see [`PoolMetrics`].
+    ///
+    /// Counting costs the paths that succeed nothing: a permit taken with room and work that
+    /// leads at once count nothing, and the scheduler counts in fields of its own and
+    /// stores them at the end of a tick that moved one. Reading is a load of each counter and
+    /// one for every sixty-four requests the pool has room for, a few dozen in a pool of the
+    /// default size: cheap enough for every scrape, and not for every request.
+    ///
+    /// ```
+    /// use gateline::{
+    ///     Pool,
+    ///     profile::{
+    ///         Priority,
+    ///         Profile,
+    ///     },
+    /// };
+    /// # use std::task::{Context, Waker};
+    /// # let mut cx = Context::from_waker(Waker::noop());
+    ///
+    /// let (pool, mut scheduler) = Pool::slots(1).build();
+    /// let held = pool.acquire(Profile::interactive());
+    /// // No room: this one waits, and a tick sees it wait.
+    /// let mut waiting = pool.acquire(Profile::background());
+    /// assert!(waiting.poll(&mut cx).is_pending());
+    /// scheduler.tick(std::time::Instant::now(), &mut |_| unreachable!());
+    ///
+    /// let metrics = pool.metrics();
+    /// assert_eq!(metrics.status.busy(), 1);
+    /// assert_eq!(metrics.requests_in_use, 1);
+    /// assert_eq!(metrics.waiting_for(Priority::Background), 1);
+    /// assert_eq!(metrics.total_waiting(), 1);
+    /// assert_eq!((metrics.rejected, metrics.full), (0, 0));
+    /// # drop(held);
+    /// ```
+    pub fn metrics(&self) -> PoolMetrics {
+        let shared = &*self.shared;
+        let counted = shared.metrics.read();
+        let mut waiting = counted.waiting;
+        // An acquire that waits alone waits in no group, where no tick counts it.
+        if let Some(priority) = shared.sole_waiter.waits_at() {
+            waiting[priority.index()] = waiting[priority.index()].saturating_add(1);
+        }
+        PoolMetrics {
+            status: shared.status.load(),
+            max_requests: shared.requests.capacity(),
+            requests_in_use: shared.requests.in_use(),
+            waiting,
+            coalesced: counted.coalesced,
+            batched: counted.batched,
+            rejected: counted.rejected,
+            full: counted.full,
+            starvation_promotions: counted.starvation_promotions,
+            exclusive_drains: counted.exclusive_drains,
+            drain_timeouts: counted.drain_timeouts,
+        }
+    }
+
     /// Hold work back: admit nothing less urgent than `floor` from now on. One `fetch_or`; it
     /// never lowers the floor. Returns the pool as it was.
     ///
@@ -1820,6 +1899,7 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
     /// A ticket for no request: the pool had no room for one, when `profile` was asked for.
     #[cold]
     fn full(pool: &'a Pool<Req, Res>, profile: Profile) -> Ticket<'a, Req, Res> {
+        pool.shared.metrics.full();
         Ticket {
             pool,
             index: 0,
@@ -1831,6 +1911,7 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
     /// was asked for. The scheduler never hears of it.
     #[cold]
     fn rejected(pool: &'a Pool<Req, Res>, profile: Profile) -> Ticket<'a, Req, Res> {
+        pool.shared.metrics.rejected();
         Ticket {
             pool,
             index: 0,

@@ -26,6 +26,7 @@ use std::{
     sync::{
         Arc,
         Barrier,
+        Mutex,
         OnceLock,
         atomic::{
             AtomicBool,
@@ -1368,6 +1369,30 @@ fn main() {
     rows.extend(measure_direct());
     rows.extend(measure_shared());
     rows.extend(measure_shed());
+    // Work turned away from many threads at once, each of which counts it: what a pool
+    // that sheds does all day.
+    rows.extend(measure(
+        "Pool: submit, rejected under shedding (N callers)",
+        ITERS,
+        &threads,
+        || {
+            let (pool, scheduler) = Pool::<u64, u64>::new(4, 4096, Policy::for_slots(4));
+            pool.shed_below(Priority::Critical);
+            (pool, Mutex::new(scheduler))
+        },
+        nothing,
+        |(pool, _), _| {
+            let mut ticket = pool.submit(Submission::new(Profile::read(), 7));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                matches!(
+                    ticket.poll(&mut cx),
+                    Poll::Ready(gateline::Outcome::Rejected)
+                ),
+                "shed"
+            );
+        },
+    ));
 
     println!(
         "cpus {cpus}, rounds {ROUNDS}, iterations per thread {ITERS} (group joins {group_iters})"

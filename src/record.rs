@@ -133,6 +133,11 @@ impl<Req, Res> Records<Req, Res> {
         self.slab.claim()
     }
 
+    /// How many indices are claimed; see [`Slab::in_use`].
+    pub(crate) fn in_use(&self) -> u16 {
+        self.slab.in_use()
+    }
+
     /// Claim a free index no greater than `limit`; see [`Slab::claim_within`].
     #[inline]
     pub(crate) fn claim_within(&self, limit: u16) -> Option<u16> {

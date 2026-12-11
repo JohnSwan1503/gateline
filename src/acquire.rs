@@ -583,6 +583,14 @@ impl SoleWaiter {
         self.0.load(Ordering::Acquire)
     }
 
+    /// The priority of the acquire that waits here, if one does. One load.
+    pub(crate) fn waits_at(&self) -> Option<Priority> {
+        match self.waiter() {
+            0 => None,
+            word => Some(SoleWaiter::read(word).1),
+        }
+    }
+
     /// Write `word` in, if nobody is here: one compare-and-swap, by the waiter itself.
     #[inline]
     fn publish(&self, word: u64) -> bool {
@@ -1543,6 +1551,8 @@ pub(crate) fn reversed<Req, Res>(shared: &Shared<Req, Res>, top: u16) -> u16 {
 pub(crate) fn finish_flight<Req, Res>(shared: &Shared<Req, Res>, leader: u16, key: u64, top: u16) {
     let cell = shared.requests.get(leader);
     let mut follower = top;
+    // How many read the leader's response: counted once, after the last, and by nobody else.
+    let mut coalesced = 0;
     while follower != 0 {
         let node = shared.requests.get(follower);
         let next = node.next();
@@ -1553,6 +1563,7 @@ pub(crate) fn finish_flight<Req, Res>(shared: &Shared<Req, Res>, leader: u16, ke
             // Read before the finish, which may free the follower's index for a claimer.
             let followed = if own == 0 { node.leader() } else { 0 };
             let readers = share_response(cell, node, leader);
+            coalesced += 1;
             if followed != 0 {
                 leave(shared, followed);
             }
@@ -1565,6 +1576,9 @@ pub(crate) fn finish_flight<Req, Res>(shared: &Shared<Req, Res>, leader: u16, ke
             }
         }
         follower = next;
+    }
+    if coalesced != 0 {
+        shared.metrics.coalesced(coalesced);
     }
 }
 
@@ -2133,7 +2147,9 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
 
     /// A permit that will not come: the pool had no room for its request to wait. Its first
     /// poll says so.
+    #[cold]
     pub(crate) fn full(pool: &'a Pool<Req, Res>) -> Acquire<'a, Req, Res> {
+        pool.shared().metrics.full();
         Acquire {
             pool,
             ready: None,
@@ -2146,6 +2162,7 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
     /// says so. No request was claimed for it, and the scheduler never hears of it.
     #[cold]
     pub(crate) fn rejected(pool: &'a Pool<Req, Res>) -> Acquire<'a, Req, Res> {
+        pool.shared().metrics.rejected();
         Acquire {
             pool,
             ready: None,

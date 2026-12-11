@@ -158,6 +158,7 @@ mod flights;
 mod group;
 mod handoff;
 mod job;
+mod metrics;
 mod node;
 mod policy;
 mod pool;
@@ -202,6 +203,7 @@ pub use job::{
     Job,
     JobMember,
 };
+pub use metrics::PoolMetrics;
 pub use node::Submission;
 pub use policy::{
     LeaderLost,

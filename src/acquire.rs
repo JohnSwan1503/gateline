@@ -25,7 +25,7 @@
 //! request is not pushed. It writes itself into the pool's one place for such a waiter, a
 //! word of its own ([`SoleWaiter`]), and whoever next gives a slot back hands that slot straight on
 //! ([`hand_on`]): the count and the slot's index stay taken, the waiter's grant word is
-//! swapped to say which slot, and its caller is woken. One load, one compare-and-swap and one
+//! swapped to say which slot, and its caller is woken. Two loads, one compare-and-swap and one
 //! swap for the give-back; no push, no notification and no tick; and no moment between the release
 //! and the grant in which a newcomer could take the slot. The permit that comes of it is as
 //! one the fast path took, and hands its slot on in turn.
@@ -39,8 +39,10 @@
 //!
 //! The scheduler would have decided the same. The slot is handed on only if the pool, with
 //! that slot counted back, admits the waiter's priority under the limit the scheduler last
-//! published; and only work the scheduler would simply hold until a slot came waits here at
-//! all: interactive or critical, and not exclusive. Background work, which is timed,
+//! published; only while the scheduler still sleeps with no notification since it looked, since
+//! what has been pushed for it meanwhile may be more urgent than the waiter, and which of the
+//! two goes first is the scheduler's to say; and only work the scheduler would simply hold until
+//! a slot came waits here at all: interactive or critical, and not exclusive. Background work, which is timed,
 //! best-effort work, which is rejected, and exclusive jobs go to the scheduler as they
 //! did. So does a second waiter, and the first with it: every tick takes whoever waits as the sole
 //! waiter into the scheduler's own queues, ahead of whatever it popped. So the place is in use only
@@ -848,8 +850,8 @@ pub(crate) struct TakeFailed {
 }
 
 /// Give back a slot the fast path took, and the `weight` it took it with. If an acquire waits
-/// as the sole waiter for exactly that, the slot goes straight on to it, count and all: two loads,
-/// one compare-and-swap, one swap and a wake; see [`hand_on`]. Otherwise the index goes back,
+/// as the sole waiter for exactly that, the slot goes straight on to it, count and all: three
+/// loads, one compare-and-swap, one swap and a wake; see [`hand_on`]. Otherwise the index goes back,
 /// then the count, so a take the count admits finds an index: one `fetch_and` and one
 /// `fetch_sub`, with a load of the waiter's place before the two and another after, and a
 /// notification only if one is owed; see [`owed`].
@@ -887,8 +889,11 @@ fn hand_back<Req, Res>(shared: &Shared<Req, Res>, slot: u16, weight: u16) -> Opt
 ///
 /// What the scheduler would grant, with one waiter and nothing else to order: the pool admits
 /// the waiter's priority once this slot is counted back, under the limit the scheduler last
-/// published, with the exclusive state open and no rank marked. A marked rank means the scheduler
-/// holds groups of its own, and which goes first is its to say. The slot goes on with the weight it
+/// published, with the exclusive state open and no rank marked, while the scheduler sleeps with
+/// no notification since it looked. A marked rank means the scheduler holds groups of its own,
+/// and a notification that something was pushed for it since the waiter came, which no tick
+/// has attached yet: either way which goes first is its to say, and the slot goes back to the
+/// pool for the tick that orders them. The slot goes on with the weight it
 /// was taken with, so only to work that weighs the same. The pool is read once, with a load:
 /// if the answer is yes then, the handover is a release and a take at that instant, which no
 /// take in between can tell from the two, since the count never moved. And the waiter it is
@@ -905,6 +910,7 @@ fn hand_on<Req, Res>(shared: &Shared<Req, Res>, slot: u16, weight: u16, waiter: 
     if !claim_for(
         &shared.sole_waiter,
         &shared.status,
+        &shared.park_state,
         &shared.published,
         weight,
         waiter,
@@ -999,19 +1005,27 @@ pub(crate) fn leave_sole_waiter<Req, Res>(
 
 /// [`hand_on`]'s decision and its claim, on the words they read and move: would the scheduler
 /// grant `waiter` a slot that weighs `weight` as it comes back, and is the waiter still there
-/// to be claimed? One load of the pool, its rank's limit, and one compare-and-swap.
+/// to be claimed? One load of the park state, one of the pool, its rank's limit, and one
+/// compare-and-swap.
+///
+/// The park state is read first. Asleep, the scheduler has been notified of nothing since the
+/// waiter came to the place, so nothing has been pushed for it to order the waiter against. A
+/// push that notifies it after that load came as the slot went back, and no later.
 #[inline]
 fn claim_for(
     sole_waiter: &SoleWaiter,
     status: &AtomicPoolStatus,
+    park_state: &crate::queue::AtomicParkState,
     published: &PublishedPolicy,
     weight: u16,
     waiter: u64,
 ) -> bool {
     let (_, priority, wants) = SoleWaiter::read(waiter);
+    if wants != weight || !park_state.is_asleep() {
+        return false;
+    }
     let pool = status.load();
-    wants == weight
-        && !pool.awaited()
+    !pool.awaited()
         && pool
             .released(weight)
             .admits(priority, published.limit(priority))
@@ -3176,7 +3190,15 @@ mod loom_tests {
         /// with a notification if one is owed.
         fn give_back(&self) -> Gave {
             let waiter = self.sole_waiter.waiter();
-            if waiter != 0 && claim_for(&self.sole_waiter, &self.status, &self.published, 1, waiter)
+            if waiter != 0
+                && claim_for(
+                    &self.sole_waiter,
+                    &self.status,
+                    &self.park_state,
+                    &self.published,
+                    1,
+                    waiter,
+                )
             {
                 if self.grant.hand(1) {
                     return Gave::On;

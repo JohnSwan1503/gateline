@@ -3843,6 +3843,10 @@ mod direct_tests {
         // The scheduler's reservation, and the word it shows: a flight that waits.
         let seen = pool.shared().flights.reserve(7);
         assert_ne!(seen.waits(), 0);
+        // A slot is handed on only past a scheduler that sleeps. So the hander looked before
+        // that submission's push notified the scheduler, and found it as it is put back here.
+        pool.park_state().begin_tick();
+        assert!(scheduler.try_park());
         first.finish();
         assert_eq!(pool.shared().flights.look(7).waits(), 0, "handed its slot");
         assert!(scheduler.follow_under(seen, 7, submitted.index(), still()));

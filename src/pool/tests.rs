@@ -701,6 +701,77 @@ fn a_lingering_batch_lets_the_queue_behind_it_go_and_starts_when_its_linger_is_u
     assert_eq!(ticked.wake_at, None);
 }
 
+/// A pool of one slot, held by a permit, with a batch that lingers until `now + linger`: the
+/// tick that attached it has stamped it and left it open. What a test hands a later tick for a
+/// clock runs when that tick first needs the time, which is as its pass comes to the batch,
+/// after it has tried whatever waits at a higher priority.
+fn held_with_a_lingering_batch<'a>(
+    pool: &'a Pool<Req, Res>,
+    scheduler: &mut Scheduler<Req, Res>,
+    now: Instant,
+    linger: Duration,
+) -> (crate::Permit<'a, Req, Res>, Ticket<'a, Req, Res>) {
+    scheduler.policy_mut().batch_linger = linger;
+    let mut cx = Context::from_waker(Waker::noop());
+    let Poll::Ready(Ok(held)) = pool.acquire(Profile::write()).poll(&mut cx) else {
+        panic!("the pool is empty")
+    };
+    let batch = pool.submit(
+        Submission::new(Profile::write_batched(), "batch")
+            .with_key(9)
+            .with_max_batch_size(3),
+    );
+    assert!(tick(scheduler, now).is_empty(), "no slot, and it lingers");
+    (held, batch)
+}
+
+/// A pass tries the ranks in order, and each take reads the pool as it is then. A slot given
+/// back while the pass goes on is still the most urgent waiting group's, though the pass tried
+/// that group a moment before and has gone on to the next rank: the slot is left for the tick
+/// the give-back brings.
+#[test]
+fn a_slot_given_back_during_a_pass_is_left_for_the_more_urgent_group_the_pass_has_tried() {
+    let (pool, mut scheduler) = pool(1);
+    let (now, linger) = (Instant::now(), Duration::from_secs(1));
+    let (held, batch) = held_with_a_lingering_batch(&pool, &mut scheduler, now, linger);
+    let critical = pool.submit(Submission::new(
+        Profile::write().with_priority(Priority::Critical),
+        "critical",
+    ));
+    assert!(tick(&mut scheduler, now).is_empty(), "no slot: both wait");
+    assert_eq!(scheduler.waiting(), 2);
+
+    // The critical group is tried and left, with the slot still held. Then the clock is read,
+    // for the batch, whose linger is up; and as it is read, the slot goes back.
+    let held = std::cell::Cell::new(Some(held));
+    let mut dispatches = Vec::new();
+    scheduler.tick(
+        || {
+            drop(held.take());
+            now + linger
+        },
+        &mut |dispatch| dispatches.push(dispatch),
+    );
+    assert!(dispatches.is_empty(), "not the batch: the slot is owed");
+    assert_eq!(pool.status().busy(), 0, "and is in the pool");
+    assert!(
+        !scheduler.try_park(),
+        "with the scheduler told to tick again"
+    );
+
+    let dispatches = tick(&mut scheduler, now + linger);
+    assert_eq!(dispatches.len(), 1);
+    assert_eq!(dispatches[0].leader, critical.index(), "by priority");
+    pool.complete(&dispatches[0]);
+    let dispatches = tick(&mut scheduler, now + linger);
+    assert_eq!(dispatches.len(), 1);
+    assert_eq!(dispatches[0].leader, batch.index());
+    pool.complete(&dispatches[0]);
+    drop((critical, batch));
+    tick(&mut scheduler, now + linger);
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
+}
+
 #[test]
 fn the_waiting_queues_allocate_nothing_once_warm() {
     let (pool, mut scheduler) = pool(2);

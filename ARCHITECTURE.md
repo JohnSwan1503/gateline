@@ -29,7 +29,7 @@ Everything a caller holds (a permit, a ticket, a group leader) is a pointer plus
 ## Request lifecycle
 
 - **Permit, uncontended:** taken by the caller, as above.
-- **Permit, contended:** a single waiter registers itself in one atomic word, and whoever releases a slot next hands it over directly. With more than one waiter, the caller queues with the scheduler, which grants slots by priority, then FIFO.
+- **Permit, contended:** a single waiter registers itself in one atomic word, and whoever releases a slot next hands it over directly, as long as nothing has been queued since. With more than one waiter, the caller queues with the scheduler, which grants slots by priority, then FIFO. A slot released while the scheduler is mid-pass is never granted past more urgent work the scheduler already holds.
 - **Shared work (`share`, `enter`):** the first caller for a key runs the work. Callers that ask for the same key while it runs join it and read its response. This mostly goes through one atomic word per key and skips the scheduler.
 - **Batched work (`batch`, or `submit` with a batching profile):** callers with the same key and different payloads are grouped. One of them, or a runner, does the work once and responds to each.
 - **Runner work (`submit`):** the scheduler forms groups and passes each to a dispatch closure, which the driver calls.

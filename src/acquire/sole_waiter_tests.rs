@@ -903,6 +903,75 @@ fn a_waiter_adopted_beside_more_urgent_work_waits_its_turn_by_priority() {
     assert!(nothing_claimed(&pool));
 }
 
+/// A slot given back is handed on only while the scheduler sleeps with nothing to see. A more
+/// urgent acquire pushed since the waiter came has notified it, and which of the two goes first
+/// is the scheduler's to say, though no tick has attached either yet: the slot goes back to the
+/// pool, and the tick that notification brings grants it by priority.
+#[test]
+fn a_slot_given_back_is_not_handed_on_past_a_more_urgent_push_the_scheduler_has_yet_to_see() {
+    let (pool, mut scheduler) = pool(1);
+    let held = fast(&pool, Profile::write());
+    let mut waiter = waiting(&pool, Profile::write());
+    assert_eq!(sole_waiter(&pool), waiter.index());
+    let mut critical = waiting(&pool, Profile::write().with_priority(Priority::Critical));
+    assert_eq!(pool.shared().queue.len(), 1, "the place is taken: pushed");
+    assert!(
+        pool.park_state().is_notified(),
+        "and the scheduler notified"
+    );
+
+    // No tick yet: the scheduler has seen neither.
+    drop(held);
+    assert_eq!(pool.status().busy(), 0, "given back, with a slot free");
+    assert_eq!(sole_waiter(&pool), waiter.index(), "and not handed on");
+    assert!(waiter.poll(&mut cx()).is_pending());
+
+    tick(&mut scheduler);
+    assert_eq!(sole_waiter(&pool), 0, "adopted");
+    assert!(waiter.poll(&mut cx()).is_pending(), "by priority");
+    let Poll::Ready(Ok(permit)) = critical.poll(&mut cx()) else {
+        panic!("granted")
+    };
+    drop(permit);
+    tick(&mut scheduler);
+    let Poll::Ready(Ok(permit)) = waiter.poll(&mut cx()) else {
+        panic!("granted")
+    };
+    drop(permit);
+    tick(&mut scheduler);
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
+    assert!(nothing_claimed(&pool));
+}
+
+/// And one pushed at the waiter's own priority goes behind it, as it came: the slot is not
+/// handed on, and the tick takes the waiter first.
+#[test]
+fn a_slot_given_back_before_the_tick_a_second_waiter_brings_goes_to_the_first() {
+    let (pool, mut scheduler) = pool(1);
+    let held = fast(&pool, Profile::write());
+    let mut first = waiting(&pool, Profile::write());
+    assert_eq!(sole_waiter(&pool), first.index());
+    let mut second = waiting(&pool, Profile::write());
+    assert!(pool.park_state().is_notified());
+
+    drop(held);
+    assert_eq!(pool.status().busy(), 0, "given back, with a slot free");
+    tick(&mut scheduler);
+    assert!(second.poll(&mut cx()).is_pending(), "the first came first");
+    let Poll::Ready(Ok(permit)) = first.poll(&mut cx()) else {
+        panic!("granted")
+    };
+    drop(permit);
+    tick(&mut scheduler);
+    let Poll::Ready(Ok(permit)) = second.poll(&mut cx()) else {
+        panic!("granted")
+    };
+    drop(permit);
+    tick(&mut scheduler);
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
+    assert!(nothing_claimed(&pool));
+}
+
 /// A word read from the place claims the waiter that was read, and not one that came since
 /// for the same request, of the same priority and weight: its index was claimed again, and
 /// the generation in the word moved on. So a look at the pool taken for one waiter is never

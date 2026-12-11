@@ -137,6 +137,7 @@ use crate::{
     status::{
         ExclusiveState,
         Limit,
+        PoolStatus,
         queued_bit,
     },
 };
@@ -392,6 +393,11 @@ pub struct Scheduler<Req, Res> {
     shares: [usize; 4],
     /// The ranks this scheduler has marked queued in the pool status, which it alone moves.
     queued: u8,
+    /// The ranks the pass under way has tried and left waiting for a slot, a mask of
+    /// [`queued_bit`]s: a slot that comes back while the pass goes on is theirs before it is
+    /// any rank's the pass tries after them; see `owed_to_held`. Cleared as a pass begins, and
+    /// read by nothing between passes.
+    held: u8,
     /// Does the pool keep a group to spare for every slot (`pool::groups_for`)? Then a runner
     /// finishes the members it was sent with.
     spare: bool,
@@ -454,6 +460,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             first: Vec::with_capacity(requests),
             shares,
             queued: 0,
+            held: 0,
             tight: false,
             spare,
             counters: SchedulerCounters::new(),
@@ -1974,6 +1981,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         let shed = self.shed_floor();
         // The ranks left with a group waiting for a slot, to mark queued in the pool status.
         let mut blocked = 0;
+        self.held = 0;
         for priority in order {
             let queue = priority.index();
             // An overdue background group goes before interactive work; see `ranks`.
@@ -2054,6 +2062,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                     Attempt::Reject => self.reject_group(group, Priority::BestEffort),
                     Attempt::Blocked => {
                         blocked |= ranks;
+                        self.held |= queued_bit(priority);
                         self.scratch.push_back(group);
                         self.notify_if_room(priority, exclusive_active);
                         break;
@@ -2303,7 +2312,9 @@ impl<Req, Res> Scheduler<Req, Res> {
 
     /// Try to send `group`, waiting at `priority`: take an ordinary slot, with the weight the
     /// group has gathered, or a bypass one past the exclusive state if the policy lets the
-    /// leader's profile past, then a slot index.
+    /// leader's profile past, then a slot index. An ordinary slot that is owed to a rank the
+    /// pass has tried before this one and left waiting is not taken; see
+    /// [`owed_to_held`](Scheduler::owed_to_held).
     fn attempt(
         &mut self,
         group: u16,
@@ -2329,11 +2340,20 @@ impl<Req, Res> Scheduler<Req, Res> {
                 Err(())
             }
         } else {
-            self.shared
+            match self
+                .shared
                 .status
                 .take(priority, weight, self.policy.limit(priority))
-                .map(|_| false)
-                .map_err(|_| ())
+            {
+                // One test of a byte, which is zero unless this pass has left a rank waiting.
+                Ok(prior) if self.held != 0 && self.owed_to_held(prior, weight) => {
+                    // Given back. Best-effort work waits too, where with no room it would be
+                    // rejected: there was room, and the tick after this one says whose.
+                    return Attempt::Blocked;
+                }
+                Ok(_) => Ok(false),
+                Err(_) => Err(()),
+            }
         };
         match taken {
             Ok(bypass) => match self.start_group(group, now, false, bypass) {
@@ -2351,6 +2371,40 @@ impl<Req, Res> Scheduler<Req, Res> {
             Err(()) if priority == Priority::BestEffort && !exclusive_active => Attempt::Reject,
             Err(()) => Attempt::Blocked,
         }
+    }
+
+    /// A take has just counted a slot, of `weight`, in a pool that was `prior`, while the pass
+    /// holds ranks it tried earlier and left waiting. Is the slot owed to one of them? Then it
+    /// is given back here, and `true`.
+    ///
+    /// A pass tries the ranks in order, and a take reads the pool as it is then. So a slot given
+    /// back while the pass goes on is found by whichever rank is tried next, though a rank
+    /// tried a moment before, and left waiting for want of exactly that slot, comes first: one
+    /// of `held` that `prior`, the pool the take found, would have admitted. The work that
+    /// found the slot stays where it waits, its caller notifies the scheduler since there is
+    /// room, and the tick that follows tries every rank in order again, with the slot there to
+    /// find.
+    ///
+    /// Judged by `prior`, the one word the take was decided by, so that a slot that went back
+    /// and one that is counted here are the same slot: a rank whose share or weight limit still
+    /// keeps its work out holds nothing back, as an overdue background group that cannot go
+    /// holds back no interactive work.
+    ///
+    /// Out of line, and asked only once a pass has left a rank waiting: a pass that sends off
+    /// everything it tries, as nearly every pass of a pool with room does, tests one byte for
+    /// each group and comes no further. What a pass has not seen, it cannot hold a slot for:
+    /// work pushed since this tick attached waits in its ring for the next tick, and a slot
+    /// given back meanwhile may go to less urgent work the pass does hold.
+    #[cold]
+    #[inline(never)]
+    fn owed_to_held(&self, prior: PoolStatus, weight: u16) -> bool {
+        let owed = Priority::ALL.into_iter().any(|ahead| {
+            self.held & queued_bit(ahead) != 0 && prior.admits(ahead, self.policy.limit(ahead))
+        });
+        if owed {
+            self.shared.status.release(weight);
+        }
+        owed
     }
 
     /// When the background group at the front of its queue began to count its starvation

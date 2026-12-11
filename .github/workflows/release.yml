@@ -1,0 +1,39 @@
+name: release
+
+# Publishes to crates.io when a version tag is pushed:
+#
+#   git tag -s v0.1.1 -m "gateline 0.1.1" && git push origin v0.1.1
+#
+# Bump `version` in Cargo.toml first, on main, and wait for CI to pass on that commit.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # crates.io Trusted Publishing: the job proves which repository and workflow it is and
+      # gets a token that lasts for this run. No crates.io secret is stored in the repository.
+      # The crate's settings on crates.io have to list this repository and `release.yml`.
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install
+      - name: The tag names the version in Cargo.toml
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "gateline") | .version')
+          echo "Cargo.toml has $version, the tag is $GITHUB_REF_NAME"
+          test "v$version" = "$GITHUB_REF_NAME"
+      # A published version cannot be replaced, so test the tagged commit before it goes out.
+      - run: cargo test --features tokio,tower,internals,metrics
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - run: cargo publish -p gateline
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

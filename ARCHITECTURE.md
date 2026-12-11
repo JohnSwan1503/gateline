@@ -1,60 +1,60 @@
-# How gateline is built
+# Architecture
 
-For whoever means to change the crate, or wants to know why it costs what it costs. [README.md](README.md) says what it does and how to use it.
+For contributors, and for anyone who wants to know where the cost goes. See [README.md](README.md) for what `gateline` does and how to use it.
 
-## The shape
+## Overview
 
-There is a `Pool`, which callers hold and clone freely, and one `Scheduler`, which runs on a thread or a task of its own.
+A `Pool` is the handle callers hold and clone freely. One `Scheduler` runs on its own thread or task.
 
-A caller that finds a slot free takes it without the scheduler ever hearing of it. Everything else goes to the scheduler: work that has to wait, work that shares a run with other callers, and work that needs the pool to itself. The scheduler is the only thing that decides order, so there is one order.
+A caller that finds a free slot takes it on the fast path, without the scheduler ever seeing it. Everything else goes through the scheduler: work that has to wait, work that shares a run with other callers, and exclusive work. The scheduler is the only place ordering is decided, so there is one order.
 
-The pool's state is a few atomic words:
+Pool state is a few atomic words:
 
-- **The status word** counts the slots in use and the weight of the work holding them, and carries the floor (the lowest priority being let in) and whether an exclusive job is under way.
-- **The slot bitmap** says which slot numbers are taken. A permit has a number, so that slot 3 can mean connection 3.
-- **The request table** has one record for each piece of work that waits or runs through the scheduler. Its size is fixed when the pool is built.
+- **Status word:** slots in use, the total weight holding them, the floor (the lowest priority being admitted), and whether an exclusive job is active.
+- **Slot bitmap:** which slot numbers are taken. Permits are numbered, so slot 3 can mean connection 3.
+- **Request table:** one record per request that waits or runs through the scheduler. Its size is fixed when the pool is built.
 
-Taking a permit when there is room is one atomic add to the status word and one atomic OR on the bitmap. Giving it back is the reverse. That path is compiled into the caller and touches nothing else.
+An uncontended acquire is one atomic add on the status word and one atomic OR on the bitmap. Release is the reverse. Both are inlined into the caller and touch nothing else.
 
-What a caller holds (a permit, a ticket, the leader of a group) is a pointer and one word, so it is handed about in two registers and never written to memory in pieces. Tests pin those sizes: a field added to one of them costs every caller a few nanoseconds.
+Everything a caller holds (a permit, a ticket, a group leader) is a pointer plus one word, so it is passed in two registers and never written to memory field by field. Tests pin those sizes: adding a field to any of them costs every caller a few nanoseconds.
 
-## Rules the code keeps
+## Invariants
 
-- **No locks.** Neither the pool nor the scheduler takes one. One optional driver, `driver::tokio::spawn_combining`, puts the scheduler behind a mutex so that callers can run it themselves.
-- **No allocation once the pool is built.** Every table is sized by `Pool::new`. Tests count allocations and expect none. A `DynamicPool` boxes a value only if it is larger than three words, or aligned more strictly than one.
-- **No runtime inside.** The core never sleeps, spawns, or reads a clock it was not handed. `Scheduler::tick` does one bounded round of work and says when it next needs calling. A driver is the loop around it: `driver::spawn` on a thread, `driver::tokio::spawn` on a task. Tests call `tick` by hand with a clock that stands still.
-- **No dependencies** unless a feature asks for them.
-- **Responses are read where they were written.** Callers that share a run all read the one response, so it need not be `Clone`.
+- **Lock-free.** Neither the pool nor the scheduler takes a lock. The one exception is the optional `driver::tokio::spawn_combining` driver, which puts the scheduler behind a mutex so callers can run it themselves.
+- **Zero allocations after build.** Every table is sized by `Pool::new`. Tests count allocations and expect zero. A `DynamicPool` boxes a value only if it is larger than three words or aligned more strictly than a word.
+- **Runtime-agnostic core.** The core never sleeps, spawns, or reads a clock it was not handed. `Scheduler::tick` does one bounded round of work and returns when it next needs to run. A driver is the loop around it: `driver::spawn` on a thread, `driver::tokio::spawn` on a task. Tests call `tick` directly with a frozen clock.
+- **Zero dependencies** unless a feature is enabled.
+- **Responses are read in place.** Callers that share a run all read the same response, so it does not need to be `Clone`.
 
-## What happens to a piece of work
+## Request lifecycle
 
-- **A permit, with room:** taken by the caller, as above.
-- **A permit, with no room:** if nobody else waits, the caller leaves a note in one word, and whoever next gives a slot back hands it straight over. If others already wait, the caller queues for the scheduler, which grants slots by priority and then by arrival.
-- **Shared work (`share`, `enter`):** the first caller for a key runs the work. Callers that ask for the same key while it runs join it and read its response. Mostly they do this through one word per key, without the scheduler.
-- **Batched work (`batch`, or `submit` with a batching profile):** callers with one key and different questions are gathered. One of them, or a runner, does the work once and answers each.
-- **Work for a runner (`submit`):** the scheduler forms groups and hands each to a dispatch closure, which the driver calls.
-- **An exclusive job:** the scheduler stops letting work in, waits for what is running to finish, runs the job alone, and opens again. The policy may let brief critical work, such as a health check, past it.
-- **Shedding:** raising the floor holds lower priorities back. Told to shed, the pool turns them away instead, at the door, without queueing them.
-- **Room:** each priority may use only part of the request table, so urgent work always has somewhere to wait.
+- **Permit, uncontended:** taken by the caller, as above.
+- **Permit, contended:** a single waiter registers itself in one atomic word, and whoever releases a slot next hands it over directly. With more than one waiter, the caller queues with the scheduler, which grants slots by priority, then FIFO.
+- **Shared work (`share`, `enter`):** the first caller for a key runs the work. Callers that ask for the same key while it runs join it and read its response. This mostly goes through one atomic word per key and skips the scheduler.
+- **Batched work (`batch`, or `submit` with a batching profile):** callers with the same key and different payloads are grouped. One of them, or a runner, does the work once and responds to each.
+- **Runner work (`submit`):** the scheduler forms groups and passes each to a dispatch closure, which the driver calls.
+- **Exclusive job:** the scheduler stops admitting, drains what is running, runs the job alone, then reopens. The policy can let short critical work (a health check) bypass the drain.
+- **Shedding:** raising the floor holds lower priorities in the queue. In shedding mode the pool rejects them up front instead, without queueing.
+- **Headroom:** lower priorities can use only part of the request table, so high-priority work always has room to queue.
 
-## How it is checked
+## Testing
 
-- **loom** runs 64 models of the ways the atomic words can interleave.
-- **Miri** runs the unit tests, for the code that uses `unsafe`: the cells that hold payloads and responses (`src/handoff.rs`), the waker slots (`src/waker.rs`), and the values a `DynamicPool` carries without their types (`src/erased.rs`). Each `unsafe` block says what it relies on.
+- **loom** runs 64 models of how the atomic words can interleave.
+- **Miri** runs the unit tests to cover the `unsafe` code: the payload and response cells (`src/handoff.rs`), the waker slots (`src/waker.rs`), and the type-erased values a `DynamicPool` carries (`src/erased.rs`). Every `unsafe` block documents what it relies on.
 - **Tests** drive the scheduler tick by tick, and run the drivers on real threads and a real runtime.
-- [`benches/study/README.md`](benches/study/README.md) lists what is not yet covered.
+- [`benches/study/README.md`](benches/study/README.md) lists what is not covered yet.
 
-## Where things are
+## Layout
 
-| File | What is in it |
+| File | Contents |
 |---|---|
-| `src/pool.rs` | `Pool`, `DynamicPool`, what callers and the scheduler share |
-| `src/status.rs`, `src/slab.rs` | the status word and the bitmaps |
-| `src/acquire.rs` | permits, and the direct handover to a single waiter |
-| `src/enter.rs`, `src/flights.rs` | shared and batched work, and the word per key |
+| `src/pool.rs` | `Pool`, `DynamicPool`, state shared by callers and the scheduler |
+| `src/status.rs`, `src/slab.rs` | status word and bitmaps |
+| `src/acquire.rs` | permits, and the direct handoff to a single waiter |
+| `src/enter.rs`, `src/flights.rs` | shared and batched work, and the per-key word |
 | `src/scheduler.rs` | the scheduler |
 | `src/driver.rs`, `src/driver/` | the loops that run it |
-| `src/tower.rs`, `src/tower/` | the tower layers |
-| `src/handoff.rs`, `src/waker.rs`, `src/erased.rs` | the `unsafe` parts |
-| `src/metrics.rs` | the counters of the `metrics` feature |
+| `src/tower.rs`, `src/tower/` | tower layers |
+| `src/handoff.rs`, `src/waker.rs`, `src/erased.rs` | the `unsafe` code |
+| `src/metrics.rs` | counters for the `metrics` feature |
 | `compare/` | benchmarks against other crates |

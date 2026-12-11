@@ -1,5 +1,4 @@
-//! `Pool::batch` beside the `dataloader` crate's `Loader`: lookups asked for one at a time
-//! and answered by one query for many.
+//! `Pool::batch` vs the `dataloader` crate's `Loader`: single lookups batched into one query.
 //!
 //! ```sh
 //! cargo bench -p gateline-compare --bench dataloader
@@ -7,21 +6,19 @@
 //! cargo bench -p gateline-compare --bench dataloader -- --list
 //! ```
 //!
-//! An operation is one lookup: a task asks for the value of its key and is answered. The
-//! query a batch makes answers every key in it after one yield, where a database would take a
-//! round trip, so the tables are what the batching itself costs. Beside the time is how many
-//! lookups a query answered: with a real query that is the larger part of what a loader
-//! saves.
+//! One op is one lookup: a task loads the value for its key. The batch query resolves every
+//! key after one yield, where a real database would take a round trip, so the tables measure
+//! the overhead of batching itself. The second column is lookups per query, which is most of
+//! what a loader saves once the query is real.
 //!
-//! Both run one query at a time. The loader does whatever is asked of it; the pool has one
-//! slot. The loader is `dataloader::non_cached::Loader`, which remembers no answers: the
-//! pool remembers none either.
+//! Both run one query at a time: the loader by design, the pool because it has one slot. The
+//! loader is `dataloader::non_cached::Loader`, so neither side caches results.
 //!
-//! - **as they come**: each as its documentation sets it up. The loader waits ten yields for
-//!   more lookups before it runs a query. The pool runs a query as soon as its slot is
-//!   free, for whoever asked while the query before was out.
-//! - **full batches**: each told to wait for a batch of every task: the loader by its batch
-//!   size, the pool by the batch size and a millisecond's linger.
+//! - **default**: both set up as their docs show. The loader waits 10 yields for more lookups
+//!   before running a query. The pool runs a query as soon as its slot is free, for whatever
+//!   queued up during the previous one.
+//! - **full batches**: both configured to wait for a full batch of one lookup per task: the
+//!   loader with its max batch size, the pool with a max batch size and a 1 ms linger.
 
 use std::{
     collections::HashMap,
@@ -57,19 +54,19 @@ use gateline_compare::{
 };
 use tokio::task::yield_now;
 
-/// The key every lookup of the pool's batches under.
+/// The key every pool lookup batches under.
 const LOOKUPS: u64 = 1;
 
-/// Who looks things up, and how a batch is gathered.
+/// The load, and how batches are formed.
 #[derive(Clone, Copy)]
 struct Load {
-    /// So many tasks at once, each looking up a key of its own, over and over.
+    /// Concurrent tasks, each looking up its own key in a loop.
     tasks: u64,
-    /// Wait for a batch of every task, where the default is to take what has come.
+    /// Wait for a full batch (one lookup per task) instead of taking whatever is queued.
     full: bool,
 }
 
-/// What a round measured: nanoseconds for one lookup, and lookups for each query.
+/// One round's result: ns per lookup, and lookups per query.
 fn measured(ns: f64, load: Load, queries: &AtomicU64) -> Measure {
     let lookups = load.tasks * ops();
     Measure {
@@ -78,8 +75,7 @@ fn measured(ns: f64, load: Load, queries: &AtomicU64) -> Measure {
     }
 }
 
-/// The one query a batch makes for the `dataloader` crate: every key asked for, after one
-/// yield.
+/// The batch query for the `dataloader` crate: resolves every requested key after one yield.
 struct Query {
     queries: Arc<AtomicU64>,
 }
@@ -92,7 +88,7 @@ impl BatchFn<u64, u64> for Query {
     }
 }
 
-/// `dataloader::non_cached::Loader`, as its documentation shows it used: `load(key).await`.
+/// `dataloader::non_cached::Loader`, used as its docs show: `load(key).await`.
 fn loader(load: Load) -> Measure {
     runtime().block_on(async {
         let queries = Arc::new(AtomicU64::new(0));
@@ -117,12 +113,11 @@ fn loader(load: Load) -> Measure {
     })
 }
 
-/// `Pool::batch`: whichever caller is given the slot runs the query for everyone in its
-/// batch.
+/// `Pool::batch`: whichever caller gets the slot runs the query for its whole batch.
 fn pool(load: Load) -> Measure {
     runtime().block_on(async {
         let queries = Arc::new(AtomicU64::new(0));
-        // Room for every task to wait at once, whatever its priority.
+        // Enough request records for every task to queue at once, at any priority.
         let builder = Pool::<u64, u64>::builder(1).max_requests(4_096);
         let builder = if load.full {
             builder.batch_linger(Duration::from_millis(1))
@@ -162,7 +157,7 @@ fn lookups(name: &'static str, about: &'static str, load: Load) -> Comparison {
     Comparison::Table(Table {
         name,
         about,
-        also: Some("lookups a query"),
+        also: Some("lookups/query"),
         rows: vec![
             gateline("gateline: Pool::batch", move || pool(load)),
             other("dataloader: Loader", move || loader(load)),
@@ -171,15 +166,15 @@ fn lookups(name: &'static str, about: &'static str, load: Load) -> Comparison {
 }
 
 fn main() {
-    let come = "Each as documented: the loader waits ten yields, the pool takes who has asked.";
-    let full = "Each told to wait for a batch of every task before it runs a query.";
+    let defaults = "Default settings: the loader waits 10 yields, the pool takes what is queued.";
+    let full = "Both wait for a full batch (one lookup per task) before running a query.";
     let table = |name, about, tasks, full| lookups(name, about, Load { tasks, full });
     run(
-        "Pool::batch and dataloader's Loader: lookups answered by one query for many",
+        "Pool::batch vs dataloader::Loader. One op = one lookup, batched into shared queries.",
         vec![
-            table("as they come: one task", come, 1, false),
-            table("as they come: 16 tasks", come, 16, false),
-            table("as they come: 64 tasks", come, 64, false),
+            table("default: 1 task", defaults, 1, false),
+            table("default: 16 tasks", defaults, 16, false),
+            table("default: 64 tasks", defaults, 64, false),
             table("full batches: 16 tasks", full, 16, true),
             table("full batches: 64 tasks", full, 64, true),
         ],

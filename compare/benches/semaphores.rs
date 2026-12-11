@@ -1,21 +1,20 @@
-//! `Pool::acquire` beside the semaphores a user would reach for: tokio's, `async-lock`'s,
-//! `asyncband`'s and `saa`'s.
+//! `Pool::acquire` vs the semaphores in `tokio`, `async-lock`, `asyncband`, and `saa`.
 //!
 //! ```sh
 //! cargo bench -p gateline-compare --bench semaphores
-//! cargo bench -p gateline-compare --bench semaphores -- "one thread"
+//! cargo bench -p gateline-compare --bench semaphores -- "1 thread"
 //! cargo bench -p gateline-compare --bench semaphores -- --list
 //! ```
 //!
-//! An operation is one permit taken and given back. None of the other semaphores orders
-//! waiters by priority, weighs a permit, or stops for an exclusive job, as the pool does: the
-//! tables are what a permit costs, not what it buys.
+//! One op is one acquire + release. None of the other semaphores has priorities, weighted
+//! permits, or exclusive drains, so these tables compare the cost of a permit, not the
+//! features.
 //!
-//! - **threads**: so many threads, each awaiting a permit and giving it straight back, in a
-//!   loop, with permits to spare. What the primitive itself costs, alone and when several
-//!   cores use it.
+//! - **threads**: N threads, each acquiring and releasing in a loop. Uncontended: there are
+//!   twice as many permits as threads. This is the cost of the primitive itself, on one core
+//!   and across several.
 //! - **tasks**: tokio tasks on four runtime threads, each holding its permit across one
-//!   yield. `the loop alone` is the same loop with no permit in it.
+//!   yield. The baseline row is the same loop with no semaphore.
 
 use std::{
     future::Future,
@@ -51,9 +50,9 @@ use gateline_compare::{
 };
 use tokio::task::yield_now;
 
-/// `count` threads, started together, each running the task `task` makes: a loop of so many
-/// operations, each an `.await` that finds a permit free. Nothing in it waits, so one poll
-/// runs it to its end. Returns nanoseconds for one operation as each thread sees it.
+/// `count` threads, started together, each running the future `task` builds: a loop of N
+/// operations, each an `.await` that finds a permit free. Nothing waits, so one poll runs it to
+/// completion. Returns ns/op as seen by each thread.
 fn threads<F: Future<Output = ()>>(count: usize, task: impl Fn(u64) -> F + Sync) -> f64 {
     let each = ops() * 100;
     let barrier = Barrier::new(count);
@@ -82,8 +81,8 @@ fn threads<F: Future<Output = ()>>(count: usize, task: impl Fn(u64) -> F + Sync)
     (ended - began).as_nanos() as f64 / each as f64
 }
 
-/// Threads that each take a permit and give it straight back, with twice as many permits as
-/// threads, so none ever waits.
+/// Threads that each acquire and release in a loop, with twice as many permits as threads, so
+/// none ever waits.
 fn uncontended(name: &'static str, about: &'static str, count: usize) -> Comparison {
     let permits = count * 2;
     Comparison::Table(Table {
@@ -141,14 +140,14 @@ fn uncontended(name: &'static str, about: &'static str, count: usize) -> Compari
     })
 }
 
-/// Tasks that each take a permit, yield once holding it, and give it back.
+/// Tasks that each acquire a permit, yield once while holding it, and release it.
 fn held(name: &'static str, about: &'static str, count: u64, permits: usize) -> Comparison {
     Comparison::Table(Table {
         name,
         about,
         also: None,
         rows: vec![
-            floor("the loop alone", move || {
+            floor("baseline (no semaphore)", move || {
                 runtime().block_on(tasks(count, |_| async {
                     for _ in 0..ops() {
                         yield_now().await;
@@ -165,7 +164,7 @@ fn held(name: &'static str, about: &'static str, count: u64, permits: usize) -> 
                                 let permit = loop {
                                     match pool.acquire(Profile::interactive()).await {
                                         Ok(permit) => break permit,
-                                        // No room to wait in for a moment: ask again.
+                                        // The request table is briefly full: retry.
                                         Err(Error::Full) => yield_now().await,
                                         Err(Error::Rejected) => panic!("nothing is shed"),
                                     }
@@ -251,38 +250,38 @@ fn held(name: &'static str, about: &'static str, count: u64, permits: usize) -> 
 
 fn main() {
     run(
-        "Pool::acquire and four semaphores: one permit taken and given back",
+        "Pool::acquire vs four semaphores. One op = acquire + release.",
         vec![
             uncontended(
-                "threads: one thread",
-                "One thread takes a permit and gives it straight back. Nothing else is running.",
+                "threads: 1 thread",
+                "1 thread, acquire + release in a loop. Nothing else is running.",
                 1,
             ),
             uncontended(
                 "threads: 4 threads",
-                "4 threads each take a permit and give it straight back, with permits to spare.",
+                "4 threads, acquire + release in a loop. Uncontended: 8 permits.",
                 4,
             ),
             uncontended(
                 "threads: 8 threads",
-                "8 threads each take a permit and give it straight back, with permits to spare.",
+                "8 threads, acquire + release in a loop. Uncontended: 16 permits.",
                 8,
             ),
             held(
                 "tasks: 16 tasks, 16 permits",
-                "16 tasks on 4 threads, a permit for each, held across one yield: none waits.",
+                "16 tasks on 4 threads, 16 permits, each held across one yield. No task waits.",
                 16,
                 16,
             ),
             held(
                 "tasks: 16 tasks, 4 permits",
-                "16 tasks on 4 threads and 4 permits, held across one yield: most wait their turn.",
+                "16 tasks on 4 threads, 4 permits, each held across one yield. Most tasks wait.",
                 16,
                 4,
             ),
             held(
                 "tasks: 2 tasks, 1 permit",
-                "2 tasks on 4 threads pass one permit back and forth, held across one yield.",
+                "2 tasks on 4 threads, 1 permit, held across one yield. The tasks take turns.",
                 2,
                 1,
             ),

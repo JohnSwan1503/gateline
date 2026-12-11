@@ -1,17 +1,17 @@
-//! What the comparison benches share: the loops they time and the tables they print.
+//! Shared harness for the comparison benches: the loops they time and the tables they print.
 //!
 //! A bench is a list of tables. Each table is one workload, run the same way by gateline and by
-//! what it is compared with. Every number is nanoseconds for one operation, so lower is better,
-//! and the last column says how each row stands against gateline's.
+//! the crates it is compared with. All numbers are ns/op, lower is better, and the last column
+//! compares each row with gateline's.
 //!
-//! Words after `--` pick tables by a part of their name:
+//! Words after `--` filter tables by name:
 //!
 //! ```sh
-//! cargo bench -p gateline-compare --bench semaphores -- "one thread"
+//! cargo bench -p gateline-compare --bench semaphores -- "1 thread"
 //! ```
 //!
-//! `ROUNDS`, `OPS` and `WORKERS` in the environment change how long a run takes and how many
-//! runtime threads it uses.
+//! The `ROUNDS`, `OPS`, and `WORKERS` env vars set the rounds per row, the operations per
+//! round, and the runtime's threads.
 
 use std::{
     future::Future,
@@ -29,13 +29,13 @@ fn setting(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// How many times each row of a table is run. The median is reported.
+/// Rounds per row. The median is reported.
 pub fn rounds() -> usize {
     static ROUNDS: OnceLock<usize> = OnceLock::new();
     *ROUNDS.get_or_init(|| setting("ROUNDS", 7) as usize)
 }
 
-/// Operations for each task, or for the one caller, in a round.
+/// Operations per task (or per caller) in one round.
 pub fn ops() -> u64 {
     static OPS: OnceLock<u64> = OnceLock::new();
     *OPS.get_or_init(|| setting("OPS", 20_000))
@@ -56,9 +56,9 @@ pub fn runtime() -> Runtime {
         .expect("a runtime")
 }
 
-/// Spawn `tasks` tasks, each made by `task` from its number and each doing [`ops`] operations,
-/// and wait for all of them. Returns nanoseconds for one operation: the wall time over every
-/// operation of every task.
+/// Spawn `tasks` tasks, each built by `task` from its index and each doing [`ops`] operations,
+/// and wait for all of them. Returns ns/op: wall time divided by the total operations of all
+/// tasks.
 pub async fn tasks<F>(tasks: u64, task: impl Fn(u64) -> F) -> f64
 where
     F: Future<Output = ()> + Send + 'static,
@@ -71,21 +71,21 @@ where
     began.elapsed().as_nanos() as f64 / (tasks * ops()) as f64
 }
 
-/// Time `calls` operations made one after another by `caller`, which is handed the count and
-/// makes them. Returns nanoseconds for one operation.
+/// Time `calls` sequential operations made by `caller`, which is passed the count. Returns
+/// ns/op.
 pub async fn alone<F: Future<Output = ()>>(calls: u64, caller: impl FnOnce(u64) -> F) -> f64 {
     let began = Instant::now();
     caller(calls).await;
     began.elapsed().as_nanos() as f64 / calls as f64
 }
 
-/// What one round of one row measured.
+/// The result of one round of one row.
 #[derive(Clone, Copy)]
 pub struct Measure {
-    /// Nanoseconds for one operation.
+    /// ns/op.
     pub ns: f64,
-    /// A second number, for a table that names one in [`Table::also`]: how many lookups a
-    /// query answered, say.
+    /// A second metric, for tables that name one in [`Table::also`]: lookups per query, for
+    /// example.
     pub also: f64,
 }
 
@@ -95,22 +95,22 @@ impl From<f64> for Measure {
     }
 }
 
-/// One round of one row: runs the workload once and says what it measured.
+/// One round of one row: runs the workload once and returns the measurement.
 pub type Round = Box<dyn Fn() -> Measure>;
 
-/// A round from a closure that returns nanoseconds for one operation, or a [`Measure`].
+/// A round from a closure that returns ns/op or a [`Measure`].
 pub fn round<M: Into<Measure>>(run: impl Fn() -> M + 'static) -> Round {
     Box::new(move || run().into())
 }
 
-/// Whose row it is.
+/// What kind of row it is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Side {
-    /// The workload with nothing in it: what every other row is over.
+    /// The baseline: the same workload with nothing under test. Overhead is measured from it.
     Floor,
-    /// gateline's row. A table has one.
+    /// gateline's row. Exactly one per table.
     Gateline,
-    /// What gateline is compared with.
+    /// A crate gateline is compared with.
     Other,
 }
 
@@ -121,7 +121,8 @@ pub struct Row {
     round: Round,
 }
 
-/// The workload with nothing in it. What the other rows add is counted from here.
+/// The baseline row: the same workload with nothing under test. Every other row's overhead is
+/// measured from it.
 pub fn floor<M: Into<Measure>>(name: &'static str, run: impl Fn() -> M + 'static) -> Row {
     Row {
         name,
@@ -139,7 +140,7 @@ pub fn gateline<M: Into<Measure>>(name: &'static str, run: impl Fn() -> M + 'sta
     }
 }
 
-/// A row gateline is compared with.
+/// A row for a crate gateline is compared with.
 pub fn other<M: Into<Measure>>(name: &'static str, run: impl Fn() -> M + 'static) -> Row {
     Row {
         name,
@@ -148,45 +149,46 @@ pub fn other<M: Into<Measure>>(name: &'static str, run: impl Fn() -> M + 'static
     }
 }
 
-/// One workload, and everything that runs it.
+/// One workload and every implementation that runs it.
 pub struct Table {
-    /// What a word on the command line picks the table by.
+    /// The name the command line filters by.
     pub name: &'static str,
-    /// What an operation is, in a line.
+    /// One line describing the workload.
     pub about: &'static str,
-    /// What the rows' second number is, if they have one; see [`Measure::also`].
+    /// The header of the rows' second metric, if they have one; see [`Measure::also`].
     pub also: Option<&'static str>,
-    /// At most one floor, exactly one gateline row, and what it is compared with.
+    /// At most one baseline, exactly one gateline row, and the rows it is compared with.
     pub rows: Vec<Row>,
 }
 
-/// A stack of layers built two ways: with another crate's layers throughout, and with
-/// gateline's layer standing in for the ones it replaces.
+/// One stack of layers built two ways: entirely from another crate's layers, and with
+/// gateline's layer swapped in for the ones it replaces.
 pub struct Pair {
-    /// The stack, outermost layer first.
+    /// The layer this stack adds to the one before it.
     pub name: &'static str,
-    /// The stack as the other crate builds it.
+    /// The stack built from the other crate's layers.
     pub theirs: Round,
-    /// The same stack with gateline's layer in it.
+    /// The same stack with gateline's layer swapped in.
     pub ours: Round,
 }
 
-/// Stacks that grow by a layer a line, each built both ways.
+/// Stacks that grow by one layer per row, each built both ways.
 pub struct Stacks {
-    /// What a word on the command line picks the table by.
+    /// The name the command line filters by.
     pub name: &'static str,
-    /// What an operation is, in a line.
+    /// One line describing the workload.
     pub about: &'static str,
-    /// The service with no layers: what a stack's cost is counted over.
+    /// The baseline: the bare service with no layers. Overhead is measured from it.
     pub floor: Round,
-    /// What the two columns are.
+    /// The two column headers: the other crate, then gateline.
     pub columns: (&'static str, &'static str),
+    /// One line saying which layers gateline replaces.
+    pub swap: &'static str,
     /// The stacks, each one layer more than the one before.
     pub pairs: Vec<Pair>,
 }
 
-/// The rounds of one row: nanoseconds for one operation, sorted, and the second number of
-/// each, sorted too.
+/// All rounds of one row: ns/op, sorted, and each round's second metric, also sorted.
 struct Sample {
     ns: Vec<f64>,
     also: Vec<f64>,
@@ -205,19 +207,19 @@ impl Sample {
         self.ns[self.ns.len() - 1]
     }
 
-    /// The median of the rounds' second numbers.
+    /// The median of the second metric.
     fn also(&self) -> f64 {
         self.also[self.also.len() / 2]
     }
 
-    /// Do the two samples' ranges overlap? Then neither is clearly the faster.
+    /// Whether the two samples' ranges overlap. If so, neither is clearly faster.
     fn overlaps(&self, other: &Sample) -> bool {
         self.least() <= other.most() && other.least() <= self.most()
     }
 }
 
-/// Run every row [`rounds`] times, going round the rows in turn so that each sees the same
-/// drift of the machine.
+/// Run every row [`rounds`] times, interleaving the rows so machine drift hits each one
+/// equally.
 fn sample(rounds_of: &[&Round]) -> Vec<Sample> {
     let mut samples: Vec<Vec<Measure>> = rounds_of.iter().map(|_| Vec::new()).collect();
     for _ in 0..rounds() {
@@ -237,9 +239,8 @@ fn sample(rounds_of: &[&Round]) -> Vec<Sample> {
         .collect()
 }
 
-/// How `theirs` stands against `ours`, both in nanoseconds and both over the same floor.
-/// About the same if their rounds overlap, which is `level`, or if they are within a
-/// twentieth of each other, which would read as 1.0x of something.
+/// `theirs` vs `ours`, both as ns of overhead over the same baseline. About the same if
+/// their ranges overlap (`level`) or they are within 5%, which would print as 1.0x.
 fn verdict(ours: f64, theirs: f64, level: bool) -> String {
     if level || ours <= 0.0 || theirs <= 0.0 || (theirs / ours).max(ours / theirs) < 1.05 {
         return String::from("about the same");
@@ -271,19 +272,19 @@ impl Table {
         println!("== {} ==", self.name);
         println!("   {}", self.about);
         println!();
-        let adds = if floor.is_some() { "it adds" } else { "" };
+        let overhead = if floor.is_some() { "overhead" } else { "" };
         let also = self.also.map(|what| format!("  {what:>18}"));
         println!(
-            "   {:<44} {:>8}  {:>15}  {:>8}{}   against gateline",
+            "   {:<44} {:>8}  {:>15}  {:>8}{}   vs gateline",
             "",
             "ns/op",
-            "least to most",
-            adds,
+            "min - max",
+            overhead,
             also.as_deref().unwrap_or("")
         );
         for (row, sample) in self.rows.iter().zip(&samples) {
             let mark = if row.side == Side::Gateline { ">" } else { " " };
-            let range = format!("{:.1} to {:.1}", sample.least(), sample.most());
+            let range = format!("{:.1} - {:.1}", sample.least(), sample.most());
             let (added, against) = match row.side {
                 Side::Floor => (String::new(), String::new()),
                 Side::Gateline => (format!("{:.1}", over(sample)), String::new()),
@@ -328,18 +329,19 @@ impl Stacks {
 
         println!("== {} ==", self.name);
         println!("   {}", self.about);
+        println!("   {}", self.swap);
         println!(
-            "   What a stack adds to the service alone, which is {floor:.1} ns, and what its \
-             last layer added."
+            "   Overhead vs the bare service ({floor:.1} ns/op): the whole stack, and the layer \
+             that row adds."
         );
         println!();
         println!(
-            "   {:<44} {:>26}  {:>26}   against gateline",
+            "   {:<44} {:>26}  {:>26}   vs gateline",
             "", self.columns.0, self.columns.1
         );
         println!(
             "   {:<44} {:>12} {:>13}  {:>12} {:>13}",
-            "the stack, outermost layer first", "adds", "last layer", "adds", "last layer"
+            "stack", "total", "this layer", "total", "this layer"
         );
         let (mut before_theirs, mut before_ours) = (0.0, 0.0);
         for (at, pair) in self.pairs.iter().enumerate() {
@@ -360,9 +362,9 @@ impl Stacks {
     }
 }
 
-/// What a bench prints: tables of rows, and tables of stacks.
+/// What a bench prints: a table of rows or a table of stacks.
 pub enum Comparison {
-    /// One workload, gateline's row beside the others'.
+    /// One workload: gateline's row and the rows it is compared with.
     Table(Table),
     /// Stacks of layers, each built both ways.
     Stacks(Stacks),
@@ -377,8 +379,8 @@ impl Comparison {
     }
 }
 
-/// Run the comparisons the command line picks, or all of them, and print each as it is done.
-/// `--list` prints their names and runs nothing.
+/// Run the comparisons the command line selects (all of them by default) and print each as it
+/// finishes. `--list` prints their names and runs nothing.
 pub fn run(title: &str, comparisons: Vec<Comparison>) {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--list") {
@@ -387,12 +389,12 @@ pub fn run(title: &str, comparisons: Vec<Comparison>) {
         }
         return;
     }
-    // Cargo passes `--bench` too; a table is picked by a word, not a flag.
+    // Cargo passes `--bench` too. Tables are filtered by plain words, not flags.
     let words: Vec<&String> = args.iter().filter(|arg| !arg.starts_with('-')).collect();
     println!("{title}");
     println!(
-        "Nanoseconds for one operation, the median of {} rounds: lower is better. {} runtime \
-         threads, {} operations a caller a round.",
+        "ns/op, median of {} rounds, lower is better. {} runtime threads, {} ops per caller \
+         per round.",
         rounds(),
         workers(),
         ops()
@@ -411,7 +413,7 @@ pub fn run(title: &str, comparisons: Vec<Comparison>) {
         }
     }
     if ran == 0 {
-        println!("No table is named that. The tables are:");
+        println!("No table matches. Available tables:");
         for comparison in &comparisons {
             println!("  {}", comparison.name());
         }

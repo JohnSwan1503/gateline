@@ -3,7 +3,7 @@ name = "gateline-compare"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "gateline beside what it would replace, each in the same loop"
+description = "gateline vs the crates it replaces, each on the same workload"
 
 [lib]
 bench = false

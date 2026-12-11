@@ -5,37 +5,37 @@
 //! pool decides who goes next. One admission decision does the work of a semaphore, a priority
 //! queue, a single-flight group and a batcher:
 //!
-//! - **Priority.** The most urgent work goes first, each priority has its share of the slots, and
-//!   background work is not starved: past the policy's starvation timeout it goes ahead of
-//!   interactive work.
-//! - **Weight.** Work may weigh more than one, and each priority stops being admitted at its
-//!   weight limit, so a few heavy jobs do not count the same as a few light ones.
-//! - **Sharing.** Identical requests, by key, coalesce into one group and read one response, in
-//!   place and uncopied. Distinct requests to the same key batch into one group with a response
-//!   each.
-//! - **Exclusion.** An exclusive job starts a drain: admission stops for all but what the policy
-//!   lets bypass it, the work in flight drains, the job runs, and the exclusive state ends.
-//! - **Shedding.** A floor holds back everything below a priority while it is raised, or
-//!   rejects it: what arrives is turned away where it arrives, and what waits is told so.
-//! - **Room.** A pool has room for so many requests at once, and each priority may use only so
-//!   much of it, so the most urgent work always has somewhere to wait.
+//! - **Priority.** The highest priority goes first, each priority has its own share of the
+//!   slots, and background work cannot starve: past the policy's starvation timeout it is
+//!   promoted ahead of interactive work.
+//! - **Weight.** A request can weigh more than one, and each priority stops being admitted at
+//!   its weight limit, so a few heavy jobs do not count the same as a few light ones.
+//! - **Sharing.** Identical requests (same key) coalesce into one group and read one response
+//!   in place, with no copy. Distinct requests with the same key batch into one group, with a
+//!   response each.
+//! - **Exclusion.** An exclusive job triggers a drain: admission stops for everything the
+//!   policy does not let bypass it, in-flight work finishes, the job runs alone, and admission
+//!   resumes.
+//! - **Shedding.** A raised floor holds back everything below a priority, or rejects it: new
+//!   arrivals are rejected immediately, and queued work is rejected by the scheduler.
+//! - **Headroom.** A pool tracks a bounded number of requests, and lower priorities can use
+//!   only part of that, so the highest-priority work always has room to queue.
 //!
 //! ## Three ways to run work
 //!
-//! - [`Pool::submit`] hands the pool a payload and returns a [`Ticket`]. The scheduler forms
-//!   groups and hands each to a dispatch closure, whose runner performs it and responds, through
-//!   a [`Job`]. For work that workers or connections perform.
-//! - [`Pool::acquire`] takes a slot for the caller to work under, as a semaphore permit is held,
-//!   but in priority order with everything else, and behind a drain. With room and nothing
-//!   waiting it is two atomic instructions, compiled into the caller, and never reaches the
-//!   scheduler.
-//!   [`Pool::acquire_owned`] is the same, for a permit that borrows nothing and so goes into a
-//!   spawned task.
-//! - [`Pool::enter`] is keyed work the callers run themselves: the first caller for a key leads
-//!   and runs it once for everyone waiting on that key, and the rest read its response. With
-//!   room, nothing waiting and no group open for its key, the caller leads at once, as an acquire
-//!   would, and never reaches the scheduler either. [`Pool::share`] takes the [`Entered`] for the
-//!   caller: it is handed a key and the work, and returns the response.
+//! - [`Pool::submit`] takes a payload and returns a [`Ticket`]. The scheduler forms groups and
+//!   passes each to a dispatch closure, whose runner does the work and responds through a
+//!   [`Job`]. For work done by workers or connections.
+//! - [`Pool::acquire`] takes a slot for the caller to work under, like a semaphore permit, but
+//!   in priority order with everything else, and behind a drain. Uncontended, it is two atomic
+//!   instructions inlined into the caller, and it never reaches the scheduler.
+//!   [`Pool::acquire_owned`] is the same with an owned permit, which borrows nothing and can
+//!   move into a spawned task.
+//! - [`Pool::enter`] is keyed work that callers run themselves: the first caller for a key
+//!   leads and runs it once for everyone waiting on that key, and the rest read its response.
+//!   Uncontended and with no group open for its key, the caller leads immediately, like an
+//!   acquire, and skips the scheduler too. [`Pool::share`] handles the [`Entered`] for the
+//!   caller: pass it a key and the work, and it returns the response.
 //!
 //! ## Example
 //!
@@ -70,8 +70,8 @@
 //! #     }
 //! # }
 //!
-//! // Four slots. The scheduler runs on a thread of its own, and hands each piece of work it
-//! // has a slot for to a runner.
+//! // 4 slots. The scheduler runs on its own thread and dispatches work to a runner as slots
+//! // free up.
 //! let (send, work) = mpsc::channel();
 //! let (pool, scheduler) = Pool::<String, usize>::builder(4).spawn_with(move |_pool, dispatch| {
 //!     let _ = send.send(dispatch);
@@ -80,7 +80,7 @@
 //!     let pool = pool.clone();
 //!     thread::spawn(move || {
 //!         for dispatch in work {
-//!             // The job holds the slot, and gives it back as it drops.
+//!             // The job holds the slot and releases it on drop.
 //!             let job = pool.job(dispatch);
 //!             for member in job.members() {
 //!                 if let Some(text) = member.payload() {
@@ -91,7 +91,7 @@
 //!     })
 //! };
 //!
-//! // A caller submits, and awaits its ticket on whatever executor it has.
+//! // A caller submits, then awaits its ticket on any executor.
 //! let ticket = pool.submit(Submission::new(Profile::write(), "hello".to_string()));
 //! let Outcome::Done(response) = block_on(ticket) else {
 //!     panic!("responded to")
@@ -104,46 +104,46 @@
 //! runner.join().unwrap();
 //! ```
 //!
-//! ## The parts
+//! ## Components
 //!
-//! - [`Pool`] is what callers and runners hold, and [`Scheduler`] is the one thread that forms
-//!   groups and finds a slot for whatever has to wait. [`Pool::builder`] makes both, with a
-//!   default for every setting, and can start the scheduler too; [`Pool::new`] takes each
-//!   setting as given.
-//! - [`driver`] runs the scheduler: on a thread, or, with the `tokio` feature, on a task. The
-//!   core itself never sleeps, spawns or reads a clock it was not handed; see
+//! - [`Pool`] is the handle callers and runners hold, and [`Scheduler`] is the single thread
+//!   that forms groups and finds a slot for whatever has to wait. [`Pool::builder`] creates
+//!   both, with a default for every setting, and can start the scheduler too; [`Pool::new`]
+//!   takes every setting explicitly.
+//! - [`driver`] runs the scheduler: on a thread, or on a task with the `tokio` feature. The
+//!   core itself never sleeps, spawns, or reads a clock it was not handed; see
 //!   [`Scheduler::tick`].
-//! - [`profile`] is the vocabulary work is described in, and [`Policy`] the knobs the scheduler
-//!   decides by: slots and weight by priority, starvation timeout, the coalesce window, the batch
-//!   linger, the exclusive state.
-//! - [`DynamicPool`] is one pool for work of many types: each call names what it returns, and
-//!   the same slots, in the same order, stand behind all of them. [`DynamicPool::try_share`]
-//!   runs work once for everyone who asks for it at once, and [`DynamicPool::try_batch`] gathers
-//!   the questions asked together into one run with a response for each.
-//! - With the `metrics` feature, `Pool::metrics` says what a pool has done so far, as a
-//!   `PoolMetrics`: what waits and at what priority, and how much was coalesced, batched,
-//!   rejected and turned away for want of room. Without the feature the pool keeps no counter.
+//! - [`profile`] is the vocabulary for describing work, and [`Policy`] holds the scheduler's
+//!   knobs: slots and weight per priority, the starvation timeout, the coalesce window, the
+//!   batch linger, the exclusive state.
+//! - [`DynamicPool`] is one pool for heterogeneous types: each call names its return type, and
+//!   all of them share the same slots in the same order. [`DynamicPool::try_share`] is
+//!   single-flight, and [`DynamicPool::try_batch`] batches concurrent requests into one run
+//!   with a response for each.
+//! - With the `metrics` feature, `Pool::metrics` returns a `PoolMetrics` snapshot: queue depth
+//!   by priority, plus coalesced, batched, rejected, and full counts. Without the feature the
+//!   pool keeps no counters.
 //!
-//! ## What it costs
+//! ## Performance
 //!
-//! Every table is sized when the pool is made, so a running pool allocates nothing, and neither
+//! Every table is sized when the pool is built, so a running pool never allocates, and neither
 //! the pool nor the scheduler takes a lock; the one driver that does, and the one wait under
-//! it, are in [`driver::tokio`](crate::driver). A submission is one index claim, a few stores, one
-//! push and one notification, or no notification if it finds no room while the scheduler sleeps,
-//! and the scheduler moves what it shares by single atomic instructions. A response is read where
-//! the runner put it, so `Res` need not be `Clone`. A [`DynamicPool`] allocates only for a payload
-//! or a response of more than three words, or one aligned more strictly than a word, which it
-//! boxes. `benches/primitives.rs` times each operation by itself, and the `compare` crate beside
-//! this one sets the pool against the crates it can stand in for.
+//! it, are in [`driver::tokio`](crate::driver). A submission is one index claim, a few stores,
+//! one push, and one notification (none if it finds no room while the scheduler sleeps), and
+//! the scheduler moves shared state with single atomic instructions. A response is read in
+//! place, so `Res` does not need to be `Clone`. A [`DynamicPool`] allocates only for a payload
+//! or response larger than three words, or aligned more strictly than a word, which it boxes.
+//! `benches/primitives.rs` times each operation in isolation, and the `compare` crate
+//! benchmarks the pool against the crates it replaces.
 //!
 //! ## Features
 //!
 //! - `tokio`: the task driver, [`driver::tokio`](crate::driver). Nothing else depends on tokio.
-//! - `tower`: the module `tower`, layers that take a slot for each request of a tower
-//!   service, or one for all that ask for the same thing at once. It depends on
-//!   `tower-layer`, `tower-service` and `pin-project-lite`.
-//! - `internals`: opens the crate's own modules to its benchmarks and layout tests. Not an API;
-//!   anything behind it may change without notice.
+//! - `tower`: the `tower` module, with layers that take a slot per request of a tower service,
+//!   or one slot for all concurrent requests with the same key. Depends on `tower-layer`,
+//!   `tower-service`, and `pin-project-lite`.
+//! - `internals`: exposes the crate's own modules to its benchmarks and layout tests. Not an
+//!   API; anything behind it may change without notice.
 
 // A loom build compiles the models and not the tests that use the test-only observers.
 #![cfg_attr(loom, allow(dead_code, unused_imports))]

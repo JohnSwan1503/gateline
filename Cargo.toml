@@ -7,6 +7,14 @@ edition = "2024"
 rust-version = "1.95"
 publish = false
 
+# The benches that set gateline beside other crates are a crate of their own, `compare`, so
+# that nothing here ever builds those crates: `cargo bench -p gateline-compare`.
+[workspace]
+members = ["compare"]
+# Copies of the tree that are built under `target`, to set one commit against another, are
+# packages of their own.
+exclude = ["target"]
+
 [features]
 # The tokio driver in `driver::tokio`. Nothing else pulls tokio in.
 tokio = ["dep:tokio"]
@@ -35,11 +43,6 @@ tower = { version = "0.5.3", features = ["util"] }
 name = "primitives"
 harness = false
 required-features = ["internals"]
-
-[[bench]]
-name = "workloads"
-harness = false
-required-features = ["tokio"]
 
 [[test]]
 name = "auto_traits"
@@ -74,14 +77,5 @@ required-features = ["tokio"]
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7"
 
-# What the pool is read against in `benches/workloads.rs`, in a build made with
-# `--cfg gateline_baselines`. No other build compiles them.
-[target.'cfg(gateline_baselines)'.dev-dependencies]
-async-lock = "3.5.0"
-asyncband = { version = "0.7.4", features = ["semaphore", "singleflight"] }
-dataloader = { version = "0.18.0", default-features = false, features = ["runtime-tokio"] }
-saa = "5.6.4"
-tower = { version = "0.5.3", features = ["limit"] }
-
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(gateline_probe)', 'cfg(gateline_baselines)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(gateline_probe)'] }

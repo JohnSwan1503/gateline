@@ -56,7 +56,7 @@ jobs:
       - run: rustup toolchain install
       # rustfmt.toml uses unstable options.
       - run: rustup toolchain install nightly --profile minimal --component rustfmt
-      - run: cargo +nightly fmt --check
+      - run: cargo +nightly fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --all-targets --features tower -- -D warnings
       - run: cargo clippy --all-targets --features tokio,tower,internals -- -D warnings
@@ -68,10 +68,9 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
       - run: cargo bench --features tokio,tower,internals --no-run
-      # The rows that read the pool against other crates build only under this cfg.
-      - run: cargo clippy --bench workloads --features tokio,tower -- -D warnings
-        env:
-          RUSTFLAGS: --cfg gateline_baselines
+      # The benches that set the pool beside other crates are a crate of their own, `compare`.
+      - run: cargo clippy -p gateline-compare --all-targets -- -D warnings
+      - run: cargo bench -p gateline-compare --no-run
 
   # The models of the words' interleavings: twelve minutes on the machine they were written
   # on. Neither `tokio` nor `tower`: tokio reads the cfg as its own and does not build under

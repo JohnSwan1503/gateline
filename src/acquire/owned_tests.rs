@@ -463,7 +463,13 @@ fn owned_permits_cross_threads_and_never_hold_more_than_the_slots() {
                 ][caller % 3];
                 for _ in 0..ROUNDS {
                     let mut acquire = pool.acquire_owned(Profile::write().with_priority(priority));
-                    let deadline = Instant::now() + Duration::from_secs(10);
+                    // Under Miri the clock moves with the code that runs, the driver's spin
+                    // included, and the caller at background priority waits most of the test
+                    // for its turn: five to ten of Miri's seconds, in six runs of this test
+                    // alone, where it waits a little over the starvation timeout on a
+                    // processor. So there a grant is given as long as quiescence is, below.
+                    let patience = if cfg!(miri) { 600 } else { 10 };
+                    let deadline = Instant::now() + Duration::from_secs(patience);
                     let permit = loop {
                         if let Poll::Ready(permit) = acquire.poll(&mut cx) {
                             break permit.expect("nothing here is rejected");

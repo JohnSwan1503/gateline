@@ -1031,7 +1031,10 @@ fn callers_that_wait_as_sole_waiter_and_give_up(
                         }
                         _ => {}
                     }
-                    let deadline = Instant::now() + Duration::from_secs(20);
+                    // Longer under Miri, whose clock moves with the code that runs; see
+                    // `owned_permits_cross_threads_and_never_hold_more_than_the_slots`.
+                    let patience = if cfg!(miri) { 600 } else { 20 };
+                    let deadline = Instant::now() + Duration::from_secs(patience);
                     let permit = loop {
                         if let Poll::Ready(permit) = acquire.poll(&mut cx) {
                             break permit.expect("nothing here is rejected");

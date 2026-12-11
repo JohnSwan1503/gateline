@@ -696,7 +696,10 @@ fn work_arriving_while_the_floor_goes_up_and_down_is_answered_one_way_or_the_oth
                     ][caller];
                     for payload in 0..rounds {
                         let mut ticket = submitted(pool, priority, payload);
-                        let deadline = Instant::now() + Duration::from_secs(20);
+                        // Longer under Miri, whose clock moves with the code that runs; see
+                        // `owned_permits_cross_threads_and_never_hold_more_than_the_slots`.
+                        let patience = if cfg!(miri) { 600 } else { 20 };
+                        let deadline = Instant::now() + Duration::from_secs(patience);
                         let outcome = loop {
                             if let Poll::Ready(outcome) = ticket.poll(&mut cx) {
                                 break outcome;

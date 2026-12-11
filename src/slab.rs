@@ -158,6 +158,14 @@ impl<T> Slab<T> {
         if self.claimed[word].0.fetch_or(mask, Ordering::AcqRel) & mask == 0 {
             return Some(home);
         }
+        self.claim_past(home)
+    }
+
+    /// [`claim_from`](Slab::claim_from), for a thread that found its home taken. Out of line,
+    /// so that the claim of a home that is free is all [`claim_home`](Slab::claim_home)
+    /// compiles into its caller.
+    #[inline(never)]
+    fn claim_past(&self, home: u16) -> Option<u16> {
         self.claim_from(home)
     }
 
@@ -285,13 +293,19 @@ impl<T> Slab<T> {
             let kept = &homes[self.id & 3];
             match kept.get() {
                 (slab, home) if slab == self.id => home,
-                _ => {
-                    let home = self.home_of(thread_ordinal());
-                    kept.set((self.id, home));
-                    home
-                }
+                _ => self.find_home(kept),
             }
         })
+    }
+
+    /// Work this thread's home out and keep it in `kept`: a thread's first claim from this
+    /// slab, or its first since it claimed from another of the same low bits.
+    #[cold]
+    #[inline(never)]
+    fn find_home(&self, kept: &Cell<(usize, u16)>) -> u16 {
+        let home = self.home_of(thread_ordinal());
+        kept.set((self.id, home));
+        home
     }
 
     /// The home of the thread numbered `ordinal`; see [`home`](Slab::home).
@@ -333,11 +347,19 @@ impl<T> Slab<T> {
     /// this thread's home, so its next [`claim_home`](Slab::claim_home) tries it first. A
     /// task that holds an index across an await leaves its thread's home taken, and the tasks
     /// that run there meanwhile scan for another; the index a thread has just given back is
-    /// the one it knows is free. One thread-local store beside the `fetch_and`.
+    /// the one it knows is free. One thread-local read beside the `fetch_and`, and a store
+    /// only if the home changes: a thread that takes and gives back the same index over and
+    /// over writes nothing there, so its next claim does not wait on this give-back to know
+    /// where to look.
     #[inline]
     pub fn release_home(&self, index: u16) {
         self.release(index);
-        HOMES.with(|homes| homes[self.id & 3].set((self.id, index)));
+        HOMES.with(|homes| {
+            let kept = &homes[self.id & 3];
+            if kept.get() != (self.id, index) {
+                kept.set((self.id, index));
+            }
+        });
     }
 
     /// How many indices are claimed, as near as a look at each bitmap word in turn can say

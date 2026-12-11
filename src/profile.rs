@@ -240,6 +240,7 @@ impl Profile {
 
     /// A brief hold that shares nothing, at `priority`: what the four profiles named for a
     /// priority are, and what a [`Priority`] turns into.
+    #[inline]
     const fn at(priority: Priority) -> Profile {
         Profile::new(Access::Read, Hold::Brief, Sharing::Unshared, priority)
     }
@@ -327,21 +328,25 @@ impl Profile {
 // Getters
 impl Profile {
     /// What the work does to the resource.
+    #[inline]
     pub const fn access(&self) -> Access {
         self.access
     }
 
     /// How long it keeps its slot.
+    #[inline]
     pub const fn hold(&self) -> Hold {
         self.hold
     }
 
     /// What it may share a group with.
+    #[inline]
     pub const fn sharing(&self) -> Sharing {
         self.sharing
     }
 
     /// How soon it needs a slot.
+    #[inline]
     pub const fn priority(&self) -> Priority {
         self.priority
     }

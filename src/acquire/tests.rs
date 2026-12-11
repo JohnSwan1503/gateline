@@ -808,3 +808,97 @@ fn an_overdue_background_group_holds_back_interactive_acquires_only_when_next_in
     tick(&mut scheduler);
     assert_eq!(pool.status(), crate::status::PoolStatus::new(8));
 }
+
+/// A permit and an acquire are each a pointer and a word, which is what lets a caller with
+/// room take a slot and give it back in registers; see [`RawPermit`]. A field added to either
+/// puts them back in memory, and costs every such caller a few nanoseconds.
+#[test]
+fn a_permit_and_an_acquire_are_two_words_each() {
+    use core::mem::size_of;
+    let two_words = 2 * size_of::<usize>();
+    assert_eq!(size_of::<Permit<'static, Req, Res>>(), two_words);
+    assert_eq!(size_of::<Option<Permit<'static, Req, Res>>>(), two_words);
+    assert_eq!(size_of::<Acquire<'static, Req, Res>>(), two_words);
+    assert_eq!(size_of::<RawPermit>(), size_of::<u64>());
+    assert_eq!(size_of::<RawAcquire>(), size_of::<u64>());
+}
+
+#[test]
+fn a_permits_word_keeps_what_gives_the_slot_back() {
+    // A slot the fast path took: the slot and its weight, at their widest.
+    for (slot, weight) in [(1, 1), (7, 300), (u16::MAX, u16::MAX), (u16::MAX, 0)] {
+        let taken = RawPermit::taken(slot, weight);
+        assert!(!taken.is_granted());
+        assert_eq!((taken.slot(), taken.weight()), (slot, weight));
+        assert_eq!(taken.dispatch(), None);
+    }
+    // A dispatch the scheduler granted: every field of it, each way round.
+    for exclusive in [false, true] {
+        for bypass in [false, true] {
+            for (group, slot, leader) in [(1, 2, 3), (u16::MAX, 1, 2), (1, u16::MAX, u16::MAX)] {
+                let dispatch = Dispatch {
+                    group,
+                    slot,
+                    leader,
+                    last: leader,
+                    exclusive,
+                    bypass,
+                };
+                let granted = RawPermit::granted(&dispatch);
+                assert!(granted.is_granted());
+                assert_eq!(granted.slot(), slot);
+                assert_eq!(granted.dispatch(), Some(dispatch));
+            }
+        }
+    }
+}
+
+#[test]
+fn an_acquires_word_says_what_it_holds_or_waits_for() {
+    // A slot the fast path took, at its widest: polled out, it is the permit's own word.
+    for (slot, weight) in [(1, 1), (u16::MAX, u16::MAX)] {
+        let ready = RawAcquire::ready(slot, weight);
+        assert_eq!(ready.permit(), Some(RawPermit::taken(slot, weight)));
+        assert_eq!((ready.index(), ready.unqueued()), (0, Unqueued::None));
+    }
+    // A request that waits.
+    for index in [1, u16::MAX] {
+        let waiting = RawAcquire::waiting(index);
+        assert_eq!(waiting.permit(), None);
+        assert_eq!(
+            (waiting.index(), waiting.unqueued()),
+            (index, Unqueued::None)
+        );
+    }
+    // Neither, and why; and nothing at all.
+    for (state, why) in [
+        (RawAcquire::FULL, Unqueued::Full),
+        (RawAcquire::REJECTED, Unqueued::Rejected),
+        (RawAcquire::RESOLVED, Unqueued::None),
+    ] {
+        assert_eq!(state.permit(), None);
+        assert_eq!((state.index(), state.unqueued()), (0, why));
+    }
+    assert!(RawAcquire::FULL != RawAcquire::REJECTED);
+    assert!(RawAcquire::FULL != RawAcquire::RESOLVED);
+}
+
+#[test]
+fn an_acquire_dropped_unpolled_gives_back_the_slot_the_fast_path_took() {
+    let (pool, _scheduler) = pool(2);
+    let unpolled = pool.acquire_weighted(Profile::write(), 3);
+    assert_eq!((unpolled.index(), pool.status().busy()), (0, 1));
+    assert_eq!(pool.status().weight(), 3);
+    drop(unpolled);
+    assert_eq!((pool.status().busy(), pool.status().weight()), (0, 0));
+    // And once polled out, the permit has the slot and the acquire nothing: its drop gives
+    // nothing back a second time.
+    let mut acquire = pool.acquire(Profile::write());
+    let Poll::Ready(Ok(permit)) = acquire.poll(&mut Context::from_waker(Waker::noop())) else {
+        panic!("room")
+    };
+    drop(acquire);
+    assert_eq!(pool.status().busy(), 1, "the permit still holds it");
+    drop(permit);
+    assert_eq!(pool.status().busy(), 0);
+}

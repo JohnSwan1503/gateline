@@ -586,12 +586,14 @@ impl DynamicPool {
 
     /// A permit for one slot; see [`Pool::acquire`]. A permit carries nothing, so it is the
     /// same permit whatever the pool carries.
+    #[inline]
     pub fn acquire(&self, profile: Profile) -> Acquire<'_, Erased, Erased> {
         self.inner.acquire(profile)
     }
 
     /// [`acquire`](DynamicPool::acquire), for work that weighs `weight` rather than one; see
     /// [`Pool::acquire_weighted`].
+    #[inline]
     pub fn acquire_weighted(&self, profile: Profile, weight: u16) -> Acquire<'_, Erased, Erased> {
         self.inner.acquire_weighted(profile, weight)
     }
@@ -1220,6 +1222,7 @@ impl<Req, Res> Pool<Req, Res> {
     /// };
     /// assert_eq!(permit.slot(), 1);
     /// ```
+    #[inline(always)]
     pub fn acquire(&self, profile: Profile) -> Acquire<'_, Req, Res> {
         self.acquire_weighted(profile, 1)
     }
@@ -1265,16 +1268,36 @@ impl<Req, Res> Pool<Req, Res> {
     /// assert_eq!(pool.status().weight(), 0);
     /// assert!(pool.acquire(Profile::write()).poll(&mut cx).is_ready());
     /// ```
+    // Always inline, as `acquire` is: what is left here is the take that finds room, a
+    // `fetch_add` and a `fetch_or` and what decides them, and in the caller it is compiled with
+    // the profile it was asked for and the poll and the drop that follow, in registers.
+    // Everything else an acquire may do is a call from here.
+    #[inline(always)]
     pub fn acquire_weighted(&self, profile: Profile, weight: u16) -> Acquire<'_, Req, Res> {
-        let shared = &*self.shared;
-        let owed = match acquire::take(shared, profile, weight) {
+        match acquire::take(&self.shared, profile, weight) {
             Ok(slot) => {
                 probe!(AcquireFast);
-                return Acquire::ready(self, slot, weight);
+                Acquire::ready(self, slot, weight)
             }
-            Err(failed) if failed.rejected => return self.acquire_rejected(failed.owed),
-            Err(failed) => failed.owed,
-        };
+            Err(failed) => self.acquire_queued(profile, weight, failed),
+        }
+    }
+
+    /// An acquire the fast path took no slot for: it waits as the sole waiter or with the
+    /// scheduler, or is told the pool is full or shedding. Out of line, so that the take
+    /// before it is all a caller with room compiles in.
+    #[inline(never)]
+    fn acquire_queued(
+        &self,
+        profile: Profile,
+        weight: u16,
+        failed: acquire::TakeFailed,
+    ) -> Acquire<'_, Req, Res> {
+        let shared = &*self.shared;
+        if failed.rejected {
+            return self.acquire_rejected(failed.owed);
+        }
+        let owed = failed.owed;
         probe!(AcquireQueued);
         let Some(index) = shared.claim_request(profile.priority()) else {
             // The notification the fast path's undo owed, with no submission to make it; the caller

@@ -791,21 +791,40 @@ pub(crate) fn take<Req, Res>(
     }
     let limit = shared.published.limit(priority);
     if let Err(undone) = shared.status.take_fast(priority, weight, limit) {
-        return Err(TakeFailed {
-            owed: owed(shared, undone, weight),
-            // The byte first: it is down unless the pool sheds, and then the word that
-            // refused the take is not looked at again.
-            rejected: shared.sheds(priority) && priority < undone.floor(),
-        });
+        return Err(refused(shared, undone, priority, weight));
     }
     match shared.slots.claim_home() {
         Some(slot) => Ok(slot),
-        // Counted, but no index free at this instant: a releaser between its two moves. Give
-        // the count back, and queue.
-        None => Err(TakeFailed {
-            owed: owed(shared, shared.status.release(weight), weight),
-            rejected: false,
-        }),
+        None => Err(found_no_index(shared, weight)),
+    }
+}
+
+/// What a take the pool status refused tells its caller; `undone` is the word the undo
+/// returned. Out of line, with [`found_no_index`]: what is left of [`take`] is the take that
+/// finds room, which is all its caller compiles in.
+#[inline(never)]
+fn refused<Req, Res>(
+    shared: &Shared<Req, Res>,
+    undone: PoolStatus,
+    priority: Priority,
+    weight: u16,
+) -> TakeFailed {
+    TakeFailed {
+        owed: owed(shared, undone, weight),
+        // The byte first: it is down unless the pool sheds, and then the word that refused
+        // the take is not looked at again.
+        rejected: shared.sheds(priority) && priority < undone.floor(),
+    }
+}
+
+/// Counted, but no index free at this instant: a releaser between its two moves. Give the
+/// count back, and queue.
+#[cold]
+#[inline(never)]
+fn found_no_index<Req, Res>(shared: &Shared<Req, Res>, weight: u16) -> TakeFailed {
+    TakeFailed {
+        owed: owed(shared, shared.status.release(weight), weight),
+        rejected: false,
     }
 }
 
@@ -828,8 +847,15 @@ pub(crate) struct TakeFailed {
 #[inline]
 fn give_back<Req, Res>(shared: &Shared<Req, Res>, slot: u16, weight: u16) {
     if hand_back(shared, slot, weight).is_some_and(|prior| owed(shared, prior, weight)) {
-        shared.notify_as(Notifier::RunsOn);
+        notify_owed(shared);
     }
+}
+
+/// The notification a give-back owes, by a caller that runs on. Out of line: a give-back that
+/// owes none, as one beside nothing that waits, compiles in nothing of it.
+#[inline(never)]
+fn notify_owed<Req, Res>(shared: &Shared<Req, Res>) {
+    shared.notify_as(Notifier::RunsOn);
 }
 
 /// An ordinary slot and the `weight` it was taken with go back: on to the sole waiter, if
@@ -1757,7 +1783,10 @@ fn owed_by(
 
 /// [`wanted`], once the word says the scheduler may be waiting: an active exclusive state, or a
 /// marked rank the slot and the weight would let through under the limit `published` holds for it.
-#[inline]
+///
+/// Out of line: [`wanted`]'s one test of the word is all that a give-back beside nothing that
+/// waits compiles in.
+#[inline(never)]
 pub(crate) fn wanted_under(prior: PoolStatus, weight: u16, published: &PublishedPolicy) -> bool {
     if prior.exclusive().is_active() {
         return true;
@@ -1926,100 +1955,176 @@ fn withdraw<Req, Res>(shared: &Shared<Req, Res>, index: u16) -> bool {
 #[must_use = "dropping a permit gives its slot back at once"]
 pub struct Permit<'a, Req = (), Res = ()> {
     shared: &'a Shared<Req, Res>,
-    slot: u16,
-    /// What the fast path took the slot with, to give back with it. A granted group's weight is
-    /// in its group word.
-    weight: u16,
-    /// The dispatch the scheduler granted, led by the caller's own request; `None` if the
-    /// fast path took the slot.
-    granted: Option<Dispatch>,
+    /// The slot, and what gives it back.
+    held: RawPermit,
+}
+
+/// What a [`Permit`] holds beside its borrow of the pool, in one word: the permit is then a
+/// pointer and a word, and is made, handed over and dropped in two registers, with nothing
+/// written to memory for a caller that takes a slot and gives it back.
+///
+/// The slot, always. For a slot the fast path took, or one handed on with no group, the weight
+/// it was taken with, to give back with it. For a dispatch the scheduler granted, its group
+/// and its leader, the caller's own request, and whether it is exclusive or bypasses; its
+/// weight is in its group word. Such a group has one member: nobody joins an acquire's.
+///
+/// It is also a permit with its borrow taken off, for a holder that owns its pool handle and
+/// so cannot also borrow it, as an [`OwnedPermit`] does. The slot stays held until the permit
+/// is put back together, by [`Permit::from_raw`], and dropped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RawPermit(u64);
+
+impl RawPermit {
+    /// The scheduler granted it: a group to complete. Clear for a slot to give back.
+    const GRANTED: u64 = 1;
+    const EXCLUSIVE: u64 = 1 << 1;
+    const BYPASS: u64 = 1 << 2;
+    // Bits 3 to 15 are clear: an [`Acquire`] that holds a slot keeps this word with its own
+    // mark there.
+    const SLOT: u32 = 16;
+    /// The weight of a slot to give back, or the group of a dispatch to complete.
+    const WEIGHT_OR_GROUP: u32 = 32;
+    const LEADER: u32 = 48;
+
+    /// A slot the fast path took with `weight`, or one handed on.
+    #[inline(always)]
+    const fn taken(slot: u16, weight: u16) -> RawPermit {
+        RawPermit((slot as u64) << Self::SLOT | (weight as u64) << Self::WEIGHT_OR_GROUP)
+    }
+
+    /// A dispatch the scheduler granted an acquire.
+    fn granted(dispatch: &Dispatch) -> RawPermit {
+        debug_assert_eq!(
+            dispatch.last, dispatch.leader,
+            "nobody joins an acquire's group"
+        );
+        RawPermit(
+            Self::GRANTED
+                | if dispatch.exclusive {
+                    Self::EXCLUSIVE
+                } else {
+                    0
+                }
+                | if dispatch.bypass { Self::BYPASS } else { 0 }
+                | u64::from(dispatch.slot) << Self::SLOT
+                | u64::from(dispatch.group) << Self::WEIGHT_OR_GROUP
+                | u64::from(dispatch.leader) << Self::LEADER,
+        )
+    }
+
+    #[inline(always)]
+    const fn slot(self) -> u16 {
+        (self.0 >> Self::SLOT) as u16
+    }
+
+    #[inline(always)]
+    const fn is_granted(self) -> bool {
+        self.0 & Self::GRANTED != 0
+    }
+
+    /// The weight a slot to give back was taken with.
+    #[inline(always)]
+    const fn weight(self) -> u16 {
+        (self.0 >> Self::WEIGHT_OR_GROUP) as u16
+    }
+
+    /// The dispatch the scheduler granted, if it granted one.
+    fn dispatch(self) -> Option<Dispatch> {
+        let leader = (self.0 >> Self::LEADER) as u16;
+        self.is_granted().then_some(Dispatch {
+            group: (self.0 >> Self::WEIGHT_OR_GROUP) as u16,
+            slot: self.slot(),
+            leader,
+            last: leader,
+            exclusive: self.0 & Self::EXCLUSIVE != 0,
+            bypass: self.0 & Self::BYPASS != 0,
+        })
+    }
 }
 
 impl<'a, Req, Res> Permit<'a, Req, Res> {
+    /// The slot held, `1..=slots`: which connection, say, the work goes through. No other
+    /// permit or runner holds it until this one drops.
+    #[inline]
+    pub fn slot(&self) -> u16 {
+        self.held.slot()
+    }
+
+    /// A slot the fast path took with `weight`, for a test that takes one by hand.
+    #[cfg(test)]
     fn fast(shared: &'a Shared<Req, Res>, slot: u16, weight: u16) -> Permit<'a, Req, Res> {
         Permit {
             shared,
-            slot,
-            weight,
-            granted: None,
+            held: RawPermit::taken(slot, weight),
         }
-    }
-
-    fn granted(shared: &'a Shared<Req, Res>, dispatch: Dispatch) -> Permit<'a, Req, Res> {
-        Permit {
-            shared,
-            slot: dispatch.slot,
-            weight: 0,
-            granted: Some(dispatch),
-        }
-    }
-
-    /// The slot held, `1..=slots`: which connection, say, the work goes through. No other
-    /// permit or runner holds it until this one drops.
-    pub fn slot(&self) -> u16 {
-        self.slot
     }
 
     /// Did the scheduler grant this permit, rather than the fast path take it?
     #[cfg(test)]
     pub(crate) fn queued(&self) -> bool {
-        self.granted.is_some()
+        self.held.is_granted()
     }
 
     #[cfg(test)]
     pub(crate) fn exclusive(&self) -> bool {
-        self.granted.is_some_and(|dispatch| dispatch.exclusive)
+        self.held
+            .dispatch()
+            .is_some_and(|dispatch| dispatch.exclusive)
     }
 
     #[cfg(test)]
     pub(crate) fn bypass(&self) -> bool {
-        self.granted.is_some_and(|dispatch| dispatch.bypass)
+        self.held.dispatch().is_some_and(|dispatch| dispatch.bypass)
     }
 }
 
 impl<Req, Res> Drop for Permit<'_, Req, Res> {
+    #[inline]
     fn drop(&mut self) {
-        let shared = self.shared;
-        match self.granted {
-            None => give_back(shared, self.slot, self.weight),
-            Some(dispatch) => {
-                // Out of the request first: the group stands until the scheduler retires it, so
-                // the index is not freed under the complete, and the finish then finds nobody
-                // reading and frees it without waking a caller that has moved on.
-                leave(shared, dispatch.leader);
-                complete(shared, &dispatch, Notifier::RunsOn);
-            }
+        let held = self.held;
+        if held.is_granted() {
+            complete_granted(self.shared, held);
+        } else {
+            give_back(self.shared, held.slot(), held.weight());
         }
     }
 }
 
+/// A permit the scheduler granted is dropped: its group is completed. Out of line, so that a
+/// permit the fast path took drops into its caller, which is a give-back.
+#[inline(never)]
+fn complete_granted<Req, Res>(shared: &Shared<Req, Res>, held: RawPermit) {
+    let Some(dispatch) = held.dispatch() else {
+        return;
+    };
+    // Out of the request first: the group stands until the scheduler retires it, so the index
+    // is not freed under the complete, and the finish then finds nobody reading and frees it
+    // without waking a caller that has moved on.
+    leave(shared, dispatch.leader);
+    complete(shared, &dispatch, Notifier::RunsOn);
+}
+
 impl<Req, Res> fmt::Debug for Permit<'_, Req, Res> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.held, f)
+    }
+}
+
+impl fmt::Debug for RawPermit {
+    /// As the permit it is of.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Permit")
-            .field("slot", &self.slot)
-            .field("queued", &self.granted.is_some())
+            .field("slot", &self.slot())
+            .field("queued", &self.is_granted())
             .finish()
     }
 }
 
-/// A [`Permit`] with its borrow of the pool taken off: what it holds, as plain data, for a
-/// holder that owns its pool handle and so cannot also borrow it, as an [`OwnedPermit`] does.
-/// The slot stays held until the permit is put back together, by [`Permit::from_raw`], and
-/// dropped.
-pub(crate) struct RawPermit {
-    slot: u16,
-    weight: u16,
-    granted: Option<Dispatch>,
-}
-
 impl<'a, Req, Res> Permit<'a, Req, Res> {
     /// Take the borrow off. Nothing is given back: whoever has the raw permit owes it.
+    #[inline]
     pub(crate) fn into_raw(self) -> RawPermit {
-        let raw = RawPermit {
-            slot: self.slot,
-            weight: self.weight,
-            granted: self.granted,
-        };
+        let raw = self.held;
         core::mem::forget(self);
         raw
     }
@@ -2031,35 +2136,95 @@ impl<'a, Req, Res> Permit<'a, Req, Res> {
     /// `raw` came from [`into_raw`](Permit::into_raw) on a permit of `pool`, and is put back
     /// together once: a permit made twice gives its slot back twice, and one of another pool
     /// gives back a slot nobody took.
+    #[inline]
     pub(crate) unsafe fn from_raw(
         pool: &'a Pool<Req, Res>,
         raw: RawPermit,
     ) -> Permit<'a, Req, Res> {
         Permit {
             shared: pool.shared(),
-            slot: raw.slot,
-            weight: raw.weight,
-            granted: raw.granted,
+            held: raw,
         }
     }
 }
 
-/// An [`Acquire`] with its borrow of the pool taken off, as a [`RawPermit`] is a permit's.
-pub(crate) struct RawAcquire {
-    ready: Option<RawPermit>,
-    index: u16,
-    unqueued: Unqueued,
+/// What an [`Acquire`] has or waits for beside its borrow of the pool, in one word, as a
+/// [`RawPermit`] is a permit's: the acquire is then a pointer and a word too, and one the
+/// fast path took a slot for is made and polled out in registers.
+///
+/// A slot the fast path took, as the permit's own word with a mark on it; or the request
+/// that waits, with the scheduler or as the sole waiter; or why there is neither, for the
+/// first poll to say; or nothing, once it resolved.
+///
+/// It is also an acquire with its borrow taken off, as a [`RawPermit`] is a permit's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RawAcquire(u64);
+
+impl RawAcquire {
+    /// It resolved, or gave up: it holds nothing and waits for nothing.
+    const RESOLVED: RawAcquire = RawAcquire(0);
+    /// The pool had no room for its request to wait.
+    const FULL: RawAcquire = RawAcquire(Self::UNQUEUED);
+    /// The pool was shedding work of its priority.
+    const REJECTED: RawAcquire = RawAcquire(Self::UNQUEUED | 1 << Self::INDEX);
+
+    // The marks, in bits a permit's word leaves clear.
+    /// The rest is a [`RawPermit`]: a slot the fast path took.
+    const READY: u64 = 1 << 3;
+    /// The rest is the index of a request that waits.
+    const WAITING: u64 = 1 << 4;
+    /// Neither: the rest says why.
+    const UNQUEUED: u64 = 1 << 5;
+    const INDEX: u32 = 16;
+
+    #[inline(always)]
+    const fn ready(slot: u16, weight: u16) -> RawAcquire {
+        RawAcquire(RawPermit::taken(slot, weight).0 | Self::READY)
+    }
+
+    #[inline(always)]
+    const fn waiting(index: u16) -> RawAcquire {
+        RawAcquire((index as u64) << Self::INDEX | Self::WAITING)
+    }
+
+    /// The slot the fast path took, if it took one and it has not been polled out.
+    #[inline(always)]
+    const fn permit(self) -> Option<RawPermit> {
+        if self.0 & Self::READY != 0 {
+            Some(RawPermit(self.0 & !Self::READY))
+        } else {
+            None
+        }
+    }
+
+    /// The request that waits, or zero.
+    #[inline(always)]
+    const fn index(self) -> u16 {
+        if self.0 & Self::WAITING != 0 {
+            (self.0 >> Self::INDEX) as u16
+        } else {
+            0
+        }
+    }
+
+    /// Why there is neither a slot nor a request, if the caller has not been told yet.
+    fn unqueued(self) -> Unqueued {
+        if self == Self::FULL {
+            Unqueued::Full
+        } else if self == Self::REJECTED {
+            Unqueued::Rejected
+        } else {
+            Unqueued::None
+        }
+    }
 }
 
 impl<'a, Req, Res> Acquire<'a, Req, Res> {
     /// Take the borrow off. Nothing is given up: the request keeps its place, and whoever has
     /// the raw acquire owes its poll or its drop.
-    pub(crate) fn into_raw(mut self) -> RawAcquire {
-        let raw = RawAcquire {
-            ready: self.ready.take().map(Permit::into_raw),
-            index: self.index,
-            unqueued: self.unqueued,
-        };
+    #[inline]
+    pub(crate) fn into_raw(self) -> RawAcquire {
+        let raw = self.state;
         core::mem::forget(self);
         raw
     }
@@ -2069,20 +2234,14 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
     /// ## Safety
     ///
     /// `raw` came from [`into_raw`](Acquire::into_raw) on an acquire of `pool`, and is put back
-    /// together once: the request it names has one poller, and is given up once.
+    /// together once: the request it names has one poller, and is given up once, and a slot
+    /// it holds is given back once.
+    #[inline]
     pub(crate) unsafe fn from_raw(
         pool: &'a Pool<Req, Res>,
         raw: RawAcquire,
     ) -> Acquire<'a, Req, Res> {
-        Acquire {
-            pool,
-            // SAFETY: a raw permit inside a raw acquire came from that acquire's own, of `pool`.
-            ready: raw
-                .ready
-                .map(|permit| unsafe { Permit::from_raw(pool, permit) }),
-            index: raw.index,
-            unqueued: raw.unqueued,
-        }
+        Acquire { pool, state: raw }
     }
 }
 
@@ -2118,30 +2277,31 @@ pub(crate) enum Unqueued {
 #[must_use = "an acquire does nothing unless polled; dropping it gives up"]
 pub struct Acquire<'a, Req = (), Res = ()> {
     pool: &'a Pool<Req, Res>,
-    /// What the fast path took, until it is polled out.
-    ready: Option<Permit<'a, Req, Res>>,
-    /// The request that waits, with the scheduler or as the sole waiter, or zero.
-    index: u16,
-    /// Why there is neither, if the caller has not been told yet.
-    unqueued: Unqueued,
+    /// What the fast path took, until it is polled out; or the request that waits; or why
+    /// there is neither, until the caller is told.
+    state: RawAcquire,
+}
+
+/// What a poll of an acquire that waits finds.
+enum Polled {
+    Pending,
+    Permit(RawPermit),
+    Failed(Error),
 }
 
 impl<'a, Req, Res> Acquire<'a, Req, Res> {
+    #[inline(always)]
     pub(crate) fn ready(pool: &'a Pool<Req, Res>, slot: u16, weight: u16) -> Acquire<'a, Req, Res> {
         Acquire {
             pool,
-            ready: Some(Permit::fast(pool.shared(), slot, weight)),
-            index: 0,
-            unqueued: Unqueued::None,
+            state: RawAcquire::ready(slot, weight),
         }
     }
 
     pub(crate) fn queued(pool: &'a Pool<Req, Res>, index: u16) -> Acquire<'a, Req, Res> {
         Acquire {
             pool,
-            ready: None,
-            index,
-            unqueued: Unqueued::None,
+            state: RawAcquire::waiting(index),
         }
     }
 
@@ -2152,9 +2312,7 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
         pool.shared().metrics.full();
         Acquire {
             pool,
-            ready: None,
-            index: 0,
-            unqueued: Unqueued::Full,
+            state: RawAcquire::FULL,
         }
     }
 
@@ -2165,22 +2323,20 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
         pool.shared().metrics.rejected();
         Acquire {
             pool,
-            ready: None,
-            index: 0,
-            unqueued: Unqueued::Rejected,
+            state: RawAcquire::REJECTED,
         }
     }
 
     /// The request that waits, or zero if the fast path took a slot.
     #[cfg(test)]
     pub(crate) fn index(&self) -> u16 {
-        self.index
+        self.state.index()
     }
 
     /// Did the pool have no room for the request to wait, which the first poll is yet to say?
     #[cfg(test)]
     pub(crate) fn is_full(&self) -> bool {
-        self.unqueued == Unqueued::Full
+        self.state == RawAcquire::FULL
     }
 
     /// Register the waker, then read the grant, then the state, in that order, so a grant or
@@ -2190,11 +2346,26 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
     /// ## Panics
     ///
     /// Panics if polled again after it resolved.
+    #[inline]
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Permit<'a, Req, Res>, Error>> {
-        if let Some(permit) = self.ready.take() {
-            return Poll::Ready(Ok(permit));
+        let shared = self.pool.shared();
+        if let Some(held) = self.state.permit() {
+            self.state = RawAcquire::RESOLVED;
+            return Poll::Ready(Ok(Permit { shared, held }));
         }
-        let index = self.index;
+        match self.poll_waiting(cx) {
+            Polled::Pending => Poll::Pending,
+            Polled::Permit(held) => Poll::Ready(Ok(Permit { shared, held })),
+            Polled::Failed(error) => Poll::Ready(Err(error)),
+        }
+    }
+
+    /// [`poll`](Acquire::poll), of an acquire the fast path took no slot for. Out of line, so
+    /// that polling one it did take a slot for is a move of the permit, in the caller; and
+    /// what it finds is a few words, so that the caller keeps nothing in memory for it.
+    #[inline(never)]
+    fn poll_waiting(&mut self, cx: &mut Context<'_>) -> Polled {
+        let index = self.state.index();
         if index == 0 {
             return self.unqueued();
         }
@@ -2204,31 +2375,31 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
         unsafe { node.register(cx.waker()) };
         match node.grant().taken(index) {
             Some(Granted::Group(dispatch)) => {
-                self.index = 0;
-                return Poll::Ready(Ok(Permit::granted(shared, dispatch)));
+                self.state = RawAcquire::RESOLVED;
+                return Polled::Permit(RawPermit::granted(&dispatch));
             }
             Some(Granted::Slot(slot)) => {
                 // Handed on by whoever gave it back, or over by the scheduler. No group
                 // stands and the scheduler never attached the request, so it is over here and
                 // now, and the permit is as one the fast path took: its slot goes back, or
                 // on, when it drops.
-                self.index = 0;
+                self.state = RawAcquire::RESOLVED;
                 let weight = node.weight();
                 node.readers().finish();
                 leave(shared, index);
-                return Poll::Ready(Ok(Permit::fast(shared, slot, weight)));
+                return Polled::Permit(RawPermit::taken(slot, weight));
             }
             None => {}
         }
         match node.state() {
-            State::Queued | State::Scheduled => Poll::Pending,
+            State::Queued | State::Scheduled => Polled::Pending,
             state => {
                 // Rejected. An acquire's request is done only after its grant is completed, which
                 // only its caller does while it is here.
                 debug_assert_eq!(state, State::Rejected, "done without a grant");
-                self.index = 0;
+                self.state = RawAcquire::RESOLVED;
                 leave(shared, index);
-                Poll::Ready(Err(Error::Rejected))
+                Polled::Failed(Error::Rejected)
             }
         }
     }
@@ -2240,10 +2411,10 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
     ///
     /// Panics if it has said so already, or the acquire resolved any other way.
     #[cold]
-    fn unqueued(&mut self) -> Poll<Result<Permit<'a, Req, Res>, Error>> {
-        match core::mem::replace(&mut self.unqueued, Unqueued::None) {
-            Unqueued::Full => Poll::Ready(Err(Error::Full)),
-            Unqueued::Rejected => Poll::Ready(Err(Error::Rejected)),
+    fn unqueued(&mut self) -> Polled {
+        match core::mem::replace(&mut self.state, RawAcquire::RESOLVED).unqueued() {
+            Unqueued::Full => Polled::Failed(Error::Full),
+            Unqueued::Rejected => Polled::Failed(Error::Rejected),
             Unqueued::None => panic!("polled after it resolved"),
         }
     }
@@ -2252,6 +2423,7 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
 impl<'a, Req, Res> Future for Acquire<'a, Req, Res> {
     type Output = Result<Permit<'a, Req, Res>, Error>;
 
+    #[inline]
     fn poll(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -2261,16 +2433,36 @@ impl<'a, Req, Res> Future for Acquire<'a, Req, Res> {
 }
 
 impl<Req, Res> Drop for Acquire<'_, Req, Res> {
-    /// A slot still held in `ready` goes back with it. A request that waits as the sole waiter,
-    /// with nobody come for it, is taken back out and is over. Any other is given up as `give_up`
-    /// says, and what was granted already is given back here, since nobody else will: a group
-    /// is completed, and a slot handed on goes back, or on again.
+    /// A slot the fast path took and nobody polled out goes back with it. A request that
+    /// waits as the sole waiter, with nobody come for it, is taken back out and is over. Any
+    /// other is given up as `give_up` says, and what was granted already is given back here,
+    /// since nobody else will: a group is completed, and a slot handed on goes back, or on
+    /// again.
+    #[inline]
     fn drop(&mut self) {
-        let index = self.index;
-        if index == 0 {
+        if self.state != RawAcquire::RESOLVED {
+            self.give_up();
+        }
+    }
+}
+
+impl<Req, Res> Acquire<'_, Req, Res> {
+    /// The drop of an acquire that has not resolved: it holds a slot nobody polled out, or
+    /// its request waits or was granted, or it was never told why it has neither. Out of
+    /// line: one that resolved, as nearly every one has, drops as a test of its word.
+    #[inline(never)]
+    fn give_up(&mut self) {
+        let state = core::mem::replace(&mut self.state, RawAcquire::RESOLVED);
+        let shared = self.pool.shared();
+        if let Some(held) = state.permit() {
+            drop(Permit { shared, held });
             return;
         }
-        let shared = self.pool.shared();
+        let index = state.index();
+        if index == 0 {
+            // Full, or shed, and never told: nothing was taken and nothing waits.
+            return;
+        }
         let node = shared.requests.get(index);
         // The request's own fields, read while the index is this claim's: they make the
         // word it wrote, if it wrote itself in.
@@ -2305,9 +2497,9 @@ impl<Req, Res> Drop for Acquire<'_, Req, Res> {
 impl<Req, Res> fmt::Debug for Acquire<'_, Req, Res> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Acquire")
-            .field("ready", &self.ready)
-            .field("index", &self.index)
-            .field("unqueued", &self.unqueued)
+            .field("ready", &self.state.permit())
+            .field("index", &self.state.index())
+            .field("unqueued", &self.state.unqueued())
             .finish()
     }
 }
@@ -2323,10 +2515,8 @@ impl<Req, Res> fmt::Debug for Acquire<'_, Req, Res> {
 pub struct OwnedPermit<Req = (), Res = ()> {
     /// The handle its [`OwnedAcquire`] was made with, moved in as that resolved.
     pool: Pool<Req, Res>,
-    // What a `Permit` holds beside its borrow, each as it is there.
-    slot: u16,
-    weight: u16,
-    granted: Option<Dispatch>,
+    /// What a `Permit` holds beside its borrow, as it is there.
+    held: RawPermit,
 }
 
 impl<Req, Res> OwnedPermit<Req, Res> {
@@ -2337,17 +2527,12 @@ impl<Req, Res> OwnedPermit<Req, Res> {
     /// As [`Permit::from_raw`]: `raw` came from a permit of `pool`, and is put back together
     /// once, here.
     unsafe fn from_raw(pool: Pool<Req, Res>, raw: RawPermit) -> OwnedPermit<Req, Res> {
-        OwnedPermit {
-            pool,
-            slot: raw.slot,
-            weight: raw.weight,
-            granted: raw.granted,
-        }
+        OwnedPermit { pool, held: raw }
     }
 
     /// The slot held, `1..=slots`; see [`Permit::slot`].
     pub fn slot(&self) -> u16 {
-        self.slot
+        self.held.slot()
     }
 
     /// The pool the slot is of.
@@ -2358,29 +2543,24 @@ impl<Req, Res> OwnedPermit<Req, Res> {
     /// Did the scheduler grant this permit, rather than the fast path take it?
     #[cfg(test)]
     pub(crate) fn queued(&self) -> bool {
-        self.granted.is_some()
+        self.held.is_granted()
     }
 }
 
 impl<Req, Res> Drop for OwnedPermit<Req, Res> {
     /// Gives the slot back as a [`Permit`] does, and then lets the handle go.
     fn drop(&mut self) {
-        let raw = RawPermit {
-            slot: self.slot,
-            weight: self.weight,
-            granted: self.granted,
-        };
-        // SAFETY: the fields are a permit's of `self.pool`, by `from_raw`'s contract, and are
+        // SAFETY: the word is a permit's of `self.pool`, by `from_raw`'s contract, and is
         // put back together here alone: a drop runs once.
-        drop(unsafe { Permit::from_raw(&self.pool, raw) });
+        drop(unsafe { Permit::from_raw(&self.pool, self.held) });
     }
 }
 
 impl<Req, Res> fmt::Debug for OwnedPermit<Req, Res> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OwnedPermit")
-            .field("slot", &self.slot)
-            .field("queued", &self.granted.is_some())
+            .field("slot", &self.held.slot())
+            .field("queued", &self.held.is_granted())
             .finish()
     }
 }
@@ -2411,7 +2591,7 @@ impl<Req, Res> OwnedAcquire<Req, Res> {
     /// The request that waits, or zero if the fast path took a slot or the acquire resolved.
     #[cfg(test)]
     pub(crate) fn index(&self) -> u16 {
-        self.asking.as_ref().map_or(0, |(_, raw)| raw.index)
+        self.asking.as_ref().map_or(0, |(_, raw)| raw.index())
     }
 
     /// [`Acquire::poll`], for the permit that owns its handle.
@@ -2471,11 +2651,11 @@ impl<Req, Res> fmt::Debug for OwnedAcquire<Req, Res> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let asking = self.asking.as_ref().map(|(_, raw)| raw);
         f.debug_struct("OwnedAcquire")
-            .field("ready", &asking.is_some_and(|raw| raw.ready.is_some()))
-            .field("index", &asking.map_or(0, |raw| raw.index))
+            .field("ready", &asking.is_some_and(|raw| raw.permit().is_some()))
+            .field("index", &asking.map_or(0, |raw| raw.index()))
             .field(
                 "unqueued",
-                &asking.map_or(Unqueued::None, |raw| raw.unqueued),
+                &asking.map_or(Unqueued::None, |raw| raw.unqueued()),
             )
             .finish()
     }

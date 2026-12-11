@@ -292,8 +292,8 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
                         // Polled once, then given up whatever it said.
                         match acquire.poll(&mut cx) {
                             Poll::Ready(Ok(permit)) => {
-                                occupancy.enter(permit.slot, permit.exclusive(), permit.bypass());
-                                occupancy.leave(permit.slot, permit.exclusive(), permit.bypass());
+                                occupancy.enter(permit.slot(), permit.exclusive(), permit.bypass());
+                                occupancy.leave(permit.slot(), permit.exclusive(), permit.bypass());
                                 drop(permit);
                             }
                             Poll::Ready(Err(_)) => {}
@@ -321,11 +321,11 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
                     if permit.bypass() {
                         stats.bypass.fetch_add(1, SeqCst);
                     }
-                    occupancy.enter(permit.slot, permit.exclusive(), permit.bypass());
+                    occupancy.enter(permit.slot(), permit.exclusive(), permit.bypass());
                     if rng.next().is_multiple_of(4) {
                         thread::yield_now();
                     }
-                    occupancy.leave(permit.slot, permit.exclusive(), permit.bypass());
+                    occupancy.leave(permit.slot(), permit.exclusive(), permit.bypass());
                     drop(permit);
                 }
             });

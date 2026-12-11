@@ -17,6 +17,8 @@
 //!   lets bypass it, the work in flight drains, the job runs, and the exclusive state ends.
 //! - **Shedding.** A floor holds back everything below a priority while it is raised, or
 //!   rejects it: what arrives is turned away where it arrives, and what waits is told so.
+//! - **Room.** A pool has room for so many requests at once, and each priority may use only so
+//!   much of it, so the most urgent work always has somewhere to wait.
 //!
 //! ## Three ways to run work
 //!
@@ -25,7 +27,8 @@
 //!   a [`Job`]. For work that workers or connections perform.
 //! - [`Pool::acquire`] takes a slot for the caller to work under, as a semaphore permit is held,
 //!   but in priority order with everything else, and behind a drain. With room and nothing
-//!   waiting it is two atomic instructions and never reaches the scheduler.
+//!   waiting it is two atomic instructions, compiled into the caller, and never reaches the
+//!   scheduler.
 //!   [`Pool::acquire_owned`] is the same, for a permit that borrows nothing and so goes into a
 //!   spawned task.
 //! - [`Pool::enter`] is keyed work the callers run themselves: the first caller for a key leads
@@ -113,6 +116,13 @@
 //! - [`profile`] is the vocabulary work is described in, and [`Policy`] the knobs the scheduler
 //!   decides by: slots and weight by priority, starvation timeout, the coalesce window, the batch
 //!   linger, the exclusive state.
+//! - [`DynamicPool`] is one pool for work of many types: each call names what it returns, and
+//!   the same slots, in the same order, stand behind all of them. [`DynamicPool::try_share`]
+//!   runs work once for everyone who asks for it at once, and [`DynamicPool::try_batch`] gathers
+//!   the questions asked together into one run with a response for each.
+//! - With the `metrics` feature, `Pool::metrics` says what a pool has done so far, as a
+//!   `PoolMetrics`: what waits and at what priority, and how much was coalesced, batched,
+//!   rejected and turned away for want of room. Without the feature the pool keeps no counter.
 //!
 //! ## What it costs
 //!
@@ -121,8 +131,10 @@
 //! it, are in [`driver::tokio`](crate::driver). A submission is one index claim, a few stores, one
 //! push and one notification, or no notification if it finds no room while the scheduler sleeps,
 //! and the scheduler moves what it shares by single atomic instructions. A response is read where
-//! the runner put it, so `Res` need not be `Clone`. The benchmarks in `benches/` measure each word
-//! and a whole request, end to end.
+//! the runner put it, so `Res` need not be `Clone`. A [`DynamicPool`] allocates only for a payload
+//! or a response of more than three words, or one aligned more strictly than a word, which it
+//! boxes. `benches/primitives.rs` times each operation by itself, and the `compare` crate beside
+//! this one sets the pool against the crates it can stand in for.
 //!
 //! ## Features
 //!
@@ -236,8 +248,8 @@ pub use status::{
     PoolStatus,
 };
 
-/// The README's examples, compiled and run with the doctests. The tour needs the tokio driver,
-/// and the layer's example the `tower` feature.
+/// The README's programs, compiled and run with the doctests. They are spawned on tokio and
+/// stand behind tower services, so they need both features.
 #[cfg(all(doctest, feature = "tokio", feature = "tower"))]
 #[doc = include_str!("../README.md")]
 struct Readme;

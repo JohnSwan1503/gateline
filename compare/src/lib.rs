@@ -238,8 +238,10 @@ fn sample(rounds_of: &[&Round]) -> Vec<Sample> {
 }
 
 /// How `theirs` stands against `ours`, both in nanoseconds and both over the same floor.
+/// About the same if their rounds overlap, which is `level`, or if they are within a
+/// twentieth of each other, which would read as 1.0x of something.
 fn verdict(ours: f64, theirs: f64, level: bool) -> String {
-    if level || ours <= 0.0 || theirs <= 0.0 {
+    if level || ours <= 0.0 || theirs <= 0.0 || (theirs / ours).max(ours / theirs) < 1.05 {
         return String::from("about the same");
     }
     if theirs >= ours {

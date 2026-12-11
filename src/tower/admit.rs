@@ -136,10 +136,12 @@ where
     type Future = AdmitFuture<S, ServiceRequest, Req, Res>;
     type Response = S::Response;
 
+    #[inline]
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error<S::Error>>> {
         self.inner.poll_ready(cx).map_err(Error::Service)
     }
 
+    #[inline]
     fn call(&mut self, request: ServiceRequest) -> AdmitFuture<S, ServiceRequest, Req, Res> {
         let asked: Submission<()> = (self.classify)(&request).into();
         // The service that was polled ready goes with the request, and a clone takes its
@@ -179,6 +181,7 @@ enum Held {
 
 impl<Req, Res> AdmitGuard<Req, Res> {
     /// Poll the acquire asked for: `Ok` with a slot now held, or why the pool gave none.
+    #[inline]
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), crate::Error>> {
         let Held::Asking(asking) = mem::replace(&mut self.held, Held::Nothing) else {
             panic!("polled with no acquire asked for");
@@ -200,6 +203,7 @@ impl<Req, Res> AdmitGuard<Req, Res> {
     }
 
     /// Give back whatever is held: a slot, or the place in the queue.
+    #[inline]
     fn release(&mut self) {
         match mem::replace(&mut self.held, Held::Nothing) {
             Held::Nothing => {}
@@ -212,6 +216,7 @@ impl<Req, Res> AdmitGuard<Req, Res> {
 }
 
 impl<Req, Res> Drop for AdmitGuard<Req, Res> {
+    #[inline]
     fn drop(&mut self) {
         self.release();
     }
@@ -259,6 +264,7 @@ where
     /// ## Panics
     ///
     /// Panics if polled again after it resolved.
+    #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();
         loop {

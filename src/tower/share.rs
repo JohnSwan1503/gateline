@@ -236,10 +236,12 @@ where
     type Future = ShareFuture<S, ServiceRequest, P>;
     type Response = S::Response;
 
+    #[inline]
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error<S::Error>>> {
         self.inner.poll_ready(cx).map_err(Error::Service)
     }
 
+    #[inline]
     fn call(&mut self, request: ServiceRequest) -> ShareFuture<S, ServiceRequest, P> {
         let asked: Submission<()> = (self.classify)(&request).into();
         // The service that was polled ready goes with the request, and a clone takes its
@@ -295,12 +297,14 @@ enum EnteredOwned<Res> {
 
 impl<Carried, Kept> ShareGuard<Carried, Kept> {
     /// Enter the pool as `asked`.
+    #[inline]
     fn enter(&mut self, asked: Submission<Carried>) {
         debug_assert!(matches!(self.held, Held::Nothing));
         self.held = Held::Entered(self.pool.enter(asked).into_raw());
     }
 
     /// Poll the entry, of a request that reads a `Res` out of a pool of the kind `P`.
+    #[inline]
     fn poll<Res, P>(&mut self, cx: &mut Context<'_>) -> Poll<EnteredOwned<Res>>
     where
         P: SharePool<Res, Carried = Carried, Kept = Kept>,
@@ -334,6 +338,7 @@ impl<Carried, Kept> ShareGuard<Carried, Kept> {
 
     /// The group this caller leads is done: `response` for everyone in it, if the service gave
     /// one, and the slot back.
+    #[inline]
     fn finish<Res, P>(&mut self, response: Option<&Res>)
     where
         P: SharePool<Res, Carried = Carried, Kept = Kept>,
@@ -353,6 +358,7 @@ impl<Carried, Kept> ShareGuard<Carried, Kept> {
     }
 
     /// Give up whatever is held.
+    #[inline]
     fn release(&mut self) {
         match mem::replace(&mut self.held, Held::Nothing) {
             Held::Nothing => {}
@@ -365,6 +371,7 @@ impl<Carried, Kept> ShareGuard<Carried, Kept> {
 }
 
 impl<Carried, Kept> Drop for ShareGuard<Carried, Kept> {
+    #[inline]
     fn drop(&mut self) {
         self.release();
     }
@@ -418,6 +425,7 @@ where
     /// ## Panics
     ///
     /// Panics if polled again after it resolved.
+    #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();
         loop {

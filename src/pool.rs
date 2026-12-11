@@ -734,6 +734,40 @@ impl<Req, Res> Clone for Pool<Req, Res> {
     }
 }
 
+/// The pool, for a dispatch the pool itself keeps: a pointer to what its handles share, which
+/// keeps nothing alive, where a [`Pool`] would make a ring of the two and neither would be
+/// freed. And which counts nothing: a handle that was counted for each dispatch, as a weak
+/// one upgraded would be, writes the count's line twice a dispatch from every thread that
+/// dispatches.
+#[cfg(feature = "tokio")]
+pub(crate) struct LentPool<Req, Res> {
+    shared: *const Shared<Req, Res>,
+}
+
+// SAFETY: a `&Shared` in all but its lifetime, which `pool`'s caller answers for.
+#[cfg(feature = "tokio")]
+unsafe impl<Req, Res> Send for LentPool<Req, Res> where Shared<Req, Res>: Sync {}
+// SAFETY: as for `Send`.
+#[cfg(feature = "tokio")]
+unsafe impl<Req, Res> Sync for LentPool<Req, Res> where Shared<Req, Res>: Sync {}
+
+#[cfg(feature = "tokio")]
+impl<Req, Res> LentPool<Req, Res> {
+    /// The pool, as a handle that was not counted, and so is never dropped as one.
+    ///
+    /// ## Safety
+    ///
+    /// Something holds the pool for as long as what this returns is used: a handle, or the
+    /// scheduler.
+    pub(crate) unsafe fn pool(&self) -> ManuallyDrop<Pool<Req, Res>> {
+        // SAFETY: the pointer is `Arc::as_ptr`'s of a handle to the pool, which by the
+        // caller's promise is still alive. The handle made of it here adds nothing to the
+        // count, and takes nothing from it: it is not dropped.
+        let shared = unsafe { Arc::from_raw(self.shared) };
+        ManuallyDrop::new(Pool { shared })
+    }
+}
+
 impl<Req, Res> Pool<Req, Res> {
     /// A pool of `slots` slots with at most `requests` requests in flight at once, and the
     /// scheduler to drive it.
@@ -1377,6 +1411,14 @@ impl<Req, Res> Pool<Req, Res> {
     #[cfg(test)]
     pub(crate) fn park_state(&self) -> &AtomicParkState {
         &self.shared.park_state
+    }
+
+    /// The pool, for a dispatch it keeps; see [`LentPool`].
+    #[cfg(feature = "tokio")]
+    pub(crate) fn lend(&self) -> LentPool<Req, Res> {
+        LentPool {
+            shared: Arc::as_ptr(&self.shared),
+        }
     }
 
     /// How many hold the pool: its handles, the scheduler, and whatever holds a handle of its

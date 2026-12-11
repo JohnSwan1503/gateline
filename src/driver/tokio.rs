@@ -179,9 +179,11 @@ where
 /// time. So a `dispatch` that owns a handle to the pool, as one that responds and completes
 /// there and then does, keeps the pool that keeps it: neither is freed when the last handle
 /// outside it goes, nor anything a request still held. A pool that lasts as long as its
-/// process loses nothing by that. For one that is made and dropped again, have `dispatch` send
-/// each dispatch to a runner that owns the handle, over a channel say, and end the runner
-/// with the pool; or use [`spawn`], whose task owns its dispatch and drops it as it ends.
+/// process loses nothing by that. For one that is made and dropped again, make it with
+/// [`Builder::spawn_tokio_combining_with`](crate::Builder::spawn_tokio_combining_with), whose
+/// `dispatch` is lent the pool and owns no handle; or have `dispatch` send each dispatch to a
+/// runner that owns the handle, over a channel say, and end the runner with the pool; or use
+/// [`spawn`], whose task owns its dispatch and drops it as it ends.
 ///
 /// A tick a caller runs spends none of the task's cooperative budget, and the task may wait
 /// for a caller to finish a tick, a few at most, before its own. When the task ends it takes

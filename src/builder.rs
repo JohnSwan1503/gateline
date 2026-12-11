@@ -311,7 +311,8 @@ where
     ///
     /// This is [`driver::tokio::spawn`]. For
     /// [`spawn_combining`](driver::tokio::spawn_combining), which is faster for submitted
-    /// work and asks more of `dispatch`, finish with [`build`](Builder::build) and call it.
+    /// work and asks more of `dispatch`, see
+    /// [`spawn_tokio_combining_with`](Builder::spawn_tokio_combining_with).
     ///
     /// ## Panics
     ///
@@ -325,6 +326,75 @@ where
         let handed = pool.clone();
         let handle = driver::tokio::spawn(pool.clone(), scheduler, move |work| {
             dispatch(&handed, work);
+        });
+        (pool, handle)
+    }
+
+    /// As [`spawn_tokio_with`](Builder::spawn_tokio_with), under the driver whose callers tick
+    /// and dispatch in the task's place when they find it asleep:
+    /// [`driver::tokio::spawn_combining`], which has what that asks of `dispatch`. In short:
+    /// it runs in the task or on any thread that submits or completes, and on several at
+    /// once, so it is `Fn` and `Sync`; and a caller waits for whatever it does.
+    ///
+    /// ```
+    /// use gateline::{
+    ///     Outcome,
+    ///     Pool,
+    ///     Submission,
+    ///     profile::Profile,
+    /// };
+    ///
+    /// # tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
+    /// // Work this cheap is done where it is dispatched: on the caller's own thread, if the
+    /// // scheduler was asleep and there was room.
+    /// let (pool, scheduler) =
+    ///     Pool::<String, usize>::builder(4).spawn_tokio_combining_with(|pool, dispatch| {
+    ///         let job = pool.job(dispatch);
+    ///         for member in job.members() {
+    ///             if let Some(text) = member.payload() {
+    ///                 let _ = member.respond(text.len());
+    ///             }
+    ///         }
+    ///     });
+    ///
+    /// let ticket = pool
+    ///     .submit(Submission::new(Profile::write(), "hello".to_string()));
+    /// let Outcome::Done(response) = ticket.await else {
+    ///     panic!("responded to")
+    /// };
+    /// assert_eq!(*response, 5);
+    /// drop(response);
+    ///
+    /// scheduler.stop();
+    /// scheduler.join().await.unwrap();
+    /// # });
+    /// ```
+    ///
+    /// The pool keeps `dispatch` for as long as it lives, since a caller may call it at any
+    /// time. So `dispatch` is handed the pool, as it is by the other drivers, and should own no
+    /// handle to it: one that did would keep the pool that keeps it, and neither would be
+    /// freed. What it is lent keeps nothing alive and is counted nowhere, so the lending costs
+    /// nothing, and a pool spawned here is freed when its last handle goes, with `dispatch` and
+    /// what it captured.
+    ///
+    /// ## Panics
+    ///
+    /// Panics outside a tokio runtime, or in one built without `enable_time`.
+    #[cfg(feature = "tokio")]
+    pub fn spawn_tokio_combining_with(
+        self,
+        dispatch: impl Fn(&Pool<Req, Res>, Dispatch) + Send + Sync + 'static,
+    ) -> (Pool<Req, Res>, driver::tokio::Handle) {
+        let (pool, scheduler) = self.build();
+        let lent = pool.lend();
+        let handle = driver::tokio::spawn_combining(pool.clone(), scheduler, move |work| {
+            // SAFETY: whoever calls this holds the pool for the length of the call. The
+            // closure is kept in two places. The pool keeps it, and calls it only in
+            // `Pool::submit`, for the caller whose handle that was called on. And the driver
+            // keeps it beside the scheduler, where only a tick calls it: the scheduler holds
+            // the pool, and the driver drops the two together.
+            let pool = unsafe { lent.pool() };
+            dispatch(&pool, work);
         });
         (pool, handle)
     }

@@ -533,3 +533,53 @@ fn drops_erased_zst() {
         "all but the one the forgotten future held"
     );
 }
+
+/// A pool under the driver whose callers dispatch, made by the builder, which lends the
+/// dispatch its pool: what the dispatch captured goes with the pool, and so does every payload
+/// and response on the way, a response nobody read and one whose ticket was forgotten among
+/// them. The counts are checked here and not left to a leak check, which the runtime's own
+/// threads would fail.
+#[cfg(feature = "tokio")]
+#[test]
+fn drops_combining_dispatch_with_its_pool() {
+    let c = Arc::new(Counts::default());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a runtime");
+    runtime.block_on(async {
+        let made = Arc::clone(&c);
+        let (pool, scheduler) =
+            Pool::<Pay, Resp>::builder(2).spawn_tokio_combining_with(move |pool, dispatch| {
+                let job = pool.job(dispatch);
+                for member in job.members() {
+                    if let Some(pay) = member.payload() {
+                        let _ = member.respond(Resp::make(&made, *pay.v + 1));
+                    }
+                }
+            });
+        let ask = |v: u64| pool.submit(Submission::new(Profile::write(), Pay::new(&c, v)));
+        for v in 0..4 {
+            let Outcome::Done(response) = ask(v).await else {
+                panic!("responded to")
+            };
+            assert_eq!(response.value(), v + 1);
+        }
+        // Responded to inside `submit`, and never read.
+        drop(ask(8));
+        // And forgotten: its response stays in its cell, and goes with the pool.
+        mem::forget(ask(9));
+        scheduler.stop();
+        scheduler.join().await.unwrap();
+        assert_eq!(
+            c.resp_dropped.load(SeqCst) + 1,
+            c.resp_made.load(SeqCst),
+            "all but the forgotten ticket's"
+        );
+        assert!(Arc::strong_count(&c) > 1, "the pool keeps its dispatch");
+        drop(pool);
+    });
+    assert_eq!(c.pay_dropped.load(SeqCst), c.pay_made.load(SeqCst));
+    assert_eq!(c.resp_dropped.load(SeqCst), c.resp_made.load(SeqCst));
+    assert_eq!(Arc::strong_count(&c), 1, "the dispatch went with its pool");
+}

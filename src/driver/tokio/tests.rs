@@ -292,6 +292,65 @@ fn a_task_that_ends_leaves_nothing_that_keeps_the_pool() {
     }
 }
 
+/// A dispatch that responds and completes there and then needs the pool, and one that owned
+/// a handle to it would keep the pool that keeps it. A pool made by
+/// [`Builder::spawn_tokio_combining_with`](crate::Builder::spawn_tokio_combining_with) lends
+/// its dispatch the pool for each call, by a handle that keeps nothing: whether a caller
+/// dispatched or a tick did, and when the task has ended and the last handle goes, the pool
+/// goes, and the dispatch with it.
+#[test]
+fn a_dispatch_lent_its_pool_does_not_keep_it() {
+    let kept = Arc::new(());
+    block_on(async {
+        let held = Arc::clone(&kept);
+        let lent = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&lent);
+        let (pool, handle) =
+            Pool::<u64, u64>::builder(2).spawn_tokio_combining_with(move |pool, dispatch| {
+                let _ = &held;
+                seen.store(core::ptr::from_ref(pool.shared()).addr(), Ordering::Release);
+                let job = pool.job(dispatch);
+                for member in job.members() {
+                    if let Some(payload) = member.payload() {
+                        let _ = member.respond(payload * 2);
+                    }
+                }
+            });
+        // Dispatched by its caller, inside `submit`: there is room, and nothing to decide.
+        for i in 0..4 {
+            let ticket = pool.submit(Submission::new(Profile::write(), i));
+            assert_eq!(response(ticket.await), 2 * i);
+        }
+        assert_eq!(
+            lent.load(Ordering::Acquire),
+            core::ptr::from_ref(pool.shared()).addr(),
+            "lent the pool it was submitted to"
+        );
+        // And by a tick: no room, so the request waits for a slot to come back.
+        let slots = [
+            pool.acquire(Profile::write()).await.expect("room"),
+            pool.acquire(Profile::write()).await.expect("room"),
+        ];
+        let waiting = pool.submit(Submission::new(Profile::write(), 21));
+        drop(slots);
+        assert_eq!(response(waiting.await), 42);
+
+        assert_eq!(Arc::strong_count(&kept), 2, "the pool keeps its dispatch");
+        handle.stop();
+        handle.join().await.unwrap();
+        assert_eq!(
+            pool.holders(),
+            1,
+            "and nothing keeps the pool but this handle"
+        );
+    });
+    assert_eq!(
+        Arc::strong_count(&kept),
+        1,
+        "the dispatch went with its pool"
+    );
+}
+
 /// End the process if `body` has not returned within `limit`: what a starved runtime does
 /// instead of failing is hang.
 fn within<T>(limit: Duration, what: &'static str, body: impl FnOnce() -> T) -> T {

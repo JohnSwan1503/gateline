@@ -813,6 +813,54 @@ fn a_slot_given_back_during_a_pass_is_left_for_the_more_urgent_group_the_pass_ha
     assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
 }
 
+/// A batch is said to be open only while its group is the one its key names. A request for
+/// the key that cannot join the batch leads a group of its own, which takes the key's name
+/// and the key's one reservation with it. When that group is rejected the reservation goes,
+/// and no batch is left open in a slot the scheduler no longer reserves: the tick after would
+/// take back a word that says nothing of the scheduler's.
+#[test]
+fn a_batch_is_not_left_open_as_the_group_that_names_its_key_is_rejected() {
+    let (pool, mut scheduler) = pool(1);
+    let (now, linger) = (Instant::now(), Duration::from_secs(1));
+    let (held, batch) = held_with_a_lingering_batch(&pool, &mut scheduler, now, linger);
+    let flights = &pool.shared().flights;
+    assert_eq!(
+        flights.load(9),
+        (0, 3 << 8 | 2, 1),
+        "open, with two places of three left, and the key reserved"
+    );
+
+    // The same key, coalescing and best-effort. It joins no batch, so it leads a group of its
+    // own, which the key names from here; and with no room it is rejected.
+    let mut other = pool.submit(
+        Submission::new(Profile::read().with_priority(Priority::BestEffort), "other").with_key(9),
+    );
+    assert!(tick(&mut scheduler, now).is_empty());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        Pin::new(&mut other).poll(&mut cx),
+        Poll::Ready(Outcome::Rejected)
+    ));
+    assert_eq!(scheduler.waiting(), 1, "the batch waits on");
+    assert_eq!(
+        flights.load(9),
+        (0, 0, 0),
+        "not said to be open, in a slot nothing reserves now"
+    );
+    assert!(tick(&mut scheduler, now).is_empty(), "nothing to take back");
+
+    // The batch goes when its linger is up, as it would have.
+    drop(held);
+    let dispatches = tick(&mut scheduler, now + linger);
+    assert_eq!(dispatches.len(), 1);
+    assert_eq!(dispatches[0].leader, batch.index());
+    pool.complete(&dispatches[0]);
+    drop((batch, other));
+    tick(&mut scheduler, now + linger);
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
+    assert_eq!(flights.load(9), (0, 0, 0));
+}
+
 /// An acquire that queues while a tick goes on is attached by the next one, and may be more
 /// urgent than anything this one holds. It marked its rank as it queued, so a take that finds
 /// a slot given back since sees the mark in the word it took by, finds the acquire in its

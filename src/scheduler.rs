@@ -308,6 +308,11 @@ struct GroupInfo {
     /// whoever joins after is linked from it, to `last`, and all of them are this
     /// scheduler's to finish.
     late: u16,
+    /// A newer group has its key's name: a request for the key that could not join this
+    /// one led a group of its own (`join_or_lead`). Nothing joins this group from then on,
+    /// since the scheduler joins by the name, and the key's one reservation is the newer
+    /// group's to give up. So it is not said to be an open batch (`open_batch`).
+    passed: bool,
 }
 
 /// Who a started group is handed to.
@@ -822,6 +827,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             flight: false,
             runs: false,
             late: 0,
+            passed: false,
         });
         self.adopted[usize::from(leader)] = group;
         group
@@ -906,6 +912,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             flight: false,
             runs: false,
             late: 0,
+            passed: false,
         });
         // One reservation for each key named in the table: the leader's, unless a group the
         // scheduler leads for the key has reserved it already.
@@ -1592,14 +1599,19 @@ impl<Req, Res> Scheduler<Req, Res> {
             flight: false,
             runs: false,
             late: 0,
+            passed: false,
         });
         if open != Sharing::Unshared {
             // Keyed, or it would be unshared; and the table has room for every group's key.
             // One reservation of the key's slot for each key named here: this call's, which is
             // only taken while the key names no group.
             debug_assert!(!reserved || self.open.get(key).is_none());
-            let named = self.open.insert(key, group);
-            debug_assert!(named, "a slot for every group");
+            // The group the key named, which this request could not join, is passed.
+            if let Some(was) = self.open.rename(key, group)
+                && let Some(info) = self.groups[usize::from(was)].as_mut()
+            {
+                info.passed = true;
+            }
         }
         self.waiting[profile.priority().index()].push_back(group);
         self.counters.waits(profile.priority());
@@ -1672,6 +1684,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             flight: true,
             runs: false,
             late: 0,
+            passed: false,
         });
         self.leading[usize::from(index)] = group;
         self.waiting[priority.index()].push_back(group);
@@ -2271,11 +2284,17 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// Only a batch whose weight is not capped, which the word has no room to say. A batch
     /// the word cannot say, or a slot with another key's flight in it, is left as it was,
     /// and whoever comes for it notifies the scheduler.
+    ///
+    /// And only a group its key still names. A request for the key that could not join the
+    /// batch leads a group of its own, which takes the key's name and, with it, the key's one
+    /// reservation: that goes when the newer group does, rejected in this very pass perhaps,
+    /// and a batch said to be open then would stand in a slot nobody reserves. Nor would a
+    /// request that took a place in it be attached to it: the scheduler attaches by the name.
     fn open_batch(&mut self, group: u16) {
         let Some(info) = self.groups[usize::from(group)].as_ref() else {
             return;
         };
-        if info.key == 0 || info.weight_cap != u16::MAX {
+        if info.key == 0 || info.weight_cap != u16::MAX || info.passed {
             return;
         }
         let joined = self.shared.groups.get(group).load().members_up_to(info.cap);

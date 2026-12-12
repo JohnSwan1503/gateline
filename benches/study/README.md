@@ -23,19 +23,20 @@ Known gaps in `gateline`, most pressing first. The cost study this list came fro
 11. **`submit` to a runner was slower than a hand-rolled channel + oneshot in three workloads** when last measured, by the bench in this file's history: two tasks on one slot, one slot per task under the task driver, and batches of one.
 12. **A failed fast-path attempt is not free.** With 16 tasks on 4 slots, `enter` pays 3 to 9% for the attempt with a key and 1 to 4% without. Not tried: a flag that says something is already waiting, and backoff after a failure.
 13. **A caller that arrives too late to share a run starts a scheduler-run group for its key**, and the key stays with the scheduler until that group is done.
-14. **`Priority::index` is a popcount**, which on ARM goes through the vector registers. A trailing-zero count measured 1.4 to 2.6 ns better on three scheduler rows and mixed on the rest. Not adopted.
-15. **A request record is claimed by scanning from the thread's home index.** Claiming the home index without checking, the way a slot is claimed, saved 0.7 to 1.9 ns for a caller that leads alone and cost 0.9 to 1.5 ns for a thread holding many requests at once, which finds its home taken every time. Not tried: trying the home only when the thread has reason to think it is free.
-16. **The tower layers clone the pool handle on every call**, the same way tower's `ConcurrencyLimit` clones its semaphore: two writes to a cache line every caller shares. For 1 caller `Admit` adds 5.4 ns per call, of which the permit is 3.8.
-17. **Under the thread driver a single waiter rarely gets the direct handoff.** The handoff needs the scheduler asleep, and `driver::spawn`'s thread spins between ticks. The tokio drivers do not spin.
-18. **A single waiter asking for a different weight than the holders gets a scheduler wake-up on every release**, until one can serve it.
-19. **Keyless work and runner work never take the single-waiter handoff from item 10.** Only `acquire` and the first caller for a key do.
-20. **With one or two tasks, tokio runtime state matters more than the pool.** Some runs read 35 to 70 ns/op higher on every row. The cause is unknown.
+14. **A batch that has lost its key to a newer group still waits out its linger.** A request for the key that cannot join the batch starts a group of its own, and from then on the scheduler joins new requests to that one. The older batch can no longer grow, but it is held until its linger is up.
+15. **`Priority::index` is a popcount**, which on ARM goes through the vector registers. A trailing-zero count measured 1.4 to 2.6 ns better on three scheduler rows and mixed on the rest. Not adopted.
+16. **A request record is claimed by scanning from the thread's home index.** Claiming the home index without checking, the way a slot is claimed, saved 0.7 to 1.9 ns for a caller that leads alone and cost 0.9 to 1.5 ns for a thread holding many requests at once, which finds its home taken every time. Not tried: trying the home only when the thread has reason to think it is free.
+17. **The tower layers clone the pool handle on every call**, the same way tower's `ConcurrencyLimit` clones its semaphore: two writes to a cache line every caller shares. For 1 caller `Admit` adds 5.4 ns per call, of which the permit is 3.8.
+18. **Under the thread driver a single waiter rarely gets the direct handoff.** The handoff needs the scheduler asleep, and `driver::spawn`'s thread spins between ticks. The tokio drivers do not spin.
+19. **A single waiter asking for a different weight than the holders gets a scheduler wake-up on every release**, until one can serve it.
+20. **Keyless work and runner work never take the single-waiter handoff from item 10.** Only `acquire` and the first caller for a key do.
+21. **With one or two tasks, tokio runtime state matters more than the pool.** Some runs read 35 to 70 ns/op higher on every row. The cause is unknown.
 
 ## Housekeeping
 
-21. **The probe build (`--cfg gateline_probe`) has nothing that prints its counters** since the bench that did was replaced. Wire it into `compare/` or delete `src/probe.rs`.
-22. **A driver written outside the crate cannot use the direct paths.** They depend on `Pool::hand_clock`, which is crate-private.
-23. **Comments on the direct paths are working notes**: accurate, but not yet reviewed as a whole.
+22. **The probe build (`--cfg gateline_probe`) has nothing that prints its counters** since the bench that did was replaced. Wire it into `compare/` or delete `src/probe.rs`.
+23. **A driver written outside the crate cannot use the direct paths.** They depend on `Pool::hand_clock`, which is crate-private.
+24. **Comments on the direct paths are working notes**: accurate, but not yet reviewed as a whole.
 
 ## Measuring a change
 

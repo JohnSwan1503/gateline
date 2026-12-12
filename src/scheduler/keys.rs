@@ -53,6 +53,20 @@ impl Keys {
         true
     }
 
+    /// As [`insert`](Keys::insert), for a key that is not zero in a table with room for it:
+    /// `group` is open for `key`, and the group that was, if the key named one, is returned.
+    #[inline]
+    pub(crate) fn rename(&mut self, key: u64, group: u16) -> Option<u16> {
+        debug_assert!(key != 0, "zero is no key");
+        let Some(at) = self.find(key) else {
+            debug_assert!(false, "a slot for every group");
+            return None;
+        };
+        let (held, was) = self.slots[at];
+        self.slots[at] = (key, group);
+        (held == key).then_some(was)
+    }
+
     /// `group` is no longer open for `key`. Only if `key` still names `group`: a newer group for
     /// the same key keeps it. `true` if it was forgotten.
     #[inline]
@@ -125,6 +139,18 @@ mod tests {
     /// The key in each slot, zero for an empty one.
     fn held(keys: &Keys) -> Vec<u64> {
         keys.slots.iter().map(|&(key, _)| key).collect()
+    }
+
+    #[test]
+    fn a_key_renamed_says_which_group_it_named_before() {
+        let mut keys = Keys::for_groups(4);
+        assert_eq!(keys.rename(7, 1), None, "it named none");
+        assert_eq!(keys.get(7), Some(1));
+        assert_eq!(keys.rename(7, 2), Some(1), "the group it named");
+        assert_eq!(keys.get(7), Some(2));
+        assert!(!keys.remove(7, 1), "which names it no longer");
+        assert!(keys.remove(7, 2));
+        assert_eq!(keys.rename(7, 3), None, "forgotten: it named none again");
     }
 
     #[test]

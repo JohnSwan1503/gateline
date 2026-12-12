@@ -3357,15 +3357,14 @@ fn a_permit_given_back_notifies_the_scheduler_for_a_submission_that_marked_its_r
     assert!(scheduler.try_park());
     let submitted = pool.submit(Submission::new(Profile::write(), "b"));
     assert!(!scheduler.notified());
-    // An acquire that comes now does not pass it: the rank is marked, and it queues behind.
+    // An acquire that comes now does not pass it: the rank is marked, and it queues quietly
+    // behind the submission until the permit is given back.
     let mut behind = pool.acquire(Profile::write());
     assert!(Pin::new(&mut behind).poll(&mut cx).is_pending());
     assert!(
-        scheduler.notified(),
-        "an acquire behind a marked rank is the scheduler's"
+        !scheduler.notified(),
+        "an acquire behind a marked rank queues quietly while the pool is full"
     );
-    assert!(tick(&mut scheduler, Instant::now()).is_empty());
-    assert!(scheduler.try_park());
 
     drop(permit);
     assert!(scheduler.notified(), "the give-back finds the mark");

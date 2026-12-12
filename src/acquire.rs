@@ -1066,8 +1066,9 @@ pub(crate) enum Wait {
     /// Room came as it wrote itself in, and it took this slot itself. Nobody ever saw the
     /// request.
     Took(u16),
-    /// Not a wait for one: the scheduler's, by a push.
-    Queue,
+    /// Not a wait for one: the scheduler's, by a push. `owed` is true if an undone take
+    /// owes the scheduler a notification.
+    Queue { owed: bool },
 }
 
 /// The acquire whose request is `index`, claimed and reset and not yet published, found no room.
@@ -1101,7 +1102,7 @@ pub(crate) fn wait_as_sole_waiter<Req, Res>(
     // and a rank marked or the exclusive state active. One load, of the line the fast path has just
     // moved.
     if owes || shared.status.load().awaited() {
-        return Wait::Queue;
+        return Wait::Queue { owed: owes };
     }
     write_in(shared, index, profile, weight)
 }
@@ -1122,7 +1123,7 @@ fn write_in<Req, Res>(
         || !shared.published.accepts(profile)
         || !shared.park_state.is_asleep()
     {
-        return Wait::Queue;
+        return Wait::Queue { owed: false };
     }
     let word = SoleWaiter::word(
         index,
@@ -1135,9 +1136,9 @@ fn write_in<Req, Res>(
         // Taken back out, so the request is this caller's alone again, to free or to push.
         Settled::Room => match take(shared, profile, weight) {
             Ok(slot) => Wait::Took(slot),
-            Err(_) => Wait::Queue,
+            Err(failed) => Wait::Queue { owed: failed.owed },
         },
-        Settled::Queue => Wait::Queue,
+        Settled::Queue => Wait::Queue { owed: false },
     }
 }
 
@@ -1311,10 +1312,10 @@ pub(crate) fn enter_flight<Req, Res>(
     profile: Profile,
     key: u64,
     weight: u16,
-) -> Result<(), ()> {
+) -> Result<(), bool> {
     match shared.clock.get() {
         Some(&clock) => enter_flight_by(shared, index, profile, key, weight, clock),
-        None => Err(()),
+        None => Err(false),
     }
 }
 
@@ -1327,7 +1328,7 @@ fn enter_flight_by<Req, Res>(
     key: u64,
     weight: u16,
     clock: fn() -> Instant,
-) -> Result<(), ()> {
+) -> Result<(), bool> {
     let node = shared.requests.get(index);
     let sharing = profile.sharing();
     // Work that only batches follows nothing: each member of a batch reads a response of its
@@ -1337,7 +1338,7 @@ fn enter_flight_by<Req, Res>(
         || node.max_batch_size() != u16::MAX
         || matches!(profile.access(), Access::Exclusive)
     {
-        return Err(());
+        return Err(false);
     }
     let flights = &shared.flights;
     let leads = !sharing.batches();
@@ -1354,7 +1355,7 @@ fn enter_flight_by<Req, Res>(
     };
     // Nobody follows a flight with work the policy will not take: the scheduler rejects it.
     if !shared.published.accepts(profile) {
-        return Err(());
+        return Err(false);
     }
     let priority = profile.priority();
     // The clock is read once, for the first flight that asks it: a later look in this call
@@ -1416,7 +1417,7 @@ fn enter_flight_by<Req, Res>(
         }
     }
     detach(attached);
-    Err(())
+    Err(false)
 }
 
 /// The request at `index` has just claimed `key`'s slot, and leads the flight there. It
@@ -1435,7 +1436,7 @@ fn lead_flight<Req, Res>(
     weight: u16,
     clock: fn() -> Instant,
     claimed: Claimed<'_>,
-) -> Result<(), ()> {
+) -> Result<(), bool> {
     let node = shared.requests.get(index);
     match take(shared, profile, weight) {
         Ok(slot) => {
@@ -1469,12 +1470,12 @@ fn wait_or_finish<Req, Res>(
     weight: u16,
     owes: bool,
     clock: fn() -> Instant,
-) -> Result<(), ()> {
+) -> Result<(), bool> {
     if profile.priority() < Priority::Interactive {
         // Background work is timed and best-effort work with no room is rejected, each
         // with its group and everyone on it: the scheduler's to do, in a group of its own.
         send_on(shared, shared.flights.end(key));
-        return Err(());
+        return Err(owes);
     }
     shared.flights.wait(key, profile.priority().index() as u8);
     shared.requests.get(index).grant().wait_flight();
@@ -1497,7 +1498,7 @@ fn wait_alone_or_finish<Req, Res>(
     weight: u16,
     owes: bool,
     clock: fn() -> Instant,
-) -> Result<(), ()> {
+) -> Result<(), bool> {
     let node = shared.requests.get(index);
     match wait_as_sole_waiter(shared, index, profile, weight, owes) {
         Wait::SoleWaiter => {
@@ -1514,7 +1515,7 @@ fn wait_alone_or_finish<Req, Res>(
             node.grant().reset_flight(slot, index);
             Ok(())
         }
-        Wait::Queue => Err(()),
+        Wait::Queue { owed } => Err(owed),
     }
 }
 
@@ -1969,7 +1970,8 @@ pub(crate) fn offer(node: &Node, dispatch: &Dispatch) -> bool {
 /// will run that group, so it is the caller's to complete, or to report lost.
 pub(crate) fn give_up<Req, Res>(shared: &Shared<Req, Res>, index: u16) -> Option<Dispatch> {
     let node = shared.requests.get(index);
-    if node.grant().leads_waiting_flight() && withdraw(shared, index) {
+    let leads_flight = node.grant().leads_waiting_flight();
+    if leads_flight && withdraw(shared, index) {
         return None;
     }
     node.word().cancel();
@@ -1990,6 +1992,11 @@ pub(crate) fn give_up<Req, Res>(shared: &Shared<Req, Res>, index: u16) -> Option
         return None;
     }
     leave(shared, index);
+    if leads_flight && granted.is_none() && shared.status.load().queued() != 0 {
+        // The leader may have waited unseen in its ring while followers joined its flight;
+        // wake the scheduler so any followers are detached or handed over promptly.
+        shared.notify_as(Notifier::RunsOn);
+    }
     granted
 }
 

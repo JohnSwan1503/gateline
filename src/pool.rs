@@ -373,7 +373,7 @@ impl<Req, Res> Shared<Req, Res> {
             priority,
             entry,
             limit,
-            |seen| self.waits_unseen(seen, profile, key),
+            |seen| self.waits_unseen(index, seen, profile, key),
             || batches && self.joined_open_batch(asked),
         );
         if !quiet {
@@ -413,22 +413,26 @@ impl<Req, Res> Shared<Req, Res> {
     /// now and a tick then decide the same: interactive or critical, since background work is timed
     /// and best-effort work with no room is rejected; not exclusive, which starts the drain as it
     /// is attached; work the policy takes, since a rejection is owed at once; nothing that
-    /// coalesces, which may join a group in flight and have its response from it; and nothing that
-    /// batches while the policy lets batches linger to grow, since the linger counts from the tick
-    /// that attaches the first of them. Only under a driver: a scheduler ticked by hand hears of
-    /// everything. And only with the exclusive state open: what bypasses it is the scheduler's to
-    /// decide.
+    /// coalesces unless it already leads a waiting flight (whose followers join in `flights` and
+    /// whose priority has not been moved up); and nothing that batches while the policy lets
+    /// batches linger to grow, since the linger counts from the tick that attaches the first of
+    /// them. Only under a driver: a scheduler ticked by hand hears of everything. And only with
+    /// the exclusive state open: what bypasses it is the scheduler's to decide.
     ///
     /// The order the scheduler attaches in is the order of the rings, as before. And nothing
     /// passes the request meanwhile that would not have: an acquire finds the rank marked, and
     /// goes to the scheduler behind it.
     #[cold]
     #[inline(never)]
-    fn waits_unseen(&self, seen: PoolStatus, profile: Profile, key: u64) -> bool {
+    fn waits_unseen(&self, index: u16, seen: PoolStatus, profile: Profile, key: u64) -> bool {
         let shares = key != 0 && profile.sharing() != Sharing::Unshared;
+        let shares_ok = !shares
+            || (profile.sharing() == Sharing::Batch && !self.published.lingers())
+            || (self.requests.get(index).grant().leads_waiting_flight()
+                && !acquire::moved_up(&self.flights, key, profile.priority()));
         profile.priority() >= Priority::Interactive
             && !matches!(profile.access(), Access::Exclusive)
-            && !(shares && (profile.sharing() != Sharing::Batch || self.published.lingers()))
+            && shares_ok
             && seen.exclusive() == ExclusiveState::Open
             && self.clock.get().is_some()
             && self.published.accepts(profile)
@@ -1141,7 +1145,6 @@ impl<Req, Res> Pool<Req, Res> {
         };
         let record = shared.requests.record(index);
         let node = &record.node;
-        let priority = submission.profile.priority();
         node.reset_as(&submission, 0, true);
         // SAFETY: the claimer of an index is its payload cell's one giver.
         let put = unsafe { record.payload.put_owned(submission.payload) };
@@ -1151,17 +1154,26 @@ impl<Req, Res> Pool<Req, Res> {
         // slot; see `enter_flight`. Work that shares nothing leads at once with room and nothing
         // waiting at its priority or above; see `dispatch_direct`.
         let (profile, key, weight) = (submission.profile, submission.key, submission.weight);
-        let settled = if acquire::shares(profile, key) {
+        let settled = if key != 0 && profile.sharing().coalesces() {
             acquire::enter_flight(shared, index, profile, key, weight)
+        } else if !acquire::shares(profile, key) {
+            acquire::dispatch_direct(shared, index, profile, weight, false).map(drop)
         } else {
-            // The scheduler is notified for what an undone take owes by the push below, which
-            // always notifies.
-            acquire::dispatch_direct(shared, index, profile, weight, false)
-                .map(drop)
-                .map_err(drop)
+            // Work that only batches has no flight; `push_submitted` joins an open lingering
+            // batch quietly or marks its rank while slots are full.
+            Err(false)
         };
-        if settled.is_err() {
-            shared.push(index, priority);
+        if let Err(owed) = settled {
+            shared.push_submitted(
+                index,
+                &RequestMeta {
+                    profile,
+                    key,
+                    max_batch_size: submission.max_batch_size,
+                    max_batch_weight: submission.max_batch_weight,
+                },
+                owed,
+            );
         }
         Enter::new(Ticket::live(self, index))
     }
@@ -1475,7 +1487,16 @@ impl<Req, Res> Pool<Req, Res> {
                 leave(shared, index);
                 return Acquire::ready(self, slot, weight);
             }
-            acquire::Wait::Queue => shared.push(index, profile.priority()),
+            acquire::Wait::Queue { owed } => shared.push_submitted(
+                index,
+                &RequestMeta {
+                    profile,
+                    key: 0,
+                    max_batch_size: u16::MAX,
+                    max_batch_weight: u16::MAX,
+                },
+                owed,
+            ),
         }
         Acquire::queued(self, index)
     }

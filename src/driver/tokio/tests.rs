@@ -1139,3 +1139,37 @@ fn a_later_linger_after_an_early_full_batch_still_fires_on_time() {
         assert_eq!(pool.status().busy(), 0);
     });
 }
+
+/// A waiting flight leader that queued quietly under full slots still settles its followers
+/// promptly if cancelled, even while all slots remain held.
+#[test]
+fn a_cancelled_waiting_flight_leader_under_full_slots_still_settles_its_follower() {
+    block_on(async {
+        let (pool, handle) = Pool::<u64, u64>::builder(1).max_requests(16).spawn_tokio();
+        let held = pool.acquire(Profile::interactive()).await.expect("slot 1");
+        // Put one waiter in the scheduler so `tight` and `queued_bit(Interactive)` are set.
+        let waiter = pool.acquire(Profile::interactive());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(pool.park_state().is_parked());
+
+        // Enter a keyed read (leader waits unseen in the ring), then a best-effort follower
+        // joins its flight directly in `flights`.
+        let leader = pool.enter(Submission::new(Profile::read(), 1).with_key(42));
+        let follower = pool.enter(
+            Submission::new(Profile::read().with_priority(Priority::BestEffort), 2).with_key(42),
+        );
+        // Cancel the waiting leader while the only slot stays held: `give_up` wakes the
+        // scheduler so the best-effort follower is promptly rejected instead of stalling.
+        drop(leader);
+        let out = tokio::time::timeout(Duration::from_secs(2), follower)
+            .await
+            .expect("follower settled promptly after leader cancelled");
+        assert!(matches!(out, crate::Entered::Rejected), "{out:?}");
+
+        drop(held);
+        drop(waiter.await.expect("granted"));
+        handle.stop();
+        handle.join().await.unwrap();
+        assert_eq!(pool.status().busy(), 0);
+    });
+}

@@ -8,7 +8,7 @@
 [![loom](https://img.shields.io/github/check-runs/JohnSwan1503/gateline/main?nameFilter=loom&label=loom)](https://github.com/JohnSwan1503/gateline/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-MIT-blue)](https://github.com/JohnSwan1503/gateline/blob/main/LICENSE)
 
-Unified concurrency control for Rust services: priority & weighted admission, single-flight coalescing, request batching, exclusive drains, and load shedding. These features and more interoperate with a zero-allocation scheduler that's faster than `tokio::sync::Semaphore`
+Unified concurrency control for Rust services: priority & weighted admission, single-flight coalescing, request batching, exclusive drains, and load shedding. These features and more interoperate with a zero-allocation scheduler that's faster than `tokio::sync::Semaphore`.
 
 > **Status:** version 0.1.0. Pre-1.0, so the API may still change.
 
@@ -16,12 +16,12 @@ Unified concurrency control for Rust services: priority & weighted admission, si
 
 Services sitting in front of a bounded resource (a database connection pool, an upstream API, an inference worker, a storage engine) usually stack a concurrency limit, a single-flight map, a DataLoader batcher, an RwLock for migrations, and an ad-hoc shedding flag.
 
-Those pieces potentially fight each other under load:
+Those pieces fight each other under load:
 
 - A FIFO `ConcurrencyLimit` stalls health checks and user traffic behind background jobs until the orchestrator kills a healthy instance.
 - Single-flight outside the semaphore ignores pool pressure, weights, and priority.
 - An `RwLock` drain for a schema migration or index rebuild blocks health checks too.
-- A batcher beside a connection pool does not necessarily coordinate with priority queues or drains.
+- A batcher beside a connection pool does not coordinate with priority queues or drains.
 
 `gateline` puts all of them behind one admission order over a fixed number of slots. `examples/overload.rs` shows the difference directly. A service with 4 slots is flooded with background reports while 8 users load pages and a health check runs every 10 ms:
 
@@ -53,12 +53,16 @@ No dependencies unless a feature is enabled.
 ## Usage
 
 ```rust
+use std::time::Duration;
+
 use gateline::{DynamicPool, Submission, profile::Profile};
 
 fn main() {
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         // 8 slots for 8 connections. The scheduler runs as a tokio task.
-        let (pool, scheduler) = DynamicPool::builder(8).spawn_tokio();
+        let (pool, scheduler) = DynamicPool::builder(8)
+            .batch_linger(Duration::from_millis(1))
+            .spawn_tokio();
 
         // A permit, like a semaphore's, but the highest-priority waiter goes first.
         let permit = pool.acquire(Profile::interactive()).await.expect("a slot");
@@ -148,7 +152,7 @@ Measured on one 8-core Arm laptop. Absolute numbers will vary by machine, so com
 | 16 tasks, 4 permits | 281 | 488 | **153** | 549 | 8,566 |
 | 2 tasks, 1 permit | 193 | 196 | 202 | 195 | 39,497 |
 
-The task rows hold the permit across one yield and show overhead vs the same loop with no semaphore.
+The task rows hold the permit across one yield and show overhead vs the same loop with no semaphore. `tokio::sync::Semaphore` participates in Tokio's cooperative task budget (`coop`), which accounts for part of its uncontended cost; `gateline` permits do not consume cooperative budget.
 
 `gateline` is not ahead in two of them:
 
@@ -165,11 +169,13 @@ Overhead per call vs the bare service.
 | 16 tasks, 16 slots | **30** | 193 | 232 |
 | 16 tasks, 4 slots | **317** | 568 | 718 |
 
-| Single-flight | gateline `Share` | tower-resilience `Bulkhead` + `Coalesce` |
+| Single-flight (distinct keys) | gateline `Share` | tower-resilience `Bulkhead` + `Coalesce` |
 |---|---|---|
 | 1 caller | **40** | 133 |
 | 16 tasks, 16 slots | **71** | 758 |
 | 16 tasks, 4 slots | **383** | 846 |
+
+The single-flight table above uses distinct keys so nothing coalesces and every call runs, measuring pure machinery overhead. `compare/benches/tower_resilience.rs` also includes hot-key tables (`-- "hot key"`) where 16 tasks share 1 or 2 keys and coalesce.
 
 A whole tower-resilience stack vs the same stack with gateline's layer where the bulkhead was. The last row puts `Share` in place of both the bulkhead and the coalescing. 16 tasks, 16 slots:
 
@@ -209,7 +215,7 @@ See [benches/README.md](benches/README.md) to run them yourself.
 | `overload` | The table above. |
 | `database` | Slots as connections: shared reads, batched lookups, an exclusive migration. |
 
-Run one with `cargo run --example <name> --features tokio,tower`.
+Run one with `cargo run --example <name> --features tokio,tower` (add `,metrics` to print pool counters in `overload` and `database`).
 
 ## Docs
 

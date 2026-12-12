@@ -393,11 +393,17 @@ pub struct Scheduler<Req, Res> {
     shares: [usize; 4],
     /// The ranks this scheduler has marked queued in the pool status, which it alone moves.
     queued: u8,
-    /// The ranks the pass under way has tried and left waiting for a slot, a mask of
+    /// The ranks this tick's pass has tried and left waiting for a slot, a mask of
     /// [`queued_bit`]s: a slot that comes back while the pass goes on is theirs before it is
-    /// any rank's the pass tries after them; see `owed_to_held`. Cleared as a pass begins, and
-    /// read by nothing between passes.
+    /// any rank's the pass tries after them; see `owed_ahead`. Cleared as a tick begins, and
+    /// read by nothing between ticks.
     held: u8,
+    /// The marks this scheduler holds for nothing that waits any more, since this tick sent
+    /// off the one group that waited ahead of an acquire it popped (`serve_one_ahead`): no
+    /// bar to leaving that acquire in the sole waiter's place. Cleared as a tick begins.
+    served: u8,
+    /// Groups this tick sent off as it attached, for the count it reports.
+    early: usize,
     /// Does the pool keep a group to spare for every slot (`pool::groups_for`)? Then a runner
     /// finishes the members it was sent with.
     spare: bool,
@@ -461,6 +467,8 @@ impl<Req, Res> Scheduler<Req, Res> {
             shares,
             queued: 0,
             held: 0,
+            served: 0,
+            early: 0,
             tight: false,
             spare,
             counters: SchedulerCounters::new(),
@@ -530,11 +538,13 @@ impl<Req, Res> Scheduler<Req, Res> {
         #[cfg(gateline_probe)]
         let before = did();
         self.shared.park_state.begin_tick();
+        (self.held, self.served) = (0, 0);
         self.close_batches();
         self.publish_policy();
         self.retire();
         self.attach_queued(&mut now);
         let (dispatched, next) = self.dispatch_waiting(&mut now, dispatch);
+        let dispatched = dispatched + core::mem::take(&mut self.early);
         self.publish_tight();
         let has_open_batches = !self.open_batches.is_empty();
         if has_open_batches != self.had_open_batches {
@@ -1104,7 +1114,14 @@ impl<Req, Res> Scheduler<Req, Res> {
                 }
             };
             if self.sole(priority, entry)
-                && self.settle_sole(priority, entry, &mut left, &mut behind)
+                && self.settle_sole(
+                    priority,
+                    entry,
+                    from_sole_waiter,
+                    &mut left,
+                    &mut behind,
+                    now,
+                )
             {
                 // It has its slot, or waits as the sole waiter where this tick would only find
                 // it again; and there was nothing else to attach. What is pushed from here
@@ -1155,17 +1172,103 @@ impl<Req, Res> Scheduler<Req, Res> {
     }
 
     /// Is the request `entry` names, popped or adopted at `priority`, an acquire or the leader
-    /// of a flight that would be the only thing waiting, and one the scheduler would simply
-    /// hold until a slot came: interactive or critical, under a driver? Then it is not attached
-    /// out of hand; see `settle_sole`. One load says no for anything that is not an acquire,
-    /// which is nearly everything a tick pops. The entry may be stale, and the rest is asked of
-    /// the request itself there.
+    /// of a flight, and one the scheduler would simply hold until a slot came: interactive or
+    /// critical, under a driver, with no exclusive job and no more than one group waiting?
+    /// Then it may be all that waits, or come to be, and is not attached out of hand; see
+    /// `settle_sole`. One load says no for anything that is not an acquire, which is nearly
+    /// everything a tick pops, and a pool with several groups waiting comes no further than
+    /// their count. The entry may be stale, and the rest is asked of the request itself there.
     #[inline]
     fn sole(&self, priority: Priority, entry: Entry) -> bool {
         self.shared.requests.get(entry.index).grant().sole()
             && priority >= Priority::Interactive
-            && self.quiet()
+            && self.exclusive.is_none()
+            && self.waiting() <= 1
             && self.shared.clock.get().is_some()
+    }
+
+    /// An acquire has been popped at `priority` while one group waits ahead of it and nothing
+    /// else: a caller's own, an acquire's or a flight's, at that priority or above. If the
+    /// acquire is all that was pushed, that group is tried now, and `true` if it went: the
+    /// acquire is then all that waits, and `settle_sole` may leave it in the sole waiter's place.
+    ///
+    /// Two callers that share a slot rest on slots handed from hand to hand, one of them
+    /// waiting as the sole waiter ([`acquire`](crate::acquire)). Once both waited with the
+    /// scheduler, nothing took them back there: whoever gave the slot up and asked again
+    /// found the other's rank marked, queued behind it, and was attached by the tick that
+    /// would have granted the other, while that one still waited. So there were always two,
+    /// and every slot went through a group.
+    ///
+    /// Nothing is passed by this. The group that waits came before the acquire, which was
+    /// popped from a ring and not adopted from the sole waiter's place, and it waits at the
+    /// acquire's priority or a higher one; nobody stands in the sole waiter's place. The take
+    /// is the one the pass would have made a moment later, and gives way to more urgent work
+    /// that has queued as that one does; if it finds no slot the group goes back where it was,
+    /// and the pass tries it again.
+    ///
+    /// Only if no ring holds anything else: one more entry is popped to see, and waits in
+    /// `behind` to be attached in its turn. With more to attach the acquire would not be left
+    /// in the place, and the pass sends the group as soon.
+    ///
+    /// The rank that group was marked at stays marked until the pass ends, with nothing
+    /// waiting there any more: `served` says so, to `settle_sole`, which asks this of an
+    /// acquire popped while something waits. Out of line.
+    #[cold]
+    #[inline(never)]
+    fn serve_one_ahead(
+        &mut self,
+        priority: Priority,
+        left: &mut [usize; 4],
+        behind: &mut Option<(Priority, Entry)>,
+        now: &mut Now<'_>,
+    ) -> bool {
+        if self.exclusive.is_some() || self.waiting() != 1 || self.shared.sole_waiter.waiter() != 0
+        {
+            return false;
+        }
+        let Some((ahead, group)) = Priority::ALL.into_iter().find_map(|rank| {
+            let group = *self.waiting[rank.index()].front()?;
+            Some((rank, group))
+        }) else {
+            return false;
+        };
+        let Some(info) = self.live(group, ahead) else {
+            return false;
+        };
+        let (room, since) = ((info.cap, info.weight_cap), info.since);
+        if !info.caller_runs || info.exclusive || ahead < priority {
+            return false;
+        }
+        let linger = nanos(self.policy.batch_linger);
+        if self
+            .lingers_until(group, room, since, linger, now)
+            .is_some()
+        {
+            return false;
+        }
+        if behind.is_none() {
+            *behind = pop(&mut self.consumer, left);
+        }
+        if behind.is_some() {
+            return false;
+        }
+        self.waiting[ahead.index()].pop_front();
+        match self.attempt(group, ahead, false, now) {
+            Attempt::Dispatched(work, RunBy::FlightLeader) => self.hand_flight(work, now),
+            Attempt::Dispatched(work, runs) => {
+                debug_assert!(runs == RunBy::Caller, "a caller's own group");
+                hand_over(&self.shared, work, true, &mut |work| {
+                    unreachable!("{work:?}: its caller runs it")
+                });
+            }
+            Attempt::Reject | Attempt::Blocked => {
+                self.waiting[ahead.index()].push_front(group);
+                return false;
+            }
+        }
+        self.early += 1;
+        self.served = self.queued;
+        true
     }
 
     /// An acquire that is the only thing waiting is not attached: it leads no group anybody
@@ -1177,9 +1280,13 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// its slot back, or on, without the scheduler. So a pool with one waiter at a time comes
     /// to rest there whatever went before, and the scheduler sleeps.
     ///
-    /// Only if nothing else is to be attached in this tick: one more entry is popped to see,
-    /// and waits in `behind` while the acquire is attached first, in the order they came; and
-    /// nobody may be waiting as the sole waiter, who came before an acquire that was pushed.
+    /// Only if nothing waits with the scheduler ([`quiet`](Scheduler::quiet)), or one group
+    /// did that has just gone ([`serve_one_ahead`](Scheduler::serve_one_ahead)). That is asked
+    /// here and not where the entry is popped, so the loop that attaches is as it would be
+    /// without it. And only if nothing else is to be attached in this tick: one more entry is
+    /// popped to see, and waits in `behind` while the acquire is attached first, in the order
+    /// they came; and nobody may be waiting as the sole waiter, who came before an acquire
+    /// that was pushed.
     ///
     /// `true` if the acquire has its slot or waits as the sole waiter. `false` if it is the
     /// scheduler's to attach after all: one of two; stale, cancelled, exclusive, or work the
@@ -1203,9 +1310,16 @@ impl<Req, Res> Scheduler<Req, Res> {
         &mut self,
         priority: Priority,
         entry: Entry,
+        adopted: bool,
         left: &mut [usize; 4],
         behind: &mut Option<(Priority, Entry)>,
+        now: &mut Now<'_>,
     ) -> bool {
+        // Alone, or behind one group that goes now. That is not asked of the waiter adopted
+        // from the sole waiter's place, which came before whatever waits.
+        if !self.quiet() && (adopted || !self.serve_one_ahead(priority, left, behind, now)) {
+            return false;
+        }
         if behind.is_none() {
             *behind = pop(&mut self.consumer, left);
         }
@@ -1230,6 +1344,14 @@ impl<Req, Res> Scheduler<Req, Res> {
         let limit = self.policy.limit(priority);
         for _ in 0..LOOKS {
             let rejected = match self.shared.status.take(priority, weight, limit) {
+                Ok(prior)
+                    if prior.queued() & !queued_bit(priority) != 0
+                        && self.owed_ahead(prior, weight, priority) =>
+                {
+                    // Something more urgent has queued since the look at the rings: this one
+                    // is attached, and the pass orders the two.
+                    return false;
+                }
                 Ok(_) => {
                     if let Some(slot) = self.shared.slots.claim() {
                         if !hand_slot(&self.shared, entry.index, slot) {
@@ -1259,6 +1381,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                 priority,
                 weight,
                 entry.generation,
+                queued_bit(priority) | self.served,
             ) {
                 Settled::SoleWaiter => return true,
                 // A slot went back in between, and the acquire is out of the place again.
@@ -2312,9 +2435,8 @@ impl<Req, Res> Scheduler<Req, Res> {
 
     /// Try to send `group`, waiting at `priority`: take an ordinary slot, with the weight the
     /// group has gathered, or a bypass one past the exclusive state if the policy lets the
-    /// leader's profile past, then a slot index. An ordinary slot that is owed to a rank the
-    /// pass has tried before this one and left waiting is not taken; see
-    /// [`owed_to_held`](Scheduler::owed_to_held).
+    /// leader's profile past, then a slot index. An ordinary slot that is owed to work ahead of
+    /// this is not taken; see [`owed_ahead`](Scheduler::owed_ahead).
     fn attempt(
         &mut self,
         group: u16,
@@ -2345,8 +2467,12 @@ impl<Req, Res> Scheduler<Req, Res> {
                 .status
                 .take(priority, weight, self.policy.limit(priority))
             {
-                // One test of a byte, which is zero unless this pass has left a rank waiting.
-                Ok(prior) if self.held != 0 && self.owed_to_held(prior, weight) => {
+                // One test of the word the take returned: a rank this pass has left waiting
+                // is marked in it, and so is one that an acquire has queued at since.
+                Ok(prior)
+                    if prior.queued() & !queued_bit(priority) != 0
+                        && self.owed_ahead(prior, weight, priority) =>
+                {
                     // Given back. Best-effort work waits too, where with no room it would be
                     // rejected: there was room, and the tick after this one says whose.
                     return Attempt::Blocked;
@@ -2373,34 +2499,45 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
-    /// A take has just counted a slot, of `weight`, in a pool that was `prior`, while the pass
-    /// holds ranks it tried earlier and left waiting. Is the slot owed to one of them? Then it
-    /// is given back here, and `true`.
+    /// A take for work at `priority` has just counted a slot, of `weight`, in a pool that was
+    /// `prior`, and `prior` shows another rank marked. Is the slot owed to work ahead of this
+    /// ([`acquire::owed_ahead`])? Then it is given back here, and `true`.
     ///
     /// A pass tries the ranks in order, and a take reads the pool as it is then. So a slot given
     /// back while the pass goes on is found by whichever rank is tried next, though a rank
     /// tried a moment before, and left waiting for want of exactly that slot, comes first: one
-    /// of `held` that `prior`, the pool the take found, would have admitted. The work that
-    /// found the slot stays where it waits, its caller notifies the scheduler since there is
-    /// room, and the tick that follows tries every rank in order again, with the slot there to
-    /// find.
+    /// of `held` that `prior`, the pool the take found, would have admitted.
+    ///
+    /// And an acquire that has queued since this tick attached is in its ring, unseen, and may
+    /// be more urgent than anything the pass holds. It marked its rank as it queued
+    /// ([`acquire::push_marked`]), so `prior` shows that rank marked; a mark may also be one
+    /// this scheduler has yet to clear, so the rank's ring is looked at, where its consumer
+    /// reads it, and only an entry there holds the slot.
+    ///
+    /// Either way the work that found the slot stays where it waits, its caller notifies the
+    /// scheduler since there is room, and the tick that follows attaches what was pushed and
+    /// tries every rank in order, with the slot there to find.
     ///
     /// Judged by `prior`, the one word the take was decided by, so that a slot that went back
     /// and one that is counted here are the same slot: a rank whose share or weight limit still
     /// keeps its work out holds nothing back, as an overdue background group that cannot go
     /// holds back no interactive work.
     ///
-    /// Out of line, and asked only once a pass has left a rank waiting: a pass that sends off
-    /// everything it tries, as nearly every pass of a pool with room does, tests one byte for
-    /// each group and comes no further. What a pass has not seen, it cannot hold a slot for:
-    /// work pushed since this tick attached waits in its ring for the next tick, and a slot
-    /// given back meanwhile may go to less urgent work the pass does hold.
+    /// Out of line, and asked only if `prior` shows a rank marked that is not this work's own:
+    /// a pool with work waiting at one priority, or none, tests the word it has in hand and
+    /// comes no further. What has queued without marking its rank is not seen here: a
+    /// submission pushed while the scheduler was awake, which waits in its ring for the next
+    /// tick as it always has.
     #[cold]
     #[inline(never)]
-    fn owed_to_held(&self, prior: PoolStatus, weight: u16) -> bool {
-        let owed = Priority::ALL.into_iter().any(|ahead| {
-            self.held & queued_bit(ahead) != 0 && prior.admits(ahead, self.policy.limit(ahead))
-        });
+    fn owed_ahead(&self, prior: PoolStatus, weight: u16, priority: Priority) -> bool {
+        let owed = acquire::owed_ahead(
+            prior,
+            priority,
+            self.held,
+            |ahead| self.policy.limit(ahead),
+            |ahead| self.consumer.peek_from(ahead).is_some(),
+        );
         if owed {
             self.shared.status.release(weight);
         }

@@ -509,13 +509,25 @@ fn a_rank_marked_as_it_wrote_itself_in_sends_the_waiter_to_the_scheduler() {
     shared.status.queue(queued_bit(Priority::Background));
     let word = SoleWaiter::word(7, Priority::Interactive, 1, 3);
     assert_eq!(
-        settle(&shared.sole_waiter, &shared.status, &shared.published, word),
+        settle(
+            &shared.sole_waiter,
+            &shared.status,
+            &shared.published,
+            word,
+            0
+        ),
         Settled::Queue
     );
     assert_eq!(sole_waiter(&pool), 0, "taken back out");
     shared.status.dequeue(queued_bit(Priority::Background));
     assert_eq!(
-        settle(&shared.sole_waiter, &shared.status, &shared.published, word),
+        settle(
+            &shared.sole_waiter,
+            &shared.status,
+            &shared.published,
+            word,
+            0
+        ),
         Settled::SoleWaiter,
         "nothing marked, no room: it waits there"
     );
@@ -642,11 +654,16 @@ fn an_acquire_that_is_all_that_waits_and_has_no_slot_is_left_in_the_sole_waiters
     pool.park_state().begin_tick();
     let mut acquire = waiting(&pool, Profile::write());
     assert_eq!(sole_waiter(&pool), 0, "pushed");
+    assert_eq!(
+        pool.status().queued(),
+        queued_bit(Priority::Interactive),
+        "with its rank marked, until a tick has seen it"
+    );
     tick(&mut scheduler);
     assert_eq!(
         sole_waiter(&pool),
         acquire.index(),
-        "left there by the scheduler"
+        "left there by the scheduler, its own mark no bar"
     );
     assert_eq!(scheduler.waiting(), 0, "never attached");
     assert_eq!(pool.status().queued(), 0, "nothing marked");
@@ -838,7 +855,8 @@ fn a_waiter_comes_to_the_place_only_while_the_scheduler_sleeps() {
 }
 
 /// What was pushed before an acquire came stays ahead of it, seen by the scheduler or not: its
-/// push notified the scheduler, so the acquire finds the scheduler notified, and queues behind it.
+/// push notified the scheduler, so the acquire finds the scheduler notified, and queues behind
+/// it; and an acquire that was pushed marked its rank, which says as much.
 #[test]
 fn what_was_pushed_before_an_acquire_came_stays_ahead_of_it() {
     let (pool, mut scheduler) = pool(1);
@@ -848,8 +866,8 @@ fn what_was_pushed_before_an_acquire_came_stays_ahead_of_it() {
     let mut first = waiting(&pool, Profile::write());
     assert_eq!(sole_waiter(&pool), 0);
     assert!(pool.park_state().is_notified());
-    // Nothing is marked yet and nobody waits as the sole waiter, and the second still queues.
-    assert!(!pool.status().awaited());
+    // Nobody waits as the sole waiter, and the first has marked its rank: the second queues.
+    assert_eq!(pool.status().queued(), queued_bit(Priority::Interactive));
     let mut second = waiting(&pool, Profile::write());
     assert_eq!(sole_waiter(&pool), 0, "notified: something came first");
     assert_eq!(pool.shared().queue.len(), 2);
@@ -868,6 +886,307 @@ fn what_was_pushed_before_an_acquire_came_stays_ahead_of_it() {
     drop(permit);
     tick(&mut scheduler);
     assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
+    assert!(nothing_claimed(&pool));
+}
+
+/// An acquire that queues marks its rank as it does, so one that comes after it, at its
+/// priority or a lower one, takes no slot past it, though no tick has attached it yet and a
+/// slot is free: the slot is the first's, by the tick its push brought. A more urgent one is
+/// held back by no mark below it.
+#[test]
+fn an_acquire_that_has_queued_is_not_passed_by_one_that_comes_after_it() {
+    let (pool, mut scheduler) = pool(1);
+    let held = fast(&pool, Profile::write());
+    // The scheduler is awake as the first comes, so the first is pushed.
+    pool.park_state().begin_tick();
+    let mut first = waiting(&pool, Profile::write());
+    assert_eq!(pool.shared().queue.len(), 1, "pushed");
+    assert_eq!(pool.status().queued(), queued_bit(Priority::Interactive));
+
+    // The slot goes back before any tick, and is there to take.
+    drop(held);
+    assert_eq!(pool.status().busy(), 0);
+    let mut same = waiting(&pool, Profile::write());
+    let mut lower = waiting(&pool, Profile::write().with_priority(Priority::Background));
+    assert_eq!(pool.status().busy(), 0, "neither took it");
+    assert_eq!(
+        pool.status().queued(),
+        queued_bit(Priority::Interactive) | queued_bit(Priority::Background),
+        "and the one below marked its own rank"
+    );
+    let urgent = fast(&pool, Profile::write().with_priority(Priority::Critical));
+    drop(urgent);
+
+    for waiter in [&mut first, &mut same, &mut lower] {
+        tick(&mut scheduler);
+        let Poll::Ready(Ok(permit)) = waiter.poll(&mut cx()) else {
+            panic!("granted, in the order they came and by priority")
+        };
+        drop(permit);
+    }
+    tick(&mut scheduler);
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
+    assert!(nothing_claimed(&pool));
+}
+
+/// Two acquires that both wait with the scheduler do not keep each other there. Whoever gives
+/// the slot up and asks again queues behind the one that waits, and the tick that follows
+/// settles that one first: the newcomer is then all that waits, and is left in the sole
+/// waiter's place, where slots are handed on with no tick.
+#[test]
+fn two_acquires_with_the_scheduler_come_back_to_slots_handed_on() {
+    let (pool, mut scheduler) = pool(1);
+    let held = fast(&pool, Profile::write());
+    // Awake as they come, so both are pushed, and a tick attaches both.
+    pool.park_state().begin_tick();
+    let mut first = waiting(&pool, Profile::write());
+    let mut second = waiting(&pool, Profile::write());
+    tick(&mut scheduler);
+    assert_eq!(scheduler.waiting(), 2);
+    drop(held);
+    tick(&mut scheduler);
+    let Poll::Ready(Ok(permit)) = first.poll(&mut cx()) else {
+        panic!("granted")
+    };
+    assert!(permit.queued(), "through a group");
+    assert_eq!(
+        scheduler.waiting(),
+        1,
+        "and the second waits, with the scheduler"
+    );
+
+    // The first gives the slot up and asks again at once: the second's rank is marked, so it
+    // queues behind, before any tick.
+    drop(permit);
+    let mut again = waiting(&pool, Profile::write());
+    assert_eq!(pool.shared().queue.len(), 1, "pushed");
+    let ticked = scheduler.tick(Instant::now(), &mut |dispatch| {
+        panic!("{dispatch:?}: acquires are not dispatched")
+    });
+    scheduler.try_park();
+    assert_eq!(ticked.dispatched, 1, "the one that waited, counted");
+    let Poll::Ready(Ok(permit)) = second.poll(&mut cx()) else {
+        panic!("granted, ahead of the one that came after it")
+    };
+    assert_eq!(
+        sole_waiter(&pool),
+        again.index(),
+        "and the one that came after is all that waits: left in the place"
+    );
+    assert_eq!(scheduler.waiting(), 0, "never attached");
+    assert_eq!(pool.status().queued(), 0, "with nothing marked");
+
+    // From here the slot goes from hand to hand.
+    drop(permit);
+    tick(&mut scheduler);
+    let Poll::Ready(Ok(permit)) = again.poll(&mut cx()) else {
+        panic!("handed the slot")
+    };
+    assert!(!permit.queued(), "with no group");
+    let mut next = waiting(&pool, Profile::write());
+    assert_eq!(sole_waiter(&pool), next.index(), "wrote itself in");
+    drop(permit);
+    assert!(!pool.park_state().is_notified(), "handed on, with no tick");
+    let Poll::Ready(Ok(permit)) = next.poll(&mut cx()) else {
+        panic!("handed the slot")
+    };
+    drop(permit);
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
+    assert!(nothing_claimed(&pool));
+}
+
+/// The same when the one that waits is the more urgent of the two. It goes, and the mark at
+/// its rank, the scheduler's to clear when the pass ends, is no bar to leaving the one that
+/// came after it in the sole waiter's place.
+#[test]
+fn an_acquire_behind_a_more_urgent_one_that_waits_is_left_in_the_place_as_that_one_goes() {
+    let critical = Profile::write().with_priority(Priority::Critical);
+    let (pool, mut scheduler) = pool(1);
+    let held = fast(&pool, Profile::write());
+    // Awake as they come, so both are pushed, and a tick attaches both.
+    pool.park_state().begin_tick();
+    let mut first = waiting(&pool, critical);
+    let mut second = waiting(&pool, critical);
+    tick(&mut scheduler);
+    assert_eq!(scheduler.waiting(), 2);
+    drop(held);
+    tick(&mut scheduler);
+    let Poll::Ready(Ok(permit)) = first.poll(&mut cx()) else {
+        panic!("granted")
+    };
+    assert_eq!(
+        scheduler.waiting(),
+        1,
+        "and the second waits, with the scheduler"
+    );
+
+    drop(permit);
+    let mut interactive = waiting(&pool, Profile::write());
+    assert_eq!(
+        pool.shared().queue.len(),
+        1,
+        "pushed: a more urgent rank is marked"
+    );
+    tick(&mut scheduler);
+    let Poll::Ready(Ok(permit)) = second.poll(&mut cx()) else {
+        panic!("granted")
+    };
+    assert_eq!(
+        sole_waiter(&pool),
+        interactive.index(),
+        "and the interactive one is all that waits: left in the place"
+    );
+    assert_eq!(scheduler.waiting(), 0, "never attached");
+    assert_eq!(pool.status().queued(), 0, "with nothing marked");
+    drop(permit);
+    tick(&mut scheduler);
+    let Poll::Ready(Ok(permit)) = interactive.poll(&mut cx()) else {
+        panic!("handed the slot")
+    };
+    assert!(!permit.queued(), "with no group");
+    drop(permit);
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
+    assert!(nothing_claimed(&pool));
+}
+
+/// The one group that waits is tried ahead of an acquire popped behind it only if it is at
+/// least as urgent as that acquire. A critical acquire that queues behind an interactive one
+/// is attached, and the pass sends it first.
+#[test]
+fn a_more_urgent_acquire_is_not_passed_by_the_one_group_that_waits() {
+    let (pool, mut scheduler) = pool(1);
+    let held = fast(&pool, Profile::write());
+    // Awake as they come, so both are pushed, and a tick attaches both.
+    pool.park_state().begin_tick();
+    let mut first = waiting(&pool, Profile::write());
+    let mut second = waiting(&pool, Profile::write());
+    tick(&mut scheduler);
+    assert_eq!(scheduler.waiting(), 2);
+    drop(held);
+    tick(&mut scheduler);
+    let Poll::Ready(Ok(permit)) = first.poll(&mut cx()) else {
+        panic!("granted")
+    };
+    assert_eq!(
+        scheduler.waiting(),
+        1,
+        "and the second waits, with the scheduler"
+    );
+
+    let mut critical = waiting(&pool, Profile::write().with_priority(Priority::Critical));
+    assert_eq!(pool.shared().queue.len(), 1, "pushed");
+    drop(permit);
+    tick(&mut scheduler);
+    assert!(second.poll(&mut cx()).is_pending(), "by priority");
+    let Poll::Ready(Ok(permit)) = critical.poll(&mut cx()) else {
+        panic!("granted, ahead of the less urgent one that waited")
+    };
+    drop(permit);
+    tick(&mut scheduler);
+    let Poll::Ready(Ok(permit)) = second.poll(&mut cx()) else {
+        panic!("granted")
+    };
+    drop(permit);
+    tick(&mut scheduler);
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
+    assert!(nothing_claimed(&pool));
+}
+
+/// And only one group: with two that wait, the pass orders them, and an acquire popped behind
+/// them brings neither forward.
+#[test]
+fn two_groups_that_wait_are_left_to_the_pass_as_an_acquire_is_popped_behind_them() {
+    let (pool, mut scheduler) = pool(1);
+    let held = fast(&pool, Profile::write());
+    // Awake as they come, so both are pushed, and a tick attaches both.
+    pool.park_state().begin_tick();
+    let mut first = waiting(&pool, Profile::write());
+    let mut critical = waiting(&pool, Profile::write().with_priority(Priority::Critical));
+    tick(&mut scheduler);
+    assert_eq!(scheduler.waiting(), 2);
+    let mut third = waiting(&pool, Profile::write());
+    assert_eq!(pool.shared().queue.len(), 1, "pushed");
+    drop(held);
+    tick(&mut scheduler);
+    assert!(first.poll(&mut cx()).is_pending(), "by priority");
+    assert!(third.poll(&mut cx()).is_pending());
+    for acquire in [&mut critical, &mut first, &mut third] {
+        let Poll::Ready(Ok(permit)) = acquire.poll(&mut cx()) else {
+            panic!("granted, by priority and then as they came")
+        };
+        drop(permit);
+        tick(&mut scheduler);
+    }
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
+    assert!(nothing_claimed(&pool));
+}
+
+/// Nor is a batch that lingers to grow sent off early because an acquire was popped behind it:
+/// the acquire is attached and goes past it, as anything may, and the batch stays open.
+#[test]
+fn a_batch_that_lingers_is_not_sent_off_for_an_acquire_popped_behind_it() {
+    let (pool, mut scheduler) = pool(1);
+    scheduler.policy_mut().batch_linger = Duration::from_secs(60);
+    let held = fast(&pool, Profile::write());
+    let mut batch = pool.enter(
+        Submission::new(Profile::write_batched(), "rows")
+            .with_key(9)
+            .with_max_batch_size(3),
+    );
+    assert!(batch.poll(&mut cx()).is_pending(), "no room");
+    tick(&mut scheduler);
+    assert_eq!(scheduler.waiting(), 1, "the batch, its caller's to run");
+    // Awake as the acquire comes, so it is pushed.
+    pool.park_state().begin_tick();
+    let mut acquire = waiting(&pool, Profile::write());
+    assert_eq!(pool.shared().queue.len(), 1);
+    drop(held);
+    tick(&mut scheduler);
+    let Poll::Ready(Ok(permit)) = acquire.poll(&mut cx()) else {
+        panic!("granted: the batch lingers")
+    };
+    assert!(permit.queued(), "attached, one of two");
+    assert!(batch.poll(&mut cx()).is_pending(), "still open, to grow");
+    assert_eq!(scheduler.waiting(), 1);
+}
+
+/// Nor is an exclusive job, which waits for the pool to drain and not for a slot: with a slot
+/// free and another held, it is not started beside the holder.
+#[test]
+fn an_exclusive_job_is_not_sent_off_for_an_acquire_popped_behind_it() {
+    let exclusive = Profile::new(
+        Access::Exclusive,
+        Hold::Long,
+        Sharing::Unshared,
+        Priority::Interactive,
+    );
+    let (pool, mut scheduler) = pool(2);
+    let held = fast(&pool, Profile::write());
+    let other = fast(&pool, Profile::write());
+    let mut job = waiting(&pool, exclusive);
+    let mut acquire = waiting(&pool, Profile::write());
+    assert_eq!(pool.shared().queue.len(), 2, "both pushed");
+    drop(held);
+    tick(&mut scheduler);
+    assert!(
+        job.poll(&mut cx()).is_pending(),
+        "a slot is held yet: it drains"
+    );
+    assert!(acquire.poll(&mut cx()).is_pending(), "behind the job");
+    drop(other);
+    tick(&mut scheduler);
+    let Poll::Ready(Ok(permit)) = job.poll(&mut cx()) else {
+        panic!("drained")
+    };
+    assert!(acquire.poll(&mut cx()).is_pending());
+    drop(permit);
+    tick(&mut scheduler);
+    let Poll::Ready(Ok(permit)) = acquire.poll(&mut cx()) else {
+        panic!("granted")
+    };
+    drop(permit);
+    tick(&mut scheduler);
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(2));
     assert!(nothing_claimed(&pool));
 }
 
@@ -968,6 +1287,38 @@ fn a_slot_given_back_before_the_tick_a_second_waiter_brings_goes_to_the_first() 
     };
     drop(permit);
     tick(&mut scheduler);
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
+    assert!(nothing_claimed(&pool));
+}
+
+/// With two pushed behind the waiter it is the same: the first of them, attached, is not
+/// tried as the second is popped, ahead of the waiter that came before both.
+#[test]
+fn a_slot_given_back_before_the_tick_two_more_waiters_bring_goes_to_the_first() {
+    let (pool, mut scheduler) = pool(1);
+    let held = fast(&pool, Profile::write());
+    let mut first = waiting(&pool, Profile::write());
+    assert_eq!(sole_waiter(&pool), first.index());
+    let mut second = waiting(&pool, Profile::write());
+    let mut third = waiting(&pool, Profile::write());
+    assert_eq!(
+        pool.shared().queue.len(),
+        2,
+        "the place is taken: both pushed"
+    );
+
+    drop(held);
+    assert_eq!(pool.status().busy(), 0, "given back, with a slot free");
+    tick(&mut scheduler);
+    assert!(second.poll(&mut cx()).is_pending(), "the first came first");
+    assert!(third.poll(&mut cx()).is_pending());
+    for acquire in [&mut first, &mut second, &mut third] {
+        let Poll::Ready(Ok(permit)) = acquire.poll(&mut cx()) else {
+            panic!("granted, in the order they came")
+        };
+        drop(permit);
+        tick(&mut scheduler);
+    }
     assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
     assert!(nothing_claimed(&pool));
 }

@@ -322,6 +322,28 @@ impl<Req, Res> Shared<Req, Res> {
         self.notify();
     }
 
+    /// Queue the acquire at `index`, which the pool status refused a slot, for the scheduler at
+    /// `priority`: one push, one `fetch_or` if `mark` says its rank is not marked yet, and one
+    /// notification; see [`acquire::push_marked`]. By whoever holds the index.
+    #[inline]
+    pub(crate) fn push_waiting(&self, index: u16, priority: Priority, mark: bool) {
+        let entry = Entry {
+            index,
+            generation: self.requests.get(index).generation(),
+        };
+        acquire::push_marked(
+            acquire::Inbox {
+                queue: &self.queue,
+                park_state: &self.park_state,
+                status: &self.status,
+            },
+            priority,
+            entry,
+            mark,
+        );
+        self.notify();
+    }
+
     /// Queue the submission at `index` for the scheduler: one push, and one notification unless the
     /// scheduler has nothing to decide for it until a slot comes back. By whoever holds
     /// the index.
@@ -1318,10 +1340,13 @@ impl<Req, Res> Pool<Req, Res> {
     /// back together.
     ///
     /// ```
-    /// use std::task::{
-    ///     Context,
-    ///     Poll,
-    ///     Waker,
+    /// use std::{
+    ///     task::{
+    ///         Context,
+    ///         Poll,
+    ///         Waker,
+    ///     },
+    ///     time::Instant,
     /// };
     ///
     /// use gateline::{
@@ -1335,7 +1360,7 @@ impl<Req, Res> Pool<Req, Res> {
     ///     weight_limits: [10; 4],
     ///     ..Policy::for_slots(4)
     /// };
-    /// let (pool, _scheduler) = Pool::<(), ()>::new(4, 8, policy);
+    /// let (pool, mut scheduler) = Pool::<(), ()>::new(4, 8, policy);
     /// let mut cx = Context::from_waker(Waker::noop());
     ///
     /// let Poll::Ready(Ok(heavy)) = pool.acquire_weighted(Profile::write(), 12).poll(&mut cx) else {
@@ -1347,11 +1372,12 @@ impl<Req, Res> Pool<Req, Res> {
     /// // waits.
     /// let mut next = pool.acquire(Profile::write());
     /// assert!(next.poll(&mut cx).is_pending());
-    /// drop(next);
     ///
+    /// // It goes once the heavy work is done, by the scheduler's next tick.
     /// drop(heavy);
     /// assert_eq!(pool.status().weight(), 0);
-    /// assert!(pool.acquire(Profile::write()).poll(&mut cx).is_ready());
+    /// scheduler.tick(Instant::now(), &mut |_| unreachable!());
+    /// assert!(next.poll(&mut cx).is_ready());
     /// ```
     // Always inline, as `acquire` is: what is left here is the take that finds room, a
     // `fetch_add` and a `fetch_or` and what decides them, and in the caller it is compiled with
@@ -1408,7 +1434,7 @@ impl<Req, Res> Pool<Req, Res> {
                 leave(shared, index);
                 return Acquire::ready(self, slot, weight);
             }
-            acquire::Wait::Queue => shared.push(index, profile.priority()),
+            acquire::Wait::Queue => shared.push_waiting(index, profile.priority(), failed.mark),
         }
         Acquire::queued(self, index)
     }

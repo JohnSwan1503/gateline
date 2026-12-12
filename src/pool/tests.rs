@@ -525,6 +525,47 @@ fn background_goes_first_once_starvation_timeout_runs_out() {
     assert_eq!(interactive.state(), State::Scheduled);
 }
 
+/// Overdue background work goes before interactive work, but only where it can go: a
+/// background group kept out by its priority's own share holds no slot back from the
+/// interactive group the pass tries after it.
+#[test]
+fn an_overdue_background_group_that_cannot_go_holds_back_no_interactive_work() {
+    // Two slots, of which background work may hold one.
+    let (pool, mut scheduler) = pool(2);
+    assert_eq!(
+        scheduler.policy().slot_limits[Priority::Background.index()],
+        1
+    );
+    let now = Instant::now();
+    let background = Profile::write().with_priority(Priority::Background);
+    let running = pool.submit(Submission::new(background, "work"));
+    let first = tick(&mut scheduler, now);
+    assert_eq!(first.len(), 1, "in background work's one slot");
+    let waiting = pool.submit(Submission::new(background, "work"));
+    assert!(tick(&mut scheduler, now).is_empty(), "its share is full");
+
+    let later = now + scheduler.policy().starvation_timeout * 2;
+    let interactive = pool.submit(Submission::new(Profile::write(), "work"));
+    let sent = tick(&mut scheduler, later);
+    assert_eq!(
+        sent.len(),
+        1,
+        "the free slot is not background work's to have"
+    );
+    assert_eq!(sent[0].leader, interactive.index());
+    assert_eq!(waiting.state(), State::Scheduled);
+
+    pool.complete(&first[0]);
+    pool.complete(&sent[0]);
+    let last = tick(&mut scheduler, later);
+    assert_eq!(last.len(), 1);
+    assert_eq!(last[0].leader, waiting.index());
+    pool.complete(&last[0]);
+    drop((running, waiting, interactive));
+    tick(&mut scheduler, later);
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(2));
+}
+
 #[test]
 fn an_exclusive_job_starts_the_drain_waits_for_it_and_runs_alone() {
     let (pool, mut scheduler) = pool(2);
@@ -768,6 +809,55 @@ fn a_slot_given_back_during_a_pass_is_left_for_the_more_urgent_group_the_pass_ha
     assert_eq!(dispatches[0].leader, batch.index());
     pool.complete(&dispatches[0]);
     drop((critical, batch));
+    tick(&mut scheduler, now + linger);
+    assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
+}
+
+/// An acquire that queues while a tick goes on is attached by the next one, and may be more
+/// urgent than anything this one holds. It marked its rank as it queued, so a take that finds
+/// a slot given back since sees the mark in the word it took by, finds the acquire in its
+/// ring, and leaves the slot for it.
+#[test]
+fn a_slot_given_back_during_a_pass_is_left_for_a_more_urgent_acquire_queued_since_it_attached() {
+    let (pool, mut scheduler) = pool(1);
+    let (now, linger) = (Instant::now(), Duration::from_secs(1));
+    let (held, batch) = held_with_a_lingering_batch(&pool, &mut scheduler, now, linger);
+
+    // As the clock is read for the batch, whose linger is up: a critical acquire queues, with
+    // the slot still held, and then the slot goes back.
+    let held = std::cell::Cell::new(Some(held));
+    let critical = std::cell::Cell::new(None);
+    let mut dispatches = Vec::new();
+    scheduler.tick(
+        || {
+            let mut acquire = pool.acquire(Profile::write().with_priority(Priority::Critical));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(acquire.poll(&mut cx).is_pending(), "no room");
+            critical.set(Some(acquire));
+            drop(held.take());
+            now + linger
+        },
+        &mut |dispatch| dispatches.push(dispatch),
+    );
+    let mut critical = critical.take().expect("queued as the clock was read");
+    assert!(dispatches.is_empty(), "not the batch: the slot is owed");
+    assert_eq!(pool.status().busy(), 0, "and is in the pool");
+    assert!(
+        !scheduler.try_park(),
+        "with the scheduler told to tick again"
+    );
+
+    assert!(tick(&mut scheduler, now + linger).is_empty());
+    let mut cx = Context::from_waker(Waker::noop());
+    let Poll::Ready(Ok(permit)) = critical.poll(&mut cx) else {
+        panic!("granted, by priority")
+    };
+    drop(permit);
+    let dispatches = tick(&mut scheduler, now + linger);
+    assert_eq!(dispatches.len(), 1);
+    assert_eq!(dispatches[0].leader, batch.index());
+    pool.complete(&dispatches[0]);
+    drop(batch);
     tick(&mut scheduler, now + linger);
     assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
 }

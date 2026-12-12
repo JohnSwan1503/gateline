@@ -386,3 +386,29 @@ fn a_warm_dynamic_pool_allocates_nothing_for_what_lies_inline_and_once_for_what_
     );
     assert_eq!(pool.status(), PoolStatus::new(4));
 }
+
+#[test]
+fn try_acquire_allocates_nothing_whether_it_succeeds_or_fails() {
+    let (pool, _scheduler) = Pool::<Req, Res>::new(2, 16, Policy::for_slots(2));
+    // Warm thread-local slab home.
+    drop(pool.try_acquire(Profile::interactive()).unwrap());
+
+    let before = tally();
+    for _ in 0..16 {
+        let a = pool.try_acquire(Profile::interactive()).unwrap();
+        let b = pool.try_acquire_owned(Profile::interactive()).unwrap();
+        assert!(pool.try_acquire(Profile::interactive()).is_err());
+        assert!(pool.try_acquire_owned(Profile::interactive()).is_err());
+        drop((a, b));
+    }
+    pool.shed_below(Priority::Interactive);
+    for _ in 0..16 {
+        assert!(pool.try_acquire(Profile::background()).is_err());
+        assert!(pool.try_acquire_owned(Profile::background()).is_err());
+    }
+    assert_eq!(
+        tally().since(before),
+        Tally::ZERO,
+        "no allocation for try_acquire or try_acquire_owned"
+    );
+}

@@ -905,3 +905,244 @@ fn an_acquire_dropped_unpolled_gives_back_the_slot_the_fast_path_took() {
     drop(permit);
     assert_eq!(pool.status().busy(), 0);
 }
+
+#[test]
+fn try_acquire_takes_a_free_slot_and_returns_busy_at_slot_or_weight_limits() {
+    let policy = Policy {
+        weight_limits: [10, 10, 10, 10],
+        ..Policy::for_slots(4)
+    };
+    let (pool, _scheduler) = Pool::<Req, Res>::new(4, 16, policy);
+
+    let first = pool
+        .try_acquire_weighted(Profile::background(), 4)
+        .expect("slot free");
+    assert!((1..=4).contains(&first.slot()));
+    assert!(!first.queued());
+    assert_eq!((pool.status().busy(), pool.status().weight()), (1, 4));
+
+    let second = pool
+        .try_acquire_weighted(Profile::background(), 6)
+        .expect("under weight limit");
+    assert_ne!(second.slot(), first.slot());
+    assert_eq!((pool.status().busy(), pool.status().weight()), (2, 10));
+
+    // Weight limit (10) reached even though two slots are free.
+    assert_eq!(
+        pool.try_acquire(Profile::interactive()).unwrap_err(),
+        crate::TryAcquireError::Busy
+    );
+    drop(second);
+    assert_eq!((pool.status().busy(), pool.status().weight()), (1, 4));
+
+    // Fill to Background's default slot limit (3 of 4).
+    let a = pool.try_acquire(Profile::background()).expect("slot 2");
+    let b = pool.try_acquire(Profile::background()).expect("slot 3");
+    assert_eq!(
+        pool.try_acquire(Profile::background()).unwrap_err(),
+        crate::TryAcquireError::Busy
+    );
+    // Interactive can still take the fourth slot.
+    let c = pool
+        .try_acquire(Profile::interactive())
+        .expect("fourth slot");
+    assert_eq!(
+        pool.try_acquire(Profile::critical()).unwrap_err(),
+        crate::TryAcquireError::Busy
+    );
+
+    drop((first, a, b, c));
+    assert_eq!((pool.status().busy(), pool.status().weight()), (0, 0));
+    #[cfg(feature = "metrics")]
+    {
+        let m = pool.metrics();
+        assert_eq!((m.requests_in_use, m.rejected, m.full), (0, 0, 0));
+    }
+}
+
+#[test]
+fn try_acquire_does_not_bypass_queued_waiters_or_non_shedding_floor() {
+    let (pool, mut scheduler) = pool(1);
+    let held = pool.try_acquire(Profile::interactive()).expect("free");
+
+    // Two waiters so the scheduler holds the queue and marks Interactive queued.
+    let mut w1 = queued(&pool, Profile::interactive());
+    let mut w2 = queued(&pool, Profile::interactive());
+    tick(&mut scheduler);
+    assert_ne!(pool.status().queued() & queued_bit(Priority::Interactive), 0);
+
+    // Even once the slot is released, try_acquire at or below the queued rank returns Busy.
+    drop(held);
+    assert_eq!(
+        pool.try_acquire(Profile::interactive()).unwrap_err(),
+        crate::TryAcquireError::Busy
+    );
+    assert_eq!(
+        pool.try_acquire(Profile::background()).unwrap_err(),
+        crate::TryAcquireError::Busy
+    );
+
+    // Drain the queued waiters cleanly.
+    tick(&mut scheduler);
+    drop(granted(&mut w1));
+    tick(&mut scheduler);
+    drop(granted(&mut w2));
+    tick(&mut scheduler);
+    assert_eq!(pool.status().busy(), 0);
+
+    // Non-shedding raise_floor returns Busy (not Rejected) below the floor.
+    pool.raise_floor(Priority::Interactive);
+    assert_eq!(
+        pool.try_acquire(Profile::background()).unwrap_err(),
+        crate::TryAcquireError::Busy
+    );
+    let ok = pool
+        .try_acquire(Profile::interactive())
+        .expect("at floor");
+    drop(ok);
+    pool.lower_floor(Priority::BestEffort);
+    drop(
+        pool.try_acquire(Profile::background())
+            .expect("floor lowered"),
+    );
+}
+
+#[test]
+fn try_acquire_returns_rejected_when_shedding_or_policy_refuses() {
+    let (pool, _scheduler) = pool(2);
+
+    // Default Policy::accepts rejects Hold::OpenEnded.
+    let open_ended = Profile::new(
+        Access::Read,
+        Hold::OpenEnded,
+        Sharing::Unshared,
+        Priority::Critical,
+    );
+    assert_eq!(
+        pool.try_acquire(open_ended).unwrap_err(),
+        crate::TryAcquireError::Rejected
+    );
+
+    // Shedding below Interactive rejects Background/BestEffort, admits Interactive/Critical.
+    pool.shed_below(Priority::Interactive);
+    assert_eq!(
+        pool.try_acquire(Profile::background()).unwrap_err(),
+        crate::TryAcquireError::Rejected
+    );
+    assert_eq!(
+        pool.try_acquire(Profile::best_effort()).unwrap_err(),
+        crate::TryAcquireError::Rejected
+    );
+    // Exclusive below the shedding floor is also Rejected.
+    assert_eq!(
+        pool.try_acquire(Profile::exclusive().with_priority(Priority::Background))
+            .unwrap_err(),
+        crate::TryAcquireError::Rejected
+    );
+    drop(
+        pool.try_acquire(Profile::interactive())
+            .expect("at shedding floor"),
+    );
+    #[cfg(feature = "metrics")]
+    assert_eq!(pool.metrics().rejected, 4);
+
+    pool.lower_floor(Priority::BestEffort);
+    drop(
+        pool.try_acquire(Profile::background())
+            .expect("shedding cleared"),
+    );
+}
+
+#[test]
+fn try_acquire_returns_busy_for_exclusive_and_during_exclusive_drain() {
+    let (pool, mut scheduler) = pool(2);
+
+    // Exclusive jobs require the scheduler to coordinate the drain.
+    assert_eq!(
+        pool.try_acquire(Profile::exclusive()).unwrap_err(),
+        crate::TryAcquireError::Busy
+    );
+
+    // Start an exclusive drain and hold exclusive via acquire.
+    let mut excl = queued(&pool, Profile::exclusive());
+    tick(&mut scheduler);
+    let excl_permit = granted(&mut excl);
+    assert_eq!(pool.status().exclusive(), ExclusiveState::Held);
+
+    // Ordinary and even bypass-eligible Critical return Busy on try_acquire (bypass goes
+    // through the scheduler).
+    assert_eq!(
+        pool.try_acquire(Profile::interactive()).unwrap_err(),
+        crate::TryAcquireError::Busy
+    );
+    assert_eq!(
+        pool.try_acquire(Profile::critical()).unwrap_err(),
+        crate::TryAcquireError::Busy
+    );
+
+    drop(excl_permit);
+    tick(&mut scheduler);
+    drop(
+        pool.try_acquire(Profile::interactive())
+            .expect("exclusive ended"),
+    );
+}
+
+#[test]
+fn try_acquire_owned_and_dynamic_pool_work_without_cloning_on_failure() {
+    let (pool, _scheduler) = Pool::slots(1).build();
+    let baseline_holders = pool.holders();
+
+    let owned = pool
+        .try_acquire_owned_weighted(Profile::interactive(), 2)
+        .expect("free");
+    assert_eq!(pool.holders(), baseline_holders + 1);
+    assert_eq!((pool.status().busy(), pool.status().weight()), (1, 2));
+
+    // Failing try_acquire_owned does not touch the handle count.
+    assert_eq!(
+        pool.try_acquire_owned(Profile::interactive()).unwrap_err(),
+        crate::TryAcquireError::Busy
+    );
+    assert_eq!(pool.holders(), baseline_holders + 1);
+
+    let slot = thread::spawn(move || {
+        let slot = owned.slot();
+        drop(owned);
+        slot
+    })
+    .join()
+    .unwrap();
+    assert_eq!(slot, 1);
+    assert_eq!(pool.holders(), baseline_holders);
+    assert_eq!((pool.status().busy(), pool.status().weight()), (0, 0));
+
+    // DynamicPool mirrors all four try_acquire methods.
+    let (dyn_pool, _dyn_scheduler) = crate::DynamicPool::builder(2).build();
+    let p1 = dyn_pool
+        .try_acquire(Profile::interactive())
+        .expect("slot 1");
+    let p2 = dyn_pool
+        .try_acquire_owned_weighted(Profile::interactive(), 3)
+        .expect("slot 2");
+    assert_eq!(
+        dyn_pool.try_acquire_weighted(Profile::interactive(), 1).unwrap_err(),
+        crate::TryAcquireError::Busy
+    );
+    assert_eq!(
+        dyn_pool
+            .try_acquire_owned_weighted(Profile::interactive(), 1)
+            .unwrap_err(),
+        crate::TryAcquireError::Busy
+    );
+    drop((p1, p2));
+    assert_eq!(dyn_pool.status().busy(), 0);
+
+    // Display and core::error::Error.
+    let busy: &dyn core::error::Error = &crate::TryAcquireError::Busy;
+    let rejected: &dyn core::error::Error = &crate::TryAcquireError::Rejected;
+    assert!(!busy.to_string().is_empty());
+    assert!(!rejected.to_string().is_empty());
+    assert!(busy.source().is_none());
+    assert!(rejected.source().is_none());
+}

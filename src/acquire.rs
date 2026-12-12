@@ -2100,9 +2100,9 @@ impl<'a, Req, Res> Permit<'a, Req, Res> {
         self.held.slot()
     }
 
-    /// A slot the fast path took with `weight`, for a test that takes one by hand.
-    #[cfg(test)]
-    fn fast(shared: &'a Shared<Req, Res>, slot: u16, weight: u16) -> Permit<'a, Req, Res> {
+    /// A slot taken directly on the fast path with `weight`.
+    #[inline(always)]
+    pub(crate) fn fast(shared: &'a Shared<Req, Res>, slot: u16, weight: u16) -> Permit<'a, Req, Res> {
         Permit {
             shared,
             held: RawPermit::taken(slot, weight),
@@ -2570,6 +2570,15 @@ pub struct OwnedPermit<Req = (), Res = ()> {
 }
 
 impl<Req, Res> OwnedPermit<Req, Res> {
+    /// A slot taken directly on the fast path with `weight`, owning `pool`.
+    #[inline(always)]
+    pub(crate) fn fast(pool: Pool<Req, Res>, slot: u16, weight: u16) -> OwnedPermit<Req, Res> {
+        OwnedPermit {
+            pool,
+            held: RawPermit::taken(slot, weight),
+        }
+    }
+
     /// The permit `raw` was, with `pool` for the borrow it had.
     ///
     /// ## Safety

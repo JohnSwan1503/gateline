@@ -138,6 +138,8 @@ use crate::{
         self,
         Acquire,
         OwnedAcquire,
+        OwnedPermit,
+        Permit,
         PublishedPolicy,
     },
     cache_padded::CachePadded,
@@ -613,6 +615,47 @@ impl DynamicPool {
         self.inner.acquire_owned_weighted(profile, weight)
     }
 
+    /// Tries to acquire a slot immediately without queueing. See [`Pool::try_acquire`].
+    #[inline]
+    pub fn try_acquire(
+        &self,
+        profile: Profile,
+    ) -> Result<Permit<'_, Erased, Erased>, TryAcquireError> {
+        self.inner.try_acquire(profile)
+    }
+
+    /// Tries to acquire a weighted slot immediately without queueing. See
+    /// [`Pool::try_acquire_weighted`].
+    #[inline]
+    pub fn try_acquire_weighted(
+        &self,
+        profile: Profile,
+        weight: u16,
+    ) -> Result<Permit<'_, Erased, Erased>, TryAcquireError> {
+        self.inner.try_acquire_weighted(profile, weight)
+    }
+
+    /// Tries to acquire an owned permit immediately without queueing. See
+    /// [`Pool::try_acquire_owned`].
+    #[inline]
+    pub fn try_acquire_owned(
+        &self,
+        profile: Profile,
+    ) -> Result<OwnedPermit<Erased, Erased>, TryAcquireError> {
+        self.inner.try_acquire_owned(profile)
+    }
+
+    /// Tries to acquire a weighted owned permit immediately without queueing. See
+    /// [`Pool::try_acquire_owned_weighted`].
+    #[inline]
+    pub fn try_acquire_owned_weighted(
+        &self,
+        profile: Profile,
+        weight: u16,
+    ) -> Result<OwnedPermit<Erased, Erased>, TryAcquireError> {
+        self.inner.try_acquire_owned_weighted(profile, weight)
+    }
+
     /// The pool as it stands; see [`Pool::status`].
     pub fn status(&self) -> PoolStatus {
         self.inner.status()
@@ -666,6 +709,30 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// Why [`Pool::try_acquire`] or [`Pool::try_acquire_owned`] did not immediately return a slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TryAcquireError {
+    /// No slot could be taken immediately on the fast path: the pool is at its slot or weight
+    /// limit for this priority, waiters are queued at or above this priority, a non-shedding
+    /// floor is raised, an exclusive drain is active, or the profile requires the scheduler
+    /// (such as [`Access::Exclusive`] or a drain bypass). Retry later or use [`Pool::acquire`].
+    Busy,
+    /// Refused by the pool: the priority is below a shedding floor ([`Pool::shed_below`]) or
+    /// [`Policy::accepts`] returns `false`.
+    Rejected,
+}
+
+impl fmt::Display for TryAcquireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            TryAcquireError::Busy => "no slot available immediately",
+            TryAcquireError::Rejected => "rejected by the pool",
+        })
+    }
+}
+
+impl core::error::Error for TryAcquireError {}
 
 /// What a ticket resolves to.
 pub enum Outcome<'a, Req, Res> {
@@ -1475,6 +1542,119 @@ impl<Req, Res> Pool<Req, Res> {
     /// see [`acquire_weighted`](Pool::acquire_weighted).
     pub fn acquire_owned_weighted(&self, profile: Profile, weight: u16) -> OwnedAcquire<Req, Res> {
         OwnedAcquire::new(self.clone(), profile, weight)
+    }
+
+    /// Tries to acquire a slot immediately on the lock-free fast path without queueing or
+    /// claiming a request record.
+    ///
+    /// Returns [`TryAcquireError::Rejected`] if the pool is shedding this priority
+    /// ([`Pool::shed_below`]) or [`Policy::accepts`] rejects `profile`. Returns
+    /// [`TryAcquireError::Busy`] when no slot can be taken immediately — because slot or weight
+    /// limits are reached, waiters are queued at or above this priority, a non-shedding floor is
+    /// raised, an exclusive drain is active, or `profile` requires the scheduler (such as
+    /// [`Access::Exclusive`] or a drain bypass).
+    ///
+    /// For the queueing counterpart, see [`Pool::acquire`].
+    ///
+    /// ```
+    /// use gateline::{
+    ///     Pool,
+    ///     TryAcquireError,
+    ///     profile::{
+    ///         Priority,
+    ///         Profile,
+    ///     },
+    /// };
+    ///
+    /// let (pool, _scheduler) = Pool::slots(1).build();
+    ///
+    /// let permit = pool.try_acquire(Profile::interactive()).expect("slot free");
+    /// assert_eq!(permit.slot(), 1);
+    /// assert_eq!(
+    ///     pool.try_acquire(Profile::interactive()).unwrap_err(),
+    ///     TryAcquireError::Busy
+    /// );
+    ///
+    /// drop(permit);
+    /// pool.shed_below(Priority::Interactive);
+    /// assert_eq!(
+    ///     pool.try_acquire(Profile::background()).unwrap_err(),
+    ///     TryAcquireError::Rejected
+    /// );
+    /// ```
+    #[inline(always)]
+    pub fn try_acquire(&self, profile: Profile) -> Result<Permit<'_, Req, Res>, TryAcquireError> {
+        self.try_acquire_weighted(profile, 1)
+    }
+
+    /// Tries to acquire a slot with `weight` charged against weight limits immediately without
+    /// queueing.
+    ///
+    /// See [`Pool::try_acquire`] for error conditions and [`Pool::acquire_weighted`] for the
+    /// queueing counterpart and weight accounting.
+    #[inline(always)]
+    pub fn try_acquire_weighted(
+        &self,
+        profile: Profile,
+        weight: u16,
+    ) -> Result<Permit<'_, Req, Res>, TryAcquireError> {
+        match acquire::take(&self.shared, profile, weight) {
+            Ok(slot) => {
+                probe!(AcquireFast);
+                Ok(Permit::fast(&self.shared, slot, weight))
+            }
+            Err(failed) => Err(self.try_acquire_failed(profile, failed)),
+        }
+    }
+
+    /// Tries to acquire an [`OwnedPermit`] immediately without queueing.
+    ///
+    /// Only clones the pool handle if a slot is actually acquired; failed calls do not touch the
+    /// handle's reference count. See [`Pool::try_acquire`] for error conditions and
+    /// [`Pool::acquire_owned`] for the queueing counterpart.
+    #[inline(always)]
+    pub fn try_acquire_owned(
+        &self,
+        profile: Profile,
+    ) -> Result<OwnedPermit<Req, Res>, TryAcquireError> {
+        self.try_acquire_owned_weighted(profile, 1)
+    }
+
+    /// Tries to acquire an [`OwnedPermit`] with `weight` charged against weight limits
+    /// immediately without queueing.
+    ///
+    /// Only clones the pool handle if a slot is actually acquired; failed calls do not touch the
+    /// handle's reference count. See [`Pool::try_acquire`] for error conditions and
+    /// [`Pool::acquire_owned_weighted`] for the queueing counterpart.
+    #[inline(always)]
+    pub fn try_acquire_owned_weighted(
+        &self,
+        profile: Profile,
+        weight: u16,
+    ) -> Result<OwnedPermit<Req, Res>, TryAcquireError> {
+        match acquire::take(&self.shared, profile, weight) {
+            Ok(slot) => {
+                probe!(AcquireFast);
+                Ok(OwnedPermit::fast(self.clone(), slot, weight))
+            }
+            Err(failed) => Err(self.try_acquire_failed(profile, failed)),
+        }
+    }
+
+    /// Slow path for [`try_acquire_weighted`](Pool::try_acquire_weighted) and
+    /// [`try_acquire_owned_weighted`](Pool::try_acquire_owned_weighted): settles any
+    /// notification owed by the fast-path undo, then classifies why no slot was taken.
+    #[inline(never)]
+    fn try_acquire_failed(&self, profile: Profile, failed: acquire::TakeFailed) -> TryAcquireError {
+        if failed.owed {
+            self.shared.notify_as(Notifier::RunsOn);
+        }
+        if failed.rejected || !self.shared.published.accepts(profile) {
+            self.shared.metrics.rejected();
+            TryAcquireError::Rejected
+        } else {
+            TryAcquireError::Busy
+        }
     }
 
     /// Another ticket for the response `of` will get: a follower of it, with no payload and no

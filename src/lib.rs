@@ -234,6 +234,7 @@ pub use pool::{
     Pool,
     Response,
     Ticket,
+    TryAcquireError,
 };
 pub use request::State;
 pub use scheduler::{

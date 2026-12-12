@@ -75,10 +75,7 @@ use tokio::{
 };
 
 use crate::{
-    pool::{
-        Notifier,
-        Pool,
-    },
+    pool::Pool,
     scheduler::{
         Dispatch,
         Scheduler,
@@ -153,6 +150,7 @@ where
     let access = Own {
         scheduler,
         dispatch,
+        timers: TimerState::default(),
     };
     let task = tokio::spawn(serve(access, Arc::clone(&wake), timer));
     Handle { wake, task }
@@ -207,14 +205,11 @@ where
     let access = Arc::new(Mutex::new(Some(Own {
         scheduler,
         dispatch: move |work| for_ticks(work),
+        timers: TimerState::default(),
     })));
     let (for_notify, notifiers) = (Arc::clone(&wake), Arc::clone(&access));
     pool.hand_clock(Instant::now);
-    pool.on_notify_as(move |notifier| match notifier {
-        Notifier::Waits => combine(&notifiers, &for_notify.waker),
-        // It has work of its own to get on with: the task's wake is cheaper to it than a tick.
-        Notifier::RunsOn => wake_driver(&for_notify.waker),
-    });
+    pool.on_notify_as(move |_notifier| combine(&notifiers, &for_notify.waker, COMBINE));
     // A caller that forms its own dispatch dispatches it too, with no lock: the scheduler
     // has no part in it.
     pool.on_direct(move |work| dispatch(work));
@@ -249,20 +244,35 @@ fn wake_driver(waker: &SharedWaker) {
 /// its own work for a bounded time however fast others push.
 const COMBINE: usize = 4;
 
+/// Timer deadlines shared between the task and combiners under the scheduler lock.
+#[derive(Default)]
+struct TimerState {
+    /// Deadline the task's [`Sleep`] is currently armed and polling for while parked, if any.
+    armed: Option<Instant>,
+    /// Deadline returned by the most recent tick (task or combiner), if any.
+    wanted: Option<Instant>,
+}
+
 /// A notification found the scheduler parked, so this thread owns its wake, and spends it here: it
 /// ticks in the task's place. After a tick it parks the scheduler again, as the task would have,
 /// and if that holds, the task sleeps on and the next notification to find the scheduler parked
 /// does the same. If the park fails, a notification came during the tick, and it ticks again.
 ///
-/// It hands back to the task, by waking it, in three cases. The task holds the lock: it is on its
-/// way to sleep or already up, and either way this notification found the scheduler parked and
-/// owes the wake. A tick named a deadline: the task holds the timer. Or the ticks are spent. In
-/// the last two the ticks here have looked at the park state, so the scheduler is notified again
-/// first: a task woken to an idle park state would park at once and not tick.
+/// It hands back to the task, by waking it, in three cases:
+/// - The task (or a departing combiner) holds the lock: this notification found the scheduler
+///   parked and owes the wake.
+/// - The parked tick named a deadline earlier than any deadline the task's timer is already
+///   armed for: `wanted` is recorded under the lock and the task is woken without notifying the
+///   scheduler, so the task arms its [`Sleep`] in place without running a duplicate tick.
+/// - The tick budget `limit` is spent while notifications keep arriving: the scheduler is
+///   notified again before waking the task so the task ticks and takes over.
 ///
 /// Once the task has ended there is no scheduler to tick with, and nobody to wake.
-fn combine<Req, Res, D>(access: &Mutex<Option<Own<Req, Res, D>>>, waker: &SharedWaker)
-where
+fn combine<Req, Res, D>(
+    access: &Mutex<Option<Own<Req, Res, D>>>,
+    waker: &SharedWaker,
+    limit: usize,
+) where
     D: FnMut(Dispatch),
 {
     let Ok(mut held) = access.try_lock() else {
@@ -273,16 +283,24 @@ where
     let Some(Own {
         scheduler,
         dispatch,
+        timers,
     }) = &mut *held
     else {
         return;
     };
-    for _ in 0..COMBINE {
+    for _ in 0..limit {
         probe!(TickCaller);
-        if scheduler.tick(Instant::now, dispatch).wake_at.is_some() {
-            break;
-        }
+        let tick = scheduler.tick(Instant::now, dispatch);
+        timers.wanted = tick.wake_at;
         if scheduler.try_park() {
+            let need_timer = match tick.wake_at {
+                Some(deadline) => !timers.armed.is_some_and(|armed| armed <= deadline),
+                None => false,
+            };
+            drop(held);
+            if need_timer {
+                wake_driver(waker);
+            }
             return;
         }
     }
@@ -291,10 +309,11 @@ where
     wake_driver(waker);
 }
 
-/// The scheduler and its dispatch: what a tick needs.
+/// The scheduler, its dispatch, and the timer state: what a tick needs.
 struct Own<Req, Res, D> {
     scheduler: Scheduler<Req, Res>,
     dispatch: D,
+    timers: TimerState,
 }
 
 /// The same behind a lock, for a driver whose notifiers may tick. Held by the task, which
@@ -319,7 +338,7 @@ impl<Req, Res, D> Drop for Shared<Req, Res, D> {
 trait SchedulerAccess<Req, Res> {
     fn with<R>(
         &mut self,
-        turn: impl FnOnce(&mut Scheduler<Req, Res>, &mut dyn FnMut(Dispatch)) -> R,
+        turn: impl FnOnce(&mut Scheduler<Req, Res>, &mut dyn FnMut(Dispatch), &mut TimerState) -> R,
     ) -> R;
 }
 
@@ -327,9 +346,9 @@ impl<Req, Res, D: FnMut(Dispatch)> SchedulerAccess<Req, Res> for Own<Req, Res, D
     #[inline]
     fn with<R>(
         &mut self,
-        turn: impl FnOnce(&mut Scheduler<Req, Res>, &mut dyn FnMut(Dispatch)) -> R,
+        turn: impl FnOnce(&mut Scheduler<Req, Res>, &mut dyn FnMut(Dispatch), &mut TimerState) -> R,
     ) -> R {
-        turn(&mut self.scheduler, &mut self.dispatch)
+        turn(&mut self.scheduler, &mut self.dispatch, &mut self.timers)
     }
 }
 
@@ -340,15 +359,23 @@ impl<Req, Res, D: FnMut(Dispatch)> SchedulerAccess<Req, Res> for Shared<Req, Res
     #[inline]
     fn with<R>(
         &mut self,
-        turn: impl FnOnce(&mut Scheduler<Req, Res>, &mut dyn FnMut(Dispatch)) -> R,
+        turn: impl FnOnce(&mut Scheduler<Req, Res>, &mut dyn FnMut(Dispatch), &mut TimerState) -> R,
     ) -> R {
         let mut held = self.0.lock().expect("a tick panicked on another thread");
         let Own {
             scheduler,
             dispatch,
+            timers,
         } = held.as_mut().expect("the task's, until it ends");
-        turn(scheduler, dispatch)
+        turn(scheduler, dispatch, timers)
     }
+}
+
+/// What the task should do after locking the scheduler inside `poll_fn`.
+enum Park {
+    Tick,
+    SleepForever,
+    SleepUntil(Instant),
 }
 
 /// The loop. A tick, then a wait if no notification came during it, until a tick after `stop` sends
@@ -366,48 +393,92 @@ async fn serve<Req, Res>(
 ) {
     let _unregister = Unregister(&wake.waker);
     let mut timer = pin!(timer);
-    // The deadline the timer is set to, so it is reset only when the deadline moves.
-    let mut armed: Option<Instant> = None;
+    // The deadline `timer` is currently reset to (not yet elapsed), so it is reset only when
+    // the target deadline moves.
+    let mut timer_deadline: Option<Instant> = None;
     loop {
-        let (tick, notified) = access.with(|scheduler, dispatch| {
-            probe!(TickDriver);
-            let tick = scheduler.tick(Instant::now, dispatch);
-            (tick, scheduler.notified())
+        let (spent, notified, stopped) = access.with(|scheduler, dispatch, timers| {
+            // While ticking, `timer` is not being polled.
+            timers.armed = None;
+            let mut spent = 0usize;
+            loop {
+                probe!(TickDriver);
+                let tick = scheduler.tick(Instant::now, dispatch);
+                timers.wanted = tick.wake_at;
+                if wake.stop.load(Ordering::Acquire) && tick.dispatched == 0 {
+                    return (spent, false, true);
+                }
+                spent += 1 + tick.dispatched;
+                let notified = scheduler.notified();
+                if !notified || spent >= BUDGET {
+                    return (spent, notified, false);
+                }
+            }
         });
-        if wake.stop.load(Ordering::Acquire) && tick.dispatched == 0 {
+        if stopped {
             return;
         }
-        // A unit of the task's budget for the tick and one for each group sent: a task that
-        // keeps finding work yields when its budget runs out. A tick is charged a budget's
-        // worth at most, so even a tick that sent thousands yields once, not once a hundred.
-        for _ in 0..=tick.dispatched.min(BUDGET) {
+        // A unit of the task's budget for each tick and each group sent: a task that keeps
+        // finding work yields when its budget runs out. Charged a budget's worth at most per
+        // batch, so even a burst that sent thousands yields once.
+        for _ in 0..spent.min(BUDGET) {
             consume_budget().await;
         }
         if notified {
-            // Notified during the tick, by a caller or by a runner's complete: tick again, with
+            // Notified during the tick (or budget exhausted while notified): tick again, with
             // no need to register or park first.
             continue;
         }
-        debug_assert!(
-            tick.wake_at.is_none() || timer.is_some(),
-            "a deadline from a policy that times nothing"
-        );
         poll_fn(|cx| {
             wake.waker.register(cx.waker());
-            if wake.stop.load(Ordering::Acquire)
-                || !access.with(|scheduler, _| scheduler.try_park())
-            {
+            if wake.stop.load(Ordering::Acquire) {
                 return Poll::Ready(());
             }
-            match (tick.wake_at, timer.as_mut().as_pin_mut()) {
-                (Some(deadline), Some(mut sleep)) => {
-                    if armed != Some(deadline) {
-                        sleep.as_mut().reset(deadline.into());
-                        armed = Some(deadline);
-                    }
-                    sleep.poll(cx)
+            let park = access.with(|scheduler, _, timers| {
+                if !scheduler.try_park() {
+                    timers.armed = None;
+                    return Park::Tick;
                 }
-                _ => Poll::Pending,
+                debug_assert!(
+                    timers.wanted.is_none() || timer.is_some(),
+                    "a deadline from a policy that times nothing"
+                );
+                match timers.wanted {
+                    None => {
+                        timers.armed = None;
+                        Park::SleepForever
+                    }
+                    Some(wanted) => {
+                        let deadline = match timers.armed {
+                            Some(armed) if armed <= wanted => armed,
+                            _ => {
+                                timers.armed = Some(wanted);
+                                wanted
+                            }
+                        };
+                        Park::SleepUntil(deadline)
+                    }
+                }
+            });
+            match park {
+                Park::Tick => Poll::Ready(()),
+                Park::SleepForever => Poll::Pending,
+                Park::SleepUntil(deadline) => match timer.as_mut().as_pin_mut() {
+                    Some(mut sleep) => {
+                        if timer_deadline != Some(deadline) {
+                            sleep.as_mut().reset(deadline.into());
+                            timer_deadline = Some(deadline);
+                        }
+                        match sleep.poll(cx) {
+                            Poll::Ready(()) => {
+                                timer_deadline = None;
+                                Poll::Ready(())
+                            }
+                            Poll::Pending => Poll::Pending,
+                        }
+                    }
+                    None => Poll::Pending,
+                },
             }
         })
         .await;

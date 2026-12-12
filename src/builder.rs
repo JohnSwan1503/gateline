@@ -285,7 +285,7 @@ where
     /// Panics outside a tokio runtime, or in one built without `enable_time`.
     #[cfg(feature = "tokio")]
     pub fn spawn_tokio(self) -> (Pool<Req, Res>, driver::tokio::Handle) {
-        self.spawn_tokio_with(complete_without_response)
+        self.spawn_tokio_combining_with(complete_without_response)
     }
 
     /// As [`spawn_with`](Builder::spawn_with), with the scheduler as a task on the tokio

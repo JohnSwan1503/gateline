@@ -1037,3 +1037,105 @@ fn callers_that_dispatch_follow_promote_and_drop_at_once() {
         });
     }
 }
+
+/// Under combining, when the task is parked with a long timer armed (here a background starvation
+/// timeout) and a combiner's tick names an earlier deadline (a short batch linger), the task is
+/// woken to shorten its timer without running a duplicate tick and the batch fires on time.
+#[test]
+fn a_shorter_deadline_from_a_combiner_preempts_a_longer_armed_timer() {
+    block_on(async {
+        let linger = Duration::from_millis(20);
+        let mut policy = Policy::for_slots(2);
+        policy.slot_limits[Priority::Background.index()] = 1;
+        policy.starvation_timeout = Duration::from_secs(10);
+        policy.batch_linger = linger;
+        COMBINING.set(true);
+        let (pool, handle) = serve_with(policy);
+        COMBINING.set(false);
+
+        // Hold 1 of 2 slots: background work has no room and waits with the 10 s starvation
+        // timeout, arming the task's Sleep for 10 s out.
+        let held = pool.acquire(Profile::interactive()).await.expect("room");
+        let bg = pool.submit(Submission::new(
+            Profile::write().with_priority(Priority::Background),
+            100,
+        ));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(
+            pool.park_state().is_parked(),
+            "task parked with long timer armed"
+        );
+
+        // Interactive batch still has room (slot 2), lingers for 20 ms via a combiner tick.
+        let started = Instant::now();
+        let batch = pool.submit(
+            Submission::new(Profile::write_batched(), 21)
+                .with_key(9)
+                .with_max_batch_size(3),
+        );
+        let out = tokio::time::timeout(Duration::from_secs(2), batch)
+            .await
+            .expect("combiner shortened the armed timer");
+        assert_eq!(response(out), 42);
+        let waited = started.elapsed();
+        assert!(waited >= linger, "lingered for its linger: {waited:?}");
+
+        drop(held);
+        assert_eq!(response(bg.await), 200);
+        handle.stop();
+        handle.join().await.unwrap();
+        assert_eq!(pool.status().busy(), 0);
+    });
+}
+
+/// Under combining, a lingering batch that fills early leaves the task's Sleep armed for the
+/// earlier deadline. A subsequent batch whose deadline is later reuses that earlier timer without
+/// waking the task, and still fires promptly once its own linger expires.
+#[test]
+fn a_later_linger_after_an_early_full_batch_still_fires_on_time() {
+    block_on(async {
+        let linger = Duration::from_millis(25);
+        let mut policy = Policy::for_slots(2);
+        policy.batch_linger = linger;
+        COMBINING.set(true);
+        let (pool, handle) = serve_with(policy);
+        COMBINING.set(false);
+
+        // Batch 1: member 1 arms the timer for t0 + 25 ms; member 2 arrives after 5 ms and
+        // fills the batch immediately via a combiner tick.
+        let first_a = pool.submit(
+            Submission::new(Profile::write_batched(), 1)
+                .with_key(11)
+                .with_max_batch_size(2),
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(pool.park_state().is_parked(), "task armed timer and parked");
+        let first_b = pool.submit(
+            Submission::new(Profile::write_batched(), 2)
+                .with_key(11)
+                .with_max_batch_size(2),
+        );
+        assert_eq!(response(first_a.await), 2);
+        assert_eq!(response(first_b.await), 4);
+
+        // Batch 2: only 1 member arrives at t0 + 5 ms; its deadline (t0 + 30 ms) is later than
+        // the already-armed timer (t0 + 25 ms). When the earlier timer fires at t0 + 25 ms, the
+        // task re-arms for t0 + 30 ms and dispatches Batch 2 on time.
+        let started = Instant::now();
+        let second = pool.submit(
+            Submission::new(Profile::write_batched(), 3)
+                .with_key(11)
+                .with_max_batch_size(2),
+        );
+        let out = tokio::time::timeout(Duration::from_secs(2), second)
+            .await
+            .expect("second lingering batch fired");
+        assert_eq!(response(out), 6);
+        let waited = started.elapsed();
+        assert!(waited >= linger, "lingered for its linger: {waited:?}");
+
+        handle.stop();
+        handle.join().await.unwrap();
+        assert_eq!(pool.status().busy(), 0);
+    });
+}

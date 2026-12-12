@@ -1,14 +1,13 @@
-/// Where a request is in its life; see [`Ticket::state`](crate::Ticket::state). Not stored:
-/// read off two words, whether the request is in a group and whether the scheduler has finished
-/// it.
+/// Lifecycle state of a submitted request, returned by [`Ticket::state`](crate::Ticket::state).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum State {
-    /// In the queue. The scheduler may attach it or reject it.
+    /// Submitted and waiting for the scheduler to attach or reject it.
     Queued,
-    /// In a group, which has not been retired: waiting for a slot, or running.
+    /// Attached to an active group (waiting for a slot or currently running).
     Scheduled,
-    /// Rejected before any group.
+    /// Terminal: rejected before entering a group.
     Rejected,
-    /// The group is over. Whether it got a response is the [`Outcome`](crate::Outcome)'s to say.
+    /// Terminal: the group finished; poll the [`Ticket`](crate::Ticket) for the
+    /// [`Outcome`](crate::Outcome).
     Done,
 }

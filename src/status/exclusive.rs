@@ -3,20 +3,19 @@ use crate::bitfield::{
     thermometer,
 };
 
-/// Whether an exclusive job has the pool. Open; then draining while the ordinary work drains; then
-/// held while the job runs; then open again. Within one exclusive job the bits only ever go on, so
-/// starting the drain and holding are each a `fetch_or`, and ending the exclusive state clears
-/// both with one `fetch_and`. Like [`Priority`](crate::profile::Priority) this is a thermometer
-/// code: held keeps the draining bit.
+/// Exclusive drain lifecycle of a pool.
+///
+/// Advances `Open -> Draining -> Held` via bitwise OR (thermometer-encoded discriminants) and
+/// returns to `Open` when the exclusive job completes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum ExclusiveState {
-    /// No exclusive job. Ordinary work takes slots.
+    /// No exclusive job is active; ordinary work is admitted normally.
     Open = 0b00,
-    /// An exclusive job is waiting for the ordinary work to drain. Nothing new takes a slot unless
-    /// the policy lets it bypass the exclusive state.
+    /// An exclusive job is waiting for in-flight ordinary work to finish; only policy-permitted
+    /// bypass work may enter.
     Draining = 0b01,
-    /// The exclusive job is running. The pool is its.
+    /// The exclusive job is running with exclusive ownership of the pool.
     Held = 0b11,
 }
 
@@ -27,13 +26,13 @@ bitfield!(ExclusiveState {
 });
 
 impl ExclusiveState {
-    /// Is an exclusive job waiting or running?
+    /// Returns `true` if an exclusive drain is underway or held (`Draining` or `Held`).
     #[inline(always)]
     pub const fn is_active(self) -> bool {
         self.discriminant() & ExclusiveState::Draining.discriminant() != 0
     }
 
-    /// Is the exclusive job running?
+    /// Returns `true` if an exclusive job is currently running (`Held`).
     #[inline(always)]
     pub const fn is_held(self) -> bool {
         self.discriminant() & 0b10 != 0

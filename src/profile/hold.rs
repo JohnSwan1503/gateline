@@ -3,33 +3,26 @@ use crate::{
     profile::sharing::Sharing,
 };
 
-/// How long the work keeps its slot, and whether the resource can tell when it is done.
+/// How long a request keeps its slot and whether the caller controls when the hold ends.
 ///
-/// Holds are not ordered: an open-ended subscription can be shared where a pinned transaction
-/// cannot, so unlike [`Priority`](crate::profile::Priority) the OR of two holds is not a hold.
-///
-/// The low two bits of the discriminant are what the hold *withholds* from sharers, in
-/// [`Sharing`] bits, and [`Hold::RELEASE`] is set when the resource cannot tell when the slot is
-/// done, so the caller must say. So [`Hold::allows`] and [`Hold::needs_release`] are masks, not
-/// tables.
+/// Unlike [`Priority`](crate::profile::Priority) and [`Access`](crate::profile::Access), holds
+/// are not ordered. The low two discriminant bits encode which [`Sharing`] modes are withheld,
+/// and [`Hold::RELEASE`] marks holds that require explicit caller release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Hold {
-    /// One call, cheap to perform: a single statement, an insert, an update, a delete.
-    /// Callers may follow it or batch it.
+    /// Short single-step call (point lookup, single write); allows both coalescing and batching.
     Brief = 0b000,
-    /// One call that takes seconds to minutes: a table scan, a bulk load. Callers may follow
-    /// it, but nothing is batched into it.
+    /// Long-running single call (table scan, bulk export); allows coalescing, disallows batching.
     Long = 0b010,
-    /// Held by the caller across several calls, which says when it is done: a multi-statement
-    /// transaction, a multi-part upload. Nothing shares it.
+    /// Held by one caller across multiple operations (transaction, multi-part upload); cannot be
+    /// shared and requires explicit release.
     Pinned = 0b111,
-    /// Ends only when the client goes away: LISTEN/NOTIFY, a change feed, a subscription.
-    /// Callers may follow it or batch it.
+    /// Open-ended stream or subscription (`LISTEN/NOTIFY`, change feed); allows sharing and
+    /// requires explicit release.
     ///
-    /// Keep these out of the general slots, as the default
-    /// [`Policy::accepts`](crate::Policy::accepts) does; a policy that replaces it must do
-    /// the same, or a few subscriptions hold the pool for good.
+    /// Rejected by the default [`Policy::accepts`](crate::Policy::accepts) so subscriptions do
+    /// not pin general pool slots indefinitely; isolate open-ended holds into a dedicated pool.
     OpenEnded = 0b100,
 }
 
@@ -41,23 +34,23 @@ bitfield!(Hold {
 });
 
 impl Hold {
-    /// The bit set when the caller, not the resource, ends the hold.
+    /// Discriminant bit set when the caller explicitly ends the hold ([`Hold::Pinned`] and
+    /// [`Hold::OpenEnded`]).
     pub const RELEASE: u8 = 0b100;
 
-    /// What callers may share of this work: everything the low bits do not withhold.
+    /// Returns the [`Sharing`] modes permitted by this hold class.
     #[inline(always)]
     pub const fn allows(self) -> Sharing {
         Sharing::from_bits(self.discriminant()).complement()
     }
 
-    /// Must the caller release the slot? The resource cannot tell when a pinned or open-ended
-    /// hold is done.
+    /// Returns `true` if the caller must release the slot explicitly (`Pinned` or `OpenEnded`).
     #[inline(always)]
     pub const fn needs_release(self) -> bool {
         self.discriminant() & Hold::RELEASE != 0
     }
 
-    /// Position in [`Hold::ALL`]: 0 to 3, for tables.
+    /// Returns the 0-based index (`0..=3`) of this variant in [`Hold::ALL`].
     #[inline(always)]
     pub const fn index(self) -> usize {
         match self {

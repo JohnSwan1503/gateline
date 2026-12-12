@@ -39,32 +39,34 @@ use crate::{
     waker::UniqueWaker,
 };
 
-/// What a caller asks for, and what it hands the runner to do it with.
+/// Request metadata and payload passed to [`Pool::submit`](crate::Pool::submit),
+/// [`Pool::enter`](crate::Pool::enter), [`Pool::share`](crate::Pool::share),
+/// [`Pool::batch`](crate::Pool::batch), and the corresponding [`DynamicPool`](crate::DynamicPool)
+/// methods.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Submission<Req> {
-    /// How the work behaves.
+    /// Behavioral profile controlling priority, access, hold, and sharing.
     pub profile: Profile,
-    /// What it may share a group with. For coalescing, the same key is the same work; for
-    /// batching, the same key is the same group. Zero means nothing, and shares nothing.
+    /// Grouping key for coalescing or batching (`0` means unkeyed and never shares).
     pub key: u64,
-    /// How heavy it is, in whatever unit the caller counts in: what it adds to the weight in
-    /// flight while its group holds a slot, which the policy's weight limits are read against,
-    /// and to the weight of a batch it joins. A follower adds nothing: it reads its leader's
-    /// response and no work is done for it.
+    /// Weight charged against [`Policy::weight_limits`](crate::Policy::weight_limits) and batch
+    /// weight caps while running (followers add zero weight).
     pub weight: u16,
-    /// The most members this caller will share a group with, itself included. A group's cap is
-    /// the least any member asked for.
+    /// Maximum number of members allowed in a group this request joins, including itself.
+    ///
+    /// A group's effective cap is the minimum requested by any of its members.
     pub max_batch_size: u16,
-    /// The most a group this caller is batched into may weigh, itself included. A group's cap is
-    /// the least any member asked for.
+    /// Maximum total weight allowed in a batch this request joins, including itself.
+    ///
+    /// A group's effective cap is the minimum requested by any of its members.
     pub max_batch_weight: u16,
-    /// What the runner takes, by the request's index, to perform the work.
+    /// Request payload delivered to the leader or runner.
     pub payload: Req,
 }
 
 impl<Req> Submission<Req> {
-    /// `profile` carrying `payload`, keyed to nothing, weighing one, sharing with any number
-    /// of any weight.
+    /// Creates an unkeyed `Submission` with `profile`, `payload`, weight `1`, and uncapped batch
+    /// size and weight.
     pub const fn new(profile: Profile, payload: Req) -> Submission<Req> {
         Submission {
             profile,
@@ -76,31 +78,23 @@ impl<Req> Submission<Req> {
         }
     }
 
-    /// Keyed to `key`: it may share a group with whatever else carries the key, as its
-    /// profile's [`Sharing`](crate::profile::Sharing) allows. Zero is no key.
+    /// Sets the numeric grouping key (`0` disables sharing).
     ///
-    /// The key is all the pool knows of what the work is. Two requests whose keys are equal are
-    /// the same work to it, whatever they carry: one may share the other's group and read its
-    /// response. Keys are compared whole, so two that differ never share. A key that is a number
-    /// already, a row's id, is exact. One made by hashing something longer is as distinct as the
-    /// hash, and a hash that someone outside can predict lets them aim two requests at one
-    /// response; [`with_hashed_key`](Submission::with_hashed_key) hashes under a key of the
-    /// process's own.
+    /// Two concurrent requests with equal keys and compatible [`Sharing`](crate::profile::Sharing)
+    /// profiles may coalesce or batch together. Use this directly for integer IDs; for strings
+    /// or composite keys, prefer [`Submission::with_hashed_key`] to avoid attacker-chosen
+    /// collisions.
     // Not `const`: moving the payload out of `self` leaves a remainder whose drop a const fn
     // may not evaluate, since `Req` may have one.
     pub fn with_key(self, key: u64) -> Submission<Req> {
         Submission { key, ..self }
     }
 
-    /// Keyed by `key` itself: [`with_key`](Submission::with_key) with what it hashes to, for a key
-    /// that is not a number already, a path, or a tenant and a row.
+    /// Hashes `key` with a per-process randomized hasher and sets the resulting non-zero `u64`
+    /// as the grouping key.
     ///
-    /// The hash is the one a `HashMap` uses, under a key drawn at random once a process. So
-    /// equal keys agree anywhere in a process, and not between two, and nobody outside can
-    /// choose keys that collide. Two different keys in flight together share a response only
-    /// if all sixty-four bits of their hashes agree: once in 2^64 for a pair. Work that cannot
-    /// have that is named by a number with no hash between, through
-    /// [`with_key`](Submission::with_key).
+    /// Equal inputs hash identically across all threads in the same process, while preventing
+    /// external callers from crafting colliding keys.
     ///
     /// ```
     /// use gateline::{
@@ -111,7 +105,6 @@ impl<Req> Submission<Req> {
     /// let read = |path: &str| Submission::new(Profile::read(), ()).with_hashed_key(path);
     /// assert_eq!(read("users/7").key, read("users/7").key);
     /// assert_ne!(read("users/7").key, read("users/8").key);
-    /// // Never zero, which is no key.
     /// assert_ne!(read("").key, 0);
     /// ```
     pub fn with_hashed_key<K: Hash + ?Sized>(self, key: &K) -> Submission<Req> {
@@ -152,12 +145,12 @@ impl<Req> Submission<Req> {
         (asked, payload)
     }
 
-    /// Weighing `weight` rather than one.
+    /// Sets the request's `weight` (default `1`).
     pub fn with_weight(self, weight: u16) -> Submission<Req> {
         Submission { weight, ..self }
     }
 
-    /// Batched only into a group of at most `max_batch_size` members, this request among them.
+    /// Caps the maximum number of members (including this request) in any batch it joins.
     pub fn with_max_batch_size(self, max_batch_size: u16) -> Submission<Req> {
         Submission {
             max_batch_size,
@@ -165,11 +158,10 @@ impl<Req> Submission<Req> {
         }
     }
 
-    /// Batched only into a group that weighs at most `max_batch_weight` with this request in it: a
-    /// cap on a batch by what it carries, as
-    /// [`with_max_batch_size`](Submission::with_max_batch_size) is by how many. The request's own
-    /// weight is not held to it: heavier than the cap, it leads a group nothing else is batched
-    /// into.
+    /// Caps the maximum combined weight (including this request) of any batch it joins.
+    ///
+    /// If this request's own weight exceeds `max_batch_weight`, it still runs alone in a
+    /// single-member group.
     pub fn with_max_batch_weight(self, max_batch_weight: u16) -> Submission<Req> {
         Submission {
             max_batch_weight,
@@ -179,24 +171,21 @@ impl<Req> Submission<Req> {
 }
 
 impl From<Profile> for Submission<()> {
-    /// `profile`, weighing one and keyed to nothing: what
-    /// [`Pool::acquire`](crate::Pool::acquire) is told.
+    /// Creates an unkeyed, weight-1 `Submission<()>` with `profile`.
     fn from(profile: Profile) -> Submission<()> {
         Submission::new(profile, ())
     }
 }
 
 impl From<(Profile, u16)> for Submission<()> {
-    /// `profile`, weighing `weight`: what
-    /// [`Pool::acquire_weighted`](crate::Pool::acquire_weighted) is told.
+    /// Creates an unkeyed `Submission<()>` with `profile` and `weight`.
     fn from((profile, weight): (Profile, u16)) -> Submission<()> {
         Submission::new(profile, ()).with_weight(weight)
     }
 }
 
 impl From<Priority> for Submission<()> {
-    /// A brief hold that shares nothing at `priority`, weighing one and keyed to nothing: the
-    /// profile named for the priority, [`Profile::interactive`] and its like.
+    /// Creates an unkeyed, weight-1 `Submission<()>` using [`Profile::from`]`(priority)`.
     fn from(priority: Priority) -> Submission<()> {
         Submission::new(Profile::from(priority), ())
     }

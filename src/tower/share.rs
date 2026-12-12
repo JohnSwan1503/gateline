@@ -61,15 +61,12 @@ mod sealed {
     }
 }
 
-/// A pool that may stand behind [`Share`] for a service that responds with `Res`. There are
-/// two, and the trait is sealed:
+/// Sealed trait implemented by pools that can back a [`Share`] service responding with `Res`:
 ///
-/// - a [`Pool<(), Res>`](Pool), whose responses are the service's own. `Res` must be `Clone`
-///   and `Sync`.
-/// - a [`DynamicPool`], whose responses are of whatever type each caller names. `Res` must be
-///   `Clone`, `Send`, `Sync` and `'static`. The response's type is mixed into each key, as
-///   [`DynamicPool::share`] mixes it, so services that respond with different types stand
-///   behind one pool and share its slots, and never a call.
+/// - [`Pool<(), Res>`](Pool) (requires `Res: Clone + Sync`).
+/// - [`DynamicPool`] (requires `Res: Clone + Send + Sync + 'static`), mixing `Res`'s `TypeId`
+///   into each key so multiple services with different response types share one pool without
+///   colliding.
 pub trait SharePool<Res>: sealed::Sealed<Res> {}
 
 impl<Res: Clone + Sync> sealed::Sealed<Res> for Pool<(), Res> {
@@ -130,18 +127,17 @@ impl<Res: Clone + Send + Sync + 'static> sealed::Sealed<Res> for DynamicPool {
 
 impl<Res: Clone + Send + Sync + 'static> SharePool<Res> for DynamicPool {}
 
-/// Wraps a service in [`Share`]: requests that carry the same key at once share one call of
-/// the service, under one slot of `pool`. See the [module](super#sharing-a-call).
+/// Tower [`Layer`] that wraps a service in [`Share`], deduplicating concurrent requests with the
+/// same key under one pool slot. See [sharing a call](super#sharing-a-call).
 pub struct ShareLayer<C, P> {
     pool: P,
     classify: C,
 }
 
 impl<C, P> ShareLayer<C, P> {
-    /// A layer over `pool`: a [`Pool<(), Res>`](Pool) whose responses are the service's
-    /// responses, or a [`DynamicPool`], which stands behind services of any response types at
-    /// once ([`SharePool`]). `classify` is asked of each request what it asks of the pool, its
-    /// key among it: a [`Submission`], or whatever turns into one.
+    /// Creates a [`ShareLayer`] backed by `pool` (a [`Pool<(), Res>`](Pool) or [`DynamicPool`]
+    /// implementing [`SharePool`]) using `classify` to map each `&Request` into a
+    /// [`Submission<()>`](Submission).
     pub fn new(pool: P, classify: C) -> ShareLayer<C, P> {
         ShareLayer { pool, classify }
     }
@@ -170,9 +166,9 @@ impl<S, C: Clone, P: Clone> Layer<S> for ShareLayer<C, P> {
     }
 }
 
-/// A service whose requests that carry the same key at once share one call: the first takes a
-/// slot of the pool and calls the service, and the rest are handed clones of its response.
-/// See the [module](super#sharing-a-call).
+/// Tower [`Service`] wrapper that coalesces concurrent keyed requests into a single inner call
+/// under one pool slot, returning cloned responses to followers. See
+/// [sharing a call](super#sharing-a-call).
 pub struct Share<S, C, P> {
     inner: S,
     pool: P,
@@ -180,9 +176,8 @@ pub struct Share<S, C, P> {
 }
 
 impl<S, C, P> Share<S, C, P> {
-    /// `inner` behind `pool`: a [`Pool<(), Res>`](Pool) whose responses are its responses, or a
-    /// [`DynamicPool`] ([`SharePool`]). `classify` is asked of each request what it asks of
-    /// the pool, its key among it: a [`Submission`], or whatever turns into one.
+    /// Wraps `inner` with single-flight deduplication backed by `pool` (a [`SharePool`]) and
+    /// request classifier `classify`.
     pub fn new(inner: S, pool: P, classify: C) -> Share<S, C, P> {
         Share {
             inner,
@@ -191,17 +186,17 @@ impl<S, C, P> Share<S, C, P> {
         }
     }
 
-    /// The service behind the pool.
+    /// Returns a shared reference to the inner service.
     pub fn get_ref(&self) -> &S {
         &self.inner
     }
 
-    /// The service behind the pool, to change.
+    /// Returns a mutable reference to the inner service.
     pub fn get_mut(&mut self) -> &mut S {
         &mut self.inner
     }
 
-    /// The service, without the pool in front.
+    /// Consumes the wrapper and returns the inner service.
     pub fn into_inner(self) -> S {
         self.inner
     }
@@ -378,10 +373,10 @@ impl<Carried, Kept> Drop for ShareGuard<Carried, Kept> {
 }
 
 pin_project! {
-    /// The response of a service behind [`Share`]: the service's own if this request leads,
-    /// and a clone of the leader's if another does. Dropping it gives up: a request still
-    /// waiting leaves the queue, and one that leads loses its group, which the pool's policy
-    /// hands to the next request in it or ends.
+    /// Response future returned by [`Share`].
+    ///
+    /// Runs the inner service if this request wins leadership, or clones the leader's response
+    /// if coalesced. Dropping it cancels a waiting request or marks a leading group lost.
     #[must_use = "a response does nothing unless polled; dropping it gives up"]
     pub struct ShareFuture<S, ServiceRequest, P = Pool<(), <S as Service<ServiceRequest>>::Response>>
     where
@@ -422,9 +417,9 @@ where
 {
     type Output = Result<S::Response, Error<S::Error>>;
 
-    /// ## Panics
+    /// # Panics
     ///
-    /// Panics if polled again after it resolved.
+    /// Panics if polled again after returning `Poll::Ready`.
     #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();

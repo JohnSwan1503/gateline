@@ -2027,14 +2027,14 @@ fn withdraw<Req, Res>(shared: &Shared<Req, Res>, index: u16) -> bool {
     true
 }
 
-/// A slot the caller holds and runs its own work under. Dropping it gives the slot back: as a
-/// semaphore permit does, if the fast path took it, or by completing the group the scheduler
-/// granted, which also ends the exclusive state if it was an exclusive job's. Every drop gives it
-/// back, a panic's unwinding included.
+/// A guard holding one slot on a [`Pool`].
 ///
-/// Forgetting it keeps the slot for ever, as forgetting a permit does. Forgetting an exclusive
-/// one keeps exclusive held for ever, so nothing ordinary is admitted again, as forgetting a
-/// `MutexGuard` keeps its mutex locked: nothing can tell a forgotten guard from a long job.
+/// Obtained from [`Pool::acquire`], [`Pool::try_acquire`], or their weighted counterparts.
+/// Dropping the permit returns the slot to the pool (and ends the exclusive state for exclusive
+/// permits), including during panic unwinding.
+///
+/// Forgetting a permit leaks its slot for the lifetime of the pool; forgetting an exclusive
+/// permit leaves the pool permanently drained.
 #[must_use = "dropping a permit gives its slot back at once"]
 pub struct Permit<'a, Req = (), Res = ()> {
     shared: &'a Shared<Req, Res>,
@@ -2126,8 +2126,10 @@ impl RawPermit {
 }
 
 impl<'a, Req, Res> Permit<'a, Req, Res> {
-    /// The slot held, `1..=slots`: which connection, say, the work goes through. No other
-    /// permit or runner holds it until this one drops.
+    /// Returns the 1-based slot index (`1..=slots`) held by this permit.
+    ///
+    /// Unique across all currently active permits and dispatches on the pool, so it can index
+    /// directly into an array of connections or workers.
     #[inline]
     pub fn slot(&self) -> u16 {
         self.held.slot()
@@ -2339,24 +2341,20 @@ pub(crate) enum Unqueued {
     Rejected,
 }
 
-/// A permit on its way: ready at once if the fast path took a slot, otherwise a request the
-/// scheduler will grant a dispatch or reject. Poll it, or await it, for the [`Permit`], or
-/// for why there is none: the pool had no room for the request to wait, or was shedding work
-/// of its priority, either of which the first poll says, or the scheduler rejected it; see
-/// [`Error`].
+/// A future that resolves to a [`Permit`] (or an [`Error`]) on a [`Pool`].
 ///
-/// Dropping it gives up: a slot the fast path took goes back, a request still waiting is
-/// cancelled, and a dispatch granted meanwhile is completed, by whichever of the caller and
-/// the scheduler comes second.
+/// Created by [`Pool::acquire`] or [`Pool::acquire_weighted`]. If the fast path took a slot at
+/// call time, the first poll returns `Poll::Ready(Ok(permit))` immediately; otherwise it waits
+/// in priority order for the scheduler to grant a slot or reject the request.
 ///
-/// Forgetting one that waits is forgetting the [`Permit`] it would have become: the scheduler
-/// grants it in turn, and nobody gives the grant back. For an exclusive one that holds exclusive
-/// for ever.
+/// Dropping the future before it resolves cancels the wait and releases any slot already taken
+/// or granted. Forgetting a waiting `Acquire` leaks the slot once granted (permanently stalling
+/// the pool for an exclusive acquire).
 ///
-/// It spends nothing of tokio's cooperative budget: a task that takes permits in a loop with no
-/// other await never yields. On a current-thread runtime that starves every other task, the
-/// scheduler's among them; give such a loop an await that yields, or wrap the acquire in
-/// something that spends the budget, as `tokio::sync::Semaphore::acquire` does.
+/// Unlike `tokio::sync::Semaphore::acquire`, polling an `Acquire` does not consume Tokio's
+/// cooperative task budget. A tight loop that acquires and releases permits without another
+/// yielding `.await` can starve other tasks on a current-thread runtime; yield periodically if
+/// running in such a loop.
 #[must_use = "an acquire does nothing unless polled; dropping it gives up"]
 pub struct Acquire<'a, Req = (), Res = ()> {
     pool: &'a Pool<Req, Res>,
@@ -2422,13 +2420,11 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
         self.state == RawAcquire::FULL
     }
 
-    /// Register the waker, then read the grant, then the state, in that order, so a grant or
-    /// a rejection between them is not missed: the scheduler writes the grant before it wakes,
-    /// and rejects before it wakes.
+    /// Polls for a [`Permit`], registering `cx.waker()` if the request is still queued.
     ///
-    /// ## Panics
+    /// # Panics
     ///
-    /// Panics if polled again after it resolved.
+    /// Panics if polled again after returning `Poll::Ready`.
     #[inline]
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Permit<'a, Req, Res>, Error>> {
         let shared = self.pool.shared();
@@ -2516,11 +2512,7 @@ impl<'a, Req, Res> Future for Acquire<'a, Req, Res> {
 }
 
 impl<Req, Res> Drop for Acquire<'_, Req, Res> {
-    /// A slot the fast path took and nobody polled out goes back with it. A request that
-    /// waits as the sole waiter, with nobody come for it, is taken back out and is over. Any
-    /// other is given up as `give_up` says, and what was granted already is given back here,
-    /// since nobody else will: a group is completed, and a slot handed on goes back, or on
-    /// again.
+    /// Cancels an unresolved acquire and returns any slot already taken or granted.
     #[inline]
     fn drop(&mut self) {
         if self.state != RawAcquire::RESOLVED {
@@ -2587,13 +2579,15 @@ impl<Req, Res> fmt::Debug for Acquire<'_, Req, Res> {
     }
 }
 
-/// A [`Permit`] that holds a handle to its pool where a permit borrows it. It has no lifetime,
-/// so it goes where a borrow cannot: into a spawned task, into a struct beside what it guards,
-/// down a channel. From [`Pool::acquire_owned`].
+/// An owned guard holding one slot on a [`Pool`], carrying a cloned pool handle instead of a
+/// borrow.
 ///
-/// Dropping it gives the slot back, as dropping a permit does, a panic's unwinding included,
-/// and forgetting it keeps the slot for ever, as forgetting a permit does. It keeps the pool
-/// alive while it is held: the slot is a slot of that pool, and goes back to it.
+/// Obtained from [`Pool::acquire_owned`], [`Pool::try_acquire_owned`], or their weighted
+/// counterparts. Because it has no lifetime parameter, it can be moved into spawned tasks, sent
+/// across channels, or stored alongside the resource it guards.
+///
+/// Dropping it releases the slot back to the pool (including during panic unwinding) and drops
+/// its pool handle; forgetting it leaks both the slot and the handle.
 #[must_use = "dropping a permit gives its slot back at once"]
 pub struct OwnedPermit<Req = (), Res = ()> {
     /// The handle its [`OwnedAcquire`] was made with, moved in as that resolved.
@@ -2622,12 +2616,12 @@ impl<Req, Res> OwnedPermit<Req, Res> {
         OwnedPermit { pool, held: raw }
     }
 
-    /// The slot held, `1..=slots`; see [`Permit::slot`].
+    /// Returns the 1-based slot index (`1..=slots`) held by this permit. See [`Permit::slot`].
     pub fn slot(&self) -> u16 {
         self.held.slot()
     }
 
-    /// The pool the slot is of.
+    /// Returns a reference to the [`Pool`] this permit belongs to.
     pub fn pool(&self) -> &Pool<Req, Res> {
         &self.pool
     }
@@ -2640,7 +2634,7 @@ impl<Req, Res> OwnedPermit<Req, Res> {
 }
 
 impl<Req, Res> Drop for OwnedPermit<Req, Res> {
-    /// Gives the slot back as a [`Permit`] does, and then lets the handle go.
+    /// Returns the slot to the pool and drops the owned pool handle.
     fn drop(&mut self) {
         // SAFETY: the word is a permit's of `self.pool`, by `from_raw`'s contract, and is
         // put back together here alone: a drop runs once.
@@ -2657,13 +2651,10 @@ impl<Req, Res> fmt::Debug for OwnedPermit<Req, Res> {
     }
 }
 
-/// An [`Acquire`] that holds a handle to its pool where an acquire borrows it: an
-/// [`OwnedPermit`] on its way, with no lifetime, as that has none. From
-/// [`Pool::acquire_owned`].
+/// A `'static` future that resolves to an [`OwnedPermit`] (or an [`Error`]) on a [`Pool`].
 ///
-/// What an [`Acquire`] says of itself holds here. The slot is asked for as this is made, not
-/// at its first poll. Dropping it gives up. Forgetting one that waits is forgetting the permit
-/// it would have become. And it spends nothing of tokio's cooperative budget.
+/// Created by [`Pool::acquire_owned`] or [`Pool::acquire_owned_weighted`]. Follows the same
+/// fast-path, cancellation, leak, and Tokio cooperative-budget semantics as [`Acquire`].
 #[must_use = "an acquire does nothing unless polled; dropping it gives up"]
 pub struct OwnedAcquire<Req = (), Res = ()> {
     /// The handle, and the acquire with its borrow of the handle taken off; `None` once it
@@ -2686,11 +2677,11 @@ impl<Req, Res> OwnedAcquire<Req, Res> {
         self.asking.as_ref().map_or(0, |(_, raw)| raw.index())
     }
 
-    /// [`Acquire::poll`], for the permit that owns its handle.
+    /// Polls for an [`OwnedPermit`], registering `cx.waker()` if the request is still queued.
     ///
-    /// ## Panics
+    /// # Panics
     ///
-    /// Panics if polled again after it resolved.
+    /// Panics if polled again after returning `Poll::Ready`.
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<OwnedPermit<Req, Res>, Error>> {
         let (pool, raw) = self.asking.take().expect("polled after it resolved");
         // SAFETY: `raw` came from an `Acquire` of this pool, in `new` or below, and is put back
@@ -2730,7 +2721,8 @@ impl<Req, Res> Future for OwnedAcquire<Req, Res> {
 }
 
 impl<Req, Res> Drop for OwnedAcquire<Req, Res> {
-    /// Gives up as an [`Acquire`] does, and then lets the handle go.
+    /// Cancels an unresolved acquire, returns any slot already taken or granted, and drops the
+    /// owned pool handle.
     fn drop(&mut self) {
         if let Some((pool, raw)) = self.asking.take() {
             // SAFETY: as in `poll`: from an `Acquire` of this pool, and put back on once.

@@ -1,42 +1,36 @@
-//! A pool does not care what a request is *called*; it cares how the request will behave once
-//! it has a slot. A [`Profile`] is that behaviour in four knobs: what the request changes
-//! ([`Access`]), how long it keeps the slot ([`Hold`]), whether others may share the group
-//! ([`Sharing`]), and how soon it needs one ([`Priority`]). Translating a caller's own domain
-//! enum (say `Commit` / `Read`) into a profile is the caller's job.
+//! Request profiles: four orthogonal axes describing how work uses a pool slot.
 //!
-//! The test for whether two kinds of work need separate variants in *your* enum: do they map to
-//! different profiles, or do you want separate metrics or per-class knobs for them? If neither,
-//! admission will not tell them apart anyway.
+//! A pool does not care what an operation is called in your domain; it schedules based on how
+//! the operation behaves once admitted:
 //!
-//! ## The word
+//! - [`Access`]: whether the request reads, writes, or requires exclusive access to the pool.
+//! - [`Hold`]: how long the slot is held and whether the caller controls release.
+//! - [`Sharing`]: whether matching keyed requests may coalesce into one response or batch into
+//!   one run.
+//! - [`Priority`]: admission urgency, queue ordering, and load-shedding tier.
 //!
-//! A profile is one byte per knob, and each byte is a bit-set whose bits mean something on
-//! their own, so the pool decides by masking the word rather than decoding it:
+//! # Bit layout
+//!
+//! [`Profile`] is `#[repr(C)]` with four 1-byte fields (`access`, `hold`, `sharing`, `priority`),
+//! allowing lock-free packing into a `u32` ([`Profile::to_bits`], [`Profile::from_bits`]):
 //!
 //! ```text
-//! byte      bit    set when
-//! access    0b001  the pool is needed whole, so the response cannot be shared (withholds COALESCE)
-//!           0b010  the pool is needed whole, so nor can the group             (withholds BATCH)
-//!           0b100  state changes
-//! hold      0b001  the slot cannot be followed                                (withholds COALESCE)
-//!           0b010  the slot cannot be batched                                 (withholds BATCH)
-//!           0b100  the caller, not the resource, ends the hold
-//! sharing   0b001  the request wants to coalesce                              (needs COALESCE)
-//!           0b010  the request wants to batch                                 (needs BATCH)
-//! priority  0b001  it must run
-//!           0b010  someone is waiting
-//!           0b100  it is the pool's own
+//! byte      bit    meaning
+//! access    0b001  exclusive (withholds COALESCE)
+//!           0b010  exclusive (withholds BATCH)
+//!           0b100  mutates state
+//! hold      0b001  cannot be followed (withholds COALESCE)
+//!           0b010  cannot be batched  (withholds BATCH)
+//!           0b100  caller releases slot explicitly
+//! sharing   0b001  wants COALESCE
+//!           0b010  wants BATCH
+//! priority  0b001  must run (Background+)
+//!           0b010  caller waiting (Interactive+)
+//!           0b100  pool housekeeping (Critical)
 //! ```
 //!
-//! The low two bits of access, hold and sharing are one field: access and hold say what they
-//! withhold there and sharing says what it needs, so a profile holds together exactly when
-//! nothing it needs is withheld, `sharing & (access | hold) == 0`. [`Profile::try_new`] and
-//! [`Profile::from_bits`] are that one mask. Bit 2 is each knob's own property. Access and
-//! priority are thermometer codes: each level keeps the bits of the one below, so the OR of two
-//! is the higher and `>=` is "at least". Hold is not a chain, so its bits are plain properties.
-//!
-//! Access, hold and sharing are fixed for the life of a request. Priority only rises, by one
-//! `fetch_or` on the request word that holds the profile.
+//! A profile is valid iff `sharing & (access | hold) == 0`. `Access` and `Priority` use
+//! thermometer encodings, so bitwise OR yields the higher level and `>=` means "at least".
 
 mod access;
 mod hold;
@@ -53,13 +47,17 @@ pub use hold::Hold;
 pub use priority::Priority;
 pub use sharing::Sharing;
 
-/// What a request does with a slot, and how urgently it wants one. Four bytes: access, hold,
-/// sharing, priority, in that order in memory, so [`Profile::to_bits`] is free and a request
-/// word can hold one and move it in place.
+/// Describes how a request behaves once admitted to a slot: its [`Access`], [`Hold`],
+/// [`Sharing`], and [`Priority`].
 ///
-/// A profile exists only if what its access and hold allow covers what its sharing needs, so
-/// a table scan that batches or a shared exclusive cannot be built. A write that coalesces can:
-/// it is the caller's word that identical writes may share one response.
+/// Packed as four bytes (`access`, `hold`, `sharing`, `priority`) so it fits in a `u32` via
+/// [`Profile::to_bits`]. Every `Profile` is guaranteed valid: its `sharing` mode never asks for
+/// more than its `access` and `hold` allow.
+///
+/// Use the shorthand constructors ([`Profile::read`], [`Profile::write`],
+/// [`Profile::read_batched`], [`Profile::interactive`], [`Profile::background`],
+/// [`Profile::best_effort`], [`Profile::critical`], [`Profile::exclusive`]) for common cases, or
+/// [`Profile::new`] / [`Profile::try_new`] for custom combinations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(C)]
 pub struct Profile {
@@ -75,7 +73,7 @@ pub struct Profile {
 
 // Constructors
 impl Profile {
-    /// `None` if `sharing` asks for more than `access` and `hold` allow.
+    /// Builds a [`Profile`] if `access` and `hold` permit `sharing`, returning `None` otherwise.
     #[inline(always)]
     pub const fn try_new(
         access: Access,
@@ -96,33 +94,32 @@ impl Profile {
         }
     }
 
-    /// A profile of these four.
+    /// Builds a [`Profile`] from its four components.
     ///
-    /// ## Panics
+    /// # Panics
     ///
-    /// Panics if `sharing` asks for more than `access` and `hold` allow. In a `const` that panic
-    /// is a build error:
+    /// Panics if `sharing` asks for more than `access` and `hold` allow. In a `const` context,
+    /// an invalid combination fails to compile:
     ///
     /// ```compile_fail
     /// use gateline::profile::{
     ///     Access,
     ///     Hold,
+    ///     Priority,
     ///     Profile,
     ///     Sharing,
-    ///     Priority
     /// };
     /// let _ = const {
     ///     Profile::new(
     ///         Access::Write,
     ///         Hold::Long,
     ///         Sharing::Batch,
-    ///         Priority::Background
+    ///         Priority::Background,
     ///     )
     /// };
     /// ```
     ///
-    /// A write that coalesces builds; it is the caller's claim that identical writes may share a
-    /// response:
+    /// Idempotent writes may coalesce if the caller opts in:
     ///
     /// ```
     /// use gateline::profile::{
@@ -149,8 +146,10 @@ impl Profile {
         profile
     }
 
-    /// A point read someone is waiting on: read, brief, coalesce, interactive. Callers waiting
-    /// together share one group; following a group already under way is the policy's call.
+    /// Returns a coalescing interactive read profile (`Read`, `Brief`, `Coalesce`, `Interactive`).
+    ///
+    /// Standard preset for keyed single-flight reads via [`Pool::share`](crate::Pool::share) or
+    /// [`DynamicPool::share`](crate::DynamicPool::share).
     #[inline]
     pub const fn read() -> Profile {
         Profile::new(
@@ -161,7 +160,7 @@ impl Profile {
         )
     }
 
-    /// A single write someone is waiting on: write, brief, unshared, interactive.
+    /// Returns an unshared interactive write profile (`Write`, `Brief`, `Unshared`, `Interactive`).
     #[inline]
     pub const fn write() -> Profile {
         Profile::new(
@@ -172,9 +171,10 @@ impl Profile {
         )
     }
 
-    /// A read someone is waiting on that may share a group with other reads to the same key,
-    /// each with a response of its own: lookups by id that one query can serve together.
-    /// [`read`](Profile::read) is for callers who all want the same response.
+    /// Returns a batching interactive read profile (`Read`, `Brief`, `Batch`, `Interactive`).
+    ///
+    /// Standard preset for DataLoader-style lookups via [`Pool::batch`](crate::Pool::batch) or
+    /// [`DynamicPool::batch`](crate::DynamicPool::batch).
     #[inline]
     pub const fn read_batched() -> Profile {
         Profile::new(
@@ -185,7 +185,7 @@ impl Profile {
         )
     }
 
-    /// A write someone is waiting on that may share a group with others to the same key.
+    /// Returns a batching interactive write profile (`Write`, `Brief`, `Batch`, `Interactive`).
     #[inline]
     pub const fn write_batched() -> Profile {
         Profile::new(
@@ -196,38 +196,45 @@ impl Profile {
         )
     }
 
-    /// The pool's own housekeeping, by a caller that takes a slot and does it: read, brief,
-    /// unshared, critical. A health check, a lease renewal. It queues behind nothing but other
-    /// critical work, and the default policy lets it past an exclusive job in a bypass slot.
+    /// Returns an unshared critical profile (`Read`, `Brief`, `Unshared`, `Critical`).
+    ///
+    /// Intended for health probes, lease renewals, and housekeeping. Under the default policy,
+    /// bypasses active exclusive drains via bypass slots.
     #[inline]
     pub const fn critical() -> Profile {
         Profile::at(Priority::Critical)
     }
 
-    /// Work someone is waiting on that shares nothing: read, brief, unshared, interactive. What
-    /// a permit is usually taken for.
+    /// Returns an unshared interactive profile (`Read`, `Brief`, `Unshared`, `Interactive`).
+    ///
+    /// Standard preset for user-facing requests taking a permit via
+    /// [`Pool::acquire`](crate::Pool::acquire).
     #[inline]
     pub const fn interactive() -> Profile {
         Profile::at(Priority::Interactive)
     }
 
-    /// Work nobody is waiting on, which must still run: read, brief, unshared, background. It
-    /// goes after interactive work until it has waited the policy's starvation timeout.
+    /// Returns an unshared background profile (`Read`, `Brief`, `Unshared`, `Background`).
+    ///
+    /// Queues behind interactive work until promoted by
+    /// [`Policy::starvation_timeout`](crate::Policy::starvation_timeout).
     #[inline]
     pub const fn background() -> Profile {
         Profile::at(Priority::Background)
     }
 
-    /// Work that need not run: read, brief, unshared, best-effort. It is rejected, not queued,
-    /// when it finds no room.
+    /// Returns an unshared best-effort profile (`Read`, `Brief`, `Unshared`, `BestEffort`).
+    ///
+    /// Rejected immediately rather than queued when no slot is free.
     #[inline]
     pub const fn best_effort() -> Profile {
         Profile::at(Priority::BestEffort)
     }
 
-    /// A job that needs the pool to itself, someone waiting on it: exclusive, long, unshared,
-    /// interactive. A migration, an index rebuild. The pool drains for it, and admits nothing
-    /// ordinary until it is done.
+    /// Returns an exclusive maintenance profile (`Exclusive`, `Long`, `Unshared`, `Interactive`).
+    ///
+    /// Drains in-flight work before running alone (for migrations, index rebuilds, or
+    /// checkpoints).
     #[inline]
     pub const fn exclusive() -> Profile {
         Profile::new(
@@ -245,13 +252,15 @@ impl Profile {
         Profile::new(Access::Read, Hold::Brief, Sharing::Unshared, priority)
     }
 
-    /// The same work at `priority`, higher or lower.
+    /// Returns a copy of this profile with its priority set to `priority` (higher or lower).
     #[inline]
     pub const fn with_priority(self, priority: Priority) -> Profile {
         Profile { priority, ..self }
     }
 
-    /// Raise priority to `priority` if that is higher. Never lowers it.
+    /// Returns a copy of this profile with its priority raised to at least `priority`.
+    ///
+    /// Never lowers the priority.
     #[inline]
     pub const fn promoted(self, priority: Priority) -> Profile {
         if priority.discriminant() > self.priority.discriminant() {
@@ -261,7 +270,7 @@ impl Profile {
         }
     }
 
-    /// The same work, giving up these ways of sharing. Needing less never fails.
+    /// Returns a copy of this profile with the sharing modes in `sharing` cleared.
     #[inline]
     pub const fn narrowed(self, sharing: Sharing) -> Profile {
         Profile {
@@ -270,7 +279,7 @@ impl Profile {
         }
     }
 
-    /// The same work, sharing nothing.
+    /// Returns a copy of this profile with [`Sharing::Unshared`].
     #[inline]
     pub const fn unshared(self) -> Profile {
         self.narrowed(Sharing::Any)
@@ -279,7 +288,7 @@ impl Profile {
 
 // Bits
 impl Profile {
-    /// The profile's bytes as one 32bit word. memory order: access, hold, sharing, priority.
+    /// Packs the profile into a native-endian `u32` (`[access, hold, sharing, priority]`).
     #[inline(always)]
     pub const fn to_bits(self) -> u32 {
         u32::from_ne_bytes([
@@ -290,7 +299,8 @@ impl Profile {
         ])
     }
 
-    /// `None` unless every byte names a variant and nothing the sharing needs is withheld.
+    /// Decodes a packed `u32` produced by [`Profile::to_bits`], returning `None` if any byte is
+    /// invalid or if `sharing` exceeds what `access` and `hold` allow.
     #[inline(always)]
     pub const fn from_bits(bits: u32) -> Option<Profile> {
         let [access, hold, sharing, priority] = bits.to_ne_bytes();
@@ -308,14 +318,13 @@ impl Profile {
         }
     }
 
-    /// Reinterpret a word as a profile. Free.
+    /// Reinterprets a packed `u32` as a [`Profile`] without validation.
     ///
-    /// ## Safety
+    /// # Safety
     ///
-    /// `bits` must decode under [`Profile::from_bits`]: every byte a variant, and nothing the
-    /// sharing needs withheld. A word from [`Profile::to_bits`] qualifies, and so does one that
-    /// has since had priority bits OR'd in, which is all a request word ever does to one short
-    /// of swapping in another whole profile.
+    /// `bits` must be a valid encoding for which [`Profile::from_bits`] returns `Some` (for
+    /// example, a value returned by [`Profile::to_bits`] or one with valid priority bits OR'd
+    /// into its priority byte).
     #[inline(always)]
     pub const unsafe fn from_bits_unchecked(bits: u32) -> Profile {
         debug_assert!(Profile::from_bits(bits).is_some());
@@ -327,31 +336,31 @@ impl Profile {
 
 // Getters
 impl Profile {
-    /// What the work does to the resource.
+    /// Returns the profile's [`Access`] level.
     #[inline]
     pub const fn access(&self) -> Access {
         self.access
     }
 
-    /// How long it keeps its slot.
+    /// Returns the profile's [`Hold`] duration/release class.
     #[inline]
     pub const fn hold(&self) -> Hold {
         self.hold
     }
 
-    /// What it may share a group with.
+    /// Returns the profile's [`Sharing`] mode.
     #[inline]
     pub const fn sharing(&self) -> Sharing {
         self.sharing
     }
 
-    /// How soon it needs a slot.
+    /// Returns the profile's [`Priority`].
     #[inline]
     pub const fn priority(&self) -> Priority {
         self.priority
     }
 
-    /// What the access and hold together let callers share.
+    /// Returns the maximum [`Sharing`] modes permitted by this profile's `access` and `hold`.
     #[inline]
     pub const fn allows(&self) -> Sharing {
         self.access.allows().and(self.hold.allows())
@@ -359,9 +368,8 @@ impl Profile {
 }
 
 impl From<Priority> for Profile {
-    /// A brief hold that shares nothing, at `priority`: [`Profile::critical`],
-    /// [`interactive`](Profile::interactive), [`background`](Profile::background) or
-    /// [`best_effort`](Profile::best_effort), by the priority.
+    /// Creates an unshared brief read profile at `priority` (`Profile::critical`, `interactive`,
+    /// `background`, or `best_effort`).
     fn from(priority: Priority) -> Profile {
         Profile::at(priority)
     }

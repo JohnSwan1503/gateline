@@ -1,50 +1,31 @@
 use crate::bitfield::bitfield;
 
-/// Whether requests with the same [key](crate::Submission::key) may share a group, and whether
-/// they share its response: they *coalesce* (share the group and the response) or *batch*
-/// (share the group, keep their own responses). Two bits, so four sharings.
+/// Two-bit set describing whether keyed requests may coalesce (share one response) or batch
+/// (share one execution with per-caller responses).
 ///
-/// Coalescing and batching are different things, not more and less of one, so sharings are not
-/// ordered. `0b01` coalesces, `0b10` batches, and every two-bit value is a sharing, so
-/// [`Sharing::from_bits`] is total and the set operations here are the bit operations on the
-/// discriminants.
-///
-/// A [`Profile`] carries the sharing its request asks for, and each [`Access`] and [`Hold`]
-/// variant allows one. A profile exists only when what its access and hold allow covers what
-/// it asks for. The three enums carry these same two bits in the same two positions of their
-/// discriminants, access and hold as what they *withhold* and sharing as what it asks for, so
-/// the check is one mask on the packed word, not a table. `Unshared` asks for nothing, so it
-/// is zero, and giving up a way of sharing is clearing its bit.
-///
-/// [`Access`]: crate::profile::Access
-/// [`Hold`]: crate::profile::Hold
-/// [`Profile`]: crate::profile::Profile
+/// Encoded as `0b01` for coalescing and `0b10` for batching, so set operations (`and`, `or`,
+/// `without`, `complement`, `covers`) map directly to bit operations on discriminants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Sharing {
-    /// One request, one group, one response.
+    /// No sharing: each request runs in its own group with its own response.
     Unshared = 0b00,
-    /// Identical requests (same key, same kind of work) share one group *and one response*.
-    /// Callers who join while it waits share a group that starts after all of them arrived. A
-    /// later caller may follow a group already under way if the policy lets its priority
-    /// ([`Policy::coalesce_window`](crate::Policy::coalesce_window)); its response can then
-    /// predate its arrival by up to that window, and for a read, miss a write acknowledged just
-    /// before it asked.
+    /// Single-flight deduplication: requests sharing a key share one run and read the same
+    /// response in place.
     ///
-    /// For a write this is a claim of idempotency: a commit that follows an identical commit
-    /// already in flight is applied once and responded to twice, which is how a retried commit
-    /// is absorbed rather than repeated.
+    /// Latecomers arriving within [`Policy::coalesce_window`](crate::Policy::coalesce_window)
+    /// may attach to an in-flight run (observing a response that may predate their arrival by
+    /// up to that window). For writes, selecting `Coalesce` asserts idempotency.
     Coalesce = 0b01,
-    /// Distinct requests (same key, same kind of work) share one group, and each gets its own
-    /// response. A batch forms while waiting for a slot, never joins one in flight, may linger
-    /// briefly to grow ([`Policy::batch_linger`](crate::Policy::batch_linger)), and never holds
-    /// more members, or more weight, than any member asked for
-    /// ([`Submission::with_max_batch_size`](crate::Submission::with_max_batch_size),
-    /// [`Submission::with_max_batch_weight`](crate::Submission::with_max_batch_weight)). A batch
-    /// request submitted without a key shares nothing: it goes as a group of its own.
+    /// DataLoader-style batching: requests sharing a key share one slot and one run, while each
+    /// receives its own response.
+    ///
+    /// Batches form while queued and during [`Policy::batch_linger`](crate::Policy::batch_linger),
+    /// bounded by [`Submission::with_max_batch_size`](crate::Submission::with_max_batch_size)
+    /// and [`Submission::with_max_batch_weight`](crate::Submission::with_max_batch_weight). A
+    /// batched request without a key runs alone.
     Batch = 0b10,
-    /// Whichever of the two the pool can arrange: follow an identical request already in flight
-    /// or waiting, else batch with distinct ones waiting. What a keyed idempotent write wants.
+    /// Allows either coalescing or batching (for example, an idempotent keyed write).
     Any = 0b11,
 }
 
@@ -56,8 +37,7 @@ bitfield!(Sharing {
 });
 
 impl Sharing {
-    /// The sharing in the low two bits of `bits`; anything above is dropped. How the enums
-    /// turn a discriminant into a sharing.
+    /// Decodes a [`Sharing`] value from the low two bits of `bits`, ignoring higher bits.
     #[inline(always)]
     pub const fn from_bits(bits: u8) -> Sharing {
         match bits & 0b11 {
@@ -68,7 +48,7 @@ impl Sharing {
         }
     }
 
-    /// The sharing that lets callers do exactly this.
+    /// Constructs a [`Sharing`] value from `coalesce` and `batch` flags.
     #[inline(always)]
     pub const fn of(coalesce: bool, batch: bool) -> Sharing {
         let coalesce = if coalesce {
@@ -84,60 +64,59 @@ impl Sharing {
         Sharing::from_bits(coalesce | batch)
     }
 
-    /// May callers coalesce?
+    /// Returns `true` if coalescing is enabled (`Coalesce` or `Any`).
     #[inline(always)]
     pub const fn coalesces(self) -> bool {
         self.discriminant() & Sharing::Coalesce.discriminant() != 0
     }
 
-    /// May callers batch?
+    /// Returns `true` if batching is enabled (`Batch` or `Any`).
     #[inline(always)]
     pub const fn batches(self) -> bool {
         self.discriminant() & Sharing::Batch.discriminant() != 0
     }
 
-    /// This, and coalescing.
+    /// Returns a copy with coalescing enabled.
     pub const fn with_coalesce(self) -> Sharing {
         self.or(Sharing::Coalesce)
     }
 
-    /// This, and batching.
+    /// Returns a copy with batching enabled.
     pub const fn with_batch(self) -> Sharing {
         self.or(Sharing::Batch)
     }
 
-    /// What both allow.
+    /// Returns the intersection of `self` and `other`.
     #[inline(always)]
     pub const fn and(self, other: Sharing) -> Sharing {
         Sharing::from_bits(self.discriminant() & other.discriminant())
     }
 
-    /// What either allows.
+    /// Returns the union of `self` and `other`.
     #[inline(always)]
     pub const fn or(self, other: Sharing) -> Sharing {
         Sharing::from_bits(self.discriminant() | other.discriminant())
     }
 
-    /// The same sharing, giving up the ways of sharing in `other`. Asking for less never
-    /// fails.
+    /// Returns `self` with all modes present in `other` cleared.
     #[inline(always)]
     pub const fn without(self, other: Sharing) -> Sharing {
         Sharing::from_bits(self.discriminant() & !other.discriminant())
     }
 
-    /// Every way of sharing this is not.
+    /// Returns the two-bit complement of `self`.
     #[inline(always)]
     pub const fn complement(self) -> Sharing {
         Sharing::from_bits(!self.discriminant())
     }
 
-    /// Does this allow everything `asked` asks for?
+    /// Returns `true` if `self` includes every sharing mode requested by `asked`.
     #[inline(always)]
     pub const fn covers(self, asked: Sharing) -> bool {
         asked.discriminant() & !self.discriminant() == 0
     }
 
-    /// Position in [`Sharing::ALL`]: 0 to 3, for tables.
+    /// Returns the 0-based index (`0..=3`) of this variant in [`Sharing::ALL`].
     #[inline(always)]
     pub const fn index(self) -> usize {
         self.discriminant() as usize

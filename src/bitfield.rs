@@ -10,17 +10,17 @@
 macro_rules! bitfield {
     ($name:ident { $($variant:ident),+ $(,)? }) => {
         impl $name {
-            /// Every variant, in the order declared.
+            /// All variants in declaration order.
             #[allow(dead_code)]
             pub const ALL: [$name; [$($name::$variant),+].len()] = [$($name::$variant),+];
 
-            /// The variant's bits, as they sit in a word.
+            /// Returns the raw discriminant bits for this variant.
             #[inline(always)]
             pub const fn discriminant(self) -> u8 {
                 self as u8
             }
 
-            /// The variant with exactly these bits, if there is one.
+            /// Decodes a variant from its exact discriminant bits, returning `None` if invalid.
             #[allow(dead_code)]
             #[inline(always)]
             pub const fn try_from_discriminant(bits: u8) -> Option<$name> {
@@ -61,7 +61,7 @@ macro_rules! thermometer {
 macro_rules! or_closed {
     ($name:ident) => {
         impl $name {
-            /// This with `event` recorded as well: the OR of the two.
+            /// Returns the bitwise OR of `self` and `event`.
             #[allow(dead_code)]
             #[inline(always)]
             pub const fn record(self, event: $name) -> $name {

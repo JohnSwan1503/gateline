@@ -146,53 +146,49 @@ use crate::{
 /// attaches the acquire as it would any other; see `settle_sole`.
 const LOOKS: usize = 4;
 
-/// A group handed to a slot. The runner walks its members with
-/// [`Pool::members`](crate::pool::Pool::members), performs it, then calls
-/// [`Pool::complete`](crate::pool::Pool::complete) with it. A handful of numbers, so it is
-/// `Copy` and handing one over allocates nothing.
+/// Descriptor of an admitted group handed to a runner's dispatch callback.
+///
+/// Walk the group's request indices with [`Pool::members`](crate::Pool::members) (or wrap in
+/// [`Pool::job`](crate::Pool::job)), execute the work, and finish with
+/// [`Pool::complete`](crate::Pool::complete). Plain `Copy` data; passing it allocates nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Dispatch {
-    /// The group's index: what [`Pool::complete`](crate::pool::Pool::complete) retires. Zero
-    /// for a submission its own caller dispatched, which has no group unless something comes to
-    /// follow it; `complete` ends that one by its leader.
+    /// 1-based group index retired by [`Pool::complete`](crate::Pool::complete), or `0` for a
+    /// direct dispatch without a scheduler group.
     pub group: u16,
-    /// The slot it holds, `1..=slots`: which connection or worker, say, performs it. Nothing
-    /// else holds the slot until the group is completed.
+    /// 1-based slot index (`1..=slots`) held by this dispatch until completed.
     pub slot: u16,
-    /// The request that leads it, and the first of its members.
+    /// 1-based request index of the group's leader (the first member).
     pub leader: u16,
-    /// The last request that had joined when it started. The members are the leader, then each
-    /// one that joined after it, to here. A follower that joins in flight joins after this one
-    /// and is not among them: it reads the leader's response, in the leader's cell.
+    /// 1-based request index of the last member included at dispatch time.
+    ///
+    /// Followers that attach later while in flight are linked past `last` and read `leader`'s
+    /// response cell.
     pub last: u16,
-    /// The exclusive job. It holds exclusive until completed.
+    /// `true` if this dispatch holds exclusive access to the pool until completed.
     pub exclusive: bool,
-    /// Admitted past the exclusive state, in a bypass slot.
+    /// `true` if this dispatch bypassed an active exclusive drain in a bypass slot.
     pub bypass: bool,
 }
 
-/// What a tick did, and when the scheduler next has something timed to do: a batch linger
-/// expiring, background work's starvation timeout running out, the drain timeout running out. A
-/// driver sleeps until `wake_at` or the next notification, whichever comes first.
+/// Summary returned by [`Scheduler::tick`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tick {
-    /// How many groups were dispatched.
+    /// Number of groups dispatched during this tick.
     pub dispatched: usize,
-    /// When to tick again even if nothing notifies the scheduler.
+    /// Earliest instant at which a timed event (batch linger, starvation promotion, or drain
+    /// timeout) requires another tick even without new notifications.
     pub wake_at: Option<Instant>,
 }
 
-/// Where a tick gets the time. The core reads no clock of its own: a driver hands one to
-/// [`Scheduler::tick`]. An [`Instant`] is a clock stopped there. A function, such as
-/// `Instant::now`, is read at most once a tick, and only if the tick has something timed to
-/// decide: a coalesce window, a batch linger, background work's starvation timeout, or the
-/// drain timeout. Unkeyed work that is neither background nor lingering, and an idle tick, read
-/// nothing.
+/// Time source passed to [`Scheduler::tick`].
 ///
-/// Those two are the only clocks: the trait is sealed, so it names what `tick` accepts and
-/// adds nothing anyone implements.
+/// Sealed and implemented for [`Instant`] (fixed timestamp, ideal for deterministic tests) and
+/// any `FnMut() -> Instant` (such as `Instant::now`). When a closure is passed, it is called at
+/// most once per tick and only if a timed decision (coalesce window, batch linger, starvation
+/// timeout, or drain timeout) actually needs the current time.
 pub trait Clock: sealed::Sealed {
-    /// The time, for the tick that asks.
+    /// Returns the current [`Instant`] for the tick.
     fn now(&mut self) -> Instant;
 }
 
@@ -361,9 +357,11 @@ type Published = (
     [Option<u16>; 4],
 );
 
-/// Owned by the one scheduler thread. Drive it with [`Scheduler::tick`], and between ticks
-/// [`Scheduler::try_park`] says whether it may sleep. [`driver`](crate::driver) has that loop
-/// ready made, for a thread and for a tokio task.
+/// Single-owner scheduling engine for a [`Pool`](crate::Pool).
+///
+/// Owns the per-priority queues, key table, and group metadata. Drive it manually via
+/// [`Scheduler::tick`] and [`Scheduler::try_park`], or hand it to a built-in [`driver`](crate::driver)
+/// (typically via [`Builder::spawn`](crate::Builder::spawn) or `Builder::spawn_tokio`).
 pub struct Scheduler<Req, Res> {
     shared: Arc<Shared<Req, Res>>,
     policy: Policy,
@@ -482,40 +480,34 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
-    /// The policy the scheduler decides by.
+    /// Returns the active [`Policy`].
     pub fn policy(&self) -> &Policy {
         &self.policy
     }
 
-    /// The policy, to change between ticks. The next tick decides by it, and stores its limits
-    /// and `accepts` for [permits taken without the scheduler](crate::pool::Pool::acquire),
-    /// which go by the old ones until then.
+    /// Returns a mutable reference to the active [`Policy`] for updates between ticks.
+    ///
+    /// Changes take effect on the next [`Scheduler::tick`], which republishes updated limits and
+    /// predicates for fast-path callers.
     pub fn policy_mut(&mut self) -> &mut Policy {
         self.policy_lent = true;
         &mut self.policy
     }
 
-    /// One tick: look, retire, attach, dispatch. `wake_at` is the soonest moment something
-    /// changes with no notification to say so: a batch linger expiring, background work's
-    /// starvation timeout running out, an exclusive job's drain timeout running out.
+    /// Runs one bounded scheduler cycle: retires completed groups, attaches newly queued
+    /// requests, and dispatches ready groups in priority order.
     ///
-    /// The time comes from `clock`: an [`Instant`], or a function such as `Instant::now` that
-    /// the tick reads only if it has something timed to decide; see [`Clock`].
+    /// Returns a [`Tick`] reporting how many groups were dispatched and the earliest [`Instant`]
+    /// at which a timed event (batch linger, starvation timeout, or drain timeout) needs another
+    /// tick. `clock` is queried at most once per tick and only when a timed decision requires
+    /// it; see [`Clock`].
     ///
-    /// A tick is bounded. It takes at most a ring's capacity from each priority's ring, which
-    /// is all a ring can hold, so it sweeps everything that was waiting when it began, stale
-    /// entries included, and only entries pushed while it runs can reach the bound: a flood of
-    /// requests submitted and dropped as fast as the tick frees their indices. Then it leaves
-    /// the rest for the next tick and notifies the scheduler, so
-    /// [`try_park`](Scheduler::try_park) says to tick again, and dispatches and the driver's
-    /// turn to yield are not held up. And it retires what had ended when it came to that: a
-    /// group that ends later in the tick is the next tick's, which whoever ended it notifies
-    /// the scheduler for.
+    /// Each tick drains at most one ring capacity per priority so a flood of submissions cannot
+    /// starve dispatches or driver yields; if more entries remain, the scheduler notifies itself
+    /// so [`Scheduler::try_park`] returns `false`.
     ///
-    /// The clock, like `dispatch`, is the caller's code running inside the tick. If either
-    /// panics, the tick unwinds part-way through, and what it had begun stays half done: a
-    /// group taken from its queue and not put back, say. No later tick repairs that.
-    /// `Instant::now` does not panic.
+    /// Neither `clock` nor `dispatch` should panic: unwinding mid-tick leaves scheduler-internal
+    /// queues in an inconsistent state.
     pub fn tick(&mut self, mut clock: impl Clock, dispatch: &mut dyn FnMut(Dispatch)) -> Tick {
         let mut now = Now::new(&mut clock);
         probe!(Tick);
@@ -573,10 +565,12 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
-    /// After a tick that found nothing more to do: may the thread sleep? `true` if nothing has
-    /// notified the scheduler since the tick looked, and from then on the next notification
-    /// calls what [`Pool::on_notify`](crate::pool::Pool::on_notify) set, once. `false` if
-    /// something notified it meanwhile: tick again. One `fetch_or`.
+    /// Attempts to arm the scheduler for parking after an idle [`Scheduler::tick`].
+    ///
+    /// Returns `true` if no notification arrived since the tick started — the driver may sleep,
+    /// and the next notification will fire the callback registered via
+    /// [`Pool::on_notify`](crate::Pool::on_notify) once. Returns `false` if a notification
+    /// arrived in the meantime, indicating the driver should tick again instead of sleeping.
     pub fn try_park(&self) -> bool {
         self.shared.park_state.park()
     }
@@ -610,7 +604,8 @@ impl<Req, Res> Scheduler<Req, Res> {
             || policy.drain_timeout != Duration::MAX
     }
 
-    /// Groups waiting for a slot, stale entries included.
+    /// Returns the number of entries currently in the scheduler's waiting queues (including
+    /// stale entries from promoted or cancelled groups).
     pub fn waiting(&self) -> usize {
         self.waiting.iter().map(VecDeque::len).sum()
     }

@@ -87,20 +87,20 @@ use crate::{
     scheduler::Dispatch,
 };
 
-/// What an entered request resolves to.
+/// The outcome of an [`Enter`] future returned by [`Pool::enter`].
 pub enum Entered<'a, Req, Res> {
-    /// This caller leads: it holds the slot and runs the work for everyone in the group.
+    /// This caller won leadership of the group, holds a slot, and must run the work and call
+    /// [`Leader::finish`].
     Leader(Leader<'a, Req, Res>),
-    /// A leader ran it: its response, read in place.
+    /// Another caller led the group and stored a response, read in place via [`Response`].
     Done(Response<'a, Req, Res>),
-    /// A leader ran it and gave no response for this request, or every leader went away.
+    /// The group completed without storing a response for this caller (or every leader was lost).
     NoResponse,
-    /// Rejected before any group: by the scheduler, or as it was entered, if the pool was
-    /// shedding work of its priority ([`Pool::shed_below`]). Then the pool never took it, and
-    /// its payload was dropped there.
+    /// Rejected before entering a group (by policy, best-effort backpressure, or
+    /// [`Pool::shed_below`]); the payload was dropped.
     Rejected,
-    /// The pool had no room for another request in flight, and never took this one: its
-    /// payload was dropped as it was entered. Said by the first poll.
+    /// The request table had no free record for this request; its payload was dropped at entry
+    /// and this variant is returned on the first poll.
     Full,
 }
 
@@ -117,15 +117,16 @@ impl<Req, Res: fmt::Debug> fmt::Debug for Entered<'_, Req, Res> {
     }
 }
 
-/// The leader's hold on its group: the slot, and its members. The leader runs the work,
-/// puts a [response](Leader::respond) for the group's followers or one for each
-/// [`member`](Leader::members) of a batch, and calls [`finish`](Leader::finish), which completes
-/// the group.
+/// Guard representing leadership of a caller-driven group entered via [`Pool::enter`].
 ///
-/// Dropping it without finishing, as a cancelled or panicking leader does, loses the group: the
-/// scheduler leads it again or ends it, by the policy's
-/// [`on_leader_lost`](crate::Policy::on_leader_lost). Forgetting it keeps the slot for ever, and
-/// its members waiting, as forgetting a [`Permit`](crate::Permit) keeps its slot.
+/// Holds the admitted slot and provides access to group members and their payloads. Call
+/// [`Leader::respond`] (for coalesced groups) or [`Member::respond`] (for batches), then call
+/// [`Leader::finish`] to complete the group and release the slot.
+///
+/// Dropping a `Leader` without calling [`Leader::finish`] (for instance on cancellation or panic
+/// unwinding) marks the leader lost; the scheduler either promotes the next waiting member or
+/// aborts the group according to [`Policy::on_leader_lost`](crate::Policy::on_leader_lost).
+/// Forgetting a `Leader` leaks the slot and leaves followers waiting indefinitely.
 #[must_use = "dropping a leader without `finish` loses the group"]
 pub struct Leader<'a, Req, Res> {
     pool: &'a Pool<Req, Res>,
@@ -214,14 +215,13 @@ impl<'a, Req, Res> Leader<'a, Req, Res> {
 }
 
 impl<Req, Res> Leader<'_, Req, Res> {
-    /// The slot held, `1..=slots`: which connection, say, the work goes through. Nothing else
-    /// holds it until the group is finished, however many times it is led.
+    /// Returns the 1-based slot index (`1..=slots`) held by this group.
     #[inline]
     pub fn slot(&self) -> u16 {
         self.held.slot()
     }
 
-    /// This caller's own request: which of the [`members`](Leader::members) it is.
+    /// Returns this leader's own 1-based request index within the group.
     #[inline]
     pub fn index(&self) -> u16 {
         self.held.leader()
@@ -252,9 +252,10 @@ impl<Req, Res> Leader<'_, Req, Res> {
         }
     }
 
-    /// The members, the first first, in the order they joined, this caller's own
-    /// request among them. A member whose caller has gone is still among them: its work was asked
-    /// for, and a follower may be reading its response.
+    /// Iterates over the [`Member`]s of this group in join order, including the leader itself.
+    ///
+    /// Includes members whose caller has since cancelled, since a follower may still read their
+    /// response.
     pub fn members(&self) -> impl Iterator<Item = Member<'_, Req, Res>> + '_ {
         let pool = self.pool;
         pool.members(&Dispatch {
@@ -265,8 +266,7 @@ impl<Req, Res> Leader<'_, Req, Res> {
         .map(move |index| Member { pool, index })
     }
 
-    /// What this caller itself asked for, lent; see [`Member::payload`]. For work every member
-    /// asked for alike, as followers of one read did, it is all a leader needs.
+    /// Borrows this leader's own submitted payload in place. See [`Member::payload`].
     pub fn payload(&self) -> Option<&Req>
     where
         Req: Sync,
@@ -276,16 +276,18 @@ impl<Req, Res> Leader<'_, Req, Res> {
         unsafe { self.pool.shared().requests.payload(self.index()).lend() }
     }
 
-    /// The response the group's followers read, in the first member's cell: for work that
-    /// coalesces, every member's response. `Err` hands it back if one is there already, as when a
-    /// leader before this one responded and then went away.
+    /// Stores the shared response for a coalesced group in the group head's response cell.
+    ///
+    /// Returns `Err(response)` if a response was already stored (for example, by a prior leader
+    /// that dropped before finishing).
     #[inline]
     pub fn respond(&self, response: Res) -> Result<(), Res> {
         self.pool.respond(self.head(), response)
     }
 
-    /// The group is done: its members read their responses, and the slot goes back. A member
-    /// nothing was put for reads no response.
+    /// Finishes the group, wakes waiting followers with their responses, and releases the slot.
+    ///
+    /// Members without a stored response resolve to [`Entered::NoResponse`].
     #[inline]
     pub fn finish(self) {
         let (pool, dispatch) = (self.pool, self.held.dispatch());
@@ -336,7 +338,7 @@ impl<'a, Req, Res> Leader<'a, Req, Res> {
 }
 
 impl<Req, Res> Drop for Leader<'_, Req, Res> {
-    /// The group is lost: a leader that finishes is forgotten, and never comes here.
+    /// Marks the group's leader lost if [`Leader::finish`] was not called.
     #[inline]
     fn drop(&mut self) {
         self.lose();
@@ -372,27 +374,27 @@ impl<Req, Res> fmt::Debug for Leader<'_, Req, Res> {
     }
 }
 
-/// One request in a group, as its [`Leader`] sees it: what it asked for, and where its response
-/// goes. It borrows the leader, so nothing of a group is touched once it is finished or lost.
+/// A single request within a caller-led group, yielded by [`Leader::members`] and
+/// [`Batch::members`].
+///
+/// Borrows the [`Leader`] so member payloads cannot be accessed after the group finishes or is
+/// lost.
 pub struct Member<'l, Req, Res> {
     pool: &'l Pool<Req, Res>,
     index: u16,
 }
 
 impl<'l, Req, Res> Member<'l, Req, Res> {
-    /// The request's index, as [`Ticket::index`] and [`Leader::index`] name requests.
+    /// Returns this member's 1-based request index.
     pub fn index(&self) -> u16 {
         self.index
     }
 
-    /// What the member asked for, lent: it stays in its cell, so a group led again still has
-    /// it, and the reference lasts as long as the leader is borrowed. `None` if the cell is
-    /// empty: a follower taken with [`Pool::follow`], which carries nothing, or a payload someone
-    /// took by index with [`Pool::payload`] before it was lent. One compare-and-swap.
+    /// Borrows this member's payload in place for the lifetime of the [`Leader`].
     ///
-    /// The leader's thread reads what the member's put, and a leader shared between threads lends
-    /// to each, hence `Req: Sync`. A leader that wants a payload whole may take it instead, with
-    /// [`Pool::payload`], and leave nothing for a leader after it.
+    /// Keeping the payload in its cell allows a replacement leader to retry the group if this
+    /// leader is lost. Returns `None` if the member carries no payload (such as a follower
+    /// created by [`Pool::follow`]) or if its payload was already taken via [`Pool::payload`].
     pub fn payload(&self) -> Option<&'l Req>
     where
         Req: Sync,
@@ -406,9 +408,10 @@ impl<'l, Req, Res> Member<'l, Req, Res> {
         unsafe { self.pool.shared().requests.payload(self.index).lend() }
     }
 
-    /// The response for this member alone: for a batch, where each member reads its own. `Err`
-    /// hands it back if one is there already. A follower reads the group's
-    /// [response](Leader::respond) instead, and one put here for it is never read.
+    /// Stores the per-member response for this request (used in batched groups).
+    ///
+    /// Returns `Err(response)` if a response was already stored for this member. For coalesced
+    /// groups, followers read the group head's response written with [`Leader::respond`].
     pub fn respond(&self, response: Res) -> Result<(), Res> {
         self.pool.respond(self.index, response)
     }
@@ -428,23 +431,25 @@ impl<Req, Res> fmt::Debug for Member<'_, Req, Res> {
     }
 }
 
-/// Why work that may fail gave a caller nothing: the pool's reasons, as [`Error`] has them, or
-/// the work's own. What [`Pool::try_share`] and [`Pool::try_batch`] resolve to in place of a
-/// response.
+/// Error returned by fallible caller-driven operations ([`Pool::try_share`], [`Pool::try_batch`],
+/// and the same methods on [`DynamicPool`]), distinguishing pool refusal from a failure returned
+/// by the user closure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkError<E> {
-    /// The pool had no room for another request in flight: [`Error::Full`].
+    /// The request table had no room to queue another request; equivalent to [`Error::Full`].
     Full,
-    /// The pool rejected the request: [`Error::Rejected`].
+    /// The pool rejected the request; equivalent to [`Error::Rejected`].
     Rejected,
-    /// The work failed, with this. Only the caller that ran it is told: whoever else it ran
-    /// for reads no response, asks again, and one of them runs it.
+    /// The user work closure returned `Err(E)`.
+    ///
+    /// Only the caller that ran the closure receives this error; followers observe no response
+    /// and re-enter the pool so another caller can retry.
     Work(E),
 }
 
 impl<E> WorkError<E> {
-    /// The work's own error, or the pool's reason if the work never failed: for a caller that
-    /// handles the two apart.
+    /// Splits this error into `Ok(E)` if the work closure failed, or `Err(Error)` if the pool
+    /// refused admission before the work ran.
     ///
     /// ```
     /// use gateline::{
@@ -453,8 +458,8 @@ impl<E> WorkError<E> {
     /// };
     ///
     /// assert_eq!(
-    ///     WorkError::Work("no such row").into_work(),
-    ///     Ok("no such row")
+    ///     WorkError::Work("user not found").into_work(),
+    ///     Ok("user not found")
     /// );
     /// assert_eq!(WorkError::<&str>::Full.into_work(), Err(Error::Full));
     /// ```
@@ -466,7 +471,8 @@ impl<E> WorkError<E> {
         }
     }
 
-    /// The same, with the work's error passed through `map`.
+    /// Maps the [`WorkError::Work`] payload with `map`, leaving [`WorkError::Full`] and
+    /// [`WorkError::Rejected`] unchanged.
     pub fn map_work<F>(self, map: impl FnOnce(E) -> F) -> WorkError<F> {
         match self {
             WorkError::Full => WorkError::Full,
@@ -477,7 +483,7 @@ impl<E> WorkError<E> {
 }
 
 impl<E> From<Error> for WorkError<E> {
-    /// What the pool said of a request it gave no response.
+    /// Converts a pool [`Error`] into the matching [`WorkError`] variant.
     fn from(error: Error) -> WorkError<E> {
         match error {
             Error::Full => WorkError::Full,
@@ -505,26 +511,25 @@ impl<E: core::error::Error + 'static> core::error::Error for WorkError<E> {
     }
 }
 
-/// A batch, as the caller that leads it sees it: the slot it holds, and the members to do the
-/// work for, its own request among them. What [`Pool::batch`] and [`Pool::try_batch`] hand
-/// `work`.
+/// Handle passed to the leader closure in [`Pool::batch`] and [`Pool::try_batch`], providing
+/// access to the admitted slot and every member's payload and response slot.
 pub struct Batch<'a, Req, Res> {
     leader: &'a Leader<'a, Req, Res>,
 }
 
 impl<'a, Req, Res> Batch<'a, Req, Res> {
-    /// The slot held, `1..=slots`: which connection, say, the one query goes through.
+    /// Returns the 1-based slot index (`1..=slots`) held by this batch.
     pub fn slot(&self) -> u16 {
         self.leader.slot()
     }
 
-    /// The members, in the order they joined; see [`Leader::members`]. Each lends what it
-    /// asked for and takes a response of its own, for work that responds to them one by one.
+    /// Iterates over the [`Member`]s in this batch in join order.
     pub fn members(&self) -> impl Iterator<Item = Member<'a, Req, Res>> + 'a {
         self.leader.members()
     }
 
-    /// What each member asked for, lent, in the order they joined: the ids for the one query.
+    /// Iterates over every member's borrowed payload in join order (for example, to collect IDs
+    /// for a single `WHERE id IN (...)` query).
     pub fn payloads(&self) -> impl Iterator<Item = &'a Req> + 'a
     where
         Req: Sync,
@@ -532,9 +537,10 @@ impl<'a, Req, Res> Batch<'a, Req, Res> {
         self.leader.members().filter_map(|member| member.payload())
     }
 
-    /// A response for each member, made from what it asked for. A member that has one already,
-    /// put by a caller that led the batch before and went away, keeps it and is not asked
-    /// about.
+    /// Computes and stores a response for every member that does not already have one.
+    ///
+    /// Skips members that already received a response from an earlier leader that was lost
+    /// mid-batch.
     pub fn respond_each(&self, mut respond: impl FnMut(&Req) -> Res)
     where
         Req: Sync,
@@ -559,37 +565,31 @@ impl<Req, Res> fmt::Debug for Batch<'_, Req, Res> {
 }
 
 impl<Req, Res> Pool<Req, Res> {
-    /// Work that is the same whoever asks, done once however many ask at once: the first
-    /// caller for a key runs `work`, holding a slot, and everyone who asks for that key while
-    /// it runs is handed a clone of what it returned. Single-flight, in the pool's order and
-    /// within its slots. `work` is told the slot it holds, `1..=slots`: which connection, say,
-    /// to go through.
+    /// Runs `work` once for concurrent callers sharing the same key (single-flight), returning a
+    /// clone of the result to each caller.
     ///
-    /// This is [`enter`](Pool::enter) with each [`Entered`] handled for the caller, for work that
-    /// [coalesces](crate::profile::Sharing::Coalesce): `asked` says how urgent it is and gives the
-    /// key, by [`Submission::with_key`] or [`with_hashed_key`](Submission::with_hashed_key). The
-    /// caller takes its place in line here, not when the future is first polled.
+    /// Built on [`Pool::enter`]. Pass a [`Submission`] whose [`Profile`](crate::profile::Profile)
+    /// enables coalescing (such as [`Profile::read`](crate::profile::Profile::read)) and carries
+    /// a key ([`Submission::with_key`] or [`Submission::with_hashed_key`]). The caller enters
+    /// the pool immediately when `share` is called, before the returned future is polled.
     ///
-    /// - A caller that asks up to the policy's [`coalesce_window`](crate::Policy::coalesce_window)
-    ///   after the work began is still handed its response, which may then be that much older
-    ///   than the question. A caller that asks later runs the work again.
-    /// - If the caller running the work goes away before it is done, its future dropped or
-    ///   `work` panicking, one of those waiting runs its own `work` in its place, or they all
-    ///   ask again, as the policy's [`on_leader_lost`](crate::Policy::on_leader_lost) says. Nobody
-    ///   is left waiting.
-    /// - Nothing is kept once the work is done and its response read: this shares work under
-    ///   way, and is not a cache.
-    /// - With no key, or a profile that does not coalesce, nothing is shared: each caller runs
-    ///   its own `work`, under a slot.
+    /// - The winning leader runs `work(slot)` with its 1-based slot index (`1..=slots`).
+    /// - Callers arriving within [`Policy::coalesce_window`](crate::Policy::coalesce_window) of
+    ///   when the work started share its response without running `work` again; callers arriving
+    ///   later start a fresh run. Nothing is cached after the group finishes.
+    /// - If the leader is cancelled or panics before finishing, [`Policy::on_leader_lost`](crate::Policy::on_leader_lost)
+    ///   either promotes another waiting caller to run `work` or asks followers to re-enter.
+    /// - Without a key or coalescing profile, each caller runs `work` under its own slot.
     ///
-    /// The future resolves to the response, or to why the pool gave none: [`Error::Full`] if it
-    /// had no room for another request in flight, [`Error::Rejected`] if it rejected the
-    /// caller.
+    /// For fallible work returning `Result<Res, E>`, see [`Pool::try_share`].
     ///
     /// ```
-    /// use std::sync::atomic::{
-    ///     AtomicUsize,
-    ///     Ordering,
+    /// use std::{
+    ///     sync::atomic::{
+    ///         AtomicUsize,
+    ///         Ordering,
+    ///     },
+    ///     time::Duration,
     /// };
     ///
     /// use gateline::{
@@ -617,25 +617,24 @@ impl<Req, Res> Pool<Req, Res> {
     /// # }
     ///
     /// let (pool, scheduler) = Pool::<(), String>::builder(4)
-    ///     // A caller may be handed the response of work that began up to a second before.
-    ///     .coalesce_window(std::time::Duration::from_secs(1))
+    ///     .coalesce_window(Duration::from_secs(1))
     ///     .spawn();
     /// let fetches = &AtomicUsize::new(0);
-    /// let page = |url: &'static str| {
+    /// let fetch_page = |path: &'static str| {
     ///     pool.share(
-    ///         Submission::new(Profile::read(), ()).with_hashed_key(url),
+    ///         Submission::new(Profile::read(), ()).with_hashed_key(path),
     ///         move |_slot| async move {
     ///             fetches.fetch_add(1, Ordering::Relaxed);
-    ///             format!("<the page at {url}>")
+    ///             format!("rendered:{path}")
     ///         },
     ///     )
     /// };
     ///
-    /// // Two callers ask for the same page at once. Both are in line before either is polled.
-    /// let (first, second) = (page("/home"), page("/home"));
-    /// assert_eq!(block_on(first).unwrap(), "<the page at /home>");
-    /// assert_eq!(block_on(second).unwrap(), "<the page at /home>");
-    /// assert_eq!(fetches.load(Ordering::Relaxed), 1, "fetched once");
+    /// // Both callers enter before either is polled, so they coalesce into one fetch.
+    /// let (first, second) = (fetch_page("/pricing"), fetch_page("/pricing"));
+    /// assert_eq!(block_on(first).unwrap(), "rendered:/pricing");
+    /// assert_eq!(block_on(second).unwrap(), "rendered:/pricing");
+    /// assert_eq!(fetches.load(Ordering::Relaxed), 1);
     ///
     /// scheduler.stop();
     /// scheduler.join().unwrap();
@@ -675,10 +674,11 @@ impl<Req, Res> Pool<Req, Res> {
         }
     }
 
-    /// [`share`](Pool::share), for work that may fail. What `work` returns in `Ok` is shared as
-    /// `share` shares it. An `Err` is not: the caller that ran the work is handed it, as
-    /// [`WorkError::Work`], and whoever waited on that run asks again, so one of them runs the
-    /// work itself. A failure is never handed to a caller that did not see it happen.
+    /// Runs fallible single-flight `work` for concurrent callers sharing the same key.
+    ///
+    /// On `Ok(res)`, shares the result with waiting followers like [`Pool::share`]. On `Err(e)`,
+    /// returns [`WorkError::Work`] only to the leader that ran `work`; followers do not inherit
+    /// the error and re-enter the pool so another caller can retry.
     ///
     /// ```
     /// use gateline::{
@@ -706,21 +706,21 @@ impl<Req, Res> Pool<Req, Res> {
     /// #     }
     /// # }
     ///
-    /// let (pool, scheduler) = Pool::<(), u64>::builder(4).spawn();
-    /// let row = |id: u64| {
+    /// let (pool, scheduler) = Pool::<(), String>::builder(4).spawn();
+    /// let load_user = |id: u64| {
     ///     pool.try_share(
     ///         Submission::new(Profile::read(), ()).with_key(id),
     ///         move |_slot| async move {
     ///             if id < 100 {
-    ///                 Ok(id * 2)
+    ///                 Ok(format!("user-{id}"))
     ///             } else {
-    ///                 Err("no such row")
+    ///                 Err("user not found")
     ///             }
     ///         },
     ///     )
     /// };
-    /// assert_eq!(block_on(row(7)), Ok(14));
-    /// assert_eq!(block_on(row(700)), Err(WorkError::Work("no such row")));
+    /// assert_eq!(block_on(load_user(7)), Ok("user-7".into()));
+    /// assert_eq!(block_on(load_user(700)), Err(WorkError::Work("user not found")));
     ///
     /// scheduler.stop();
     /// scheduler.join().unwrap();
@@ -748,29 +748,24 @@ impl<Req, Res> Pool<Req, Res> {
         )
     }
 
-    /// Work of one kind for many callers at once, each with a question and a response of its
-    /// own: lookups by id that one query serves together. The callers that ask for a key
-    /// while they wait for a slot form a [`Batch`]; the first runs `work` for all of them,
-    /// under one slot, and puts a response for each; and every caller is handed its own, by
-    /// value. The dataloader pattern, in the pool's order and within its slots.
+    /// Groups concurrent callers under one key into a DataLoader-style [`Batch`], runs `work`
+    /// once under one slot, and moves each caller's response back by value (`Res` need not be
+    /// `Clone`).
     ///
-    /// This is [`enter`](Pool::enter) with each [`Entered`] handled for the caller, for work
-    /// that [batches](Sharing::Batch): `asked` carries this caller's question as its payload,
-    /// and the key that says which questions may share a query. A batch gathers while it waits
-    /// for a slot, and for the policy's [`batch_linger`](crate::Policy::batch_linger) if it
-    /// has one; [`with_max_batch_size`](Submission::with_max_batch_size) caps it.
+    /// Built on [`Pool::enter`]. Pass a [`Submission`] carrying this caller's payload, a batch
+    /// key, and a batching profile (such as
+    /// [`Profile::read_batched`](crate::profile::Profile::read_batched); coalescing is
+    /// automatically stripped so each response has a single owner). Batches accumulate while
+    /// waiting for a slot and during [`Policy::batch_linger`](crate::Policy::batch_linger), up
+    /// to [`Submission::with_max_batch_size`].
     ///
-    /// - `work` is told the slot it holds and handed the [`Batch`]. It responds to the members
-    ///   all alike, by [`Batch::respond_each`], or one by one, by [`Batch::members`].
-    /// - A response is moved to its caller, not cloned, so `Res` need not be `Clone`. That
-    ///   takes a response nobody else reads, so a batch never coalesces: asked for with a
-    ///   profile that would, as [`Sharing::Any`] does, the work batches only.
-    /// - A member `work` puts no response for asks again, and is in the next batch.
-    /// - If the caller running the work goes away before it is done, one of those waiting
-    ///   runs its own `work` for the batch, or they all ask again, as the policy's
-    ///   [`on_leader_lost`](crate::Policy::on_leader_lost) says.
+    /// - The leader runs `work(slot, &batch)` and populates responses via [`Batch::respond_each`]
+    ///   or [`Batch::members`].
+    /// - Any member left without a response automatically re-enters for the next batch.
+    /// - If the leader is cancelled or panics, [`Policy::on_leader_lost`](crate::Policy::on_leader_lost)
+    ///   either promotes another member or has remaining members re-enter.
     ///
-    /// The future resolves to the caller's own response, or to why the pool gave none.
+    /// For fallible work returning `Result<(), E>`, see [`Pool::try_batch`].
     ///
     /// ```
     /// use std::{
@@ -806,38 +801,35 @@ impl<Req, Res> Pool<Req, Res> {
     /// # }
     ///
     /// let (pool, scheduler) = Pool::<u64, String>::builder(4)
-    ///     // A batch waits for more to join it, here until it is full.
     ///     .batch_linger(Duration::from_secs(60))
     ///     .spawn();
     /// let queries = &AtomicUsize::new(0);
-    /// let name = |id: u64| {
+    /// let load_user = |id: u64| {
     ///     pool.batch(
-    ///         // Every lookup of a user's name may share a query, two to a query at most.
     ///         Submission::new(Profile::read_batched(), id)
-    ///             .with_hashed_key("users by id")
+    ///             .with_hashed_key("users")
     ///             .with_max_batch_size(2),
     ///         async move |_slot, batch| {
-    ///             // One query for every id asked for, and each caller its own row.
     ///             queries.fetch_add(1, Ordering::Relaxed);
-    ///             batch.respond_each(|id| format!("user {id}"));
+    ///             batch.respond_each(|id| format!("user-{id}"));
     ///         },
     ///     )
     /// };
     ///
-    /// // Two callers ask at once. Both are in line before either is polled.
-    /// let (first, second) = (name(7), name(8));
-    /// assert_eq!(block_on(first).unwrap(), "user 7");
-    /// assert_eq!(block_on(second).unwrap(), "user 8");
-    /// assert_eq!(queries.load(Ordering::Relaxed), 1, "one query for both");
+    /// // Both callers enter before either is polled, filling the batch of 2 immediately.
+    /// let (first, second) = (load_user(7), load_user(8));
+    /// assert_eq!(block_on(first).unwrap(), "user-7");
+    /// assert_eq!(block_on(second).unwrap(), "user-8");
+    /// assert_eq!(queries.load(Ordering::Relaxed), 1);
     ///
     /// scheduler.stop();
     /// scheduler.join().unwrap();
     /// ```
     ///
-    /// ## Panics
+    /// # Panics
     ///
-    /// The future panics if `work` returns having put no response for the caller that ran it.
-    /// The batch is finished first: the other members read what was put for them.
+    /// Panics if `work` returns without storing a response for the leader's own request. The
+    /// batch is finished first so other members still receive any responses already written.
     pub fn batch<F>(
         &self,
         asked: Submission<Req>,
@@ -855,14 +847,16 @@ impl<Req, Res> Pool<Req, Res> {
         async move { batched.await.map_err(pool_error) }
     }
 
-    /// [`batch`](Pool::batch), for work that may fail. An `Err` from `work` is handed to the
-    /// caller that ran it, as [`WorkError::Work`]. The members it had put responses for read
-    /// them; the rest ask again, and are in the next batch.
+    /// Runs a fallible DataLoader-style [`Batch`]. See [`Pool::batch`].
     ///
-    /// ## Panics
+    /// On `Err(e)`, returns [`WorkError::Work`] to the leader; members that already received a
+    /// response keep it, and remaining members re-enter for the next batch.
     ///
-    /// The future panics if `work` returns `Ok` having put no response for the caller that ran
-    /// it. The batch is finished first: the other members read what was put for them.
+    /// # Panics
+    ///
+    /// Panics if `work` returns `Ok(())` without storing a response for the leader's own
+    /// request. The batch is finished first so other members still receive any responses already
+    /// written.
     pub fn try_batch<E, F>(
         &self,
         asked: Submission<Req>,
@@ -1051,9 +1045,11 @@ fn kind_of<Kind: 'static>() -> u64 {
     kept.finish()
 }
 
-/// A [`Batch`] of a [`DynamicPool`], as the caller that leads it sees it: the slot it holds,
-/// and the members to do the work for, its own request among them, each asking with a `P` and
-/// taking an `R`. What [`DynamicPool::batch`] and [`DynamicPool::try_batch`] hand `work`.
+/// Typed batch handle passed to the leader closure in [`DynamicPool::batch`] and
+/// [`DynamicPool::try_batch`].
+///
+/// Mirrors [`Batch`] while downcasting each member's erased payload `P` and erasing each stored
+/// response `R`.
 pub struct DynamicBatch<'a, P, R> {
     leader: &'a Leader<'a, Erased, Erased>,
     _carries: PhantomData<fn(&P) -> R>,
@@ -1064,13 +1060,12 @@ where
     P: 'static,
     R: Send + Sync + 'static,
 {
-    /// The slot held, `1..=slots`: which connection, say, the one query goes through.
+    /// Returns the 1-based slot index (`1..=slots`) held by this batch.
     pub fn slot(&self) -> u16 {
         self.leader.slot()
     }
 
-    /// The members, in the order they joined. Each lends what it asked for and takes a
-    /// response of its own, for work that responds to them one by one.
+    /// Iterates over the [`DynamicMember`]s in this batch in join order.
     pub fn members(&self) -> impl Iterator<Item = DynamicMember<'a, P, R>> + 'a {
         self.leader.members().map(|member| DynamicMember {
             member,
@@ -1078,14 +1073,13 @@ where
         })
     }
 
-    /// What each member asked for, lent, in the order they joined: the ids for the one query.
+    /// Iterates over every member's borrowed payload `&P` in join order.
     pub fn payloads(&self) -> impl Iterator<Item = &'a P> + 'a {
         self.members().filter_map(|member| member.payload())
     }
 
-    /// A response for each member, made from what it asked for. A member that has one already,
-    /// put by a caller that led the batch before and went away, keeps it and is not asked
-    /// about.
+    /// Computes and stores a response `R` for every member that does not already have one. See
+    /// [`Batch::respond_each`].
     pub fn respond_each(&self, mut respond: impl FnMut(&P) -> R) {
         for member in self.members() {
             if !member.member.responded()
@@ -1106,7 +1100,7 @@ impl<P, R> fmt::Debug for DynamicBatch<'_, P, R> {
     }
 }
 
-/// A member of a [`DynamicBatch`]: one request of the batch, as its leader sees it.
+/// A single typed request within a [`DynamicBatch`], yielded by [`DynamicBatch::members`].
 pub struct DynamicMember<'a, P, R> {
     member: Member<'a, Erased, Erased>,
     _carries: PhantomData<fn(&P) -> R>,
@@ -1117,13 +1111,15 @@ where
     P: 'static,
     R: Send + Sync + 'static,
 {
-    /// What the member asked for, lent; see [`Member::payload`].
+    /// Borrows this member's payload `&P` in place for the lifetime of the batch. See
+    /// [`Member::payload`].
     pub fn payload(&self) -> Option<&'a P> {
         self.member.payload()?.downcast_ref()
     }
 
-    /// The response for this member. `Err` hands it back if one is there already, as when a
-    /// leader before this one responded and then went away.
+    /// Stores the per-member response `R` for this request.
+    ///
+    /// Returns `Err(response)` if a response was already stored for this member.
     pub fn respond(&self, response: R) -> Result<(), R> {
         self.member
             .respond(Erased::new(response))
@@ -1140,17 +1136,13 @@ impl<P, R> fmt::Debug for DynamicMember<'_, P, R> {
 }
 
 impl DynamicPool {
-    /// [`Pool::share`], for a response of whatever type `work` returns: work that is the same
-    /// whoever asks, done once however many ask at once.
+    /// Runs single-flight `work` returning any type `T`, coalescing concurrent callers that
+    /// share both the same key and the same response type `T`.
     ///
-    /// `asked` says how urgent the work is and gives its key, as a [`Submission`] with no
-    /// payload; a [`Profile`](crate::profile::Profile) alone, or a
-    /// [`Priority`](crate::profile::Priority), does for work with no key, which shares
-    /// nothing. The response's type is part of what the work is: two calls share a run only if
-    /// their keys are equal and they name the same `T`. So a user and an order may both be
-    /// asked for by the number 42, and neither is ever handed the other.
-    ///
-    /// Everything else is as [`Pool::share`] has it. See [`DynamicPool`] for an example.
+    /// Mixes `T`'s [`TypeId`] into the key so distinct types using the same numeric key never
+    /// collide. Accepts a [`Submission<()>`], [`Profile`](crate::profile::Profile), or
+    /// [`Priority`](crate::profile::Priority) for `asked`. For full semantics, see
+    /// [`Pool::share`]; for fallible work, see [`DynamicPool::try_share`].
     pub fn share<T, F, Fut>(
         &self,
         asked: impl Into<Submission<()>>,
@@ -1168,9 +1160,10 @@ impl DynamicPool {
         async move { shared.await.map_err(pool_error) }
     }
 
-    /// [`share`](DynamicPool::share), for work that may fail; see [`Pool::try_share`]. An
-    /// `Err` is handed to the caller that ran the work, as [`WorkError::Work`], and whoever
-    /// waited on that run asks again.
+    /// Runs fallible single-flight `work` returning `Result<T, E>` on this [`DynamicPool`].
+    ///
+    /// Returns [`WorkError::Work`] only to the leader on `Err(e)`; followers re-enter to retry.
+    /// See [`DynamicPool::share`] and [`Pool::try_share`].
     pub fn try_share<T, E, F, Fut>(
         &self,
         asked: impl Into<Submission<()>>,
@@ -1196,16 +1189,12 @@ impl DynamicPool {
         )
     }
 
-    /// [`Pool::batch`], for questions and responses of whatever types `work` takes: work of
-    /// one kind for many callers at once, each with a question and a response of its own.
+    /// Groups concurrent callers carrying payload `P` and expecting response `R` into a
+    /// [`DynamicBatch`], moving each response `R` back by value (`R` need not be `Clone`).
     ///
-    /// `asked` carries this caller's question, a `P`, and the key that says which questions
-    /// may share a query. The types are part of what the work is: two calls are batched
-    /// together only if their keys are equal and they name the same `P` and `R`. `work` is
-    /// handed a [`DynamicBatch`], which lends each member's `P` and takes its `R`.
-    ///
-    /// A response is moved to its caller, so `R` need not be `Clone`. Everything else is as
-    /// [`Pool::batch`] has it.
+    /// Mixes `(P, R)`'s [`TypeId`] into the key so distinct batch types sharing a key never
+    /// collide. For full semantics, see [`Pool::batch`]; for fallible work, see
+    /// [`DynamicPool::try_batch`].
     ///
     /// ```
     /// use std::time::Duration;
@@ -1234,36 +1223,33 @@ impl DynamicPool {
     /// #     }
     /// # }
     ///
-    /// /// A row that is nobody's to copy.
     /// #[derive(Debug, PartialEq)]
-    /// struct User(u64, String);
+    /// struct User(u64, String); // not Clone
     ///
     /// let (pool, scheduler) = DynamicPool::builder(4)
-    ///     // A batch waits for more to join it, here until it is full.
     ///     .batch_linger(Duration::from_secs(60))
     ///     .spawn();
-    /// let user = |id: u64| {
+    /// let load_user = |id: u64| {
     ///     pool.batch(
     ///         Submission::new(Profile::read_batched(), id)
-    ///             .with_hashed_key("users by id")
+    ///             .with_hashed_key("users")
     ///             .with_max_batch_size(2),
-    ///         // One query for every id asked for, and each caller its own row.
-    ///         async |_slot, batch| batch.respond_each(|&id| User(id, format!("user {id}"))),
+    ///         async |_slot, batch| batch.respond_each(|&id| User(id, format!("user-{id}"))),
     ///     )
     /// };
     ///
-    /// let (first, second) = (user(7), user(8));
-    /// assert_eq!(block_on(first).unwrap(), User(7, "user 7".into()));
-    /// assert_eq!(block_on(second).unwrap(), User(8, "user 8".into()));
+    /// let (first, second) = (load_user(7), load_user(8));
+    /// assert_eq!(block_on(first).unwrap(), User(7, "user-7".into()));
+    /// assert_eq!(block_on(second).unwrap(), User(8, "user-8".into()));
     ///
     /// scheduler.stop();
     /// scheduler.join().unwrap();
     /// ```
     ///
-    /// ## Panics
+    /// # Panics
     ///
-    /// The future panics if `work` returns having put no response for the caller that ran it.
-    /// The batch is finished first: the other members read what was put for them.
+    /// Panics if `work` returns without storing a response for the leader's own request. The
+    /// batch is finished first so other members still receive any responses already written.
     pub fn batch<P, R, F>(
         &self,
         asked: Submission<P>,
@@ -1281,14 +1267,14 @@ impl DynamicPool {
         async move { batched.await.map_err(pool_error) }
     }
 
-    /// [`batch`](DynamicPool::batch), for work that may fail; see [`Pool::try_batch`]. An
-    /// `Err` from `work` is handed to the caller that ran it, as [`WorkError::Work`]. The
-    /// members it had put responses for read them; the rest ask again.
+    /// Runs a fallible [`DynamicBatch`] on this [`DynamicPool`]. See [`DynamicPool::batch`] and
+    /// [`Pool::try_batch`].
     ///
-    /// ## Panics
+    /// # Panics
     ///
-    /// The future panics if `work` returns `Ok` having put no response for the caller that ran
-    /// it. The batch is finished first: the other members read what was put for them.
+    /// Panics if `work` returns `Ok(())` without storing a response for the leader's own
+    /// request. The batch is finished first so other members still receive any responses already
+    /// written.
     pub fn try_batch<P, R, E, F>(
         &self,
         asked: Submission<P>,
@@ -1347,9 +1333,10 @@ fn resolved() -> ! {
     panic!("polled after it resolved")
 }
 
-/// An entered request, until it resolves: poll it, or await it, for its [`Entered`]. Dropping it
-/// gives up: a request still waiting is cancelled, and a group granted to it meanwhile is lost,
-/// to be led by the next member or ended, by the policy.
+/// A future returned by [`Pool::enter`] that resolves to [`Entered`].
+///
+/// Dropping an unresolved `Enter` cancels the request if still waiting, or marks the group's
+/// leader lost if leadership had already been granted.
 #[must_use = "an entered request does nothing unless polled; dropping it gives up"]
 pub struct Enter<'a, Req, Res> {
     ticket: Option<Ticket<'a, Req, Res>>,
@@ -1370,12 +1357,13 @@ impl<'a, Req, Res> Enter<'a, Req, Res> {
             .is_some_and(|ticket| ticket.index() == 0 && !ticket.is_rejected())
     }
 
-    /// Register the waker, then read the grant, then the state, in that order, so a grant or
-    /// a finish between them is not missed: the scheduler writes either before it wakes.
+    /// Polls for an [`Entered`] outcome, registering `cx.waker()` if the request is still
+    /// waiting.
     ///
-    /// ## Panics
+    /// # Panics
     ///
-    /// Panics if polled again after it resolved, or if the response has 2^30 readers already.
+    /// Panics if polled again after returning `Poll::Ready`, or if the response already has
+    /// `2^30` active readers.
     #[inline(always)]
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Entered<'a, Req, Res>>
     where

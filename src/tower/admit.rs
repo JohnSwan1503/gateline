@@ -29,17 +29,17 @@ use crate::{
     profile::Profile,
 };
 
-/// Wraps a service in [`Admit`]: each request takes a slot of `pool` before the service is
-/// called. See the [module](super).
+/// Tower [`Layer`] that wraps a service in [`Admit`], acquiring a pool slot for each request.
+/// See [`crate::tower`].
 pub struct AdmitLayer<C, Req, Res> {
     pool: Pool<Req, Res>,
     classify: C,
 }
 
 impl<C, Req, Res> AdmitLayer<C, Req, Res> {
-    /// A layer over `pool`: a [`Pool`], or what turns into one, as a
-    /// [`DynamicPool`](crate::DynamicPool) does. `classify` is asked of each request what it
-    /// asks of the pool: a [`Profile`], a profile and a weight, or a [`Submission`].
+    /// Creates an [`AdmitLayer`] backed by `pool` (a [`Pool`] or [`DynamicPool`](crate::DynamicPool))
+    /// using `classify` to map each `&Request` to a [`Profile`], `(Profile, u16)` weight pair,
+    /// [`Priority`](crate::profile::Priority), or [`Submission<()>`](Submission).
     pub fn new(pool: impl Into<Pool<Req, Res>>, classify: C) -> AdmitLayer<C, Req, Res> {
         AdmitLayer {
             pool: pool.into(),
@@ -72,8 +72,8 @@ impl<S, C: Clone, Req, Res> Layer<S> for AdmitLayer<C, Req, Res> {
     }
 }
 
-/// A service whose requests each take a slot of a pool before it is called, in the pool's
-/// order, and give it back as the response comes. See the [module](super).
+/// Tower [`Service`] wrapper that acquires a slot from a [`Pool`] before calling `inner` and
+/// releases it when the response future finishes or drops. See [`crate::tower`].
 pub struct Admit<S, C, Req, Res> {
     inner: S,
     pool: Pool<Req, Res>,
@@ -81,9 +81,8 @@ pub struct Admit<S, C, Req, Res> {
 }
 
 impl<S, C, Req, Res> Admit<S, C, Req, Res> {
-    /// `inner` behind `pool`: a [`Pool`], or what turns into one, as a
-    /// [`DynamicPool`](crate::DynamicPool) does. `classify` is asked of each request what it
-    /// asks of the pool: a [`Profile`], a profile and a weight, or a [`Submission`].
+    /// Wraps `inner` with admission control backed by `pool` (a [`Pool`] or
+    /// [`DynamicPool`](crate::DynamicPool)) and request classifier `classify`.
     pub fn new(inner: S, pool: impl Into<Pool<Req, Res>>, classify: C) -> Admit<S, C, Req, Res> {
         Admit {
             inner,
@@ -92,17 +91,17 @@ impl<S, C, Req, Res> Admit<S, C, Req, Res> {
         }
     }
 
-    /// The service behind the pool.
+    /// Returns a shared reference to the inner service.
     pub fn get_ref(&self) -> &S {
         &self.inner
     }
 
-    /// The service behind the pool, to change.
+    /// Returns a mutable reference to the inner service.
     pub fn get_mut(&mut self) -> &mut S {
         &mut self.inner
     }
 
-    /// The service, without the pool in front.
+    /// Consumes the wrapper and returns the inner service.
     pub fn into_inner(self) -> S {
         self.inner
     }
@@ -223,9 +222,10 @@ impl<Req, Res> Drop for AdmitGuard<Req, Res> {
 }
 
 pin_project! {
-    /// The response of a service behind [`Admit`]: it waits for its slot, calls the service
-    /// under it, and gives the slot back as the response comes. Dropping it gives up: a
-    /// request still waiting leaves the queue, and one under way gives its slot back.
+    /// Response future returned by [`Admit`].
+    ///
+    /// Waits for a pool slot, calls the inner service while holding it, and releases the slot
+    /// once the response resolves or the future is dropped.
     #[must_use = "a response does nothing unless polled; dropping it gives up"]
     pub struct AdmitFuture<S, ServiceRequest, Req, Res>
     where
@@ -261,9 +261,9 @@ where
 {
     type Output = Result<S::Response, Error<S::Error>>;
 
-    /// ## Panics
+    /// # Panics
     ///
-    /// Panics if polled again after it resolved.
+    /// Panics if polled again after returning `Poll::Ready`.
     #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();

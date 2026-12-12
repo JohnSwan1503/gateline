@@ -1,4 +1,4 @@
-//! The short way to make a pool; see [`Pool::builder`].
+//! Fluent builders for configuring and spawning [`Pool`] and [`DynamicPool`] instances.
 
 use core::{
     marker::PhantomData,
@@ -20,8 +20,10 @@ use crate::{
     },
 };
 
-/// A pool being set up, from [`Pool::builder`]. Every setting has a default, so the shortest
-/// use is one line:
+/// Configures a [`Pool`] before building or spawning its scheduler.
+///
+/// Created by [`Pool::builder`] or [`Pool::slots`]. Every policy knob has a sensible default, so
+/// a pool can be constructed in a single call:
 ///
 /// ```
 /// use gateline::{
@@ -47,10 +49,10 @@ use crate::{
 /// #     }
 /// # }
 ///
-/// // Eight things at once. The scheduler runs on a thread of its own.
-/// let (pool, scheduler) = Pool::<(), ()>::builder(8).spawn();
+/// // 8 database connection slots, with the scheduler on a dedicated thread.
+/// let (pool, scheduler) = Pool::slots(8).spawn();
 ///
-/// let permit = block_on(pool.acquire(Profile::read())).expect("a slot");
+/// let permit = block_on(pool.acquire(Profile::read())).expect("slot free");
 /// assert!((1..=8).contains(&permit.slot()));
 /// drop(permit);
 ///
@@ -58,8 +60,8 @@ use crate::{
 /// scheduler.join().unwrap();
 /// ```
 ///
-/// The settings most pools touch have a method each. Everything else is a field of the
-/// [`Policy`], which [`policy`](Builder::policy) hands over to change.
+/// Common settings have dedicated builder methods; less common [`Policy`] fields can be adjusted
+/// via [`Builder::policy`]:
 ///
 /// ```
 /// use std::time::Duration;
@@ -70,29 +72,25 @@ use crate::{
 /// };
 ///
 /// let (pool, scheduler) = Pool::<u64, String>::builder(8)
-///     // As many as 1,000 callers may be waiting or working at once.
 ///     .max_requests(1_000)
-///     // Background work stops being let in once six of the eight slots are busy.
 ///     .slot_limit(Priority::Background, 6)
-///     // A batch waits up to a millisecond for more to join it.
 ///     .batch_linger(Duration::from_millis(1))
-///     // Two slots, not one, for urgent work while an exclusive job has the pool.
 ///     .policy(|policy| policy.bypass_slots = 2)
 ///     .build();
 /// assert_eq!(scheduler.policy().slot_limits, [4, 6, 8, 8]);
 /// assert_eq!(pool.status().slots(), 8);
 /// ```
 ///
-/// ## Finishing
+/// # Finishing
 ///
-/// - [`spawn`](Builder::spawn) and [`spawn_tokio`](Builder::spawn_tokio) start the scheduler,
-///   on a thread or a tokio task, for a pool whose callers do their own work under
-///   [`Pool::acquire`] and [`Pool::enter`].
-/// - [`spawn_with`](Builder::spawn_with) and [`spawn_tokio_with`](Builder::spawn_tokio_with)
-///   do the same for a pool that work is [submitted](Pool::submit) to, and take the function
-///   that hands each piece of work to whatever performs it.
-/// - [`build`](Builder::build) starts nothing, and returns the scheduler to drive by hand or
-///   to give to a [`driver`].
+/// - [`Builder::spawn`] (or `Builder::spawn_tokio` with the `tokio` feature) starts the
+///   scheduler for caller-driven pools ([`Pool::acquire`], [`Pool::share`], [`Pool::batch`],
+///   [`Pool::enter`]).
+/// - [`Builder::spawn_with`] (or `Builder::spawn_tokio_with` /
+///   `Builder::spawn_tokio_combining_with` with the `tokio` feature) starts the scheduler with a
+///   dispatch callback for runner-driven pools ([`Pool::submit`]).
+/// - [`Builder::build`] returns `(Pool, Scheduler)` without spawning a driver, for manual
+///   ticking or custom [`driver`] integration.
 #[must_use = "a builder makes nothing until `build` or one of the `spawn` methods is called"]
 pub struct Builder<Req = (), Res = ()> {
     slots: u16,
@@ -109,11 +107,9 @@ const REQUESTS_PER_SLOT: u16 = 32;
 const MIN_REQUESTS: u16 = 64;
 
 impl<Req, Res> Pool<Req, Res> {
-    /// Start setting up a pool of `slots` slots: the most work that runs at once. See
-    /// [`Builder`] for the settings, all optional, and for the ways to finish.
+    /// Returns a [`Builder`] for a pool with `slots` concurrency slots.
     ///
-    /// A pool nothing is submitted to carries nothing, so its types are `()`:
-    /// [`Pool::slots`] says so for it.
+    /// For a permit-only pool that carries no payloads or responses, see [`Pool::slots`].
     pub fn builder(slots: u16) -> Builder<Req, Res> {
         Builder {
             slots,
@@ -125,8 +121,8 @@ impl<Req, Res> Pool<Req, Res> {
 }
 
 impl Pool<(), ()> {
-    /// [`Pool::builder`] for a pool that carries nothing: one whose callers only take permits
-    /// ([`Pool::acquire`]), as they would of a semaphore, so there is no type to name.
+    /// Returns a [`Builder`] for a permit-only pool (`Pool<(), ()>`) with `slots` concurrency
+    /// slots, avoiding explicit type parameters.
     ///
     /// ```
     /// use gateline::Pool;
@@ -140,93 +136,95 @@ impl Pool<(), ()> {
 }
 
 impl<Req, Res> Builder<Req, Res> {
-    /// How many requests the pool has room for at once, counting those that hold a slot and
-    /// those that wait for one. Past it, a caller is told the pool is full at once rather
-    /// than queued: [`Outcome::Full`](crate::Outcome::Full),
-    /// [`Entered::Full`](crate::Entered::Full) or
-    /// [`Error::Full`](crate::Error::Full), by which way it came. This is what
-    /// bounds the queue.
+    /// Sets the maximum number of live requests the pool can track at once (both running and
+    /// queued), bounding the queue.
     ///
-    /// By default thirty-two for each slot, and at least sixty-four. A request keeps its
-    /// place until its caller has dropped its response, so leave room to spare.
+    /// Once full, additional requests fail immediately with [`Error::Full`](crate::Error::Full),
+    /// [`Entered::Full`](crate::Entered::Full), or [`Outcome::Full`](crate::Outcome::Full).
+    /// Defaults to `32 * slots` with a minimum of `64`. A request holds its record until its
+    /// caller drops its [`Response`](crate::Response), so size this with headroom.
     pub fn max_requests(mut self, requests: u16) -> Builder<Req, Res> {
         self.max_requests = Some(requests);
         self
     }
 
-    /// Let work at `priority` in only while fewer than `slots` of the pool's slots are busy,
-    /// which keeps the rest free for work that is more urgent.
+    /// Caps admission for `priority` to at most `slots` concurrent busy slots, reserving the
+    /// remainder for higher priorities.
     ///
-    /// By default best-effort work stops at half the slots, background work at three
-    /// quarters, and interactive and critical work use them all.
+    /// Defaults to 50% of slots for [`Priority::BestEffort`], 75% for [`Priority::Background`],
+    /// and 100% for [`Priority::Interactive`] and [`Priority::Critical`].
     pub fn slot_limit(mut self, priority: Priority, slots: u16) -> Builder<Req, Res> {
         self.policy.slot_limits[priority.index()] = slots;
         self
     }
 
-    /// Let work at `priority` in only while the work that holds slots weighs less than
-    /// `weight` in all, by the weights its callers gave it
-    /// ([`Submission::with_weight`](crate::Submission::with_weight),
-    /// [`Pool::acquire_weighted`]). The work let in is not itself counted against the limit, so
-    /// the total can pass it by one piece of work.
+    /// Caps admission for `priority` while total in-flight weight is at or above `weight`.
     ///
-    /// By default weight limits nothing.
+    /// Weight is set per request via [`Pool::acquire_weighted`] or
+    /// [`Submission::with_weight`](crate::Submission::with_weight). Checked before adding the
+    /// incoming request's weight, so a single heavy request can still enter while in-flight
+    /// weight is below `weight`. Defaults to unbounded (`u32::MAX`).
     pub fn weight_limit(mut self, priority: Priority, weight: u32) -> Builder<Req, Res> {
         self.policy.weight_limits[priority.index()] = weight;
         self
     }
 
-    /// How long background work can be kept waiting by a steady stream of interactive work.
-    /// Once it has waited this long it goes first. By default a tenth of a second.
+    /// Sets how long [`Priority::Background`] work waits behind [`Priority::Interactive`] work
+    /// before being promoted ahead of it.
+    ///
+    /// Defaults to 100 ms.
     pub fn starvation_timeout(mut self, starvation_timeout: Duration) -> Builder<Req, Res> {
         self.policy.starvation_timeout = starvation_timeout;
         self
     }
 
-    /// How long after shared work has started a caller asking for the same thing may still
-    /// be handed its response, rather than start the work again. The response can then be this
-    /// much older than the question. Zero shares only among callers that were waiting when
-    /// the work began. By default a millisecond.
+    /// Sets the in-flight coalescing window for all four priorities.
     ///
-    /// The policy keeps one window for each priority, and this sets all four.
+    /// After a keyed coalescing request starts running, callers arriving with the same key
+    /// within `window` share its response rather than starting a new run. `Duration::ZERO`
+    /// coalesces only callers already waiting when the run starts. Defaults to 1 ms.
     pub fn coalesce_window(mut self, window: Duration) -> Builder<Req, Res> {
         self.policy.coalesce_window = [window; 4];
         self
     }
 
-    /// How long a batch that could still grow is kept back to let more work join it. By
-    /// default not at all: a batch is whatever gathered while it waited for a slot.
+    /// Sets how long a non-full batch waits for additional callers before dispatching.
+    ///
+    /// Defaults to `Duration::ZERO` (batches only group requests that accumulated while waiting
+    /// for a slot).
     pub fn batch_linger(mut self, linger: Duration) -> Builder<Req, Res> {
         self.policy.batch_linger = linger;
         self
     }
 
-    /// How much of the pool's room for requests work at `priority` may use: it is taken only
-    /// while one of the first `requests` is free, and the rest is kept for more urgent work.
-    /// By default each priority's share is worked out from the room; see
-    /// [`Policy::request_limits`].
+    /// Caps `priority` to the first `requests` entries of the request table, reserving the rest
+    /// as headroom for higher priorities.
+    ///
+    /// Defaults to a priority-scaled prefix of `max_requests`; see [`Policy::request_limits`].
     pub fn request_limit(mut self, priority: Priority, requests: u16) -> Builder<Req, Res> {
         self.policy.request_limits[priority.index()] = Some(requests);
         self
     }
 
-    /// Whether [`Pool::raise_floor`] rejects the work below the floor, as
-    /// [`Pool::shed_below`] does, where by default it holds that work back until the floor
-    /// comes down; see [`Policy::reject_below_floor`].
+    /// Controls whether [`Pool::raise_floor`] rejects lower-priority work immediately (like
+    /// [`Pool::shed_below`]) instead of queueing it.
+    ///
+    /// Defaults to `false`; see [`Policy::reject_below_floor`].
     pub fn reject_below_floor(mut self, reject: bool) -> Builder<Req, Res> {
         self.policy.reject_below_floor = reject;
         self
     }
 
-    /// Change anything else: `change` is handed the [`Policy`] as set up so far, with every
-    /// field open to it.
+    /// Mutates the underlying [`Policy`] directly for settings without dedicated builder methods.
     pub fn policy(mut self, change: impl FnOnce(&mut Policy)) -> Builder<Req, Res> {
         change(&mut self.policy);
         self
     }
 
-    /// The pool, and its scheduler with nothing driving it: for a
-    /// [`driver`] function, or to call [`Scheduler::tick`] by hand, as a test does.
+    /// Builds the [`Pool`] and [`Scheduler`] without starting a driver thread or task.
+    ///
+    /// Pass the scheduler to [`driver::spawn`] (or a Tokio driver), or call [`Scheduler::tick`]
+    /// manually in tests.
     pub fn build(self) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
         let max_requests = self.max_requests.unwrap_or_else(|| {
             self.slots
@@ -242,26 +240,23 @@ where
     Req: Send + 'static,
     Res: Send + 'static,
 {
-    /// The pool, with its scheduler running on a thread of its own, for callers that do their
-    /// own work under [`Pool::acquire`] and [`Pool::enter`]. Nothing performs what is
-    /// [submitted](Pool::submit) to such a pool: it is given no response,
-    /// [`Outcome::NoResponse`](crate::Outcome::NoResponse).
+    /// Builds the pool and runs its scheduler on a dedicated OS thread, for caller-driven pools
+    /// ([`Pool::acquire`], [`Pool::share`], [`Pool::batch`], [`Pool::enter`]).
     ///
-    /// The handle stops the thread. Dropping it leaves the thread running for as long as the
-    /// process does.
+    /// Any requests sent via [`Pool::submit`] complete immediately with
+    /// [`Outcome::NoResponse`](crate::Outcome::NoResponse). Call [`driver::Handle::stop`] and
+    /// [`driver::Handle::join`] to shut down cleanly; dropping the handle detaches the thread.
     pub fn spawn(self) -> (Pool<Req, Res>, driver::Handle) {
         self.spawn_with(complete_without_response)
     }
 
-    /// The pool, with its scheduler running on a thread of its own, for work that is
-    /// [submitted](Pool::submit).
+    /// Builds the pool and runs its scheduler on a dedicated OS thread with a `dispatch`
+    /// callback for runner-driven work ([`Pool::submit`]).
     ///
-    /// `dispatch` is called on that thread with each [`Dispatch`]: one piece of work, or one
-    /// batch, that now holds a slot. It is handed the pool as well, so it need own nothing.
-    /// It must not do the work itself, which would hold up everyone else's turn: it passes
-    /// the dispatch to whatever does, a channel or a thread pool, and returns. That runner
-    /// makes a [`Job`](crate::Job) of it with [`Pool::job`], which has what each of its
-    /// requests asked for and takes its response, and gives the slot back as it is dropped.
+    /// `dispatch` is invoked on the scheduler thread for each admitted [`Dispatch`]. It should
+    /// hand the work off (for example, to a worker thread pool or channel) and return quickly
+    /// without blocking the scheduler loop. Workers typically wrap the dispatch with
+    /// [`Pool::job`] to iterate payloads, store responses, and release the slot on drop.
     pub fn spawn_with(
         self,
         mut dispatch: impl FnMut(&Pool<Req, Res>, Dispatch) + Send + 'static,
@@ -274,23 +269,31 @@ where
         (pool, handle)
     }
 
-    /// As [`spawn`](Builder::spawn), with the scheduler as a task on the tokio runtime this
-    /// is called from.
+    /// Builds the pool and runs its scheduler on the current Tokio runtime using
+    /// [`driver::tokio::spawn_combining`], for caller-driven pools ([`Pool::acquire`],
+    /// [`Pool::share`], [`Pool::batch`], [`Pool::enter`]).
     ///
-    /// The handle stops the task. Dropping it leaves the task running until the runtime
-    /// shuts down.
+    /// When the scheduler is parked, callers and permit releasers tick it inline instead of
+    /// waking the background task; the Tokio task handles deadlines and contention. Any requests
+    /// sent via [`Pool::submit`] complete with [`Outcome::NoResponse`](crate::Outcome::NoResponse).
+    /// Call [`driver::tokio::Handle::stop`] and [`driver::tokio::Handle::join`] to shut down
+    /// cleanly; dropping the handle leaves the task running until the runtime exits.
     ///
-    /// ## Panics
+    /// # Panics
     ///
-    /// Panics outside a tokio runtime, or in one built without `enable_time`.
+    /// Panics if called outside a Tokio runtime, or on a runtime built without `enable_time`.
     #[cfg(feature = "tokio")]
     pub fn spawn_tokio(self) -> (Pool<Req, Res>, driver::tokio::Handle) {
         self.spawn_tokio_combining_with(complete_without_response)
     }
 
-    /// As [`spawn_with`](Builder::spawn_with), with the scheduler as a task on the tokio
-    /// runtime this is called from. `dispatch` runs in that task, and usually hands the
-    /// dispatch to a task of its own:
+    /// Builds the pool and runs its scheduler on the current Tokio runtime via
+    /// [`driver::tokio::spawn`], invoking `dispatch` on the scheduler task for each
+    /// [`Pool::submit`] group.
+    ///
+    /// `dispatch` should offload work (for example, via `tokio::spawn` or a channel) rather than
+    /// blocking the scheduler task. For lower-latency inline ticking under
+    /// [`driver::tokio::spawn_combining`], see [`Builder::spawn_tokio_combining_with`].
     ///
     /// ```
     /// use gateline::{
@@ -301,24 +304,23 @@ where
     /// };
     ///
     /// # tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
-    /// let (pool, scheduler) = Pool::<String, usize>::builder(8).spawn_tokio_with(|pool, dispatch| {
+    /// let (pool, scheduler) = Pool::<u64, String>::builder(8).spawn_tokio_with(|pool, dispatch| {
     ///     let pool = pool.clone();
     ///     tokio::spawn(async move {
     ///         let job = pool.job(dispatch);
     ///         for member in job.members() {
-    ///             if let Some(text) = member.payload() {
-    ///                 let _ = member.respond(text.len());
+    ///             if let Some(user_id) = member.payload() {
+    ///                 let _ = member.respond(format!("user-{user_id}"));
     ///             }
     ///         }
     ///     });
     /// });
     ///
-    /// let ticket = pool
-    ///     .submit(Submission::new(Profile::write(), "hello".to_string()));
+    /// let ticket = pool.submit(Submission::new(Profile::read(), 42));
     /// let Outcome::Done(response) = ticket.await else {
-    ///     panic!("responded to")
+    ///     panic!("expected response")
     /// };
-    /// assert_eq!(*response, 5);
+    /// assert_eq!(*response, "user-42");
     /// drop(response);
     ///
     /// scheduler.stop();
@@ -326,14 +328,9 @@ where
     /// # });
     /// ```
     ///
-    /// This is [`driver::tokio::spawn`]. For
-    /// [`spawn_combining`](driver::tokio::spawn_combining), which is faster for submitted
-    /// work and asks more of `dispatch`, see
-    /// [`spawn_tokio_combining_with`](Builder::spawn_tokio_combining_with).
+    /// # Panics
     ///
-    /// ## Panics
-    ///
-    /// Panics outside a tokio runtime, or in one built without `enable_time`.
+    /// Panics if called outside a Tokio runtime, or on a runtime built without `enable_time`.
     #[cfg(feature = "tokio")]
     pub fn spawn_tokio_with(
         self,
@@ -347,11 +344,15 @@ where
         (pool, handle)
     }
 
-    /// As [`spawn_tokio_with`](Builder::spawn_tokio_with), under the driver whose callers tick
-    /// and dispatch in the task's place when they find it asleep:
-    /// [`driver::tokio::spawn_combining`], which has what that asks of `dispatch`. In short:
-    /// it runs in the task or on any thread that submits or completes, and on several at
-    /// once, so it is `Fn` and `Sync`; and a caller waits for whatever it does.
+    /// Builds the pool and runs its scheduler on the current Tokio runtime via
+    /// [`driver::tokio::spawn_combining`], invoking `dispatch` either on the scheduler task or
+    /// inline on a calling thread when the scheduler is idle.
+    ///
+    /// Because `dispatch` can run on any submitting or completing thread, it must be `Fn + Sync`
+    /// and fast (callers wait for it to return before proceeding). Do not capture a cloned
+    /// [`Pool`] inside `dispatch`: the pool retains the closure for inline combining, so
+    /// capturing a pool handle creates an `Arc` cycle; use the `&Pool` passed as the first
+    /// argument instead.
     ///
     /// ```
     /// use gateline::{
@@ -362,24 +363,21 @@ where
     /// };
     ///
     /// # tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
-    /// // Work this cheap is done where it is dispatched: on the caller's own thread, if the
-    /// // scheduler was asleep and there was room.
     /// let (pool, scheduler) =
-    ///     Pool::<String, usize>::builder(4).spawn_tokio_combining_with(|pool, dispatch| {
+    ///     Pool::<u64, String>::builder(4).spawn_tokio_combining_with(|pool, dispatch| {
     ///         let job = pool.job(dispatch);
     ///         for member in job.members() {
-    ///             if let Some(text) = member.payload() {
-    ///                 let _ = member.respond(text.len());
+    ///             if let Some(user_id) = member.payload() {
+    ///                 let _ = member.respond(format!("user-{user_id}"));
     ///             }
     ///         }
     ///     });
     ///
-    /// let ticket = pool
-    ///     .submit(Submission::new(Profile::write(), "hello".to_string()));
+    /// let ticket = pool.submit(Submission::new(Profile::read(), 42));
     /// let Outcome::Done(response) = ticket.await else {
-    ///     panic!("responded to")
+    ///     panic!("expected response")
     /// };
-    /// assert_eq!(*response, 5);
+    /// assert_eq!(*response, "user-42");
     /// drop(response);
     ///
     /// scheduler.stop();
@@ -387,16 +385,9 @@ where
     /// # });
     /// ```
     ///
-    /// The pool keeps `dispatch` for as long as it lives, since a caller may call it at any
-    /// time. So `dispatch` is handed the pool, as it is by the other drivers, and should own no
-    /// handle to it: one that did would keep the pool that keeps it, and neither would be
-    /// freed. What it is lent keeps nothing alive and is counted nowhere, so the lending costs
-    /// nothing, and a pool spawned here is freed when its last handle goes, with `dispatch` and
-    /// what it captured.
+    /// # Panics
     ///
-    /// ## Panics
-    ///
-    /// Panics outside a tokio runtime, or in one built without `enable_time`.
+    /// Panics if called outside a Tokio runtime, or on a runtime built without `enable_time`.
     #[cfg(feature = "tokio")]
     pub fn spawn_tokio_combining_with(
         self,
@@ -417,21 +408,18 @@ where
     }
 }
 
-/// A [`DynamicPool`] being set up, from [`DynamicPool::builder`]. It is a [`Builder`], with
-/// the same settings and the same defaults; see each there.
+/// Configures a [`DynamicPool`] before building or spawning its scheduler.
 ///
-/// It finishes by [`build`](DynamicBuilder::build), [`spawn`](DynamicBuilder::spawn) or
-/// [`spawn_tokio`](DynamicBuilder::spawn_tokio): a dynamic pool's callers run their own work,
-/// under [`DynamicPool::share`], [`DynamicPool::batch`] and [`DynamicPool::acquire`], so
-/// there is no dispatch to hand it.
+/// Created by [`DynamicPool::builder`]. Exposes the same configuration methods and defaults as
+/// [`Builder`], finishing with [`DynamicBuilder::build`], [`DynamicBuilder::spawn`], or (with
+/// the `tokio` feature) `DynamicBuilder::spawn_tokio`.
 #[must_use = "a builder makes nothing until `build` or one of the `spawn` methods is called"]
 pub struct DynamicBuilder {
     inner: Builder<Erased, Erased>,
 }
 
 impl DynamicPool {
-    /// Start setting up a dynamic pool of `slots` slots: the most work that runs at once. See
-    /// [`Builder`] for the settings, all optional.
+    /// Returns a [`DynamicBuilder`] for a dynamic pool with `slots` concurrency slots.
     ///
     /// ```
     /// use gateline::DynamicPool;
@@ -450,75 +438,78 @@ impl DynamicPool {
 }
 
 impl DynamicBuilder {
-    /// How many requests the pool has room for at once; see [`Builder::max_requests`].
+    /// Sets the maximum number of live requests the pool can track at once. See
+    /// [`Builder::max_requests`].
     pub fn max_requests(self, requests: u16) -> DynamicBuilder {
         self.with(|builder| builder.max_requests(requests))
     }
 
-    /// Let work at `priority` in only while fewer than `slots` slots are busy; see
+    /// Caps admission for `priority` to at most `slots` concurrent busy slots. See
     /// [`Builder::slot_limit`].
     pub fn slot_limit(self, priority: Priority, slots: u16) -> DynamicBuilder {
         self.with(|builder| builder.slot_limit(priority, slots))
     }
 
-    /// Let work at `priority` in only while the work that holds slots weighs less than
-    /// `weight`; see [`Builder::weight_limit`].
+    /// Caps admission for `priority` while total in-flight weight is at or above `weight`. See
+    /// [`Builder::weight_limit`].
     pub fn weight_limit(self, priority: Priority, weight: u32) -> DynamicBuilder {
         self.with(|builder| builder.weight_limit(priority, weight))
     }
 
-    /// How long interactive work can keep background work waiting; see
+    /// Sets how long background work waits before starvation promotion. See
     /// [`Builder::starvation_timeout`].
     pub fn starvation_timeout(self, starvation_timeout: Duration) -> DynamicBuilder {
         self.with(|builder| builder.starvation_timeout(starvation_timeout))
     }
 
-    /// How long after shared work has started a caller may still be handed its response;
-    /// see [`Builder::coalesce_window`].
+    /// Sets the in-flight coalescing window for all priorities. See [`Builder::coalesce_window`].
     pub fn coalesce_window(self, window: Duration) -> DynamicBuilder {
         self.with(|builder| builder.coalesce_window(window))
     }
 
-    /// How long a batch that could still grow is kept back; see [`Builder::batch_linger`].
+    /// Sets how long a non-full batch waits for additional callers before dispatching. See
+    /// [`Builder::batch_linger`].
     pub fn batch_linger(self, linger: Duration) -> DynamicBuilder {
         self.with(|builder| builder.batch_linger(linger))
     }
 
-    /// How much of the pool's room for requests work at `priority` may use; see
+    /// Caps `priority` to the first `requests` entries of the request table. See
     /// [`Builder::request_limit`].
     pub fn request_limit(self, priority: Priority, requests: u16) -> DynamicBuilder {
         self.with(|builder| builder.request_limit(priority, requests))
     }
 
-    /// Whether a raised floor rejects the work below it; see
-    /// [`Builder::reject_below_floor`].
+    /// Controls whether [`DynamicPool::raise_floor`] rejects lower-priority work immediately.
+    /// See [`Builder::reject_below_floor`].
     pub fn reject_below_floor(self, reject: bool) -> DynamicBuilder {
         self.with(|builder| builder.reject_below_floor(reject))
     }
 
-    /// Change anything else of the [`Policy`]; see [`Builder::policy`].
+    /// Mutates the underlying [`Policy`] directly. See [`Builder::policy`].
     pub fn policy(self, change: impl FnOnce(&mut Policy)) -> DynamicBuilder {
         self.with(|builder| builder.policy(change))
     }
 
-    /// The pool, and its scheduler with nothing driving it; see [`Builder::build`].
+    /// Builds the [`DynamicPool`] and its [`Scheduler`] without starting a driver. See
+    /// [`Builder::build`].
     pub fn build(self) -> (DynamicPool, Scheduler<Erased, Erased>) {
         let (pool, scheduler) = self.inner.build();
         (DynamicPool::from_pool(pool), scheduler)
     }
 
-    /// The pool, with its scheduler running on a thread of its own; see [`Builder::spawn`].
+    /// Builds the [`DynamicPool`] and runs its scheduler on a dedicated OS thread. See
+    /// [`Builder::spawn`].
     pub fn spawn(self) -> (DynamicPool, driver::Handle) {
         let (pool, handle) = self.inner.spawn();
         (DynamicPool::from_pool(pool), handle)
     }
 
-    /// The pool, with its scheduler as a task on the tokio runtime this is called from; see
-    /// [`Builder::spawn_tokio`].
+    /// Builds the [`DynamicPool`] and runs its scheduler on the current Tokio runtime using
+    /// [`driver::tokio::spawn_combining`]. See [`Builder::spawn_tokio`].
     ///
-    /// ## Panics
+    /// # Panics
     ///
-    /// Panics if called from outside a tokio runtime.
+    /// Panics if called outside a Tokio runtime, or on a runtime built without `enable_time`.
     #[cfg(feature = "tokio")]
     pub fn spawn_tokio(self) -> (DynamicPool, driver::tokio::Handle) {
         let (pool, handle) = self.inner.spawn_tokio();

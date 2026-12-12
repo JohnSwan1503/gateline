@@ -1,21 +1,16 @@
-//! Drivers: the loop around the scheduler, for whichever runtime hosts it.
+//! Scheduler drivers for OS threads and (with the `tokio` feature) Tokio runtimes.
 //!
-//! The core is sans-io. It never sleeps, never spawns, and never reads a clock it was not
-//! handed. [`Scheduler::tick`] does one round of work by the clock it is given, read only if
-//! the tick has something timed to decide, and says when it next has something timed to do;
-//! [`Scheduler::try_park`] says whether the thread may sleep; [`Pool::on_notify`] is how a producer
-//! wakes it. A driver is the thin loop around those three: it decides when to call `tick` and
-//! how to wait, and nothing else. Both drivers hand `tick` the function `Instant::now`, so an
-//! idle tick, or one that attaches and sends unkeyed, untimed work, reads no clock.
+//! The core [`Scheduler`] is sans-IO: it never sleeps, spawns, or reads a clock unless handed
+//! one. A driver is a thin loop around [`Scheduler::tick`], [`Scheduler::try_park`], and
+//! [`Pool::on_notify`], passing `Instant::now` lazily as the [`Clock`](crate::Clock).
 //!
-//! This module is the `std::thread` driver: it spins on the park state, then yields, then parks;
-//! see [`spawn`]. The `tokio` module is the task one, behind the `tokio` feature: it never spins,
-//! and yields to the runtime by its cooperative budget.
+//! - [`spawn`] runs the scheduler on a dedicated OS thread with adaptive short spinning before
+//!   parking.
+//! - With the `tokio` feature, `driver::tokio::spawn` and `driver::tokio::spawn_combining` run
+//!   the scheduler as a cooperative Tokio task (never spinning).
 //!
-//! The dispatch closure runs on the scheduler thread, inside `tick`. It must be cheap: hand
-//! the dispatch to a runner (a channel send, a task spawn) and return. A group performed
-//! there would stall every other caller's admission. The runner performs it, responds to its
-//! members, and calls [`Pool::complete`].
+//! In runner-driven pools, the `dispatch` callback runs inside `tick` and should offload work
+//! quickly (for example, via a channel or task spawn) rather than executing it inline.
 
 #[cfg(test)]
 mod tests;
@@ -51,12 +46,10 @@ use crate::{
     },
 };
 
-/// The scheduler thread, from outside. [`stop`] asks it to finish; [`join`] waits for it;
-/// [`spin_up_to`] bounds how long it spins before it sleeps.
+/// Handle to a scheduler thread started by [`spawn`].
 ///
-/// [`stop`]: Handle::stop
-/// [`join`]: Handle::join
-/// [`spin_up_to`]: Handle::spin_up_to
+/// Use [`Handle::stop`] and [`Handle::join`] for clean shutdown, or [`Handle::spin_up_to`] to
+/// tune the idle spin ceiling. Dropping the handle detaches the thread.
 pub struct Handle {
     control: Arc<Control>,
     thread: JoinHandle<()>,
@@ -80,16 +73,14 @@ impl Control {
     }
 }
 
-/// Spawn a thread that drives `scheduler` until told to [`stop`](Handle::stop).
+/// Spawns a dedicated OS thread that drives `scheduler` until [`Handle::stop`] is called.
 ///
-/// The thread ticks, then waits for the next notification, or for the deadline the tick named,
-/// whichever comes first. It waits by spinning on the park state for a couple of microseconds,
-/// then yielding between looks at it, and only then sleeping, so a caller that comes back soon, as
-/// a closed loop does, finds it awake and pays no wake. How long it waits awake adapts to how soon
-/// notifications come, up to a ceiling of 50 microseconds unless [`Handle::spin_up_to`] says
-/// otherwise. The pool's notification is wired to the thread's `unpark` before its first tick, so
-/// no notification is lost. Keep a clone of `pool` to submit with; this one is only used to wire
-/// the notification.
+/// Wires [`Pool::on_notify`] before the thread's first tick so no notification is lost. Between
+/// ticks, the thread briefly spins and yields (adaptively up to 50 µs by default; tunable via
+/// [`Handle::spin_up_to`]) before parking until the next notification or timed deadline.
+///
+/// Keep a cloned [`Pool`] handle for callers; the `pool` passed here is only used to register
+/// notification and clock callbacks.
 pub fn spawn<Req, Res>(
     pool: Pool<Req, Res>,
     scheduler: Scheduler<Req, Res>,
@@ -300,19 +291,20 @@ fn nanos(duration: Duration) -> u64 {
 }
 
 impl Handle {
-    /// Ask the thread to stop. It returns at the end of the first tick after this that sends
-    /// nothing. Requests still waiting stay waiting. One store and one unpark; call it from
-    /// anywhere.
+    /// Signals the scheduler thread to exit once the next tick dispatches no further work.
+    ///
+    /// Safe to call from any thread. Requests still waiting remain queued until the pool is
+    /// dropped.
     pub fn stop(&self) {
         self.control.stop.store(true, Ordering::Release);
         self.thread.thread().unpark();
     }
 
-    /// Spin at most `ceiling` before sleeping, from the thread's next wait on; `Duration::ZERO`
-    /// parks as soon as a tick finds nothing, with no spin and no yield. The default is 50
-    /// microseconds. A lower ceiling gives back the core a busy pool's thread spins on, and
-    /// costs a caller that comes back later than it a wake. A ceiling past a second counts as
-    /// a second: no spin is that long. One store; call it from anywhere.
+    /// Sets the maximum adaptive idle spin duration before parking (default 50 µs, clamped to
+    /// 1 s).
+    ///
+    /// Pass `Duration::ZERO` to park immediately after every idle tick with no spinning or
+    /// yielding. Takes effect on the thread's next idle cycle.
     pub fn spin_up_to(&self, ceiling: Duration) {
         let ceiling = ceiling.min(Duration::from_secs(1));
         self.control
@@ -320,8 +312,7 @@ impl Handle {
             .store(nanos(ceiling), Ordering::Relaxed);
     }
 
-    /// Wait for the thread to return. Call [`stop`](Handle::stop) first, or this waits as
-    /// long as callers keep it busy and forever after.
+    /// Waits for the scheduler thread to exit. Call [`Handle::stop`] first.
     pub fn join(self) -> thread::Result<()> {
         self.thread.join()
     }

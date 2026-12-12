@@ -24,14 +24,14 @@ use core::{
     ptr,
 };
 
-/// A value of a type the pool does not know: the payload and the response of a
-/// [`DynamicPool`](crate::DynamicPool). Four words: what says its type and how to drop it, and
-/// three for the value, or for the box it is in.
+/// Opaque type-erased value used as the payload and response type of [`DynamicPool`](crate::DynamicPool)
+/// (`Pool<Erased, Erased>`).
 ///
-/// It is opaque. Only the pool's own methods make one or read one, since only they know the
-/// type on both sides: [`DynamicPool::share`](crate::DynamicPool::share) and
-/// [`DynamicPool::batch`](crate::DynamicPool::batch) erase what a caller gives and hand back
-/// what it named.
+/// Occupies four words (one vtable pointer plus three words of storage). Values up to three
+/// words with alignment up to one word (such as `()`, `u64`, `Arc`, `Box`, `String`, `Vec`, and
+/// `Option<String>`) are stored inline without allocating; larger or over-aligned values are
+/// boxed automatically. Constructed and downcast internally by [`DynamicPool::share`](crate::DynamicPool::share),
+/// [`DynamicPool::batch`](crate::DynamicPool::batch), and their fallible counterparts.
 pub struct Erased {
     vtable: &'static VTable,
     storage: Storage,

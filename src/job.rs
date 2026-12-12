@@ -1,4 +1,4 @@
-//! A runner's hold on the work it was handed; see [`Pool::job`].
+//! RAII wrapper ([`Job`]) for runner-dispatched work; see [`Pool::job`].
 
 use core::fmt;
 
@@ -8,13 +8,11 @@ use crate::{
 };
 
 impl<Req, Res> Pool<Req, Res> {
-    /// The work `dispatch` names, for the runner that performs it: what each of its requests
-    /// asked for, somewhere to put each one's response, and the slot, which goes back when the
-    /// [`Job`] is dropped. Once for each dispatch the dispatch closure is handed.
+    /// Wraps a [`Dispatch`] in an RAII [`Job`] guard that automatically calls
+    /// [`Pool::complete`] when dropped (including on early returns or panics).
     ///
-    /// It stands for [`members`](Pool::members), [`payload`](Pool::payload),
-    /// [`respond`](Pool::respond) and [`complete`](Pool::complete) called in turn with the
-    /// same dispatch, and ends the work however the runner leaves it, a panic included.
+    /// Call this once per [`Dispatch`] handed to a runner's dispatch callback (see
+    /// [`Builder::spawn_with`](crate::Builder::spawn_with)).
     ///
     /// ```
     /// use std::{
@@ -33,32 +31,27 @@ impl<Req, Res> Pool<Req, Res> {
     ///     profile::Profile,
     /// };
     ///
-    /// // The scheduler is ticked by hand here, and hands the one dispatch to this thread.
-    /// let (pool, mut scheduler) = Pool::<String, usize>::builder(8).build();
-    /// let mut ticket = pool.submit(Submission::new(Profile::write(), "hello".to_string()));
+    /// let (pool, mut scheduler) = Pool::<u64, String>::builder(8).build();
+    /// let mut ticket = pool.submit(Submission::new(Profile::read(), 42));
     /// let mut dispatches = Vec::new();
     /// scheduler.tick(Instant::now(), &mut |dispatch| dispatches.push(dispatch));
     ///
-    /// // The runner: what each request asked for, and a response for each.
+    /// // Process the dispatch; dropping `job` completes the group and releases the slot.
     /// let job = pool.job(dispatches[0]);
     /// for member in job.members() {
-    ///     if let Some(text) = member.payload() {
-    ///         let _ = member.respond(text.len());
+    ///     if let Some(user_id) = member.payload() {
+    ///         let _ = member.respond(format!("user-{user_id}"));
     ///     }
     /// }
-    /// // Everyone who joined is told, and the slot goes back.
     /// drop(job);
     ///
     /// scheduler.tick(Instant::now(), &mut |_| unreachable!());
     /// let mut cx = Context::from_waker(Waker::noop());
     /// let Poll::Ready(Outcome::Done(response)) = ticket.poll(&mut cx) else {
-    ///     panic!("responded to")
+    ///     panic!("expected response")
     /// };
-    /// assert_eq!(*response, 5);
+    /// assert_eq!(*response, "user-42");
     /// ```
-    ///
-    /// Under a driver the dispatch closure is handed each dispatch, and passes it to
-    /// whatever makes the job of it; [`Builder::spawn_tokio_with`](crate::Builder) has that.
     pub fn job(&self, dispatch: Dispatch) -> Job<'_, Req, Res> {
         Job {
             pool: self,
@@ -67,17 +60,12 @@ impl<Req, Res> Pool<Req, Res> {
     }
 }
 
-/// Work a runner was handed, and holds a slot for: one request, or several that share the
-/// slot as a batch. From [`Pool::job`].
+/// RAII guard for a runner-dispatched group, created by [`Pool::job`].
 ///
-/// The runner reads what each [member](Job::members) asked for, does the work, and responds to
-/// them. Dropping the job ends it: every member reads its response, or
-/// [`Outcome::NoResponse`](crate::Outcome::NoResponse) if it was given none, and the slot
-/// goes back to the pool. That happens however the runner leaves, so work that panics or
-/// returns early holds no slot and leaves nobody waiting.
-///
-/// It borrows the pool, as a [`Ticket`](crate::Ticket) does. A task that owns a handle to the
-/// pool can hold a job across its awaits.
+/// Provides access to the admitted slot and each request via [`Job::members`]. Dropping the
+/// `Job` calls [`Pool::complete`] so every member wakes with its stored response (or
+/// [`Outcome::NoResponse`](crate::Outcome::NoResponse)) and the slot returns to the pool even on
+/// early returns or panic unwinding.
 #[must_use = "dropping a job ends it at once: whoever it has not responded to reads no response"]
 pub struct Job<'a, Req, Res> {
     pool: &'a Pool<Req, Res>,
@@ -85,20 +73,20 @@ pub struct Job<'a, Req, Res> {
 }
 
 impl<Req, Res> Job<'_, Req, Res> {
-    /// The slot held, `1..=slots`: which connection or worker, say, the work goes through.
-    /// Nothing else holds it until the job is dropped.
+    /// Returns the 1-based slot index (`1..=slots`) held by this job until drop.
     pub fn slot(&self) -> u16 {
         self.dispatch.slot
     }
 
-    /// The dispatch this job was made from, as the dispatch closure was handed it.
+    /// Returns the underlying [`Dispatch`] metadata.
     pub fn dispatch(&self) -> &Dispatch {
         &self.dispatch
     }
 
-    /// The job's requests, in the order they joined. One, for work that shares nothing; each
-    /// request of a batch; and for identical requests that coalesce, each of them,
-    /// though only the first's response is read: the rest read that one.
+    /// Iterates over each [`JobMember`] in this dispatch in join order.
+    ///
+    /// For coalesced groups, only the first member's stored response is read by followers; for
+    /// batches, each member receives its own response.
     pub fn members(&self) -> impl Iterator<Item = JobMember<'_, Req, Res>> + '_ {
         let pool = self.pool;
         pool.members(&self.dispatch)
@@ -120,26 +108,31 @@ impl<Req, Res> fmt::Debug for Job<'_, Req, Res> {
     }
 }
 
-/// One request of a [`Job`], as its runner sees it: what it asked for, and where its response
-/// goes. It borrows the job, so nothing of the work is touched once the job has ended.
+/// A single request inside a runner [`Job`], yielded by [`Job::members`].
+///
+/// Borrows the `Job` so payloads and response cells cannot be accessed after completion.
 pub struct JobMember<'j, Req, Res> {
     pool: &'j Pool<Req, Res>,
     index: u16,
 }
 
 impl<Req, Res> JobMember<'_, Req, Res> {
-    /// The request's index, as [`Ticket::index`](crate::Ticket::index) names it.
+    /// Returns this member's 1-based request index.
     pub fn index(&self) -> u16 {
         self.index
     }
 
-    /// What the request asked for, taken out to work on: `None` the second time, and for a
-    /// [follower](Pool::follow), which carries nothing.
+    /// Takes the payload submitted with this request.
+    ///
+    /// Returns `None` if the payload was already taken or if this member is a follower with no
+    /// payload.
     pub fn payload(&self) -> Option<Req> {
         self.pool.payload(self.index)
     }
 
-    /// The response for this request. One a request: `Err` hands a second one back.
+    /// Stores `response` for this request.
+    ///
+    /// Returns `Err(response)` if a response has already been written.
     pub fn respond(&self, response: Res) -> Result<(), Res> {
         self.pool.respond(self.index, response)
     }

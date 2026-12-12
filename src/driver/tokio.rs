@@ -1,47 +1,27 @@
-//! The tokio driver: the scheduler as one task on the runtime.
+//! Tokio task drivers for [`Scheduler`], enabled by the `tokio` feature.
 //!
-//! The task does what the thread driver does, with the sleep swapped out. Between ticks it waits
-//! on the pool's own waker slot, a `SharedWaker`: it registers its waker, then parks the
-//! scheduler, so the producer whose notification finds the scheduler parked wakes it, a `fetch_or`
-//! and a `fetch_and` and the waker's wake, from any thread, so callers on plain threads and
-//! runners on other runtimes wake it just the same. When the scheduler has something timed to do
-//! it waits on one reusable [`Sleep`] as well. The task never blocks and never performs a group:
-//! the dispatch closure runs inside it, and should hand the dispatch on (a channel send,
-//! `tokio::spawn`) and return.
+//! Runs the scheduler as a single cooperative Tokio task. Between ticks it waits on the pool's
+//! waker slot and a single reusable [`Sleep`] when a timed deadline is pending. Each tick and
+//! dispatched group consumes Tokio's cooperative budget so sustained bursts still yield to other
+//! tasks on single-threaded runtimes.
 //!
-//! It is a good citizen of the runtime. Each tick spends a unit of the task's cooperative
-//! budget, and so does each group it sends, so a task that keeps finding work, as under a
-//! flood from other threads, yields to the runtime after its budget as tokio's own resources
-//! do, and a current-thread runtime's other tasks still run. A tick is bounded too; see
-//! [`Scheduler::tick`].
+//! # Combining
 //!
-//! ## Combining
+//! [`spawn_combining`] (used by [`Builder::spawn_tokio`](crate::Builder::spawn_tokio)) lets a
+//! caller or releaser whose notification finds the scheduler parked run a bounded burst of
+//! inline ticks on its own thread instead of waking the scheduler task:
 //!
-//! [`spawn_combining`] lets the caller whose notification finds the scheduler asleep do the
-//! scheduler's work itself, there and then, rather than wake the task and wait for it: a tick
-//! or a few on the caller's own thread, after which it puts the scheduler back to sleep and
-//! carries on. A request that would have cost a wake of the task and a wake back costs neither.
-//! Only that one notification does it. While the task is awake nobody else ticks, so under load the
-//! scheduler is one task, as it is without combining, and nobody queues for it.
+//! - Contended permits and flight handoffs settle in one task hop rather than round-tripping
+//!   through the background scheduler task.
+//! - Uncontended [`Pool::submit`] calls dispatch directly on the caller's thread without taking
+//!   the scheduler lock, requiring `dispatch: Fn + Sync`.
+//! - If an inline tick produces a deadline earlier than any currently armed timer, the
+//!   background task wakes only to arm its [`Sleep`] without running a duplicate tick.
+//! - If the scheduler is already running or notifications persist past the inline tick budget,
+//!   control hands back to the background Tokio task.
 //!
-//! Under it a submission that leaves nothing to decide makes no tick at all: with room, and
-//! nothing waiting at its priority or above, its caller takes the slot and calls the dispatch
-//! closure itself, whoever else is calling it; see [`Pool::submit`]. So the closure is one any
-//! number of threads may call at once, `Fn` and `Sync`, and takes no lock of the driver's.
-//! The runner that completes such a submission finishes its request, which otherwise only the
-//! scheduler does, so a request index has finishers on different threads, one after another.
-//! One that finds the last still waking the caller of the same index waits for nobody: it
-//! leaves word for that one to wake again, and goes; see `UniqueWaker`.
-//!
-//! And only a caller that would wait anyway: one that submits, follows, promotes, queues for a
-//! permit or enters, and a runner that completes a group and returns. A caller with work of its
-//! own to get on with, one giving a permit back or finishing a group it led, wakes the task and
-//! goes: dropping a permit never runs anybody else's tick.
-//!
-//! Tokio's timer ticks once a millisecond, and a deadline resolves to the tick after it. So a
-//! batch linger or a starvation timeout under a millisecond lands on the next tick, up to a
-//! millisecond late. If that matters, the `tokio-hrtime` crate's sleep can stand in for [`Sleep`];
-//! the loop does not care what it awaits.
+//! Note that Tokio's timer wheel has ~1 ms granularity, so sub-millisecond batch lingers or
+//! timeouts resolve on the next timer wheel tick.
 
 #[cfg(test)]
 mod tests;
@@ -109,31 +89,27 @@ impl Drop for Unregister<'_> {
     }
 }
 
-/// The scheduler task, from outside. [`stop`] asks it to finish; [`join`] waits for it.
+/// Handle to a scheduler task started by [`spawn`] or [`spawn_combining`].
 ///
-/// [`stop`]: Handle::stop
-/// [`join`]: Handle::join
+/// Use [`Handle::stop`] and [`Handle::join`] for clean shutdown. Dropping the handle detaches
+/// the task until the runtime shuts down.
 pub struct Handle {
     wake: Arc<Wake>,
     task: JoinHandle<()>,
 }
 
-/// Spawn a task on the current runtime that drives `scheduler` until told to
-/// [`stop`](Handle::stop). Call it from inside the runtime, as `tokio::spawn` requires.
+/// Spawns a Tokio task on the current runtime that drives `scheduler` until [`Handle::stop`] is
+/// called.
 ///
-/// The task ticks, then waits if the scheduler says it may: for the next notification, or for the
-/// deadline the tick named, whichever comes first. The pool's notification is wired before the
-/// task exists, so no notification is lost. Keep a clone of `pool` to submit with; this one is
-/// only used to wire the notification.
+/// `dispatch` runs exclusively inside the scheduler task (so `FnMut` is sufficient) and should
+/// offload work quickly rather than blocking the task. Wires [`Pool::on_notify`] before spawning
+/// so no notification is lost.
 ///
-/// `dispatch` runs in the task, and nowhere else.
+/// # Panics
 ///
-/// ## Panics
-///
-/// Here and now, rather than at the first deadline, if the scheduler's policy times anything (a
-/// batch linger, background work's starvation timeout, the drain timeout: every policy but one
-/// with no linger and both timeouts `Duration::MAX`) and the runtime has no timer: build it with
-/// `enable_time`.
+/// Panics if called outside a Tokio runtime, or if the policy uses any timer (non-zero
+/// `batch_linger`, finite `starvation_timeout`, or finite `drain_timeout`) on a runtime built
+/// without `enable_time`.
 pub fn spawn<Req, Res>(
     pool: Pool<Req, Res>,
     scheduler: Scheduler<Req, Res>,
@@ -156,40 +132,19 @@ where
     Handle { wake, task }
 }
 
-/// As [`spawn`], and the caller whose notification finds the scheduler asleep ticks in its place;
-/// see [combining](self#combining).
+/// Spawns a Tokio task like [`spawn`], with flat combining so callers and releasers tick the
+/// scheduler inline when it is parked; see [combining](self#combining).
 ///
-/// So `dispatch` runs in the task, or on a thread that submits or completes a group, and on
-/// several of them at once: a caller whose submission leaves nothing to decide calls it with
-/// no tick and no lock, while others do the same and while a tick calls it too. That is why
-/// it is `Fn` and `Sync`, where [`spawn`] takes any `FnMut`: what it keeps between calls it
-/// keeps as anything shared between threads is kept. A [`Dispatch`] handed over by its own
-/// caller names no group. If the closure needs the runtime, to spawn a runner say, every
-/// thread that submits must be inside it; and whatever it does, a caller waits for. If it
-/// panics on a caller's thread, the panic unwinds through that caller's [`Pool::submit`] and
-/// leaves the scheduler as it was, but the dispatch is not taken back: unless the closure
-/// passed it on first, its slot stays taken.
+/// Because `dispatch` may execute concurrently on any submitting or releasing thread as well as
+/// on the scheduler task, it must be `Fn + Sync` and fast. Do not capture an owned [`Pool`]
+/// handle inside `dispatch` if you expect the pool to be dropped later: the pool retains
+/// `dispatch` for direct calls, creating a reference cycle. Use
+/// [`Builder::spawn_tokio_combining_with`](crate::Builder::spawn_tokio_combining_with) (which
+/// lends `&Pool` to the callback) or forward dispatches over a channel instead.
 ///
-/// With callers that run their own work, [`Pool::acquire`] and [`Pool::enter`], it is never
-/// called at all, and this is the driver to use.
+/// # Panics
 ///
-/// The pool keeps `dispatch` for as long as the pool lives, since a caller may call it at any
-/// time. So a `dispatch` that owns a handle to the pool, as one that responds and completes
-/// there and then does, keeps the pool that keeps it: neither is freed when the last handle
-/// outside it goes, nor anything a request still held. A pool that lasts as long as its
-/// process loses nothing by that. For one that is made and dropped again, make it with
-/// [`Builder::spawn_tokio_combining_with`](crate::Builder::spawn_tokio_combining_with), whose
-/// `dispatch` is lent the pool and owns no handle; or have `dispatch` send each dispatch to a
-/// runner that owns the handle, over a channel say, and end the runner with the pool; or use
-/// [`spawn`], whose task owns its dispatch and drops it as it ends.
-///
-/// A tick a caller runs spends none of the task's cooperative budget, and the task may wait
-/// for a caller to finish a tick, a few at most, before its own. When the task ends it takes
-/// the scheduler with it, and no caller ticks after that.
-///
-/// ## Panics
-///
-/// As [`spawn`].
+/// Panics under the same conditions as [`spawn`].
 pub fn spawn_combining<Req, Res>(
     pool: Pool<Req, Res>,
     scheduler: Scheduler<Req, Res>,
@@ -488,16 +443,16 @@ async fn serve<Req, Res>(
 }
 
 impl Handle {
-    /// Ask the task to stop. It returns at the end of the first tick after this that sends
-    /// nothing. Requests still waiting stay waiting. One store and one wake; call it from
-    /// anywhere.
+    /// Signals the scheduler task to exit once the next tick dispatches no further work.
+    ///
+    /// Safe to call from any thread. Requests still waiting remain queued until the pool is
+    /// dropped.
     pub fn stop(&self) {
         self.wake.stop.store(true, Ordering::Release);
         self.wake.waker.wake();
     }
 
-    /// Wait for the task to return. Call [`stop`](Handle::stop) first, or this waits as long
-    /// as callers keep it busy and forever after.
+    /// Waits for the scheduler task to finish. Call [`Handle::stop`] first.
     pub async fn join(self) -> Result<(), JoinError> {
         self.task.await
     }

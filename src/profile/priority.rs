@@ -3,39 +3,34 @@ use crate::bitfield::{
     thermometer,
 };
 
-/// How soon the work needs a slot, and whether anyone is waiting for it.
+/// Admission priority tier for a request.
 ///
-/// A more urgent variant ranks after a less urgent one, so `>=` reads "at least as urgent". The
-/// scheduler sends the most urgent work first, each priority has its own share of the slots and
-/// its own weight limit in the [`Policy`](crate::Policy), and a request's priority only ever
-/// rises, by [`Ticket::promote`](crate::Ticket::promote).
+/// Ordered from lowest to highest (`BestEffort < Background < Interactive < Critical`). Each
+/// priority has its own slot cap, weight cap, request-table cap, and coalesce window in
+/// [`Policy`](crate::Policy).
 ///
-/// The discriminants are a thermometer code: each level keeps the bits of the one below and
-/// adds its own, `0b001` it must run, `0b010` someone is waiting, `0b100` it is the pool's own.
-/// So the OR of two priorities is the higher one, and raising a request's priority is one
-/// `fetch_or` on its word. [`Priority::index`] is the position in [`Priority::ALL`], not the
-/// discriminant.
+/// Discriminants use a thermometer encoding (`0b000`, `0b001`, `0b011`, `0b111`), so bitwise OR
+/// produces the higher priority and lock-free promotion is a single `fetch_or`. Use
+/// [`Priority::index`] (`0..=3`) rather than [`Priority::discriminant`] to index per-priority
+/// arrays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Priority {
-    /// Nice to have, and not required to run: a prefetch, cache warming.
+    /// Optional work such as cache warming or prefetching.
     ///
-    /// The first work rejected when the pool is busy: best-effort work that finds no room
-    /// is rejected, not queued.
+    /// Rejected immediately rather than queued when no slot is available.
     BestEffort = 0b000,
-    /// Nobody is waiting, but it must run eventually: compaction, garbage collection.
+    /// Deferred work with no active caller waiting (compaction, cleanup, async sync).
     ///
-    /// It goes after interactive work until it has waited the policy's
-    /// [`starvation_timeout`](crate::Policy::starvation_timeout), and before it from then on.
+    /// Queues behind [`Priority::Interactive`] until it has waited
+    /// [`Policy::starvation_timeout`](crate::Policy::starvation_timeout), then runs ahead of it.
     Background = 0b001,
-    /// A caller is waiting on the response. What most work is.
+    /// Standard user-facing request with a caller waiting on the response.
     Interactive = 0b011,
-    /// The pool's own housekeeping: health probes, lease renewals, cache coherence.
+    /// Pool housekeeping such as health checks, lease renewals, and cache invalidations.
     ///
-    /// It never queues behind user work, or a busy pool would look like a dead one. Brief
-    /// critical work also bypasses the exclusive state while the pool drains for an exclusive
-    /// job, as far as the policy makes room for it in bypass slots; see
-    /// [`Policy::bypasses_exclusive`](crate::Policy::bypasses_exclusive).
+    /// Admitted ahead of user work and, when brief under the default policy, bypasses active
+    /// exclusive drains via [`Policy::bypass_slots`](crate::Policy::bypass_slots).
     Critical = 0b111,
 }
 
@@ -47,7 +42,8 @@ bitfield!(Priority {
 });
 
 impl Priority {
-    /// Position in [`Priority::ALL`]: 0 to 3, for tables.
+    /// Returns the 0-based index (`0..=3`) of this priority in [`Priority::ALL`], for indexing
+    /// per-priority arrays on [`Policy`](crate::Policy).
     #[inline(always)]
     pub const fn index(self) -> usize {
         self.discriminant().count_ones() as usize

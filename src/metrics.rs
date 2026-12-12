@@ -21,59 +21,55 @@ use crate::{
     status::PoolStatus,
 };
 
-/// A pool as it stands and what it has done so far, from
-/// [`Pool::metrics`](crate::Pool::metrics): for a dashboard, an alert, or a log line when
-/// something is slow.
+/// Point-in-time snapshot of pool state, queue depths, and cumulative counters returned by
+/// [`Pool::metrics`](crate::Pool::metrics) (requires the `metrics` feature).
 ///
-/// The counts are totals since the pool was made, and only grow. They are read one word at a
-/// time while the pool runs, so two of them may be a moment apart, and what the scheduler
-/// counts is as of the end of its last tick.
+/// Cumulative counters are monotonically non-decreasing since pool creation. Fields are loaded
+/// individually without a lock while the pool runs, and scheduler-owned counters reflect the end
+/// of the most recent tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolMetrics {
-    /// The pool's slots, the weight in flight, the floor and the exclusive state.
+    /// Current slot occupancy, in-flight weight, admission floor, and exclusive drain state.
     pub status: PoolStatus,
-    /// How many requests the pool has room for at once.
+    /// Configured capacity of the request table (`Builder::max_requests`).
     pub max_requests: u16,
-    /// How many of them are in use: requests that wait, that run, or whose callers have yet to
-    /// read their responses. A permit taken with room uses none. Counted by a look over the
-    /// pool's room while requests come and go, so it is near the number at any one moment, and
-    /// exact in a pool at rest.
+    /// Approximate number of live request records currently occupied (waiting, running, or
+    /// holding an unread [`Response`](crate::Response)); exact when the pool is idle. Uncontended
+    /// fast-path permits do not consume a record.
     pub requests_in_use: u16,
-    /// How many groups wait for a slot at each priority, by [`Priority::index`]: a request
-    /// that shares nothing is a group of one, and callers that share a key wait as one. An
-    /// acquire that waits alone, with no group, is counted with them.
+    /// Number of groups currently waiting for a slot at each priority, indexed by
+    /// [`Priority::index`] (including any sole-waiter acquire).
     pub waiting: [u16; 4],
-    /// Requests that joined another request's run of the work instead of running it: they
-    /// asked for a key that already waited or was in flight, or followed a request by name,
-    /// to read what its leader read. Counted whatever came of the run: a request whose leader
-    /// gave no response, and which asked again, is counted here and again if it joins another.
+    /// Cumulative requests that coalesced onto another caller's run (by key or via
+    /// [`Pool::follow`](crate::Pool::follow)).
     pub coalesced: u64,
-    /// Requests that joined a batch another request had begun: each was run in that batch's
-    /// slot, with a response of its own.
+    /// Cumulative requests that joined an existing batch rather than starting a new one.
     pub batched: u64,
-    /// Requests told they were rejected: best-effort work that found no room, work the policy
-    /// does not take, and work below a floor that sheds. Not requests whose callers gave up.
+    /// Cumulative requests rejected by the pool (best-effort backpressure, [`Policy::accepts`](crate::Policy::accepts),
+    /// or [`Pool::shed_below`](crate::Pool::shed_below)); excludes caller cancellations.
     pub rejected: u64,
-    /// Requests told the pool was full: it had no room, or none their priority may use.
+    /// Cumulative requests rejected because the request table (or the caller's per-priority
+    /// [`Policy::request_limits`](crate::Policy::request_limits) headroom) was full.
     pub full: u64,
-    /// Times background work, having waited out the policy's starvation timeout, was sent
-    /// ahead of interactive work that waited.
+    /// Cumulative times overdue [`Priority::Background`] work was promoted ahead of waiting
+    /// [`Priority::Interactive`] work after [`Policy::starvation_timeout`](crate::Policy::starvation_timeout).
     pub starvation_promotions: u64,
-    /// Drains begun for an exclusive job.
+    /// Cumulative exclusive drains initiated for [`Access::Exclusive`](crate::profile::Access::Exclusive)
+    /// requests.
     pub exclusive_drains: u64,
-    /// Drains that ran out the policy's drain timeout, so that the exclusive job went beside
-    /// work still in flight.
+    /// Cumulative exclusive drains that hit [`Policy::drain_timeout`](crate::Policy::drain_timeout)
+    /// and dispatched alongside remaining in-flight work.
     pub drain_timeouts: u64,
 }
 
 impl PoolMetrics {
-    /// How many groups wait for a slot at `priority`.
+    /// Returns the number of groups currently waiting for a slot at `priority`.
     #[inline]
     pub const fn waiting_for(&self, priority: Priority) -> u16 {
         self.waiting[priority.index()]
     }
 
-    /// How many groups wait for a slot, at any priority.
+    /// Returns the total number of groups currently waiting for a slot across all priorities.
     #[inline]
     pub const fn total_waiting(&self) -> usize {
         self.waiting[0] as usize

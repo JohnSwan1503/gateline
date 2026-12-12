@@ -1,5 +1,4 @@
-//! The knobs. Plain data indexed by [`Priority::index`], plus two predicates a pool may
-//! replace, so a decision is a table lookup or a function call and never a lock.
+//! Scheduling policy: limits, timeouts, and admission predicates consulted by the scheduler.
 
 use core::time::Duration;
 
@@ -13,86 +12,97 @@ use crate::{
     status::Limit,
 };
 
-/// What becomes of a group whose leader, a caller running it under
-/// [`Pool::enter`](crate::Pool::enter), went away before finishing it.
+/// Action taken when the leader of a caller-driven group ([`Pool::enter`](crate::Pool::enter))
+/// drops or panics before calling [`Leader::finish`](crate::Leader::finish).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeaderLost {
-    /// The next member still waiting leads it, on the slot it holds.
+    /// Promote the next waiting member in the group to lead on the already-held slot.
     Retry,
-    /// The group ends, and members the leader had not responded to read no response: the work may
-    /// or may not have applied.
+    /// End the group immediately; members without a response resolve to
+    /// [`Entered::NoResponse`](crate::Entered::NoResponse).
     Abort,
 }
 
-/// What the scheduler consults. Build one with [`Policy::for_slots`] and change fields.
+/// Configuration controlling admission limits, fairness, coalescing, batching, and exclusive
+/// drains.
+///
+/// Start from [`Policy::for_slots`] and override individual fields, or configure via
+/// [`Builder`](crate::Builder). Per-priority arrays are indexed by [`Priority::index`].
 #[derive(Debug, Clone, Copy)]
 pub struct Policy {
-    /// Ordinary slots each priority may hold at once, by [`Priority::index`]. Lower priorities
-    /// get a smaller share, so the pool keeps room for what matters when it is busy.
-    pub slot_limits: [u16; 4],
-    /// The weight in flight at which each priority stops being admitted, by [`Priority::index`]:
-    /// work at a priority goes while the weight of the work that holds ordinary slots, a
-    /// [`Submission`](crate::Submission)'s `weight` each, is below its weight limit. A high-water
-    /// mark: what is admitted is not weighed against it, so the weight in flight passes a limit by
-    /// less than one group's weight, and a hard bound is a limit that much lower. `u32::MAX` is no
-    /// limit, and no limit is above [`Limit::WEIGHT_MAX`], 2^30. Work that bypasses the exclusive
-    /// state, and the exclusive job behind it, is not weighed.
-    pub weight_limits: [u32; 4],
-    /// How long steady foreground traffic may keep background work waiting before background work
-    /// goes first. It counts from the scheduler's tick that attaches the work, not from its
-    /// submission, which reads no clock: a wake of the scheduler later, at most, and up to a
-    /// tick earlier for work pushed while that tick runs. Work promoted to background counts from
-    /// the tick that moves it.
-    pub starvation_timeout: Duration,
-    /// How long after a group starts a follower may still join it, by the follower's priority. Its
-    /// response may then predate its arrival by this much.
-    pub coalesce_window: [Duration; 4],
-    /// How long a batch that still has room lingers to grow. It counts from the scheduler's tick
-    /// that attaches the batch's first request, as `starvation_timeout` does; a batch whose first
-    /// request was attached while the linger was zero does not linger.
-    pub batch_linger: Duration,
-    /// Slots that work bypassing the exclusive state may hold.
-    pub bypass_slots: u8,
-    /// How long an exclusive job waits for the ordinary slots to drain. Once it has waited
-    /// this long the scheduler holds exclusive and sends it anyway, beside the stragglers,
-    /// which is this policy's call to make: the job then runs alongside whatever had not
-    /// finished. `Duration::MAX` waits for ever.
-    pub drain_timeout: Duration,
-    /// How much of the pool's room for requests each priority may use, by
-    /// [`Priority::index`]: work at a priority is taken only while one of the pool's first
-    /// so many requests is free, and is told the pool is full otherwise. What lies past a
-    /// priority's limit is headroom for the priorities above it, which nothing at that
-    /// priority or below can use up: a flood of background work cannot leave the pool with no
-    /// room for a critical request to wait in.
+    /// Maximum ordinary busy slots each priority may occupy, indexed by [`Priority::index`].
     ///
-    /// `None`, the default, takes the limit from the pool's room: half of it for best-effort
-    /// work, three quarters for background work, all but a sixteenth, and at least all but
-    /// two, for interactive work, and all of it for critical work; and all of it for every
-    /// priority in a pool with room for fewer than eight. A limit past the pool's room is
-    /// the pool's room. See [`resolved_request_limits`](Policy::resolved_request_limits).
+    /// Lower priorities default to smaller shares so urgent work always has room.
+    pub slot_limits: [u16; 4],
+    /// In-flight weight high-water mark per priority, indexed by [`Priority::index`].
+    ///
+    /// Requests at a priority are admitted while current in-flight weight is strictly below this
+    /// limit (before adding the incoming request's weight). Values above [`Limit::WEIGHT_MAX`]
+    /// (`2^30`, including `u32::MAX`) mean unbounded. Bypass and exclusive work are not weighed.
+    pub weight_limits: [u32; 4],
+    /// How long [`Priority::Background`] work waits behind [`Priority::Interactive`] work before
+    /// being promoted ahead of it.
+    ///
+    /// Measured from the scheduler tick that attaches the request (or promotes it to background).
+    pub starvation_timeout: Duration,
+    /// How long after a coalescing group starts that latecomers at each priority may still join
+    /// it, indexed by [`Priority::index`].
+    ///
+    /// A coalesced response may predate the latecomer's arrival by up to this duration.
+    pub coalesce_window: [Duration; 4],
+    /// How long a non-full batch waits for additional callers before dispatching.
+    ///
+    /// Measured from the scheduler tick that attaches the batch's first request. `Duration::ZERO`
+    /// disables lingering.
+    pub batch_linger: Duration,
+    /// Number of slots that work bypassing an exclusive drain may hold concurrently.
+    pub bypass_slots: u8,
+    /// Maximum time an exclusive request waits for in-flight ordinary work to drain.
+    ///
+    /// If the timeout expires before busy slots reach zero, the scheduler enters
+    /// [`ExclusiveState::Held`](crate::ExclusiveState::Held) and dispatches the exclusive job
+    /// alongside any remaining stragglers. `Duration::MAX` waits indefinitely.
+    pub drain_timeout: Duration,
+    /// Maximum request-table prefix each priority may claim, indexed by [`Priority::index`].
+    ///
+    /// Requests at a priority can only claim a record within the first `limit` entries of the
+    /// request table, leaving the remainder as guaranteed headroom for higher priorities. `None`
+    /// uses the defaults computed by [`Policy::resolved_request_limits`].
     pub request_limits: [Option<u16>; 4],
-    /// Does a raised floor reject the work below it, where by default it holds it back?
-    /// `false` by default: [`Pool::raise_floor`](crate::Pool::raise_floor) makes work below
-    /// the floor wait, and it goes once the floor comes down. With `true`, `raise_floor` sheds
-    /// as [`Pool::shed_below`](crate::Pool::shed_below) does: work below the floor is told so
-    /// at once, and what waits already is rejected. Read as the floor is raised, by the policy
-    /// the scheduler last ticked with: a change leaves a floor that stands as it was raised.
+    /// When `true`, [`Pool::raise_floor`](crate::Pool::raise_floor) rejects lower-priority work
+    /// immediately (like [`Pool::shed_below`](crate::Pool::shed_below)) instead of queueing it.
+    ///
+    /// Defaults to `false`.
     pub reject_below_floor: bool,
-    /// May this profile take a general slot at all? The default keeps open-ended holds out.
+    /// Predicate deciding whether a [`Profile`] may enter the pool at all.
+    ///
+    /// Defaults to rejecting [`Hold::OpenEnded`] so long-lived subscriptions do not pin general
+    /// pool slots.
     pub accepts: fn(Profile) -> bool,
-    /// May this profile bypass the exclusive state? The default lets brief critical work bypass it.
+    /// Predicate deciding whether a [`Profile`] may use bypass slots during an exclusive drain.
+    ///
+    /// Defaults to brief, non-exclusive [`Priority::Critical`] requests.
     pub bypasses_exclusive: fn(Profile) -> bool,
-    /// What becomes of a group of this profile, the leader's, when a caller leading it goes away
-    /// mid-flight. The default retries reads, and ends anything that changes state, since
-    /// running a write again may apply it twice.
+    /// Callback deciding whether to retry or abort a caller-led group when its leader drops
+    /// without calling [`Leader::finish`](crate::Leader::finish).
+    ///
+    /// Defaults to [`LeaderLost::Retry`] for [`Access::Read`] and [`LeaderLost::Abort`] for
+    /// mutating access modes.
     pub on_leader_lost: fn(Profile) -> LeaderLost,
 }
 
 impl Policy {
-    /// Sensible knobs for a pool of `slots` slots: best-effort work may hold half of them,
-    /// background three quarters, interactive and critical all, and never none; no weight limits; a
-    /// tenth of a second of starvation timeout; a millisecond's coalesce window; no batch linger;
-    /// one bypass slot beside an exclusive job, which waits for the drain for ever.
+    /// Returns a default [`Policy`] scaled for a pool with `slots` concurrency slots:
+    ///
+    /// - `slot_limits`: 50% best-effort, 75% background, 100% interactive and critical (minimum 1)
+    /// - `weight_limits`: unbounded (`u32::MAX`)
+    /// - `starvation_timeout`: 100 ms
+    /// - `coalesce_window`: 1 ms for all priorities
+    /// - `batch_linger`: `Duration::ZERO`
+    /// - `bypass_slots`: 1, `drain_timeout`: `Duration::MAX`
+    /// - `accepts`: rejects [`Hold::OpenEnded`]
+    /// - `bypasses_exclusive`: allows brief non-exclusive [`Priority::Critical`]
+    /// - `on_leader_lost`: retries reads, aborts writes and exclusive jobs
     pub const fn for_slots(slots: u16) -> Policy {
         Policy {
             slot_limits: [
@@ -122,7 +132,7 @@ impl Policy {
         }
     }
 
-    /// What `priority` may hold: its slots and its weight limit.
+    /// Returns the combined slot and weight [`Limit`] for `priority`.
     #[inline]
     pub const fn limit(&self, priority: Priority) -> Limit {
         Limit::new(
@@ -131,11 +141,12 @@ impl Policy {
         )
     }
 
-    /// [`request_limits`](Policy::request_limits) for a pool with room for `capacity`
-    /// requests, by [`Priority::index`]: each priority's limit as set, and no more than the
-    /// capacity; or, where none is set, half the capacity, three quarters of it, all but a
-    /// sixteenth and at least all but two, and all of it, from the least urgent up. A pool
-    /// with room for fewer than eight keeps none of it back.
+    /// Resolves [`Policy::request_limits`] against a request table of `capacity` entries,
+    /// indexed by [`Priority::index`].
+    ///
+    /// Explicit overrides are clamped to `capacity`. Unset entries default to `50%`
+    /// (best-effort), `75%` (background), `capacity - max(capacity / 16, 2)` (interactive), and
+    /// `100%` (critical), or `capacity` for all priorities when `capacity < 8`.
     pub const fn resolved_request_limits(&self, capacity: u16) -> [u16; 4] {
         // In `u32`, where three times any capacity fits.
         let room = capacity as u32;
@@ -180,21 +191,19 @@ impl Policy {
         })
     }
 
-    /// How long after a group starts a follower at `priority` may still join it.
+    /// Returns the in-flight coalescing window for `priority`.
     #[inline]
     pub const fn coalesce_window(&self, priority: Priority) -> Duration {
         self.coalesce_window[priority.index()]
     }
 
-    /// May `profile` take a general slot at all? Calls the [`accepts`](Policy::accepts)
-    /// field.
+    /// Evaluates [`Policy::accepts`] for `profile`.
     #[inline]
     pub fn accepts(&self, profile: Profile) -> bool {
         (self.accepts)(profile)
     }
 
-    /// May `profile` bypass the exclusive state? Calls the
-    /// [`bypasses_exclusive`](Policy::bypasses_exclusive) field.
+    /// Evaluates [`Policy::bypasses_exclusive`] for `profile`.
     #[inline]
     pub fn bypasses_exclusive(&self, profile: Profile) -> bool {
         (self.bypasses_exclusive)(profile)

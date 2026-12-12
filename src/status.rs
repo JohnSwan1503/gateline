@@ -160,9 +160,8 @@ const WEIGHT_SHIFT: u32 = 33;
 /// How wide the weight field is: what is left of the word.
 const WEIGHT_BITS: u32 = u64::BITS - WEIGHT_SHIFT;
 
-/// What a rank may hold of the pool: ordinary slots, and weight in flight. Work at the rank is
-/// admitted while the pool's busy slots are below the one and the weight of the work that holds
-/// them is below the other; see [`PoolStatus::admits`].
+/// Admission limits for one priority tier: ordinary slot cap and in-flight weight high-water
+/// mark. See [`PoolStatus::admits`] and [`Policy::limit`](crate::Policy::limit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Limit {
     slots: u16,
@@ -170,14 +169,11 @@ pub struct Limit {
 }
 
 impl Limit {
-    /// The highest weight limit there is, and what no weight limit comes to: 2^30, half the weight
-    /// field, or sixteen thousand of the heaviest groups there are in flight at once. Work is
-    /// admitted below a weight limit, so the weight in flight stays under this and one group's
-    /// weight more, which the field holds nearly twice over.
+    /// Maximum supported in-flight weight limit (`2^30`). Values above this are clamped here.
     pub const WEIGHT_MAX: u32 = 1 << (WEIGHT_BITS - 1);
 
-    /// At most `slots` ordinary slots busy, and work admitted while the weight in flight is
-    /// below `weight`, or below [`WEIGHT_MAX`](Limit::WEIGHT_MAX) if that is lower.
+    /// Creates a [`Limit`] allowing up to `slots` busy slots while in-flight weight is below
+    /// `weight` (clamped to [`Limit::WEIGHT_MAX`]).
     pub const fn new(slots: u16, weight: u32) -> Limit {
         Limit {
             slots,
@@ -189,7 +185,7 @@ impl Limit {
         }
     }
 
-    /// At most `slots` ordinary slots busy, whatever they weigh.
+    /// Creates a [`Limit`] capping ordinary busy slots at `slots` with no weight limit.
     pub const fn slots(slots: u16) -> Limit {
         Limit::new(slots, u32::MAX)
     }
@@ -208,11 +204,10 @@ impl Limit {
     }
 }
 
-/// The pool as it stood at one moment: how many slots are busy and what their work weighs, how
-/// many are bypass slots, the floor, the exclusive state, and which priorities the scheduler holds
-/// groups at. [`Pool::status`](crate::Pool::status) reads one, with one load.
+/// Point-in-time snapshot of a pool's admission state, returned by [`Pool::status`](crate::Pool::status).
 ///
-/// Sixteen bytes: the pool word, every field of it, and the slot count beside it.
+/// Captures busy ordinary slots, active bypass slots, in-flight weight, the admission floor,
+/// queued priority mask, and [`ExclusiveState`] in a single atomic load.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PoolStatus {
     /// Every field; see the module's table.
@@ -223,7 +218,7 @@ pub struct PoolStatus {
 
 // Constructors
 impl PoolStatus {
-    /// An empty, open pool of `slots` slots, admitting every priority.
+    /// Creates an idle, open [`PoolStatus`] with `slots` total slots and no floor raised.
     pub const fn new(slots: u16) -> PoolStatus {
         PoolStatus { bits: 0, slots }
     }
@@ -369,39 +364,37 @@ pub const fn queued_at_or_above(priority: Priority) -> u8 {
 
 // Getters
 impl PoolStatus {
-    /// Slots held by work admitted the ordinary way.
+    /// Returns the number of ordinary slots currently held.
     #[inline(always)]
     pub const fn busy(&self) -> u16 {
         (self.bits >> BUSY_SHIFT) as u16
     }
 
-    /// Slots held by work that bypasses the exclusive state.
+    /// Returns the number of bypass slots currently held during an exclusive drain.
     #[inline(always)]
     pub const fn bypass(&self) -> u8 {
         (self.bits >> BYPASS_SHIFT) as u8
     }
 
-    /// The weight in flight: what the work that holds the busy slots weighs, together.
+    /// Returns the total weight of work currently holding ordinary slots.
     #[inline(always)]
     pub const fn weight(&self) -> u32 {
         (self.bits >> WEIGHT_SHIFT) as u32
     }
 
-    /// The least priority admitted: as many priorities up as the field has bits set.
+    /// Returns the minimum [`Priority`] currently admitted.
     pub const fn floor(&self) -> Priority {
         Priority::ALL[(self.bits & FLOOR).count_ones() as usize]
     }
 
-    /// Which priorities the scheduler holds groups at, for want of a slot: one bit each, at
-    /// [`Priority::index`]. An [acquire](crate::Pool::acquire) at a marked priority, or a lower
-    /// one, goes through the scheduler and not past them.
+    /// Returns a 4-bit mask of priorities that currently have groups waiting in the scheduler
+    /// (bit `1 << priority.index()`).
     #[inline(always)]
     pub const fn queued(&self) -> u8 {
         (self.bits >> QUEUE_SHIFT) as u8 & QUEUED
     }
 
-    /// Whether an exclusive job has the pool: held if the field's high bit is set, and draining if
-    /// only its low one is.
+    /// Returns the pool's current [`ExclusiveState`].
     #[inline(always)]
     pub const fn exclusive(&self) -> ExclusiveState {
         if self.bits
@@ -422,13 +415,12 @@ impl PoolStatus {
         self.bits & exclusive_field(ExclusiveState::Draining) != 0
     }
 
-    /// How many slots there are.
+    /// Returns the total number of slots configured for the pool.
     pub const fn slots(&self) -> u16 {
         self.slots
     }
 
-    /// Slots nobody holds. Zero, not negative, in the moment a take that will be undone has
-    /// counted itself over.
+    /// Returns the number of unheld slots (`slots - busy - bypass`, saturating at zero).
     #[inline(always)]
     pub const fn free(&self) -> u16 {
         let held = self.busy() as u32 + self.bypass() as u32;
@@ -439,10 +431,9 @@ impl PoolStatus {
         }
     }
 
-    /// Would work at `priority` be admitted now, under `limit`, its priority's in the policy
-    /// ([`Policy::limit`](crate::Policy::limit))? No exclusive job, at or above the floor, fewer
-    /// busy slots than the limit's, less weight in flight than its weight limit, and a slot free.
-    /// What the work itself weighs is no part of it.
+    /// Returns `true` if this snapshot admits work at `priority` under `limit` (no active
+    /// exclusive state, `priority >= floor`, `busy < limit.slots`, `weight < limit.weight`, and
+    /// at least one free slot).
     #[inline(always)]
     pub const fn admits(&self, priority: Priority, limit: Limit) -> bool {
         // Thermometer: at or above the floor means every bit of the floor is set.

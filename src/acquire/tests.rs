@@ -728,8 +728,19 @@ fn an_undo_owes_a_notification_only_if_it_leaves_room_for_what_waits() {
         pool.park_state().is_notified(),
         "two busy: background work fits"
     );
-    // Before the scheduler looks, a background acquire is rejected by the mark; its undo leaves
-    // the room it found, which the waiting background work could use, so it owes a notification.
+    // Before the scheduler looks, a background acquire sees `tight` still set from the last tick
+    // and rejects read-only without modifying the status word, so no undo occurs and nothing is
+    // owed.
+    assert_eq!(
+        take(pool.shared(), at(Priority::Background), 1).map_err(|failed| failed.owed),
+        Err(false)
+    );
+    // When `tight` is clear (the last tick left room for interactive work, e.g. 3 of 4 busy),
+    // `take` performs an optimistic add + undo; with room for waiting background work (2 busy),
+    // that undo owes a notification.
+    pool.shared()
+        .tight
+        .store(false, core::sync::atomic::Ordering::Relaxed);
     assert_eq!(
         take(pool.shared(), at(Priority::Background), 1).map_err(|failed| failed.owed),
         Err(true)

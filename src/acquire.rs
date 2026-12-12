@@ -801,12 +801,38 @@ pub(crate) fn take<Req, Res>(
         });
     }
     let limit = shared.published.limit(priority);
+    if shared.tight.load(core::sync::atomic::Ordering::Relaxed)
+        && let Err(failed) = check_tight(shared, priority, limit)
+    {
+        return Err(failed);
+    }
     if let Err(undone) = shared.status.take_fast(priority, weight, limit) {
         return Err(refused(shared, undone, priority, weight));
     }
     match shared.slots.claim_home() {
         Some(slot) => Ok(slot),
         None => Err(found_no_index(shared, weight)),
+    }
+}
+
+/// Read-only check when the scheduler's last tick left no room for interactive work: avoids
+/// an atomic add + undo on the contended pool status word when this priority still has no room.
+/// Out of line so the uncontended fast path stays minimal.
+#[cold]
+#[inline(never)]
+fn check_tight<Req, Res>(
+    shared: &Shared<Req, Res>,
+    priority: Priority,
+    limit: Limit,
+) -> Result<(), TakeFailed> {
+    let seen = shared.status.load();
+    if seen.admits_fast(priority, limit) {
+        Ok(())
+    } else {
+        Err(TakeFailed {
+            owed: false,
+            rejected: shared.sheds(priority) && priority < seen.floor(),
+        })
     }
 }
 

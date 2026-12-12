@@ -980,12 +980,14 @@ pub(crate) struct LentPool<Req, Res> {
     shared: *const Shared<Req, Res>,
 }
 
-// SAFETY: a `&Shared` in all but its lifetime, which `pool`'s caller answers for.
+// SAFETY: `LentPool::pool` yields a borrowed `Pool` (`Arc<Shared>`) whose lifetime is guaranteed
+// by the caller, and `&Pool` can be cloned into an owned `Pool` that may drop `Shared` on any
+// thread; `Shared<Req, Res>: Send + Sync` is the exact bound `Arc<Shared<Req, Res>>` requires.
 #[cfg(feature = "tokio")]
-unsafe impl<Req, Res> Send for LentPool<Req, Res> where Shared<Req, Res>: Sync {}
+unsafe impl<Req, Res> Send for LentPool<Req, Res> where Shared<Req, Res>: Send + Sync {}
 // SAFETY: as for `Send`.
 #[cfg(feature = "tokio")]
-unsafe impl<Req, Res> Sync for LentPool<Req, Res> where Shared<Req, Res>: Sync {}
+unsafe impl<Req, Res> Sync for LentPool<Req, Res> where Shared<Req, Res>: Send + Sync {}
 
 #[cfg(feature = "tokio")]
 impl<Req, Res> LentPool<Req, Res> {

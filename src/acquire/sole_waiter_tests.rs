@@ -166,7 +166,7 @@ fn a_second_waiter_puts_both_in_the_schedulers_hands_in_the_order_they_came() {
     let Poll::Ready(Ok(permit)) = first.poll(&mut cx()) else {
         panic!("granted")
     };
-    assert!(permit.queued(), "by the scheduler");
+    assert!(!permit.queued(), "by the scheduler, bare");
     drop(permit);
     tick(&mut scheduler);
     let Poll::Ready(Ok(permit)) = second.poll(&mut cx()) else {
@@ -691,7 +691,7 @@ fn an_acquire_pushed_behind_a_sole_waiter_does_not_pass_it() {
     let Poll::Ready(Ok(permit)) = heavy.poll(&mut cx()) else {
         panic!("granted")
     };
-    assert!(permit.queued(), "attached, one of two");
+    assert!(!permit.queued(), "attached, one of two, and handed it bare");
     drop(permit);
     tick(&mut scheduler);
     let Poll::Ready(Ok(permit)) = light.poll(&mut cx()) else {
@@ -732,7 +732,7 @@ fn an_acquire_that_is_all_that_waits_under_a_raised_floor_is_attached() {
     let Poll::Ready(Ok(permit)) = acquire.poll(&mut cx()) else {
         panic!("the floor is down")
     };
-    assert!(permit.queued(), "a group, as it was attached");
+    assert!(!permit.queued(), "bare, though it was attached");
     drop(permit);
     tick(&mut scheduler);
     assert_eq!(pool.status(), crate::status::PoolStatus::new(2));
@@ -740,9 +740,9 @@ fn an_acquire_that_is_all_that_waits_under_a_raised_floor_is_attached() {
 }
 
 /// A pool with one waiter at a time comes to rest on slots handed from hand to hand, whatever
-/// went before. Two wait at once and the scheduler attaches both, in groups; when one is left,
-/// it is granted its group; and the next acquire the scheduler has to itself gets a slot with
-/// no group, after which nothing notifies the scheduler.
+/// went before. Two wait at once and the scheduler attaches both, and puts them in line; once
+/// they have been served and a tick has cleared their rank's mark, the next to wait is the sole
+/// waiter, and nothing notifies the scheduler.
 #[test]
 fn one_waiter_at_a_time_comes_to_rest_on_slots_handed_on() {
     let (pool, mut scheduler) = pool(1);
@@ -752,33 +752,20 @@ fn one_waiter_at_a_time_comes_to_rest_on_slots_handed_on() {
     tick(&mut scheduler);
     assert_eq!(scheduler.waiting(), 2, "two at once: attached");
     drop(held);
-    tick(&mut scheduler);
     let Poll::Ready(Ok(permit)) = first.poll(&mut cx()) else {
-        panic!("granted")
-    };
-    assert!(permit.queued(), "a group");
-    drop(permit);
-    tick(&mut scheduler);
-    let Poll::Ready(Ok(group)) = second.poll(&mut cx()) else {
-        panic!("granted")
-    };
-    assert!(group.queued(), "a group");
-    assert_eq!(scheduler.waiting(), 0, "and nothing waits");
-
-    // One waiter from here on. It waits as the sole waiter, behind a slot held in a group.
-    let mut third = waiting(&pool, Profile::write());
-    assert_eq!(sole_waiter(&pool), third.index());
-    drop(group);
-    assert!(
-        pool.park_state().is_notified(),
-        "a group is the scheduler's to retire"
-    );
-    tick(&mut scheduler);
-    let Poll::Ready(Ok(mut permit)) = third.poll(&mut cx()) else {
         panic!("handed the slot")
     };
-    assert!(!permit.queued(), "with no group: the only thing waiting");
-    assert_eq!(scheduler.waiting(), 0);
+    drop(permit);
+    let Poll::Ready(Ok(mut permit)) = second.poll(&mut cx()) else {
+        panic!("handed the slot")
+    };
+    assert!(
+        pool.park_state().is_notified(),
+        "the last of the line was claimed"
+    );
+    tick(&mut scheduler);
+    assert_eq!(scheduler.waiting(), 0, "and nothing waits");
+    assert_eq!(pool.status().queued(), 0, "nor is anything marked");
 
     // And from then on the slot goes from hand to hand, and the scheduler sleeps.
     for _ in 0..4 {

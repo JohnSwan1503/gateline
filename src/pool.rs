@@ -174,6 +174,11 @@ use crate::{
         AtomicPoolStatus,
         ExclusiveState,
         PoolStatus,
+        queued_bit,
+    },
+    sync::{
+        Ordering,
+        fence,
     },
 };
 
@@ -221,6 +226,9 @@ pub struct Shared<Req, Res> {
     /// own: it moves at every handover when two callers share a slot, and whoever gives a
     /// slot back reads it, so it must not ride on a line that moves for other reasons.
     pub(crate) sole_waiter: CachePadded<acquire::SoleWaiter>,
+    /// The acquires that go next, once the scheduler has several to order; see [`acquire`].
+    /// On a line of its own for the reasons the sole waiter is.
+    pub(crate) line: CachePadded<acquire::Line>,
     /// Did the scheduler's last tick leave the pool with no room for interactive work? A hint, for
     /// a submission to go by before it looks at anything that moves ([`Shared::push_submitted`]):
     /// the scheduler stores it when it changes, as a tick ends, and a submission that reads it
@@ -319,7 +327,27 @@ impl<Req, Res> Shared<Req, Res> {
             generation: self.requests.get(index).generation(),
         };
         self.queue.push(priority, entry);
+        self.notify_pushed(priority);
+    }
+
+    /// Notify the scheduler of what was just pushed at `priority`; and if the
+    /// [line](acquire#the-line) stands at a rank below, mark this one, so that no slot goes along
+    /// the line from here until the scheduler has ordered the two.
+    ///
+    /// Only critical work has a rank below it that a line may stand at. The fence makes the look
+    /// at the line do: the scheduler has one of the same kind between its opening of a line and
+    /// its last look at what it was notified of. If this one comes first, the scheduler finds
+    /// the notification, and closes the line again. If the scheduler's does, this finds the
+    /// line.
+    #[inline]
+    fn notify_pushed(&self, priority: Priority) {
         self.notify();
+        if priority == Priority::Critical {
+            fence(Ordering::SeqCst);
+            if self.line.stands_below(priority) {
+                self.status.queue(queued_bit(priority));
+            }
+        }
     }
 
     /// Queue the submission at `index` for the scheduler: one push, and one notification unless the
@@ -375,7 +403,30 @@ impl<Req, Res> Shared<Req, Res> {
             || batches && self.joined_open_batch(asked),
         );
         if !quiet {
-            self.notify();
+            self.notify_pushed(priority);
+        }
+    }
+
+    /// Queue the acquire at `index` for the scheduler: one push, and one notification unless the
+    /// scheduler has nothing to decide for it until a slot comes back. The rule is
+    /// [`push_submitted`](Shared::push_submitted)'s, for work that shares nothing, and a rank
+    /// that is marked already is not marked again ([`acquire::rests_on_mark`]). `owed` is a
+    /// notification the caller owes whatever it finds.
+    #[inline]
+    pub(crate) fn push_acquire(&self, index: u16, profile: Profile, owed: bool) {
+        let priority = profile.priority();
+        let entry = Entry {
+            index,
+            generation: self.requests.get(index).generation(),
+        };
+        self.queue.push(priority, entry);
+        let limit = self.published.limit(priority);
+        let quiet = !owed
+            && self.may_wait_unseen(profile)
+            && (acquire::rests_on_mark(&self.status, priority, limit)
+                || acquire::marks_quietly(&self.park_state, &self.status, priority, limit));
+        if !quiet {
+            self.notify_pushed(priority);
         }
     }
 
@@ -424,10 +475,17 @@ impl<Req, Res> Shared<Req, Res> {
     #[inline(never)]
     fn waits_unseen(&self, seen: PoolStatus, profile: Profile, key: u64) -> bool {
         let shares = key != 0 && profile.sharing() != Sharing::Unshared;
+        !(shares && (profile.sharing() != Sharing::Batch || self.published.lingers()))
+            && seen.exclusive() == ExclusiveState::Open
+            && self.may_wait_unseen(profile)
+    }
+
+    /// [`waits_unseen`](Shared::waits_unseen), as far as the profile alone says, for work that
+    /// shares nothing.
+    #[inline]
+    fn may_wait_unseen(&self, profile: Profile) -> bool {
         profile.priority() >= Priority::Interactive
             && !matches!(profile.access(), Access::Exclusive)
-            && !(shares && (profile.sharing() != Sharing::Batch || self.published.lingers()))
-            && seen.exclusive() == ExclusiveState::Open
             && self.clock.get().is_some()
             && self.published.accepts(profile)
     }
@@ -972,6 +1030,7 @@ impl<Req, Res> Pool<Req, Res> {
                 .collect(),
             flights: Flights::for_requests(requests),
             sole_waiter: CachePadded(acquire::SoleWaiter::new()),
+            line: CachePadded(acquire::Line::new(usize::from(requests))),
             tight: CachePadded(core::sync::atomic::AtomicBool::new(false)),
             wake: OnceLock::new(),
             direct: OnceLock::new(),
@@ -1408,7 +1467,7 @@ impl<Req, Res> Pool<Req, Res> {
                 leave(shared, index);
                 return Acquire::ready(self, slot, weight);
             }
-            acquire::Wait::Queue => shared.push(index, profile.priority()),
+            acquire::Wait::Queue => shared.push_acquire(index, profile, owed),
         }
         Acquire::queued(self, index)
     }

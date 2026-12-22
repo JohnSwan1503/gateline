@@ -210,6 +210,38 @@ impl<T> Slab<T> {
         None
     }
 
+    /// Claim the lowest free index of a slab that one party alone claims from and gives back to,
+    /// as the scheduler does of a pool's groups: a load and a store for each, with nobody to
+    /// race, where [`claim`](Slab::claim) and [`release`](Slab::release) are moves other
+    /// threads could be making. Not beside either of those.
+    #[inline]
+    pub(crate) fn claim_alone(&self) -> Option<u16> {
+        self.claimed.iter().enumerate().find_map(|(word, claimed)| {
+            let seen = claimed.0.load(Ordering::Relaxed);
+            (seen != u64::MAX).then(|| {
+                let bit = (!seen).trailing_zeros() as usize;
+                claimed.0.store(seen | 1 << bit, Ordering::Relaxed);
+                ((word << self.shift) + bit + 1) as u16
+            })
+        })
+    }
+
+    /// Give back an index [`claim_alone`](Slab::claim_alone) claimed, by the same party.
+    ///
+    /// ## Panics
+    ///
+    /// Panics if `index` is zero or past the capacity, as [`release`](Slab::release) does.
+    #[inline]
+    pub(crate) fn release_alone(&self, index: u16) {
+        assert!(index != 0 && index <= self.capacity(), "no such index");
+        let (word, bit) = self.locate(index);
+        let seen = self.claimed[word].0.load(Ordering::Relaxed);
+        debug_assert!(seen & (1 << bit) != 0, "released an index nobody held");
+        self.claimed[word]
+            .0
+            .store(seen & !(1 << bit), Ordering::Relaxed);
+    }
+
     /// [`claim`](Slab::claim), of an index no greater than `limit`: what lies past it is
     /// left for claims with a higher limit, or with none.
     #[inline]

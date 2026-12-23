@@ -410,6 +410,78 @@ impl UniqueWaker {
         // SAFETY: the caller's promise is the slot's.
         unsafe { self.0.take() }
     }
+
+    /// Hold the slot, for a poller that waits by a word of its own and gives the slot away by
+    /// that word: an acquire, whose waker goes to whoever resolves it; see
+    /// [`AtomicGrant::hand`](crate::acquire::AtomicGrant::hand). One load if it is held
+    /// already, and one compare-and-swap if not. `false` if a finisher of the index's last life
+    /// is at the slot still: come back.
+    ///
+    /// A finisher that comes while the slot is held finds it so, and goes, as it does from a
+    /// registration under way. So what is in the slot is the holder's.
+    ///
+    /// The hold goes with the index. An acquire leaves the slot empty and held as it frees its
+    /// index, and the next to claim it holds it already; or [lets go](UniqueWaker::let_go), if it
+    /// is not an acquire. Only the claimer of an index ever registers in its slot, so whoever
+    /// finds a registration there finds its own.
+    #[inline]
+    pub(crate) fn hold(&self) -> bool {
+        self.is_held() || self.0.enter().is_ok()
+    }
+
+    /// Is the slot held? For the claimer of its index. One load.
+    #[inline]
+    fn is_held(&self) -> bool {
+        self.0.state.load(Ordering::Relaxed) & WakerState::Registering.discriminant() != 0
+    }
+
+    /// Let go of the slot, if the index's last claimer left it held: for a claimer that is not an
+    /// acquire, before it publishes its request. One load, and one store after an acquire. A
+    /// finisher that came meanwhile was of an earlier life, and its wake is for nobody.
+    #[inline]
+    pub(crate) fn let_go(&self) {
+        if self.is_held() {
+            self.0
+                .state
+                .store(WakerState::Idle.discriminant(), Ordering::Release);
+        }
+    }
+
+    /// The waker in a slot that is held, out of it.
+    ///
+    /// ## Safety
+    ///
+    /// The slot is held, and the hold is the caller's: its own, or given to it.
+    #[inline]
+    pub(crate) unsafe fn take_held(&self) -> Option<Waker> {
+        // SAFETY: the caller's promise: nobody else touches a slot that is held.
+        self.0.waker.with_mut(|slot| unsafe { (*slot).take() })
+    }
+
+    /// Put `waker` in a slot that is held, unless one that wakes the same task is there. Returns
+    /// what was there and is there no more, for the caller to drop once the slot is out of its
+    /// hands.
+    ///
+    /// ## Safety
+    ///
+    /// [`take_held`](UniqueWaker::take_held)'s.
+    #[inline]
+    pub(crate) unsafe fn put_held(&self, waker: &Waker) -> Option<Waker> {
+        // SAFETY: the caller's promise: nobody else touches a slot that is held.
+        let kept = self
+            .0
+            .waker
+            .with(|slot| unsafe { (*slot).as_ref().is_some_and(|have| have.will_wake(waker)) });
+        if kept {
+            return None;
+        }
+        // Cloned before the slot is touched: a clone that panics leaves it as it was.
+        let new = waker.clone();
+        // SAFETY: as above.
+        self.0
+            .waker
+            .with_mut(|slot| unsafe { (*slot).replace(new) })
+    }
 }
 
 /// A waker slot any number of wakers may wake at once: one poller, many finishers. Each

@@ -730,6 +730,8 @@ fn an_undo_owes_a_notification_only_if_it_leaves_room_for_what_waits() {
     );
     // Before the scheduler looks, a background acquire is rejected by the mark; its undo leaves
     // the room it found, which the waiting background work could use, so it owes a notification.
+    // It takes before it looks, as whoever comes to a pool that has refused nobody lately does.
+    pool.shared().line.set_full(false);
     assert_eq!(
         take(pool.shared(), at(Priority::Background), 1).map_err(|failed| failed.owed),
         Err(true)

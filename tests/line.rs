@@ -130,7 +130,10 @@ async fn everyone_is_served(pool: Pool<(), ()>, seed: u64) {
             caller.await.expect("a caller panicked");
         }
     };
-    if tokio::time::timeout(Duration::from_secs(60), all).await.is_err() {
+    if tokio::time::timeout(Duration::from_secs(60), all)
+        .await
+        .is_err()
+    {
         panic!(
             "stranded after {} permits: {:?}",
             seen.served.load(Ordering::Relaxed),
@@ -195,5 +198,45 @@ fn everyone_is_served_under_the_thread_driver() {
         everyone_is_served(pool, 9).await;
         scheduler.stop();
         scheduler.join().expect("the driver");
+    });
+}
+
+/// Slots that go from hand to hand without the scheduler still stop for background work once it has
+/// waited out its starvation timeout, however many interactive callers keep asking.
+#[test]
+fn background_work_is_not_starved_by_slots_that_never_come_back() {
+    const TIMEOUT: Duration = Duration::from_millis(30);
+    runtime(2).block_on(async {
+        let (pool, scheduler) = Pool::<(), ()>::builder(1)
+            .starvation_timeout(TIMEOUT)
+            .spawn_tokio_with(|pool, dispatch| drop(pool.job(dispatch)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let callers: Vec<_> = (0..8)
+            .map(|_| {
+                let (pool, stop) = (pool.clone(), Arc::clone(&stop));
+                tokio::spawn(async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        let permit = pool.acquire(Profile::write()).await.expect("room to wait");
+                        tokio::task::yield_now().await;
+                        drop(permit);
+                    }
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        for _ in 0..3 {
+            let permit =
+                tokio::time::timeout(Duration::from_secs(20), pool.acquire(Profile::background()))
+                    .await
+                    .expect("starved")
+                    .expect("room to wait");
+            drop(permit);
+        }
+        stop.store(true, Ordering::Relaxed);
+        for caller in callers {
+            caller.await.expect("a caller panicked");
+        }
+        scheduler.stop();
+        scheduler.join().await.expect("the driver");
     });
 }

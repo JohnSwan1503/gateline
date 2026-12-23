@@ -443,6 +443,9 @@ pub struct Scheduler<Req, Res> {
     lined: Option<Priority>,
     /// How many times this scheduler has opened the line.
     openings: u64,
+    /// Which ranks' rings are open, while this scheduler does not pop them; see
+    /// [the line](crate::acquire#the-line).
+    opened: u8,
     /// How many of the line's groups are forgotten already, since their acquires were handed
     /// their slots.
     settled: usize,
@@ -499,6 +502,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             lined: None,
             openings: 0,
             settled: 0,
+            opened: 0,
             policy,
         }
     }
@@ -551,9 +555,11 @@ impl<Req, Res> Scheduler<Req, Res> {
         #[cfg(gateline_probe)]
         let before = did();
         self.shared.park_state.begin_tick();
-        // Pairs with the fence of an acquire that waits by its rank's mark; see
-        // `acquire::rests_on_mark`.
-        fence(Ordering::SeqCst);
+        if !self.close_rings() {
+            // Pairs with the fence of an acquire that waits by its rank's mark; see
+            // `acquire::rests_on_mark`. The closing has one of its own.
+            fence(Ordering::SeqCst);
+        }
         self.look_along_line();
         self.close_batches();
         self.publish_policy();
@@ -1221,6 +1227,28 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
+    /// Close the rings that are open, before anything is popped, and look at the marks again: while
+    /// a ring was open, whoever gave a slot back to nobody cleared them. One `fetch_and` each, a
+    /// fence and a load. `true` if any was open.
+    ///
+    /// The fence pairs with that of whoever clears them, `acquire::give_back_unmarked`: either
+    /// this finds them gone, or that finds the ring closed, and puts them back.
+    #[inline]
+    fn close_rings(&mut self) -> bool {
+        if self.opened == 0 {
+            return false;
+        }
+        for priority in [Priority::Critical, Priority::Interactive] {
+            if self.opened & queued_bit(priority) != 0 {
+                self.consumer.close(priority);
+            }
+        }
+        self.opened = 0;
+        fence(Ordering::SeqCst);
+        self.queued = self.shared.status.load().queued();
+        true
+    }
+
     /// As a tick begins: forget whoever has been handed a slot along the line since the last, and
     /// close it if that was everyone. One load.
     #[inline]
@@ -1297,10 +1325,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         let line = &self.shared.line;
         let (mut end, mut weight) = (0, 0);
         for &group in self.waiting[priority.index()].iter().take(line.capacity()) {
-            let Some(info) = self
-                .live(group, priority)
-                .filter(|info| info.bare)
-            else {
+            let Some(info) = self.live(group, priority).filter(|info| info.bare) else {
                 break;
             };
             let weighs = self.shared.requests.get(info.leader).weight();
@@ -1312,16 +1337,27 @@ impl<Req, Res> Scheduler<Req, Res> {
             line.put(end, info.leader);
             end += 1;
         }
-        if end != 0 {
-            self.openings += 1;
-            line.open(end, priority, weight, self.openings);
-            self.lined = Some(priority);
-            // What was pushed since this tick looked may come before the line. Then there is
-            // another tick to come at once, and that one opens it; see `Shared::notify_pushed`.
-            fence(Ordering::SeqCst);
-            if self.shared.park_state.is_notified() {
-                self.close_line();
+        if end == 0 {
+            return;
+        }
+        // Whoever is handed a slot in line has nobody of its rank before it, and the ring behind
+        // the line holds whoever comes next: as long as the line takes in all that wait here.
+        let goes_on = end == self.waiting[priority.index()].len();
+        self.openings += 1;
+        line.open(end, priority, weight, goes_on, self.openings);
+        self.lined = Some(priority);
+        for rank in [Priority::Critical, Priority::Interactive] {
+            if self.waiting[rank.index()].is_empty() || rank == priority && goes_on {
+                self.consumer.open(rank);
+                self.opened |= queued_bit(rank);
             }
+        }
+        // What was pushed since this tick looked may come before the line. Then there is
+        // another tick to come at once, and that one opens it; see `Shared::notify_pushed`.
+        fence(Ordering::SeqCst);
+        if self.shared.park_state.is_notified() {
+            self.close_rings();
+            self.close_line();
         }
     }
 
@@ -2757,9 +2793,17 @@ fn hand_over<Req, Res>(
     // The leader is in the group and not finished, so its index is claimed and its grant word
     // is this claim's.
     let node = shared.requests.get(work.leader);
-    if node.grant().grant(&work) {
+    let there = if node.grant().bare() {
+        node.grant().grant_bare(node.waker(), &work)
+    } else {
+        let there = node.grant().grant(&work);
+        if there {
+            node.wake();
+        }
+        there
+    };
+    if there {
         probe!(WakeGrant);
-        node.wake();
     } else {
         complete(shared, &work, Notifier::Waits);
     }

@@ -247,8 +247,7 @@ impl PoolStatus {
     }
 
     /// The same pool with exactly these ranks queued: a mask of [`queued_bit`]s.
-    #[cfg(any(test, feature = "internals"))]
-    pub const fn with_queued(self, queued: u8) -> PoolStatus {
+    pub(crate) const fn with_queued(self, queued: u8) -> PoolStatus {
         PoolStatus {
             bits: (self.bits & !queue_field(QUEUED)) | queue_field(queued),
             ..self
@@ -696,6 +695,22 @@ impl AtomicPoolStatus {
         let prior = self.pool(self.word.fetch_sub(ordinary(weight), Ordering::AcqRel));
         debug_assert!(prior.busy() > 0, "released a slot nobody held");
         prior
+    }
+
+    /// [`release`](AtomicPoolStatus::release), and clear every rank's mark by the same move, if the
+    /// pool is still just as `seen`. One compare-and-swap. `false` if not, with nothing moved.
+    #[inline]
+    pub(crate) fn release_unmarked(&self, seen: PoolStatus, weight: u16) -> bool {
+        debug_assert!(seen.busy() > 0, "released a slot nobody held");
+        let from = seen.bits;
+        self.word
+            .compare_exchange(
+                from,
+                (from - ordinary(weight)) & !queue_field(QUEUED),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_ok()
     }
 
     /// Take a bypass slot, if the pool admits one; see [`PoolStatus::admits_bypass`]. Same

@@ -315,10 +315,28 @@ impl Node {
         self.leader.store(leader, Ordering::Relaxed);
         self.next.store(0, Ordering::Relaxed);
         self.grant.reset(caller_runs);
+        self.waker.let_go();
         self.readers.reset(1);
     }
 
     /// The grant word: whether the caller runs the request, and its grant.
+    /// [`reset_as`](Node::reset_as), for an acquire: it shares nothing, and its waker slot may
+    /// stay held.
+    #[inline]
+    pub(crate) fn reset_acquire(&self, profile: Profile, weight: u16) {
+        let generation = self.generation.load(Ordering::Relaxed).wrapping_add(1);
+        self.generation.store(generation, Ordering::Relaxed);
+        self.word.reset(Request::new(profile));
+        self.key.store(0, Ordering::Relaxed);
+        self.weight.store(weight, Ordering::Relaxed);
+        self.max_batch_size.store(u16::MAX, Ordering::Relaxed);
+        self.max_batch_weight.store(u16::MAX, Ordering::Relaxed);
+        self.leader.store(0, Ordering::Relaxed);
+        self.next.store(0, Ordering::Relaxed);
+        self.grant.want_slot();
+        self.readers.reset(1);
+    }
+
     #[inline]
     pub(crate) fn grant(&self) -> &AtomicGrant {
         &self.grant
@@ -439,6 +457,12 @@ impl Node {
     pub(crate) unsafe fn take_waker(&self) -> Option<Waker> {
         // SAFETY: no poller, by the caller's promise, and the next one claims after the release.
         unsafe { self.waker.take() }
+    }
+
+    /// The waker slot, for an acquire, which holds it as it waits.
+    #[inline]
+    pub(crate) fn waker(&self) -> &UniqueWaker {
+        &self.waker
     }
 
     #[inline]

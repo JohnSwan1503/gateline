@@ -263,7 +263,11 @@ fn a_waiter_that_gives_up_as_it_is_claimed_is_finished_by_the_hander() {
         "given up, and not its caller's to free"
     );
     assert!(
-        !shared.requests.get(index).grant().hand(held.slot()),
+        !shared
+            .requests
+            .get(index)
+            .grant()
+            .hand(shared.requests.get(index).waker(), held.slot()),
         "gone"
     );
     finish(shared, index);
@@ -273,26 +277,22 @@ fn a_waiter_that_gives_up_as_it_is_claimed_is_finished_by_the_hander() {
 }
 
 /// A slot goes on with the weight it was taken with. A waiter that asks another weight is not
-/// handed it: the slot goes back, the give-back notifies the scheduler, and the tick it brings
-/// hands the waiter the slot, with no group, since nothing else waits.
+/// handed it as it is: the slot goes back, and is taken again for the waiter, at the waiter's
+/// weight, by whoever gave it back. Nothing else waits, so there is nothing to order, and no tick.
 #[test]
-fn a_waiter_of_another_weight_is_handed_the_slot_by_the_tick_the_give_back_brings() {
-    let (pool, mut scheduler) = pool(1);
+fn a_waiter_of_another_weight_is_handed_the_slot_taken_afresh() {
+    let (pool, _scheduler) = pool(1);
     let held = fast(&pool, Profile::write());
     let mut heavy = pool.acquire_weighted(Profile::write(), 3);
     assert!(heavy.poll(&mut cx()).is_pending());
     assert_eq!(sole_waiter(&pool), heavy.index());
     drop(held);
-    assert_eq!(pool.status().busy(), 0, "not handed: given back");
-    assert_eq!(sole_waiter(&pool), heavy.index(), "still there");
-    assert!(pool.park_state().is_notified(), "so the scheduler is told");
-    tick(&mut scheduler);
     assert_eq!(sole_waiter(&pool), 0);
-    assert_eq!(scheduler.waiting(), 0, "never attached");
+    assert!(!pool.park_state().is_notified(), "nothing to decide");
     let Poll::Ready(Ok(permit)) = heavy.poll(&mut cx()) else {
         panic!("handed the slot")
     };
-    assert!(!permit.queued(), "by the scheduler, and with no group");
+    assert!(!permit.queued(), "with no group");
     assert_eq!(pool.status().weight(), 3);
     drop(permit);
     assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
@@ -337,16 +337,11 @@ fn a_waiter_the_slot_would_not_let_through_is_not_handed_it() {
     assert_eq!(scheduler.waiting(), 0);
     assert!(third.poll(&mut cx()).is_pending());
     drop(second);
-    assert_eq!(
-        pool.status().busy(),
-        0,
-        "of another weight: given back again"
-    );
-    tick(&mut scheduler);
+    assert_eq!(pool.status().weight(), 3, "taken afresh, at its own weight");
     let Poll::Ready(Ok(permit)) = third.poll(&mut cx()) else {
         panic!("under the weight limit again")
     };
-    assert!(!permit.queued(), "handed the slot by the tick");
+    assert!(!permit.queued(), "handed the slot with no tick");
     drop(permit);
     assert_eq!(pool.status(), crate::status::PoolStatus::new(3));
     assert!(nothing_claimed(&pool));
@@ -756,16 +751,15 @@ fn one_waiter_at_a_time_comes_to_rest_on_slots_handed_on() {
         panic!("handed the slot")
     };
     drop(permit);
-    let Poll::Ready(Ok(mut permit)) = second.poll(&mut cx()) else {
+    let Poll::Ready(Ok(permit)) = second.poll(&mut cx()) else {
         panic!("handed the slot")
     };
-    assert!(
-        pool.park_state().is_notified(),
-        "the last of the line was claimed"
-    );
-    tick(&mut scheduler);
-    assert_eq!(scheduler.waiting(), 0, "and nothing waits");
+    drop(permit);
+    assert!(!pool.park_state().is_notified(), "nobody waits");
     assert_eq!(pool.status().queued(), 0, "nor is anything marked");
+    let Poll::Ready(Ok(mut permit)) = pool.acquire(Profile::write()).poll(&mut cx()) else {
+        panic!("room")
+    };
 
     // And from then on the slot goes from hand to hand, and the scheduler sleeps.
     for _ in 0..4 {

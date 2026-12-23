@@ -220,6 +220,13 @@ impl AtomicReaders {
         debug_assert!(!prior.finished, "finished once");
         prior
     }
+
+    /// Finished, with nobody reading: for the one party that knows of the request, as it frees
+    /// the index. One store.
+    #[inline]
+    pub(crate) fn close(&self) {
+        self.0.store(FINISHED, Ordering::Release);
+    }
 }
 
 #[cfg(all(test, not(loom)))]

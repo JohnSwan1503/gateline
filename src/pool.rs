@@ -344,7 +344,7 @@ impl<Req, Res> Shared<Req, Res> {
         self.notify();
         if priority == Priority::Critical {
             fence(Ordering::SeqCst);
-            if self.line.stands_below(priority) {
+            if self.line.stands() {
                 self.status.queue(queued_bit(priority));
             }
         }
@@ -1452,8 +1452,7 @@ impl<Req, Res> Pool<Req, Res> {
             return Acquire::full(self);
         };
         let node = shared.requests.get(index);
-        node.reset_as(&Submission::new(profile, ()).with_weight(weight), 0, true);
-        node.grant().want_slot();
+        node.reset_acquire(profile, weight);
         debug_assert!(
             !shared.requests.record(index).response.is_full()
                 && !shared.requests.record(index).payload.is_full(),
@@ -1462,12 +1461,11 @@ impl<Req, Res> Pool<Req, Res> {
         match acquire::wait_as_sole_waiter(shared, index, profile, weight, owed) {
             acquire::Wait::SoleWaiter => {}
             acquire::Wait::Took(slot) => {
-                // Nobody ever saw the request: finished, then out, which frees the index.
-                node.readers().finish();
-                leave(shared, index);
+                // Nobody ever saw the request.
+                acquire::free(shared, index);
                 return Acquire::ready(self, slot, weight);
             }
-            acquire::Wait::Queue => shared.push_acquire(index, profile, owed),
+            acquire::Wait::Queue { owed } => shared.push_acquire(index, profile, owed),
         }
         Acquire::queued(self, index)
     }
@@ -2365,8 +2363,15 @@ impl<Req, Res: Eq> Eq for Response<'_, Req, Res> {}
 ///
 /// By the scheduler, of every request it attaches; and by whoever ends a direct dispatch nobody
 /// joined, of its one request. One finisher a request either way.
+///
+/// An acquire that waits still is told so in its grant word, which is all it reads, and has the
+/// request to itself from then on.
 pub(crate) fn finish<Req, Res>(shared: &Shared<Req, Res>, index: u16) {
     let node = shared.requests.get(index);
+    if node.grant().bare() && node.grant().refuse(node.waker()) {
+        probe!(WakeFinish);
+        return;
+    }
     if node.readers().finish().deserted() {
         release(shared, index);
     } else {

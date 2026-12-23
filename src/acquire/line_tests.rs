@@ -87,9 +87,7 @@ fn a_slot_goes_along_the_line_in_order_with_no_tick() {
     tick(&mut scheduler);
     assert_eq!(in_line(&pool), 8);
 
-    // Six of the eight: the sixth leaves the line a quarter full, which notifies the scheduler.
-    for turn in 0..6 {
-        assert!(!pool.park_state().is_notified(), "turn {turn}");
+    for turn in 0..8 {
         drop(held);
         assert_eq!(pool.status().busy(), 1, "the count never went back");
         for later in &mut waiters[turn + 1..] {
@@ -98,12 +96,7 @@ fn a_slot_goes_along_the_line_in_order_with_no_tick() {
         held = permit(&mut waiters[turn]);
         assert_eq!(held.slot(), slot, "the very slot");
         assert!(!held.queued(), "with no group");
-    }
-    assert!(pool.park_state().is_notified(), "the line runs low");
-    // And goes on until it has been filled.
-    for waiter in &mut waiters[6..] {
-        drop(held);
-        held = permit(waiter);
+        assert!(!pool.park_state().is_notified(), "turn {turn}");
     }
     tick(&mut scheduler);
     assert_eq!(scheduler.waiting(), 0);
@@ -154,10 +147,8 @@ fn a_critical_acquire_is_not_passed_by_the_line() {
     let mut critical = waiting(&pool, Profile::critical());
     drop(held);
     assert!(first.poll(&mut cx()).is_pending(), "not along the line");
-    assert!(pool.park_state().is_notified());
-    tick(&mut scheduler);
+    assert!(!pool.park_state().is_notified(), "out of its own ring");
     drop(permit(&mut critical));
-    tick(&mut scheduler);
     assert!(second.poll(&mut cx()).is_pending());
     drop(permit(&mut first));
     drop(permit(&mut second));
@@ -410,4 +401,212 @@ fn a_full_table_of_callers_goes_round_and_round() {
     drop((held, line));
     tick(&mut scheduler);
     at_rest(&pool, 1);
+}
+
+/// With nothing but acquires waiting, the scheduler has nothing to decide once it has opened the
+/// rings: a pool of callers goes round and round, in the order each came, with no tick.
+#[test]
+fn callers_go_round_in_order_and_the_scheduler_sleeps() {
+    let (pool, mut scheduler) = pool(2);
+    let mut held = std::collections::VecDeque::from(
+        [(); 2].map(|()| permit(&mut pool.acquire(Profile::write()))),
+    );
+    let mut line: std::collections::VecDeque<_> =
+        (0..5).map(|_| waiting(&pool, Profile::write())).collect();
+    tick(&mut scheduler);
+    for turn in 0..500 {
+        drop(held.pop_front());
+        for later in line.iter_mut().skip(1) {
+            assert!(later.poll(&mut cx()).is_pending(), "turn {turn}");
+        }
+        held.push_back(permit(&mut line.pop_front().expect("somebody waits")));
+        line.push_back(waiting(&pool, Profile::write()));
+        assert!(!pool.park_state().is_notified(), "turn {turn}");
+    }
+    drop((held, line));
+    tick(&mut scheduler);
+    at_rest(&pool, 2);
+}
+
+/// The last to be served gives its slot back to nobody, and clears the rank's mark as it does:
+/// the next to come takes a slot at once, with no tick between.
+#[test]
+fn a_slot_given_back_to_nobody_clears_the_marks() {
+    let (pool, mut scheduler) = pool(1);
+    let held = permit(&mut pool.acquire(Profile::write()));
+    let mut waiters = [(); 2].map(|()| waiting(&pool, Profile::write()));
+    tick(&mut scheduler);
+    drop(held);
+    for waiter in &mut waiters {
+        drop(permit(waiter));
+    }
+    assert!(!pool.park_state().is_notified());
+    at_rest(&pool, 1);
+    drop(permit(&mut pool.acquire(Profile::background())));
+
+    // And the scheduler, whenever it ticks next, knows of it: a rank it has to mark is marked.
+    let held = permit(&mut pool.acquire(Profile::write()));
+    let ticket = pool.submit(Submission::new(Profile::write(), "work"));
+    tick(&mut scheduler);
+    assert_ne!(
+        pool.status().queued() & queued_bit(Priority::Interactive),
+        0
+    );
+    drop(held);
+    let sent = tick_at(&mut scheduler, Instant::now());
+    assert_eq!(sent.len(), 1);
+    assert!(pool.respond(ticket.index(), 7).is_ok());
+    pool.complete(&sent[0]);
+    drop(ticket);
+    tick(&mut scheduler);
+    at_rest(&pool, 1);
+}
+
+/// Once the marks are cleared the next to wait is the sole waiter again, while the rings stand
+/// open. Who comes after it is in its ring, and is served after it.
+#[test]
+fn the_sole_waiter_goes_before_whoever_was_pushed_after_it() {
+    let (pool, mut scheduler) = pool(1);
+    let held = permit(&mut pool.acquire(Profile::write()));
+    let mut waiters = [(); 2].map(|()| waiting(&pool, Profile::write()));
+    tick(&mut scheduler);
+    drop(held);
+    for waiter in &mut waiters {
+        drop(permit(waiter));
+    }
+    let held = permit(&mut pool.acquire(Profile::write()));
+    let mut sole = waiting(&pool, Profile::write());
+    assert_ne!(pool.shared().sole_waiter.waiter(), 0);
+    let mut after = waiting(&pool, Profile::write());
+    let mut urgent = waiting(&pool, Profile::critical());
+    drop(held);
+    assert!(
+        sole.poll(&mut cx()).is_pending(),
+        "critical work goes first"
+    );
+    drop(permit(&mut urgent));
+    assert!(after.poll(&mut cx()).is_pending());
+    drop(permit(&mut sole));
+    tick(&mut scheduler);
+    drop(permit(&mut after));
+    tick(&mut scheduler);
+    at_rest(&pool, 1);
+}
+
+/// Whatever is not an acquire of the slot's weight stops the slot where it stands in the ring,
+/// and is the scheduler's, in its turn.
+#[test]
+fn a_ring_gives_way_to_the_scheduler_where_there_is_something_to_decide() {
+    let (pool, mut scheduler) = pool(1);
+    let held = permit(&mut pool.acquire(Profile::write()));
+    let mut first = waiting(&pool, Profile::write());
+    let mut second = waiting(&pool, Profile::write());
+    tick(&mut scheduler);
+    let mut third = waiting(&pool, Profile::write());
+    let gone = waiting(&pool, Profile::write());
+    let ticket = pool.submit(Submission::new(Profile::write(), "work"));
+    let mut heavy = pool.acquire_weighted(Profile::write(), 3);
+    assert!(heavy.poll(&mut cx()).is_pending());
+    let mut last = waiting(&pool, Profile::write());
+    drop(gone);
+
+    drop(held);
+    drop(permit(&mut first));
+    drop(permit(&mut second));
+    drop(permit(&mut third));
+    assert_eq!(pool.status().busy(), 0, "not the next one's to be handed");
+    let sent = tick_at(&mut scheduler, Instant::now());
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].leader, ticket.index());
+    assert!(heavy.poll(&mut cx()).is_pending());
+    pool.complete(&sent[0]);
+    drop(ticket);
+    tick(&mut scheduler);
+    let held = permit(&mut heavy);
+    assert_eq!(pool.status().weight(), 3);
+    assert!(last.poll(&mut cx()).is_pending());
+    drop(held);
+    tick(&mut scheduler);
+    drop(permit(&mut last));
+    tick(&mut scheduler);
+    at_rest(&pool, 1);
+}
+
+/// The waker an acquire waits with is the last it was polled with; it is woken once, and nothing
+/// is kept of it, whether the acquire is served or gives up.
+#[test]
+fn an_acquire_wakes_the_last_waker_it_was_polled_with_and_keeps_none() {
+    use std::sync::{
+        Arc,
+        atomic::{
+            AtomicUsize,
+            Ordering::Relaxed,
+        },
+    };
+
+    #[derive(Default)]
+    struct Woken(AtomicUsize);
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Relaxed);
+        }
+    }
+
+    let (pool, mut scheduler) = pool(1);
+    for round in 0..3 {
+        let held = permit(&mut pool.acquire(Profile::write()));
+        let [old, new, given_up] = [(); 3].map(|()| Arc::new(Woken::default()));
+        let mut first = pool.acquire(Profile::write());
+        let mut second = pool.acquire(Profile::write());
+        let poll = |acquire: &mut Acquire<'_, Req, Res>, with: &Arc<Woken>| {
+            let waker = Waker::from(Arc::clone(with));
+            assert!(acquire.poll(&mut Context::from_waker(&waker)).is_pending());
+            // The one that waits holds one count, and this another.
+            assert_eq!(Arc::strong_count(with), 3, "round {round}");
+        };
+        poll(&mut first, &old);
+        poll(&mut first, &old);
+        poll(&mut first, &new);
+        assert_eq!(Arc::strong_count(&old), 1, "replaced");
+        poll(&mut second, &given_up);
+        if round == 1 {
+            tick(&mut scheduler);
+        }
+        drop(second);
+        assert_eq!(Arc::strong_count(&given_up), 1, "taken out as it gave up");
+        drop(held);
+        tick(&mut scheduler);
+        assert_eq!(
+            [&old, &new, &given_up].map(|woken| woken.0.load(Relaxed)),
+            [0, 1, 0]
+        );
+        assert_eq!(Arc::strong_count(&new), 1, "woken by value");
+        drop(permit(&mut first));
+        tick(&mut scheduler);
+        at_rest(&pool, 1);
+    }
+}
+
+/// A take that is refused leaves word, and the next looks at the pool before it moves it. The word
+/// goes once there is room to spare, and it never costs a caller a slot that is there.
+#[test]
+fn a_caller_looks_before_it_takes_only_while_the_pool_has_just_been_full() {
+    let (pool, _scheduler) = pool(3);
+    let line = &pool.shared().line;
+    let mut held: Vec<_> = (0..3)
+        .map(|_| permit(&mut pool.acquire(Profile::write())))
+        .collect();
+    assert!(!line.was_full(), "nobody was refused");
+    drop(waiting(&pool, Profile::write()));
+    assert!(line.was_full());
+    held.pop();
+    held.push(permit(&mut pool.acquire(Profile::write())));
+    assert!(
+        line.was_full(),
+        "the one slot there was, and no more to spare"
+    );
+    held.clear();
+    drop(permit(&mut pool.acquire(Profile::write())));
+    assert!(!line.was_full());
+    at_rest(&pool, 3);
 }

@@ -92,10 +92,6 @@ use std::{
 use keys::Keys;
 
 use crate::{
-    sync::{
-        Ordering,
-        fence,
-    },
     acquire::{
         self,
         Settled,
@@ -143,6 +139,10 @@ use crate::{
         Limit,
         PoolStatus,
         queued_bit,
+    },
+    sync::{
+        Ordering,
+        fence,
     },
 };
 

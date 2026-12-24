@@ -16,11 +16,12 @@
 //! wakes the caller, whose [`Acquire`] future resolves to a [`Permit`] that completes the group
 //! when it drops.
 //!
-//! It marks its rank in the pool status as it queues ([`push_marked`]), as the scheduler marks
-//! the rank of a group it leaves waiting, so that nothing at its priority or below takes a
-//! slot past it before a tick has attached it: not the fast path of an acquire that comes
-//! after, not a slot given back and handed on, and not a take the scheduler makes for less
-//! urgent work it already holds ([`owed_ahead`]).
+//! Its rank is marked in the pool status from the moment it queues ([`push_marked`]), as the
+//! scheduler marks the rank of a group it leaves waiting: by a mark it finds there and rests on,
+//! or by one it makes. So nothing at its priority or below takes a slot past it before a tick
+//! has attached it: not the fast path of an acquire that comes after, not a slot given back
+//! and handed on, and not a take the scheduler makes for less urgent work it already holds
+//! ([`owed_ahead`]).
 //!
 //! ## A sole waiter
 //!
@@ -86,8 +87,9 @@
 //! leads no group anybody joins, and with nothing to order it against a group would only be
 //! something to retire. It hands the acquire a slot there and then if the pool admits one,
 //! with no group; and if there is none, it leaves the acquire in the sole waiter's place,
-//! by the same writing in and the same look, the acquire's own mark no bar to it; the mark is
-//! cleared as that tick ends, with nothing left waiting at the rank. So a slot the scheduler
+//! by the same writing in and the same look. The marks that stand for whoever waited until
+//! then, the acquire's own among them, it clears first; and a mark made at the acquire's rank
+//! since, by one that queued behind it, is no bar to it. So a slot the scheduler
 //! gives a lone acquire is one the permit gives back without it, and a pool with one waiter
 //! at a time comes to rest on slots handed from hand to hand, whatever went before: two
 //! callers at once, say, whom the scheduler had to attach to groups and grant. What a slot
@@ -97,10 +99,51 @@
 //! And two acquires the scheduler holds at once do not stay with it. A tick that pops an
 //! acquire while one other waits, and nothing else was pushed, tries the one that waits first
 //! (`Scheduler::serve_one_ahead`): whoever gave the slot up and queued behind it is then all
-//! that waits in its turn, and is left in the sole waiter's place.
+//! that waits in its turn, and is left in the sole waiter's place. Unless the one that waits
+//! stands in [the line](self#the-line), where whoever gives a slot back finds it: then the
+//! acquire is attached behind it, and goes into the line the tick opens next.
 //!
 //! Only once a driver drives the pool, as for every dispatch made without the scheduler: one
 //! ticked by hand decides everything itself, tick by tick.
+//!
+//! ## The line
+//!
+//! When several acquires wait, the scheduler orders them, and then gets out of the way. As a tick
+//! ends with acquires at the front of the most urgent rank that waits, it writes them into the
+//! [`Line`], in order, and opens it; and whoever gives a slot back hands it to the next in line
+//! ([`hand_along`]), as it would to a sole waiter: the count and the slot's index stay taken, one
+//! compare-and-swap claims the place, and the waiter's grant word says which slot.
+//!
+//! Where the line ends, the rank's own ring goes on. If everyone who waits at the rank is in line,
+//! whoever is in the ring came after them, in the order they came; so the scheduler
+//! [opens the ring](crate::queue::Queue) too, and when the line is used up a slot goes to whoever
+//! is at the ring's front, by one compare-and-swap of its head. The more urgent rank's ring is
+//! opened beside it, if nobody waits there, so that critical work pushed meanwhile has the next
+//! slot. And so a pool of nothing but acquires of one weight is ordered by one tick, and then by
+//! nobody, for as long as slots go from hand to hand.
+//!
+//! The order is the scheduler's. What is in line is the front of its rank's queue, so what came
+//! later at that rank is behind it. Nothing else may be ahead: there is no line while an
+//! exclusive job has the pool, or while background work has waited out its starvation timeout. What
+//! comes later and is more urgent marks its rank as it is pushed, whether the scheduler is
+//! awake to see it or not, and is looked for first. And whatever a slot cannot simply be handed to,
+//! because it is not an acquire, or weighs something else, or the limit or the policy would not
+//! let it through, stops the slot where it stands: that is [`Along::Ordered`], the slot goes back
+//! to the pool, and the tick that brings decides.
+//!
+//! Who comes while the line stands is pushed, and finds its rank marked and no room. It moves
+//! nothing and notifies nobody ([`rests_on_mark`]): the pool status, which every take and release
+//! would move, is only read for as long as slots go from hand to hand.
+//!
+//! And when nobody is left, whoever gives the last slot back says so: it clears the marks by the
+//! move that gives the slot back ([`give_back_unmarked`]), so the next to come takes a slot as if
+//! nobody had ever waited, with no tick in between.
+//!
+//! A tick takes it all back. It closes the rings before it pops anything, and the line once it has
+//! attached what it popped, so that slots go on along the line meanwhile; then it orders what is
+//! left, and opens them again as it ends.
+//!
+//! Only under a driver, as for the sole waiter.
 //!
 //! ## The grant word
 //!
@@ -111,6 +154,12 @@
 //! one of them completes a grant that nobody will run: the caller, if
 //! it finds a grant, or the scheduler, if it finds `GONE`. Nobody leaks the slot.
 //!
+//! For an acquire the word says one thing more: whose the waker's slot is. The caller puts its
+//! waker there and sets a bit; whoever resolves the acquire moves the word on from that, takes the
+//! waker out, and swaps in the resolution, after which it touches nothing of the request, and
+//! wakes. So the waker's own state word is not moved for each wait, and the caller may free its
+//! request the moment it reads its slot; see [`AtomicGrant::hand`] and [`AtomicGrant::wait`].
+//!
 //! ```text
 //! bits    field     meaning
 //!  0..11  tag       0 dispatch, 1 wanted, 2 gone, 3 wanted and a slot alone will do; or
@@ -118,11 +167,15 @@
 //!                   grant with no group, 0b100000 a dispatch its caller formed, with its
 //!                   own three bits above, or bit 9, a slot handed over; and bit 10, the
 //!                   request leads the flight in its key's slot, wanted or granted
+//! 11..14            of an acquire: its waker is in the slot; whoever resolves it is at the
+//!                   slot still; it was refused
 //! 16..32  group     the group that started
 //! 32..48  slot      the slot it holds
 //! 48..64  last      the last member that had joined when it started
 //! ```
 
+#[cfg(all(test, not(loom)))]
+mod line_tests;
 #[cfg(all(test, not(loom)))]
 mod owned_tests;
 #[cfg(all(test, not(loom)))]
@@ -143,6 +196,7 @@ use core::{
     task::{
         Context,
         Poll,
+        Waker,
     },
 };
 use std::time::Instant;
@@ -172,22 +226,29 @@ use crate::{
         Profile,
         Sharing,
     },
+    queue::{
+        Entry,
+        ring,
+    },
     request::{
         Request,
         Role,
-        State,
     },
     scheduler::Dispatch,
     status::{
         AtomicPoolStatus,
         Limit,
         PoolStatus,
+        queued_at_or_above,
         queued_bit,
     },
     sync::{
+        AtomicU16,
         AtomicU64,
         Ordering,
+        fence,
     },
+    waker::UniqueWaker,
 };
 
 /// A request whose dispatch goes to the dispatch closure.
@@ -223,6 +284,13 @@ const HANDED: u64 = 0b10_0000_0000;
 /// it waits for a slot of the pool, and beside [`DIRECT`] once it has one. Whoever ends such
 /// a dispatch ends the flight, and finishes whoever joined it.
 const FLIGHT: u64 = 0b100_0000_0000;
+/// Beside [`BARE`]: the caller's waker is in the request's slot, for whoever resolves the acquire
+/// to take. It stays beside the resolution.
+const ARMED: u64 = 0b1000_0000_0000;
+/// Beside a resolution: whoever made it is at the request still, and has yet to take the waker.
+const TAKING: u64 = 0b1_0000_0000_0000;
+/// The acquire will have no slot: the scheduler rejected it.
+const REFUSED: u64 = 0b10_0000_0000_0000;
 
 /// What an acquire's caller finds granted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,12 +299,18 @@ pub(crate) enum Granted {
     Group(Dispatch),
     /// A slot handed over with no group: the caller's as one the fast path took is.
     Slot(u16),
+    /// Nothing: the scheduler rejected it.
+    Refused,
 }
 
 /// What `word` grants the acquire whose request is `leader`, if anything yet.
 fn granted_as(word: u64, leader: u16) -> Option<Granted> {
-    if word & HANDED != 0 {
+    if word & TAKING != 0 {
+        None
+    } else if word & HANDED != 0 {
         Some(Granted::Slot((word >> 32) as u16))
+    } else if word & REFUSED != 0 {
+        Some(Granted::Refused)
     } else {
         decode(word, leader).map(Granted::Group)
     }
@@ -297,6 +371,13 @@ impl AtomicGrant {
         self.0.store(BARE, Ordering::Relaxed);
     }
 
+    /// Does the caller wait for a slot and nothing more: an acquire, neither granted nor given
+    /// up? For the scheduler, as it attaches the request. One load.
+    #[inline]
+    pub(crate) fn bare(&self) -> bool {
+        self.0.load(Ordering::Relaxed) & !ARMED == BARE
+    }
+
     /// Does the caller wait for a slot that may come with no group of the scheduler's: an
     /// acquire, or the leader of its key's flight? For the scheduler, of a request it has
     /// popped or adopted and not attached, which orders the claimer's stores before this as
@@ -304,7 +385,7 @@ impl AtomicGrant {
     #[inline]
     pub(crate) fn sole(&self) -> bool {
         let word = self.0.load(Ordering::Relaxed);
-        word == BARE || word == WANTED | FLIGHT
+        word & !ARMED == BARE || word == WANTED | FLIGHT
     }
 
     /// Hand `dispatch` to the caller. One swap. `true` if the caller is still there, and the
@@ -388,32 +469,155 @@ impl AtomicGrant {
         decode(self.0.swap(gone, Ordering::AcqRel), leader)
     }
 
-    /// Hand `slot` to the caller with no group. For whoever has the request to itself, so
-    /// nobody else grants it anything: a give-back that claimed it from the sole waiter's
-    /// place, or the scheduler, of an acquire it has not attached. One swap. `true` if the
-    /// caller is still there, to be woken; `false` if it gave up first, and the request is
-    /// the hander's to finish, since nobody else will.
+    /// Hand `slot` to the caller with no group; see [`resolve`](AtomicGrant::resolve). For whoever
+    /// has the request to itself: a give-back that claimed it from the sole waiter's place or
+    /// the line, or the scheduler.
     #[inline]
-    pub(crate) fn hand(&self, slot: u16) -> bool {
-        let prior = self
+    pub(crate) fn hand(&self, waker: &UniqueWaker, slot: u16) -> bool {
+        self.resolve(waker, GRANTED | HANDED | u64::from(slot) << 32)
+    }
+
+    /// Tell an acquire that it will have no slot; see [`resolve`](AtomicGrant::resolve).
+    #[inline]
+    pub(crate) fn refuse(&self, waker: &UniqueWaker) -> bool {
+        self.resolve(waker, REFUSED)
+    }
+
+    /// Grant `dispatch` to an acquire; see [`resolve`](AtomicGrant::resolve).
+    #[inline]
+    pub(crate) fn grant_bare(&self, waker: &UniqueWaker, dispatch: &Dispatch) -> bool {
+        self.resolve(waker, encode(dispatch))
+    }
+
+    /// Resolve an acquire that waits, and wake its caller: `true`, and what `word` says is the
+    /// caller's, and so is the request, unless the word names a group. `false` if the caller
+    /// gave up first: what `word` says is still the resolver's, and the request its to finish.
+    /// For whoever has the request to itself, so that nobody else resolves it.
+    ///
+    /// Two swaps, and the waker's wake after them. The first takes the waker's slot from the
+    /// caller, which put the waker there and said so in this word ([`ARMED`]); then the waker is
+    /// taken out; and the second gives the slot back, empty, with the word. From then on the
+    /// request is the caller's, to free if it likes, and the wake touches nothing of it. A caller
+    /// that polls in between comes back, and one that gives up in between is found by the
+    /// second swap. An acquire nobody has polled yet has no waker there, and is one
+    /// compare-and-swap.
+    #[inline]
+    fn resolve(&self, waker: &UniqueWaker, word: u64) -> bool {
+        let mut seen = self.0.load(Ordering::Relaxed);
+        loop {
+            let next = match seen {
+                BARE => word,
+                _ if seen == BARE | ARMED => word | ARMED | TAKING,
+                _ => {
+                    debug_assert_eq!(seen, GONE, "resolved once");
+                    return false;
+                }
+            };
+            match self
+                .0
+                .compare_exchange(seen, next, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(BARE) => return true,
+                Ok(_) => break,
+                Err(now) => seen = now,
+            }
+        }
+        // SAFETY: the caller held the slot and gave it to whoever moves the word on from armed,
+        // which is this, until the swap below.
+        let taken = unsafe { waker.take_held() };
+        if self.0.swap(word | ARMED, Ordering::AcqRel) == GONE {
+            // It gave up in between, and left its waker to this.
+            return false;
+        }
+        if let Some(taken) = taken {
+            taken.wake();
+        }
+        true
+    }
+
+    /// Wait to be resolved, with `cx`'s waker: `None`, and whoever resolves the acquire wakes it.
+    /// `Some`, and the word, if it has been resolved. `word` is what the caller has just read:
+    /// [`BARE`], armed or not. Two compare-and-swaps, for a first poll and for any other.
+    ///
+    /// ## Safety
+    ///
+    /// The caller is the request's one poller.
+    #[inline]
+    unsafe fn wait(&self, slot: &UniqueWaker, word: u64, waker: &Waker) -> Option<u64> {
+        /// Empties a slot that is held and not armed.
+        struct Held<'a>(&'a UniqueWaker);
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                // SAFETY: held, and nobody has been given it.
+                drop(unsafe { self.0.take_held() });
+            }
+        }
+
+        if word == BARE {
+            if !slot.hold() {
+                // A finisher of the index's last life is at the slot for an instant more.
+                waker.wake_by_ref();
+                return None;
+            }
+        } else if self
             .0
-            .swap(GRANTED | HANDED | u64::from(slot) << 32, Ordering::AcqRel);
-        debug_assert!(prior == BARE || prior == GONE, "handed once, to an acquire");
-        prior != GONE
+            .compare_exchange(BARE | ARMED, BARE, Ordering::Acquire, Ordering::Acquire)
+            .is_err()
+        {
+            return Some(self.0.load(Ordering::Acquire));
+        }
+        let held = Held(slot);
+        // SAFETY: held, by this caller: just now, or since it was armed, and the word was moved
+        // back before anybody else moved it on.
+        let old = unsafe { slot.put_held(waker) };
+        match self
+            .0
+            .compare_exchange(BARE, BARE | ARMED, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                core::mem::forget(held);
+                drop(old);
+                None
+            }
+            // Resolved in between, by somebody who found no waker to take.
+            Err(now) => Some(now),
+        }
+    }
+
+    /// The caller of an acquire gives up before it has taken what it was granted. One swap.
+    /// Returns what that is, and whether the request is the caller's to free; `None` if there was
+    /// nothing, and whoever resolves the acquire from now on finds that it went, and finishes
+    /// the request.
+    ///
+    /// ## Safety
+    ///
+    /// The caller is the request's one poller, and polls it no more.
+    #[inline]
+    pub(crate) unsafe fn give_up(&self, slot: &UniqueWaker, leader: u16) -> Option<Granted> {
+        let prior = self.0.swap(GONE, Ordering::AcqRel);
+        if prior & TAKING != 0 {
+            // Whoever is resolving it has the slot, and finds this swap with its own.
+            return None;
+        }
+        if prior & ARMED != 0 {
+            // SAFETY: held since this caller armed it. If it was resolved, whoever did is done
+            // with the slot; and if not, nobody will come to it now.
+            drop(unsafe { slot.take_held() });
+        }
+        granted_as(prior, leader)
+    }
+
+    /// The word. One load.
+    #[inline]
+    fn load(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
     }
 
     /// [`granted`](AtomicGrant::granted), for an acquire, which may be handed a slot with no
     /// group. One load.
-    #[inline]
+    #[cfg(all(test, loom))]
     pub(crate) fn taken(&self, leader: u16) -> Option<Granted> {
         granted_as(self.0.load(Ordering::Acquire), leader)
-    }
-
-    /// [`leave`](AtomicGrant::leave), for an acquire. One swap. A slot found handed is the
-    /// caller's to give back, and the request its to finish.
-    #[inline]
-    pub(crate) fn leave_as(&self, leader: u16) -> Option<Granted> {
-        granted_as(self.0.swap(GONE, Ordering::AcqRel), leader)
     }
 
     /// The request at `leader` starts on `slot` with no group, formed by its own caller: the
@@ -634,6 +838,171 @@ impl SoleWaiter {
     }
 }
 
+/// The most acquires a [`Line`] holds. Its two positions are bytes.
+pub(crate) const LINE: usize = 128;
+
+/// The acquires that go next, in order, for whoever gives a slot back to hand it to without the
+/// scheduler; see [the line](self#the-line). One word, zero while the line is closed:
+///
+/// ```text
+/// bits    field     meaning
+///  0..8   next      the first place nobody has claimed
+///  8..16  end       the places filled
+/// 16..18  priority  the rank they all wait at
+/// 18      goes on   the rank's ring is open, and goes on where the line ends
+/// 19..64  opening   which opening of the line this is, from one
+/// ```
+///
+/// The scheduler alone opens and closes it. The places and the weight are written while it is
+/// closed, and published by the word. Whoever claims the place at `next` reads the place first
+/// and then moves the word on by one compare-and-swap from the word it read: if that takes, the
+/// line stood open, at that opening, the whole time between, so what it read is that opening's.
+pub(crate) struct Line {
+    word: AtomicU64,
+    /// What each of them weighs: a slot goes on with the weight it was taken with.
+    weight: AtomicU16,
+    /// Was the pool full when a take was last refused? A hint for the next to come, which looks
+    /// before it moves the pool status while this is up; see [`still_full`]. Here because every take
+    /// reads this line already, and it seldom moves.
+    full: AtomicBool,
+    /// The requests, in order.
+    places: Box<[AtomicU16]>,
+}
+
+/// The front of an open [`Line`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Front {
+    word: u64,
+    index: u16,
+    weight: u16,
+    /// Is this the place that, once claimed, leaves the line short enough to fill again?
+    runs_low: bool,
+}
+
+impl Line {
+    const END: u32 = 8;
+    const PRIORITY: u32 = 16;
+    const GOES_ON: u32 = 18;
+    const OPENING: u32 = 19;
+
+    /// A closed line with room for `places`, and never more than [`LINE`].
+    pub(crate) fn new(places: usize) -> Line {
+        Line {
+            word: AtomicU64::new(0),
+            weight: AtomicU16::new(0),
+            full: AtomicBool::new(false),
+            places: (0..places.min(LINE)).map(|_| AtomicU16::new(0)).collect(),
+        }
+    }
+
+    /// Was the pool full when somebody last found out? One load, of the line [`stands`](Line::stands)
+    /// is on.
+    #[inline(always)]
+    pub(crate) fn was_full(&self) -> bool {
+        self.full.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Say whether the pool is full. One store.
+    pub(crate) fn set_full(&self, full: bool) {
+        self.full.store(full, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// How many it has room for.
+    pub(crate) fn capacity(&self) -> usize {
+        self.places.len()
+    }
+
+    /// Put `index` at `place`. By the scheduler, while the line is closed. One store.
+    #[inline]
+    pub(crate) fn put(&self, place: usize, index: u16) {
+        self.places[place].store(index, Ordering::Relaxed);
+    }
+
+    /// Open the line on its first `end` places, for the `opening`th time. By the scheduler, once
+    /// they are filled. Two stores.
+    #[inline]
+    pub(crate) fn open(
+        &self,
+        end: usize,
+        priority: Priority,
+        weight: u16,
+        goes_on: bool,
+        opening: u64,
+    ) {
+        debug_assert!(end > 0 && end <= self.places.len());
+        self.weight.store(weight, Ordering::Relaxed);
+        self.word.store(
+            (end as u64) << Self::END
+                | (priority.index() as u64) << Self::PRIORITY
+                | u64::from(goes_on) << Self::GOES_ON
+                | opening << Self::OPENING,
+            Ordering::Release,
+        );
+    }
+
+    /// Close the line: from here nobody claims from it. By the scheduler, which has everyone past
+    /// the places claimed back. One swap. Returns how many were claimed, whose requests are
+    /// their claimers' to see through.
+    #[inline]
+    pub(crate) fn close(&self) -> usize {
+        (self.word.swap(0, Ordering::AcqRel) & 0xff) as usize
+    }
+
+    /// How many have been claimed so far. By the scheduler, of the line it has open. One load.
+    #[inline]
+    pub(crate) fn claimed(&self) -> usize {
+        (self.word.load(Ordering::Acquire) & 0xff) as usize
+    }
+
+    /// Does the line stand: are slots given back handed along, by whoever gives them back? One load,
+    /// of a word only the scheduler and whoever is in line move, which is all that a give-back
+    /// or a take beside a closed line makes.
+    #[inline(always)]
+    pub(crate) fn stands(&self) -> bool {
+        self.word.load(Ordering::Acquire) != 0
+    }
+
+    /// The word, if everyone in line has been claimed, or nobody was in it. One load.
+    #[inline]
+    fn used_up(&self) -> Option<u64> {
+        let word = self.word.load(Ordering::Acquire);
+        (word & 0xff >= word >> Self::END & 0xff).then_some(word)
+    }
+
+    /// Who is next, if the line stands at `priority` and is not used up. Three loads.
+    #[inline]
+    fn front(&self, priority: Priority) -> Option<Front> {
+        let word = self.word.load(Ordering::Acquire);
+        let (next, end) = (word & 0xff, word >> Self::END & 0xff);
+        let stands = (word >> Self::PRIORITY) as usize & 0b11 == priority.index();
+        (stands && next < end).then(|| Front {
+            word,
+            index: self.places[next as usize].load(Ordering::Relaxed),
+            weight: self.weight.load(Ordering::Relaxed),
+            // With a quarter of it left, and so while slots still go from hand to hand: filled
+            // only once a slot had come back to nobody, it would leave slots idle for as long
+            // as the scheduler takes to wake. A short line, as the last of it is claimed: the
+            // tick that brings finds more to put in one, or clears the rank's mark. One that the
+            // ring goes on from is not filled at all.
+            runs_low: word >> Self::GOES_ON & 1 == 0 && end - next - 1 == end / 4,
+        })
+    }
+
+    /// Claim `front`, if it is still next. One compare-and-swap. The request is the claimer's
+    /// alone to grant or to finish if it takes.
+    #[inline]
+    fn claim(&self, front: Front) -> bool {
+        self.word
+            .compare_exchange(
+                front.word,
+                front.word + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
+}
+
 /// What a caller acquiring without the scheduler goes by: the scheduler's limits and `accepts`,
 /// as of its last tick. Plain atomics; the scheduler stores them, callers load them. The limits
 /// go through `sync`, so loom checks that a give-back reads the ones its decision to notify needs;
@@ -786,8 +1155,11 @@ impl PublishedPolicy {
 
 /// The fast path: a slot for `profile`, for work weighing `weight`, straight from the pool status,
 /// if it admits the profile's priority with nothing queued at or above it, and a slot index: one
-/// `fetch_add` and one `fetch_or`, with no load before either. An exclusive job never takes it:
-/// the drain is the scheduler's to start.
+/// `fetch_add` and one `fetch_or`, with no load of either word before it. An exclusive job never
+/// takes it: the drain is the scheduler's to start.
+///
+/// Only a caller that comes while the pool has just been full looks before it takes; see
+/// [`still_full`].
 ///
 /// `Err` sends the caller to the scheduler, and says whether it owes a notification: an add undone,
 /// or a count given back, that the scheduler may want; see [`wanted`]. The caller's submission
@@ -804,16 +1176,36 @@ pub(crate) fn take<Req, Res>(
     weight: u16,
 ) -> Result<u16, TakeFailed> {
     let priority = profile.priority();
-    if matches!(profile.access(), Access::Exclusive) || !shared.published.accepts(profile) {
+    // Up only for a take that the pool status refuses, here by a word that is only read.
+    let mut mark = false;
+    if matches!(profile.access(), Access::Exclusive)
+        || !shared.published.accepts(profile)
+        // While the line stands, a mark says that a take would only be undone.
+        || shared.line.stands() && {
+            let pool = shared.status.load();
+            mark = unmarked(pool, priority);
+            pool.queued() & queued_at_or_above(priority) != 0
+        }
+    {
         // Nothing was added and nothing undone, and the request is the scheduler's to
         // decide, unless the pool is shedding it.
         return Err(TakeFailed {
             owed: false,
             rejected: shared.is_shed(priority),
-            mark: false,
+            mark,
         });
     }
     let limit = shared.published.limit(priority);
+    if shared.line.was_full()
+        && let Some(full) = still_full(shared, priority, limit)
+    {
+        return Err(TakeFailed {
+            // Nothing was undone; but a second waiter is the scheduler's to order.
+            owed: shared.sole_waiter.waiter() != 0,
+            rejected: shared.is_shed(priority),
+            mark: unmarked(full, priority),
+        });
+    }
     if let Err(undone) = shared.status.take_fast(priority, weight, limit) {
         return Err(refused(shared, undone, priority, weight));
     }
@@ -821,6 +1213,27 @@ pub(crate) fn take<Req, Res>(
         Some(slot) => Ok(slot),
         None => Err(found_no_index(shared, priority, weight)),
     }
+}
+
+/// A take was refused not long ago: would this one be? Then the pool that would refuse it, as
+/// the word a take undone returns would be. One load, where a take that is refused moves the
+/// pool status twice, on a line that everybody moves. While slots go from hand to hand nobody
+/// else moves it, so this is what lets it rest. With room to spare the pool is past that, and
+/// takes go back to looking at nothing first.
+#[inline(never)]
+fn still_full<Req, Res>(
+    shared: &Shared<Req, Res>,
+    priority: Priority,
+    limit: Limit,
+) -> Option<PoolStatus> {
+    let pool = shared.status.load();
+    if !pool.admits_fast(priority, limit) {
+        return Some(pool);
+    }
+    if pool.free() > 1 {
+        shared.line.set_full(false);
+    }
+    None
 }
 
 /// What a take the pool status refused tells its caller; `undone` is the word the undo
@@ -833,6 +1246,9 @@ fn refused<Req, Res>(
     priority: Priority,
     weight: u16,
 ) -> TakeFailed {
+    if !shared.line.was_full() {
+        shared.line.set_full(true);
+    }
     TakeFailed {
         owed: owed(shared, undone, weight),
         // The byte first: it is down unless the pool sheds, and then the word that refused
@@ -889,16 +1305,103 @@ pub(crate) struct TakeFailed {
 /// notification only if one is owed; see [`owed`].
 #[inline]
 fn give_back<Req, Res>(shared: &Shared<Req, Res>, slot: u16, weight: u16) {
-    if hand_back(shared, slot, weight).is_some_and(|prior| owed(shared, prior, weight)) {
-        notify_owed(shared);
+    if let Some(prior) = hand_back(shared, slot, weight)
+        && owed(shared, prior, weight)
+    {
+        settle_owed(shared, prior, weight);
     }
 }
 
-/// The notification a give-back owes, by a caller that runs on. Out of line: a give-back that
-/// owes none, as one beside nothing that waits, compiles in nothing of it.
+/// What a give-back owes, by a caller that runs on; `prior` is the pool as it found it, and
+/// `weight` what it gave back. Out of line: a give-back that owes nothing, as one beside nothing
+/// that waits, compiles in nothing of it.
+///
+/// A notification, if the scheduler wants the slot. But if it is owed for a sole waiter that wrote
+/// itself in as the slot went back, the two only crossed, and there is nothing to decide: this
+/// takes a slot for the waiter, as it would have itself, and hands it that ([`take_for`]). With
+/// about as many callers as slots, on several processors, that is one give-back in eight, and
+/// each was a wake of the scheduler. If the waiter is gone by now, somebody has seen it through, and
+/// what this took for it is given back in its turn, and may owe what any give-back does.
 #[inline(never)]
-fn notify_owed<Req, Res>(shared: &Shared<Req, Res>) {
+fn settle_owed<Req, Res>(shared: &Shared<Req, Res>, mut prior: PoolStatus, mut weight: u16) {
+    for _ in 0..CROSSINGS {
+        if wanted(prior, weight, &shared.published) {
+            break;
+        }
+        let waiter = shared.sole_waiter.waiter();
+        if waiter == 0 {
+            return;
+        }
+        let (index, _, wants) = SoleWaiter::read(waiter);
+        prior = match take_for(
+            &shared.sole_waiter,
+            &shared.status,
+            &shared.park_state,
+            &shared.published,
+            waiter,
+            || shared.slots.claim_home(),
+            |slot| shared.slots.release_home(slot),
+        ) {
+            Taken::For(slot) => {
+                if hand_slot(shared, index, slot) {
+                    return;
+                }
+                // It gave up, and the slot is nobody's again.
+                shared.slots.release_home(slot);
+                shared.status.release(wants)
+            }
+            Taken::Back(prior) => prior,
+            Taken::Not => break,
+        };
+        weight = wants;
+    }
     shared.notify_as(Notifier::RunsOn);
+}
+
+/// How often a caller that crosses with another tries again before it leaves the two of them to the
+/// scheduler.
+const CROSSINGS: usize = 4;
+
+/// What came of [`take_for`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taken {
+    /// This slot, and the waiter with it, is the caller's to hand over.
+    For(u16),
+    /// A slot was taken and has gone back, to the pool as it was then: the waiter had gone.
+    Back(PoolStatus),
+    /// No slot was taken, and the waiter is the scheduler's to look at.
+    Not,
+}
+
+/// [`settle_owed`]'s decision for `waiter`, and its two claims, on the words they read: a slot of
+/// the pool, by the fast path's own take, and then the waiter. The scheduler sleeps with nothing
+/// marked, as for a slot handed straight on ([`claim_for`]).
+#[inline]
+fn take_for(
+    sole_waiter: &SoleWaiter,
+    status: &AtomicPoolStatus,
+    park_state: &crate::queue::AtomicParkState,
+    published: &PublishedPolicy,
+    waiter: u64,
+    claim_slot: impl FnOnce() -> Option<u16>,
+    release_slot: impl FnOnce(u16),
+) -> Taken {
+    let (_, priority, weight) = SoleWaiter::read(waiter);
+    if !park_state.is_asleep()
+        || status.load().awaited()
+        || status
+            .take_fast(priority, weight, published.limit(priority))
+            .is_err()
+    {
+        return Taken::Not;
+    }
+    if let Some(slot) = claim_slot() {
+        if sole_waiter.claim(waiter) {
+            return Taken::For(slot);
+        }
+        release_slot(slot);
+    }
+    Taken::Back(status.release(weight))
 }
 
 /// An ordinary slot and the `weight` it was taken with go back: on to the sole waiter, if
@@ -909,6 +1412,13 @@ fn hand_back<Req, Res>(shared: &Shared<Req, Res>, slot: u16, weight: u16) -> Opt
     let waiter = shared.sole_waiter.waiter();
     if waiter != 0 && hand_on(shared, slot, weight, waiter) {
         return None;
+    }
+    if shared.line.stands() && shared.status.load().queued() != 0 {
+        match hand_along(shared, slot, weight) {
+            Offered::Handed => return None,
+            Offered::Back(prior) => return Some(prior),
+            Offered::Kept => {}
+        }
     }
     shared.slots.release_home(slot);
     Some(shared.status.release(weight))
@@ -966,14 +1476,223 @@ pub(crate) fn hand_slot<Req, Res>(shared: &Shared<Req, Res>, index: u16, slot: u
     if node.grant().leads_waiting_flight() {
         return hand_flight(shared, index, slot);
     }
-    if node.grant().hand(slot) {
+    if node.grant().hand(node.waker(), slot) {
         probe!(WakeGrant);
-        node.wake();
         true
     } else {
         finish(shared, index);
         false
     }
+}
+
+/// What became of a slot that was to be [handed along](hand_along).
+enum Offered {
+    /// It is somebody's, with its count and its weight: nothing was released and nothing taken.
+    Handed,
+    /// Nobody waited, and it is back in the pool, which was this, but for marks that stood for
+    /// nobody and are cleared.
+    Back(PoolStatus),
+    /// It is still the giver's, to give back the ordinary way.
+    Kept,
+}
+
+/// Hand a slot that is being given back to whoever is next, in [the line](self#the-line) or in
+/// the open ring behind it, if the scheduler would grant it that slot. Whoever is next and has
+/// given up is finished here, and the slot offered to the one behind. Whoever leaves a line
+/// short that no ring goes on from notifies the scheduler, which fills it again; and whoever finds
+/// that nobody waits any more clears the marks.
+#[inline(never)]
+fn hand_along<Req, Res>(shared: &Shared<Req, Res>, slot: u16, weight: u16) -> Offered {
+    let mut runs_low = false;
+    let offered = loop {
+        match look_along(shared, weight) {
+            Along::Next(next) => {
+                runs_low |= next.runs_low;
+                if hand_slot(shared, next.index, slot) {
+                    break Offered::Handed;
+                }
+            }
+            Along::Nobody { pool, line } => {
+                break give_back_unmarked(shared, slot, weight, pool, line);
+            }
+            Along::Ordered => break Offered::Kept,
+        }
+    };
+    if runs_low {
+        shared.notify_as(Notifier::RunsOn);
+    }
+    offered
+}
+
+/// What [`look_along`] finds.
+enum Along {
+    /// Claimed, and the caller's alone to resolve.
+    Next(Next),
+    /// Ranks are marked in `pool`, and nobody waits at them: neither with the scheduler, nor in
+    /// line, whose word is `line`, nor in their rings.
+    Nobody { pool: PoolStatus, line: u64 },
+    /// Who goes next is the scheduler's to say.
+    Ordered,
+}
+
+/// Whom [`look_along`] claimed.
+struct Next {
+    index: u16,
+    /// The line is short now, and the scheduler is to fill it.
+    runs_low: bool,
+}
+
+/// [`hand_along`]'s decision and its claim. One load of the pool says which ranks are marked, and
+/// the most urgent of them goes first: the line, if it stands at that rank; then whoever waits
+/// as the sole waiter; then the rank's ring, if the scheduler has opened it. That is the order
+/// they came in. The scheduler opens a ring only while it holds nobody of that rank who is not in
+/// line; and nobody comes to wait as the sole waiter beside a mark, nor does the line stand past
+/// the moment its rank's mark is cleared, but used up.
+///
+/// The scheduler's to say, if a marked rank's ring is closed; or if whoever is next is not an
+/// acquire of this very weight, or not to be admitted once this slot is counted back, under
+/// the limit the scheduler last published. Then the slot goes back to the pool, and the marks see
+/// to it that the scheduler is notified.
+///
+/// The ring is looked at first, and claimed last: a claim that takes says that the ring stood
+/// open from the one to the other, and while it does nobody joins the line; and whoever is
+/// found at the front of a ring was pushed after the sole waiter that is looked for then.
+#[inline]
+fn look_along<Req, Res>(shared: &Shared<Req, Res>, weight: u16) -> Along {
+    'look: loop {
+        let pool = shared.status.load();
+        if pool.exclusive().is_active() {
+            return Along::Ordered;
+        }
+        for priority in [Priority::Critical, Priority::Interactive] {
+            let marked = pool.queued() & queued_bit(priority) != 0;
+            let admitted = || {
+                pool.released(weight)
+                    .admits(priority, shared.published.limit(priority))
+            };
+            let ring = shared.queue.ring(priority);
+            let behind = if marked {
+                ring.front()
+            } else {
+                ring::Front::Empty
+            };
+            if marked && let Some(front) = shared.line.front(priority) {
+                if front.weight != weight || !admitted() {
+                    return Along::Ordered;
+                }
+                if shared.line.claim(front) {
+                    return Along::Next(Next {
+                        index: front.index,
+                        runs_low: front.runs_low,
+                    });
+                }
+                // Somebody else took that place, or the scheduler closed the line.
+                continue 'look;
+            }
+            let waiter = shared.sole_waiter.waiter();
+            if waiter != 0 {
+                let (index, rank, wants) = SoleWaiter::read(waiter);
+                if rank == priority {
+                    if wants != weight || !admitted() {
+                        return Along::Ordered;
+                    }
+                    if shared.sole_waiter.claim(waiter) {
+                        return Along::Next(Next {
+                            index,
+                            runs_low: false,
+                        });
+                    }
+                    continue 'look;
+                }
+            }
+            match behind {
+                ring::Front::Closed => return Along::Ordered,
+                ring::Front::Empty => {}
+                ring::Front::At(at) => {
+                    let entry = Entry::from_bits(at.value);
+                    if !takes_a_slot(shared, entry, weight) || !admitted() {
+                        return Along::Ordered;
+                    }
+                    if ring.claim(at) {
+                        return Along::Next(Next {
+                            index: entry.index,
+                            runs_low: false,
+                        });
+                    }
+                    continue 'look;
+                }
+            }
+        }
+        let theirs = queued_bit(Priority::Critical) | queued_bit(Priority::Interactive);
+        return match shared.line.used_up() {
+            Some(line) if line != 0 && pool.queued() & !theirs == 0 => Along::Nobody { pool, line },
+            _ => Along::Ordered,
+        };
+    }
+}
+
+/// Nobody waits at the ranks marked in `pool`, as [`look_along`] found: give the slot back and
+/// clear the marks, by one move, so that the next to come takes a slot as if nobody ever had
+/// waited, and no tick is made to say so. If the pool has moved since, the slot goes back the
+/// ordinary way, and the marks stay.
+///
+/// Somebody may have been pushed meanwhile who rests on a mark ([`rests_on_mark`]), or the scheduler
+/// may have begun to tick, and count on one. So this looks again, past a fence. Whoever was pushed
+/// has one between its push and its look at the pool, and the scheduler one between its closing of
+/// the rings and its look at the marks: of two such fences one comes first, and either this finds
+/// the push, or the ring closed, or the other finds the mark gone. What this finds, it puts
+/// right: the marks go back, and the scheduler is notified.
+fn give_back_unmarked<Req, Res>(
+    shared: &Shared<Req, Res>,
+    slot: u16,
+    weight: u16,
+    pool: PoolStatus,
+    line: u64,
+) -> Offered {
+    shared.slots.release_home(slot);
+    if !shared.status.release_unmarked(pool, weight) {
+        return Offered::Back(shared.status.release(weight));
+    }
+    if !still_nobody(&shared.line, line, pool.queued(), |priority| {
+        shared.queue.ring(priority).front()
+    }) {
+        shared.status.queue(pool.queued());
+        shared.notify_as(Notifier::RunsOn);
+    }
+    Offered::Back(pool.with_queued(0))
+}
+
+/// [`give_back_unmarked`]'s second look: does the line stand as it did, used up, and is there
+/// nobody in the open rings of the ranks `marks` says?
+#[inline]
+fn still_nobody(
+    line: &Line,
+    word: u64,
+    marks: u8,
+    front: impl Fn(Priority) -> ring::Front,
+) -> bool {
+    fence(Ordering::SeqCst);
+    line.word.load(Ordering::Acquire) == word
+        && [Priority::Critical, Priority::Interactive]
+            .into_iter()
+            .all(|priority| {
+                marks & queued_bit(priority) == 0 || front(priority) == ring::Front::Empty
+            })
+}
+
+/// Is the request `entry` names an acquire that a slot taken with `weight` will do for, as it
+/// is: one that shares the pool, and that the policy takes? Of the entry at the front of an
+/// open ring, whose request stands for as long as nobody claims it. If somebody has, what this
+/// reads may be another's, and the claim that follows fails.
+#[inline]
+fn takes_a_slot<Req, Res>(shared: &Shared<Req, Res>, entry: Entry, weight: u16) -> bool {
+    let node = shared.requests.get(entry.index);
+    let profile = node.word().load().profile();
+    node.grant().bare()
+        && node.generation() == entry.generation
+        && node.weight() == weight
+        && !matches!(profile.access(), Access::Exclusive)
+        && shared.published.accepts(profile)
 }
 
 /// [`hand_slot`], for a request that leads its key's flight and waited for a slot of the
@@ -1027,7 +1746,9 @@ fn hand_flight<Req, Res>(shared: &Shared<Req, Res>, leader: u16, slot: u16) -> b
 /// `own` is the marks that order nothing against the acquire. The one at its own rank: it
 /// put that there itself as it queued ([`push_marked`]), or one that queued behind it did.
 /// And those the scheduler still holds for a group it has just sent off, with nothing
-/// waiting behind them. A mark at any other rank is something to order, as before.
+/// waiting behind them. A mark at any other rank is something to order, as before. The
+/// scheduler clears the marks that stand before it comes here, so what this finds of them
+/// was made since.
 #[inline]
 pub(crate) fn leave_sole_waiter<Req, Res>(
     shared: &Shared<Req, Res>,
@@ -1084,8 +1805,9 @@ pub(crate) enum Wait {
     /// Room came as it wrote itself in, and it took this slot itself. Nobody ever saw the
     /// request.
     Took(u16),
-    /// Not a wait for one: the scheduler's, by a push.
-    Queue,
+    /// Not a wait for one: the scheduler's, by a push. `owed` is a notification it owes whatever
+    /// the push finds.
+    Queue { owed: bool },
 }
 
 /// The acquire whose request is `index`, claimed and reset and not yet published, found no room.
@@ -1119,7 +1841,7 @@ pub(crate) fn wait_as_sole_waiter<Req, Res>(
     // and a rank marked or the exclusive state active. One load, of the line the fast path has just
     // moved.
     if owes || shared.status.load().awaited() {
-        return Wait::Queue;
+        return Wait::Queue { owed: owes };
     }
     write_in(shared, index, profile, weight)
 }
@@ -1138,9 +1860,8 @@ fn write_in<Req, Res>(
         || matches!(profile.access(), Access::Exclusive)
         || shared.clock.get().is_none()
         || !shared.published.accepts(profile)
-        || !shared.park_state.is_asleep()
     {
-        return Wait::Queue;
+        return Wait::Queue { owed: false };
     }
     let word = SoleWaiter::word(
         index,
@@ -1148,21 +1869,31 @@ fn write_in<Req, Res>(
         weight,
         shared.requests.get(index).generation(),
     );
-    match settle(
-        &shared.sole_waiter,
-        &shared.status,
-        &shared.published,
-        word,
-        0,
-    ) {
-        Settled::SoleWaiter => Wait::SoleWaiter,
-        // Taken back out, so the request is this caller's alone again, to free or to push.
-        Settled::Room => match take(shared, profile, weight) {
-            Ok(slot) => Wait::Took(slot),
-            Err(_) => Wait::Queue,
-        },
-        Settled::Queue => Wait::Queue,
+    // Room that is gone again by the time it is out: it goes back in, as if it had just come.
+    for _ in 0..CROSSINGS {
+        if !shared.park_state.is_asleep() {
+            break;
+        }
+        match settle(
+            &shared.sole_waiter,
+            &shared.status,
+            &shared.published,
+            word,
+            0,
+        ) {
+            Settled::SoleWaiter => return Wait::SoleWaiter,
+            // Taken back out, so the request is this caller's alone again, to free or to push.
+            Settled::Room => match take(shared, profile, weight) {
+                Ok(slot) => return Wait::Took(slot),
+                Err(failed) if failed.owed || failed.rejected => {
+                    return Wait::Queue { owed: failed.owed };
+                }
+                Err(_) => {}
+            },
+            Settled::Queue => break,
+        }
     }
+    Wait::Queue { owed: false }
 }
 
 /// Where a waiter stands once it has tried the pool's place for the sole waiter.
@@ -1543,7 +2274,8 @@ fn wait_alone_or_finish<Req, Res>(
             node.grant().reset_flight(slot, index);
             Ok(())
         }
-        Wait::Queue => Err(()),
+        // Its push notifies the scheduler, owed or not.
+        Wait::Queue { .. } => Err(()),
     }
 }
 
@@ -1949,8 +2681,11 @@ pub(crate) fn push_quietly(
 }
 
 /// Queue `entry` for the scheduler at `priority`, for an acquire the pool status refused a
-/// slot, and mark that rank if `mark` says the word that refused it showed none: one push, and
-/// one `fetch_or` at most. Whoever calls notifies the scheduler after.
+/// slot: `true` if nobody need notify the scheduler for it, as `rests` says once it is pushed,
+/// of an acquire that waits by a mark that stands at its rank or by one it makes there itself
+/// ([`rests_on_mark`], [`marks_quietly`]). Otherwise the rank is marked, if `mark` says the word
+/// that refused the take showed none, and whoever calls notifies the scheduler after. One push,
+/// what `rests` does, and one `fetch_or` at most.
 ///
 /// The mark says that something waits at this rank from the moment it queues, and not from
 /// the tick that attaches it. An acquire that comes after, at this priority or a lower one,
@@ -1975,11 +2710,16 @@ pub(crate) fn push_marked(
     priority: Priority,
     entry: crate::queue::Entry,
     mark: bool,
-) {
+    rests: impl FnOnce() -> bool,
+) -> bool {
     inbox.queue.push(priority, entry);
+    if rests() {
+        return true;
+    }
     if mark {
         inbox.status.queue(queued_bit(priority));
     }
+    false
 }
 
 /// A take for work at `priority` has counted a slot in a pool that was `prior`, which shows
@@ -2009,6 +2749,21 @@ pub(crate) fn owed_ahead(
     })
 }
 
+/// An acquire was pushed for the scheduler at `priority`, whose limit is `limit`, and its rank is
+/// not marked: what [`push_quietly`] does next, for work that may wait unseen. `true` if nobody
+/// need notify the scheduler for it.
+#[inline]
+pub(crate) fn marks_quietly(
+    park_state: &crate::queue::AtomicParkState,
+    status: &AtomicPoolStatus,
+    priority: Priority,
+    limit: Limit,
+) -> bool {
+    park_state.is_asleep()
+        && holds(status.load(), priority, limit)
+        && waits_marked(status, priority, limit)
+}
+
 /// A request that was pushed for the scheduler, and found no room for `priority` under
 /// `limit`, marks its rank: `true` if it may wait without notifying the scheduler. One `fetch_or`.
 /// It returns the pool as it was, so a slot given back before the mark is in that word, and
@@ -2018,7 +2773,34 @@ pub(crate) fn owed_ahead(
 #[inline]
 fn waits_marked(status: &AtomicPoolStatus, priority: Priority, limit: Limit) -> bool {
     let prior = status.queue(queued_bit(priority));
-    !prior.exclusive().is_active() && !prior.admits(priority, limit)
+    holds(prior, priority, limit)
+}
+
+/// Is `pool` one that work at `priority`, under `limit`, simply waits in until a slot comes back?
+/// No room, and nothing else that is the scheduler's to say: no exclusive job, and the floor not
+/// over it, since work below a floor that sheds is rejected and not held.
+#[inline]
+fn holds(pool: PoolStatus, priority: Priority, limit: Limit) -> bool {
+    !pool.exclusive().is_active() && priority >= pool.floor() && !pool.admits(priority, limit)
+}
+
+/// An acquire was pushed for the scheduler at `priority`, whose limit is `limit`: `true` if it may
+/// wait without notifying the scheduler, because its rank is marked already and there is no
+/// room. What [`waits_marked`] says by a move on the pool status, for a rank somebody has marked
+/// before: one fence and one load, so that while slots go from hand to hand, and the pool status
+/// does not move, those who queue for them do not move it either.
+///
+/// The fence is what makes the load do. The push is before it, and the look at the pool after.
+/// The scheduler's two looks at a ring that matter have a fence of the same kind before them:
+/// a tick's, after it took the notifications it was woken for, and [`unmark`]'s, after it
+/// cleared the mark. Of two such fences one comes first. If this one, the scheduler's look finds
+/// the push. If the scheduler's, this load finds what the scheduler had moved, or knew of, by
+/// then: the mark gone, or the slot that was given back, and the request notifies it.
+#[inline]
+pub(crate) fn rests_on_mark(status: &AtomicPoolStatus, priority: Priority, limit: Limit) -> bool {
+    fence(Ordering::SeqCst);
+    let seen = status.load();
+    seen.queued() & queued_bit(priority) != 0 && holds(seen, priority, limit)
 }
 
 /// The scheduler clears `stale`, the marks of ranks it holds nothing at: `true` if it must
@@ -2033,6 +2815,8 @@ pub(crate) fn unmark(
     mut pushed: impl FnMut(Priority) -> bool,
 ) -> bool {
     status.dequeue(stale);
+    // Pairs with the fence of an acquire that waits by its rank's mark; see `rests_on_mark`.
+    fence(Ordering::SeqCst);
     Priority::ALL
         .into_iter()
         .any(|priority| stale & queued_bit(priority) != 0 && pushed(priority))
@@ -2541,37 +3325,34 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
         }
         let shared = self.pool.shared();
         let node = shared.requests.get(index);
-        // SAFETY: the one poller of this index: the `Acquire` that claimed it, by `&mut self`.
-        unsafe { node.register(cx.waker()) };
-        match node.grant().taken(index) {
-            Some(Granted::Group(dispatch)) => {
-                self.state = RawAcquire::RESOLVED;
-                return Polled::Permit(RawPermit::granted(&dispatch));
-            }
-            Some(Granted::Slot(slot)) => {
-                // Handed on by whoever gave it back, or over by the scheduler. No group
-                // stands and the scheduler never attached the request, so it is over here and
-                // now, and the permit is as one the fast path took: its slot goes back, or
-                // on, when it drops.
-                self.state = RawAcquire::RESOLVED;
-                let weight = node.weight();
-                node.readers().finish();
-                leave(shared, index);
-                return Polled::Permit(RawPermit::taken(slot, weight));
-            }
-            None => {}
-        }
-        match node.state() {
-            State::Queued | State::Scheduled => Polled::Pending,
-            state => {
-                // Rejected. An acquire's request is done only after its grant is completed, which
-                // only its caller does while it is here.
-                debug_assert_eq!(state, State::Rejected, "done without a grant");
-                self.state = RawAcquire::RESOLVED;
-                leave(shared, index);
-                Polled::Failed(Error::Rejected)
+        let mut word = node.grant().load();
+        if word & !ARMED == BARE {
+            // SAFETY: the one poller of this index: the `Acquire` that claimed it, by `&mut self`.
+            match unsafe { node.grant().wait(node.waker(), word, cx.waker()) } {
+                None => return Polled::Pending,
+                Some(now) => word = now,
             }
         }
+        if word & TAKING != 0 {
+            // Whoever resolved it is at the slot for an instant more, with a waker this poll may
+            // not be of.
+            cx.waker().wake_by_ref();
+            return Polled::Pending;
+        }
+        self.state = RawAcquire::RESOLVED;
+        if word & HANDED != 0 {
+            // Handed over with no group, so the request is over here and now, and the permit is
+            // as one the fast path took: its slot goes back, or on, when it drops.
+            let weight = node.weight();
+            free(shared, index);
+            return Polled::Permit(RawPermit::taken((word >> 32) as u16, weight));
+        }
+        if let Some(dispatch) = decode(word, index) {
+            return Polled::Permit(RawPermit::granted(&dispatch));
+        }
+        debug_assert!(word & REFUSED != 0, "nothing else resolves an acquire");
+        free(shared, index);
+        Polled::Failed(Error::Rejected)
     }
 
     /// Polled with no slot taken and no request waiting: the pool was full when the permit was
@@ -2642,26 +3423,37 @@ impl<Req, Res> Acquire<'_, Req, Res> {
             .sole_waiter
             .claim(SoleWaiter::word(index, priority, weight, node.generation()))
         {
-            // Nobody ever saw it: finished, then out, which frees the index.
-            node.readers().finish();
-            leave(shared, index);
+            // Nobody ever saw it, so nothing comes of this but the waker, out of its slot.
+            // SAFETY: the one poller of this index, which is dropped here.
+            let granted = unsafe { node.grant().give_up(node.waker(), index) };
+            debug_assert!(granted.is_none(), "nobody claimed it");
+            free(shared, index);
             return;
         }
         node.word().cancel();
-        match node.grant().leave_as(index) {
+        // SAFETY: as above.
+        match unsafe { node.grant().give_up(node.waker(), index) } {
             Some(Granted::Group(dispatch)) => {
                 leave(shared, index);
                 complete(shared, &dispatch, Notifier::RunsOn);
             }
             Some(Granted::Slot(slot)) => {
-                // No scheduler will finish a request it never attached.
-                node.readers().finish();
-                leave(shared, index);
+                free(shared, index);
                 give_back(shared, slot, weight);
             }
+            Some(Granted::Refused) => free(shared, index),
             None => leave(shared, index),
         }
     }
+}
+
+/// Free the index of an acquire that was resolved with no group, or never seen: nobody but its
+/// caller knows of the request any more. One store and one `fetch_and`. It never had a payload, a
+/// response or a leader, and its waker is out of its slot, so there is nothing to clear.
+#[inline]
+pub(crate) fn free<Req, Res>(shared: &Shared<Req, Res>, index: u16) {
+    shared.requests.get(index).readers().close();
+    shared.requests.release(index);
 }
 
 impl<Req, Res> fmt::Debug for Acquire<'_, Req, Res> {
@@ -3261,6 +4053,434 @@ mod loom_tests {
 
     const I: Priority = Priority::Interactive;
 
+    /// A give-back claims from the line while the first place is claimed by another, and the
+    /// scheduler closes the line and opens it again with whoever was left and one more, as long as
+    /// it was: everyone is claimed once, whichever opening they are claimed in, and nobody is
+    /// lost between the two.
+    #[test]
+    fn loom_everyone_in_line_is_claimed_once_across_a_closing() {
+        /// As `look_along` does, less its look at the pool, which moves nothing here.
+        fn next(line: &Line) -> Option<u16> {
+            loop {
+                let front = line.front(I)?;
+                if line.claim(front) {
+                    return Some(front.index);
+                }
+            }
+        }
+
+        loom::model(|| {
+            let line = Arc::new(Line::new(2));
+            line.put(0, 5);
+            line.put(1, 6);
+            line.open(2, I, 1, false, 1);
+            let giver = {
+                let line = Arc::clone(&line);
+                thread::spawn(move || next(&line))
+            };
+            let mut claimed: Vec<u16> = next(&line).into_iter().collect();
+            let mut left: Vec<u16> = [5, 6][line.close()..].to_vec();
+            if left.len() < 2 {
+                left.push(7);
+            }
+            for (place, &index) in left.iter().enumerate() {
+                line.put(place, index);
+            }
+            line.open(left.len(), I, 1, false, 2);
+            claimed.extend(giver.join().unwrap());
+            while let Some(index) = next(&line) {
+                claimed.push(index);
+            }
+            claimed.sort_unstable();
+            assert!(claimed == [5, 6] || claimed == [5, 6, 7], "{claimed:?}");
+        });
+    }
+
+    /// An acquire is pushed behind a rank that is marked, and goes by the mark, while the one slot
+    /// goes back and the scheduler ticks, finds nothing at the rank and clears it. Then the
+    /// scheduler has seen the push, or has been woken to.
+    #[test]
+    fn loom_an_acquire_that_rests_on_a_mark_is_not_slept_beside() {
+        loom::model(|| {
+            let limit = Limit::slots(1);
+            let words = Arc::new((
+                AtomicPoolStatus::new(PoolStatus::new(1).taken(1).with_queued(queued_bit(I))),
+                crate::queue::AtomicParkState::new(),
+                PublishedPolicy::new([limit; 4], |_| true),
+                AtomicUsize::new(0),
+            ));
+            let pusher = {
+                let words = Arc::clone(&words);
+                thread::spawn(move || {
+                    // The ring's publishing store.
+                    words.3.store(1, Ordering::Release);
+                    !rests_on_mark(&words.0, I, limit) && words.1.notify()
+                })
+            };
+            let giver = {
+                let words = Arc::clone(&words);
+                thread::spawn(move || {
+                    let prior = words.0.release(1);
+                    wanted(prior, 1, &words.2) && words.1.notify()
+                })
+            };
+            let mut seen = false;
+            // At most as many ticks as there may be notifications, and the first.
+            for _ in 0..4 {
+                words.1.begin_tick();
+                fence(Ordering::SeqCst);
+                seen |= words.3.load(Ordering::Acquire) == 1;
+                if !seen
+                    && unmark(&words.0, queued_bit(I), |_| {
+                        words.3.load(Ordering::Acquire) == 1
+                    })
+                {
+                    words.1.notify();
+                }
+                if words.1.park() {
+                    break;
+                }
+            }
+            let woken = pusher.join().unwrap() | giver.join().unwrap();
+            assert!(seen || woken, "asleep beside a request, with a slot free");
+        });
+    }
+
+    /// Critical work is pushed as a tick that has not seen it opens a line of interactive work.
+    /// Once both are done the line is closed again, or the critical rank is marked, and either
+    /// keeps the next slot from going along the line.
+    #[test]
+    fn loom_a_line_opened_past_critical_work_is_closed_or_held_up() {
+        loom::model(|| {
+            let words = Arc::new((
+                Line::new(1),
+                AtomicPoolStatus::new(PoolStatus::new(1).taken(1).with_queued(queued_bit(I))),
+                crate::queue::AtomicParkState::new(),
+                PublishedPolicy::new([Limit::slots(1); 4], |_| true),
+            ));
+            let pusher = {
+                let words = Arc::clone(&words);
+                thread::spawn(move || {
+                    // `Shared::notify_pushed`.
+                    words.2.notify();
+                    fence(Ordering::SeqCst);
+                    if words.0.stands() {
+                        words.1.queue(queued_bit(Priority::Critical));
+                    }
+                })
+            };
+            // The end of `Scheduler::open_line`.
+            words.0.put(0, 5);
+            words.0.open(1, I, 1, true, 1);
+            fence(Ordering::SeqCst);
+            if words.2.is_notified() {
+                words.0.close();
+            }
+            pusher.join().unwrap();
+            // `look_along` goes by the marks, the most urgent first.
+            let marked = words.1.load().queued() & queued_bit(Priority::Critical) != 0;
+            assert!(
+                marked || words.0.front(I).is_none(),
+                "a slot would go along the line past critical work"
+            );
+        });
+    }
+
+    /// A waker that says whether it was woken, and how many of it there are.
+    struct Flag(std::sync::atomic::AtomicBool);
+
+    impl std::task::Wake for Flag {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    impl Flag {
+        fn new() -> (std::sync::Arc<Flag>, Waker) {
+            let flag = std::sync::Arc::new(Flag(std::sync::atomic::AtomicBool::new(false)));
+            let waker = Waker::from(std::sync::Arc::clone(&flag));
+            (flag, waker)
+        }
+
+        fn is_up(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+
+    /// An acquire's grant word and its waker's slot.
+    struct Waiting(AtomicGrant, UniqueWaker);
+
+    impl Waiting {
+        fn new() -> Arc<Waiting> {
+            let waiting = Waiting(AtomicGrant::new(), UniqueWaker::new());
+            waiting.0.want_slot();
+            Arc::new(waiting)
+        }
+
+        /// As `poll_waiting` does: the word, once it says how the acquire came out.
+        ///
+        /// ## Safety
+        ///
+        /// The caller is the one poller.
+        unsafe fn poll(&self, waker: &Waker) -> Option<u64> {
+            let mut word = self.0.load();
+            if word & !ARMED == BARE {
+                // SAFETY: the caller's promise.
+                word = unsafe { self.0.wait(&self.1, word, waker) }?;
+            }
+            if word & TAKING != 0 {
+                waker.wake_by_ref();
+                return None;
+            }
+            Some(word)
+        }
+    }
+
+    /// An acquire is handed a slot as its caller polls it with one waker and then with another.
+    /// The caller finds the slot, or the last waker it came with is woken. Once it has found it,
+    /// the index is its own: it frees it, and the next acquire to claim it waits in the same
+    /// slot, which loom checks nobody else still touches. No waker is kept anywhere.
+    #[test]
+    fn loom_an_acquire_handed_a_slot_sees_it_or_its_last_waker_is_woken() {
+        loom::model(|| {
+            let waiting = Waiting::new();
+            let giver = {
+                let waiting = Arc::clone(&waiting);
+                thread::spawn(move || assert!(waiting.0.hand(&waiting.1, 1), "its caller stays"))
+            };
+            let flags = [Flag::new(), Flag::new()];
+            let mut found = None;
+            let mut last = 0;
+            for (n, (_, waker)) in flags.iter().enumerate() {
+                last = n;
+                // SAFETY: the one poller.
+                found = unsafe { waiting.poll(waker) };
+                if found.is_some() {
+                    break;
+                }
+            }
+            let seen = found.is_some();
+            if let Some(word) = found {
+                assert_eq!(granted_as(word, 5), Some(Granted::Slot(1)));
+                // The index's next life.
+                let (_, next) = Flag::new();
+                waiting.0.want_slot();
+                // SAFETY: the one poller, and then no more.
+                unsafe {
+                    assert!(waiting.poll(&next).is_none());
+                    assert!(waiting.0.give_up(&waiting.1, 5).is_none());
+                }
+            }
+            giver.join().unwrap();
+            assert!(
+                seen || flags[last].0.is_up(),
+                "neither saw the slot nor was woken"
+            );
+            for (flag, waker) in flags {
+                drop(waker);
+                assert_eq!(std::sync::Arc::strong_count(&flag), 1, "a waker was kept");
+            }
+        });
+    }
+
+    /// An acquire is handed a slot as its caller, which has polled it, gives up: one of the two has
+    /// the slot and the request to see to, and never both or neither. No waker is kept.
+    #[test]
+    fn loom_an_acquire_handed_a_slot_as_it_gives_up_is_finished_once() {
+        for polls in 0..=1 {
+            loom::model(move || {
+                let waiting = Waiting::new();
+                let giver = {
+                    let waiting = Arc::clone(&waiting);
+                    thread::spawn(move || waiting.0.hand(&waiting.1, 1))
+                };
+                let (flag, waker) = Flag::new();
+                // SAFETY: the one poller, which polls no more once it gave up.
+                let had = unsafe {
+                    if polls == 1 {
+                        let _ = waiting.poll(&waker);
+                    }
+                    waiting.0.give_up(&waiting.1, 5)
+                };
+                let handed = giver.join().unwrap();
+                assert_eq!(handed, had == Some(Granted::Slot(1)), "{had:?}");
+                drop(waker);
+                assert_eq!(std::sync::Arc::strong_count(&flag), 1, "a waker was kept");
+            });
+        }
+    }
+
+    /// A finisher of the index's last life comes to the waker's slot as an acquire that has claimed
+    /// the index begins to wait in it. The acquire is woken once it is handed its slot, or was told
+    /// to come back; and nothing of its waker is the finisher's to take.
+    #[test]
+    fn loom_a_late_finisher_takes_nothing_from_an_acquire() {
+        loom::model(|| {
+            let waiting = Waiting::new();
+            let (_, stale) = Flag::new();
+            // SAFETY: the one poller, of the last life and of this.
+            unsafe { waiting.1.register(&stale) };
+            let finisher = {
+                let waiting = Arc::clone(&waiting);
+                thread::spawn(move || waiting.1.wake())
+            };
+            let (flag, waker) = Flag::new();
+            // SAFETY: the one poller.
+            assert!(
+                unsafe { waiting.poll(&waker) }.is_none(),
+                "nobody has a slot for it"
+            );
+            assert!(waiting.0.hand(&waiting.1, 1));
+            finisher.join().unwrap();
+            assert!(flag.is_up(), "handed a slot, and never woken");
+        });
+    }
+
+    /// The last in line has the one slot and gives it back to nobody, clearing the marks, as an
+    /// acquire is pushed that rests on one, and the scheduler ticks. The acquire is handed the slot,
+    /// or the scheduler sees it, or is woken to: it is never left beside a free slot and a
+    /// scheduler that sleeps. `ticks` says whether the scheduler is awake to begin with.
+    fn marks_cleared_as_an_acquire_comes(ticks: bool) {
+        let mut model = loom::model::Builder::new();
+        if ticks {
+            // Three threads: a second at three preemptions, a minute and a half at five.
+            model.preemption_bound = model.preemption_bound.or(Some(3));
+        }
+        model.check(move || {
+            let limit = Limit::slots(1);
+            let marked = PoolStatus::new(1).taken(1).with_queued(queued_bit(I));
+            let words = Arc::new((
+                AtomicPoolStatus::new(marked),
+                crate::queue::AtomicParkState::new(),
+                PublishedPolicy::new([limit; 4], |_| true),
+                Line::new(1),
+            ));
+            let (queue, mut consumer) = crate::queue::Queue::new(2);
+            let queue = Arc::new(queue);
+            let (line, status) = (&words.3, &words.0);
+            line.put(0, 4);
+            line.open(1, I, 1, true, 1);
+            assert!(line.claim(line.front(I).unwrap()), "it has the slot");
+            consumer.open(I);
+            if !ticks {
+                assert!(words.1.park());
+            }
+            let pusher = {
+                let (words, queue) = (Arc::clone(&words), Arc::clone(&queue));
+                thread::spawn(move || {
+                    // `Shared::push_acquire`.
+                    let entry = Entry {
+                        index: 6,
+                        generation: 9,
+                    };
+                    queue.push(I, entry);
+                    let quiet = rests_on_mark(&words.0, I, limit)
+                        || marks_quietly(&words.1, &words.0, I, limit);
+                    !quiet && words.1.notify()
+                })
+            };
+            // `look_along` and `give_back_unmarked`: whether the acquire was handed the slot, and
+            // whether the scheduler was woken.
+            let give = {
+                let (words, queue) = (Arc::clone(&words), Arc::clone(&queue));
+                move || {
+                    let (status, park_state, published, line) = &*words;
+                    let ring = queue.ring(I);
+                    loop {
+                        let pool = status.load();
+                        let behind = if pool.queued() == 0 {
+                            ring::Front::Closed
+                        } else {
+                            ring.front()
+                        };
+                        let word = line.used_up();
+                        match (behind, word) {
+                            (ring::Front::At(at), _) => {
+                                if ring.claim(at) {
+                                    return (true, false);
+                                }
+                                continue;
+                            }
+                            (ring::Front::Empty, Some(word))
+                                if word != 0 && status.release_unmarked(pool, 1) =>
+                            {
+                                let nobody =
+                                    still_nobody(line, word, pool.queued(), |_| ring.front());
+                                if !nobody {
+                                    status.queue(pool.queued());
+                                }
+                                return (false, !nobody && park_state.notify());
+                            }
+                            _ => {
+                                let prior = status.release(1);
+                                let owed = wanted(prior, 1, published);
+                                return (false, owed && park_state.notify());
+                            }
+                        }
+                    }
+                }
+            };
+            let (mut taken, mut waits) = (false, false);
+            let (handed, mut woken);
+            if ticks {
+                let giver = thread::spawn(give);
+                let mut open = true;
+                // At most as many ticks as there may be notifications, and the first.
+                for _ in 0..4 {
+                    words.1.begin_tick();
+                    if open {
+                        // `close_rings`, and the line, which is used up.
+                        consumer.close(I);
+                        line.close();
+                        open = false;
+                    }
+                    fence(Ordering::SeqCst);
+                    let mut queued = status.load().queued();
+                    waits |= consumer.pop_from(I).is_some();
+                    if waits && !taken {
+                        taken = status.take(I, 1, limit).is_ok();
+                        if !taken {
+                            status.queue(queued_bit(I));
+                            queued = 0;
+                            taken = status.take(I, 1, limit).is_ok();
+                        }
+                    }
+                    if queued != 0
+                        && (!waits || taken)
+                        && unmark(status, queued, |_| consumer.peek_from(I).is_some())
+                    {
+                        words.1.notify();
+                    }
+                    if words.1.park() {
+                        break;
+                    }
+                }
+                (handed, woken) = giver.join().unwrap();
+            } else {
+                (handed, woken) = give();
+            }
+            woken |= pusher.join().unwrap();
+            assert!(!(handed && waits), "had by the scheduler and by the giver");
+            let busy = status.load().busy();
+            assert_eq!(busy, u16::from(handed || taken), "the one slot, once");
+            assert!(
+                handed || taken || woken,
+                "asleep beside an acquire and a free slot: {:?}",
+                status.load()
+            );
+        });
+    }
+
+    #[test]
+    fn loom_marks_cleared_as_an_acquire_rests_on_one_are_put_back() {
+        marks_cleared_as_an_acquire_comes(false);
+    }
+
+    #[test]
+    fn loom_marks_cleared_as_an_acquire_comes_and_the_scheduler_ticks_strand_nobody() {
+        marks_cleared_as_an_acquire_comes(true);
+    }
+
     /// The words a sole waiter, a give-back and the scheduler move between them, for a pool
     /// of one slot that is held, and one request that wants a permit.
     struct Words {
@@ -3268,8 +4488,9 @@ mod loom_tests {
         sole_waiter: SoleWaiter,
         park_state: crate::queue::AtomicParkState,
         published: PublishedPolicy,
-        /// The waiter's grant word.
+        /// The waiter's grant word, and where its waker goes. Nobody polls the waiter here.
         grant: AtomicGrant,
+        waker: UniqueWaker,
         /// How often the waiter's request was finished.
         finished: AtomicUsize,
     }
@@ -3311,6 +4532,7 @@ mod loom_tests {
                 park_state: crate::queue::AtomicParkState::new(),
                 published: PublishedPolicy::new([Limit::slots(1); 4], |_| true),
                 grant,
+                waker: UniqueWaker::new(),
                 finished: AtomicUsize::new(0),
             })
         }
@@ -3329,16 +4551,47 @@ mod loom_tests {
                     waiter,
                 )
             {
-                if self.grant.hand(1) {
+                if self.grant.hand(&self.waker, 1) {
                     return Gave::On;
                 }
                 // It gave up as it was claimed: finished here, and the slot goes back.
                 self.finished.fetch_add(1, Ordering::AcqRel);
             }
-            let prior = self.status.release(1);
+            let mut prior = self.status.release(1);
+            if !owed_by(&self.sole_waiter, &self.published, prior, 1) {
+                return Gave::Back { woke: false };
+            }
+            // As `settle_owed` does.
+            for _ in 0..CROSSINGS {
+                if wanted(prior, 1, &self.published) {
+                    break;
+                }
+                let waiter = self.sole_waiter.waiter();
+                if waiter == 0 {
+                    return Gave::Back { woke: false };
+                }
+                prior = match take_for(
+                    &self.sole_waiter,
+                    &self.status,
+                    &self.park_state,
+                    &self.published,
+                    waiter,
+                    || Some(1),
+                    |_| {},
+                ) {
+                    Taken::For(_) => {
+                        if self.grant.hand(&self.waker, 1) {
+                            return Gave::On;
+                        }
+                        self.finished.fetch_add(1, Ordering::AcqRel);
+                        self.status.release(1)
+                    }
+                    Taken::Back(prior) => prior,
+                    Taken::Not => break,
+                };
+            }
             Gave::Back {
-                woke: owed_by(&self.sole_waiter, &self.published, prior, 1)
-                    && self.park_state.notify(),
+                woke: self.park_state.notify(),
             }
         }
 
@@ -3354,15 +4607,25 @@ mod loom_tests {
             {
                 return self.queue(undone);
             }
-            match settle(&self.sole_waiter, &self.status, &self.published, WAITER, 0) {
-                Settled::SoleWaiter => Acquired::SoleWaiter,
-                Settled::Room if self.status.take_fast(I, 1, limit).is_ok() => Acquired::Took,
-                Settled::Room | Settled::Queue => self.queue(undone),
+            for _ in 0..CROSSINGS {
+                match settle(&self.sole_waiter, &self.status, &self.published, WAITER, 0) {
+                    Settled::SoleWaiter => return Acquired::SoleWaiter,
+                    Settled::Room => match self.status.take_fast(I, 1, limit) {
+                        Ok(_) => return Acquired::Took,
+                        Err(undone) if owed_by(&self.sole_waiter, &self.published, undone, 1) => {
+                            break;
+                        }
+                        Err(_) => {}
+                    },
+                    Settled::Queue => break,
+                }
             }
+            self.queue(undone)
         }
 
-        /// As `Shared::push_waiting` does, with no ring here to push to: the rank marked, if
-        /// the word that refused the take showed none, and then the notification.
+        /// As `Shared::push_acquire` does for an acquire that owes a notification, with no ring
+        /// here to push to: the rank marked, if the word that refused the take showed none, and
+        /// then the notification.
         fn queue(&self, undone: PoolStatus) -> Acquired {
             if unmarked(undone, I) {
                 self.status.queue(queued_bit(I));
@@ -3457,7 +4720,10 @@ mod loom_tests {
                         }
                     }
                     if took {
-                        assert!(words.grant.grant(&dispatch()), "its caller is there");
+                        assert!(
+                            words.grant.grant_bare(&words.waker, &dispatch()),
+                            "its caller is there"
+                        );
                     }
                     (true, !took && words.park_state.park())
                 })
@@ -3587,7 +4853,7 @@ mod loom_tests {
                         index: 5,
                         generation: 9,
                     };
-                    push_marked(inbox, C, entry, unmarked(undone, C));
+                    push_marked(inbox, C, entry, unmarked(undone, C), || false);
                     queued.store(1, Ordering::Release);
                     words.park_state.notify();
                 })
@@ -3658,7 +4924,7 @@ mod loom_tests {
                         index: 5,
                         generation: 9,
                     };
-                    push_marked(inbox, I, entry, unmarked(undone, I));
+                    push_marked(inbox, I, entry, unmarked(undone, I), || false);
                     queued.store(1, Ordering::Release);
                 })
             };
@@ -3701,7 +4967,7 @@ mod loom_tests {
                         index: 5,
                         generation: 9,
                     };
-                    push_marked(inbox, I, entry, true);
+                    push_marked(inbox, I, entry, true, || false);
                 })
             };
             // The end of a pass that left nothing waiting: the marks it read, cleared.
@@ -3753,7 +5019,7 @@ mod loom_tests {
             let (mut handed, mut placed) = (false, false);
             for _ in 0..2 {
                 if words.status.take(I, 1, limit).is_ok() {
-                    assert!(words.grant.hand(1), "its caller is there");
+                    assert!(words.grant.hand(&words.waker, 1), "its caller is there");
                     handed = true;
                     break;
                 }
@@ -3779,7 +5045,10 @@ mod loom_tests {
             if !handed && !placed {
                 granted = words.status.take(I, 1, limit).is_ok();
                 if granted {
-                    assert!(words.grant.grant(&dispatch()), "its caller is there");
+                    assert!(
+                        words.grant.grant_bare(&words.waker, &dispatch()),
+                        "its caller is there"
+                    );
                 } else if words.status.load().admits(I, limit) {
                     words.park_state.notify();
                 }
@@ -3917,7 +5186,8 @@ mod loom_tests {
             // As an `Acquire` dropped does.
             if words.sole_waiter.claim(WAITER) {
                 words.finished.fetch_add(1, Ordering::AcqRel);
-            } else if let Some(granted) = words.grant.leave_as(5) {
+            // SAFETY: the waiter's one caller, which never polled it.
+            } else if let Some(granted) = unsafe { words.grant.give_up(&words.waker, 5) } {
                 assert_eq!(granted, Granted::Slot(1));
                 words.finished.fetch_add(1, Ordering::AcqRel);
                 // Its own give-back, with nobody waiting as the sole waiter now.

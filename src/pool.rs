@@ -176,6 +176,11 @@ use crate::{
         AtomicPoolStatus,
         ExclusiveState,
         PoolStatus,
+        queued_bit,
+    },
+    sync::{
+        Ordering,
+        fence,
     },
 };
 
@@ -223,6 +228,9 @@ pub struct Shared<Req, Res> {
     /// own: it moves at every handover when two callers share a slot, and whoever gives a
     /// slot back reads it, so it must not ride on a line that moves for other reasons.
     pub(crate) sole_waiter: CachePadded<acquire::SoleWaiter>,
+    /// The acquires that go next, once the scheduler has several to order; see [`acquire`].
+    /// On a line of its own for the reasons the sole waiter is.
+    pub(crate) line: CachePadded<acquire::Line>,
     /// Did the scheduler's last tick leave the pool with no room for interactive work? A hint, for
     /// a submission to go by before it looks at anything that moves ([`Shared::push_submitted`]):
     /// the scheduler stores it when it changes, as a tick ends, and a submission that reads it
@@ -321,29 +329,27 @@ impl<Req, Res> Shared<Req, Res> {
             generation: self.requests.get(index).generation(),
         };
         self.queue.push(priority, entry);
-        self.notify();
+        self.notify_pushed(priority);
     }
 
-    /// Queue the acquire at `index`, which the pool status refused a slot, for the scheduler at
-    /// `priority`: one push, one `fetch_or` if `mark` says its rank is not marked yet, and one
-    /// notification; see [`acquire::push_marked`]. By whoever holds the index.
+    /// Notify the scheduler of what was just pushed at `priority`; and if the
+    /// [line](acquire#the-line) stands at a rank below, mark this one, so that no slot goes along
+    /// the line from here until the scheduler has ordered the two.
+    ///
+    /// Only critical work has a rank below it that a line may stand at. The fence makes the look
+    /// at the line do: the scheduler has one of the same kind between its opening of a line and
+    /// its last look at what it was notified of. If this one comes first, the scheduler finds
+    /// the notification, and closes the line again. If the scheduler's does, this finds the
+    /// line.
     #[inline]
-    pub(crate) fn push_waiting(&self, index: u16, priority: Priority, mark: bool) {
-        let entry = Entry {
-            index,
-            generation: self.requests.get(index).generation(),
-        };
-        acquire::push_marked(
-            acquire::Inbox {
-                queue: &self.queue,
-                park_state: &self.park_state,
-                status: &self.status,
-            },
-            priority,
-            entry,
-            mark,
-        );
+    fn notify_pushed(&self, priority: Priority) {
         self.notify();
+        if priority == Priority::Critical {
+            fence(Ordering::SeqCst);
+            if self.line.stands() {
+                self.status.queue(queued_bit(priority));
+            }
+        }
     }
 
     /// Queue the submission at `index` for the scheduler: one push, and one notification unless the
@@ -399,7 +405,46 @@ impl<Req, Res> Shared<Req, Res> {
             || batches && self.joined_open_batch(asked),
         );
         if !quiet {
-            self.notify();
+            self.notify_pushed(priority);
+        }
+    }
+
+    /// Queue the acquire at `index`, which the pool status refused a slot, for the scheduler:
+    /// one push, and one notification unless the scheduler has nothing to decide for it until
+    /// a slot comes back. The rule is [`push_submitted`](Shared::push_submitted)'s, for work
+    /// that shares nothing, and a rank that is marked already is not marked again
+    /// ([`acquire::rests_on_mark`]). `owed` is a notification the caller owes whatever it
+    /// finds. By whoever holds the index.
+    ///
+    /// Its rank is marked from here either way. An acquire that rests found the mark, or made
+    /// it; one that notifies the scheduler marks first, if `mark` says the word that refused
+    /// its take showed none ([`acquire::push_marked`]).
+    #[inline]
+    pub(crate) fn push_acquire(&self, index: u16, profile: Profile, owed: bool, mark: bool) {
+        let priority = profile.priority();
+        let entry = Entry {
+            index,
+            generation: self.requests.get(index).generation(),
+        };
+        let limit = self.published.limit(priority);
+        let quiet = acquire::push_marked(
+            acquire::Inbox {
+                queue: &self.queue,
+                park_state: &self.park_state,
+                status: &self.status,
+            },
+            priority,
+            entry,
+            mark,
+            || {
+                !owed
+                    && self.may_wait_unseen(profile)
+                    && (acquire::rests_on_mark(&self.status, priority, limit)
+                        || acquire::marks_quietly(&self.park_state, &self.status, priority, limit))
+            },
+        );
+        if !quiet {
+            self.notify_pushed(priority);
         }
     }
 
@@ -448,10 +493,17 @@ impl<Req, Res> Shared<Req, Res> {
     #[inline(never)]
     fn waits_unseen(&self, seen: PoolStatus, profile: Profile, key: u64) -> bool {
         let shares = key != 0 && profile.sharing() != Sharing::Unshared;
+        !(shares && (profile.sharing() != Sharing::Batch || self.published.lingers()))
+            && seen.exclusive() == ExclusiveState::Open
+            && self.may_wait_unseen(profile)
+    }
+
+    /// [`waits_unseen`](Shared::waits_unseen), as far as the profile alone says, for work that
+    /// shares nothing.
+    #[inline]
+    fn may_wait_unseen(&self, profile: Profile) -> bool {
         profile.priority() >= Priority::Interactive
             && !matches!(profile.access(), Access::Exclusive)
-            && !(shares && (profile.sharing() != Sharing::Batch || self.published.lingers()))
-            && seen.exclusive() == ExclusiveState::Open
             && self.clock.get().is_some()
             && self.published.accepts(profile)
     }
@@ -1063,6 +1115,7 @@ impl<Req, Res> Pool<Req, Res> {
                 .collect(),
             flights: Flights::for_requests(requests),
             sole_waiter: CachePadded(acquire::SoleWaiter::new()),
+            line: CachePadded(acquire::Line::new(usize::from(requests))),
             tight: CachePadded(core::sync::atomic::AtomicBool::new(false)),
             wake: OnceLock::new(),
             direct: OnceLock::new(),
@@ -1488,8 +1541,7 @@ impl<Req, Res> Pool<Req, Res> {
             return Acquire::full(self);
         };
         let node = shared.requests.get(index);
-        node.reset_as(&Submission::new(profile, ()).with_weight(weight), 0, true);
-        node.grant().want_slot();
+        node.reset_acquire(profile, weight);
         debug_assert!(
             !shared.requests.record(index).response.is_full()
                 && !shared.requests.record(index).payload.is_full(),
@@ -1498,12 +1550,13 @@ impl<Req, Res> Pool<Req, Res> {
         match acquire::wait_as_sole_waiter(shared, index, profile, weight, owed) {
             acquire::Wait::SoleWaiter => {}
             acquire::Wait::Took(slot) => {
-                // Nobody ever saw the request: finished, then out, which frees the index.
-                node.readers().finish();
-                leave(shared, index);
+                // Nobody ever saw the request.
+                acquire::free(shared, index);
                 return Acquire::ready(self, slot, weight);
             }
-            acquire::Wait::Queue => shared.push_waiting(index, profile.priority(), failed.mark),
+            acquire::Wait::Queue { owed } => {
+                shared.push_acquire(index, profile, owed, failed.mark);
+            }
         }
         Acquire::queued(self, index)
     }
@@ -2514,8 +2567,15 @@ impl<Req, Res: Eq> Eq for Response<'_, Req, Res> {}
 ///
 /// By the scheduler, of every request it attaches; and by whoever ends a direct dispatch nobody
 /// joined, of its one request. One finisher a request either way.
+///
+/// An acquire that waits still is told so in its grant word, which is all it reads, and has the
+/// request to itself from then on.
 pub(crate) fn finish<Req, Res>(shared: &Shared<Req, Res>, index: u16) {
     let node = shared.requests.get(index);
+    if node.grant().bare() && node.grant().refuse(node.waker()) {
+        probe!(WakeFinish);
+        return;
+    }
     if node.readers().finish().deserted() {
         release(shared, index);
     } else {

@@ -24,6 +24,7 @@ pub(crate) use core::sync::atomic::{
     AtomicU64,
     AtomicUsize,
     Ordering,
+    fence,
 };
 
 #[cfg(loom)]
@@ -36,6 +37,7 @@ pub(crate) use loom::{
         AtomicU64,
         AtomicUsize,
         Ordering,
+        fence,
     },
 };
 

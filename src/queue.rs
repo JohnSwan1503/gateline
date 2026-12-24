@@ -226,6 +226,18 @@ impl Consumer {
         self.heads[priority.index()].pop().map(Entry::from_bits)
     }
 
+    /// Open the ring for `priority` to everybody; see [`Head::open`].
+    #[inline]
+    pub(crate) fn open(&mut self, priority: Priority) {
+        self.heads[priority.index()].open();
+    }
+
+    /// Close it again; see [`Head::close`].
+    #[inline]
+    pub(crate) fn close(&mut self, priority: Priority) {
+        self.heads[priority.index()].close();
+    }
+
     /// The front of the ring for `priority`, if one is published, without taking it.
     pub fn peek_from(&self, priority: Priority) -> Option<Entry> {
         self.heads[priority.index()].peek().map(Entry::from_bits)

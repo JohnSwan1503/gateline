@@ -166,7 +166,7 @@ fn a_second_waiter_puts_both_in_the_schedulers_hands_in_the_order_they_came() {
     let Poll::Ready(Ok(permit)) = first.poll(&mut cx()) else {
         panic!("granted")
     };
-    assert!(permit.queued(), "by the scheduler");
+    assert!(!permit.queued(), "by the scheduler, bare");
     drop(permit);
     tick(&mut scheduler);
     let Poll::Ready(Ok(permit)) = second.poll(&mut cx()) else {
@@ -263,7 +263,11 @@ fn a_waiter_that_gives_up_as_it_is_claimed_is_finished_by_the_hander() {
         "given up, and not its caller's to free"
     );
     assert!(
-        !shared.requests.get(index).grant().hand(held.slot()),
+        !shared
+            .requests
+            .get(index)
+            .grant()
+            .hand(shared.requests.get(index).waker(), held.slot()),
         "gone"
     );
     finish(shared, index);
@@ -273,26 +277,22 @@ fn a_waiter_that_gives_up_as_it_is_claimed_is_finished_by_the_hander() {
 }
 
 /// A slot goes on with the weight it was taken with. A waiter that asks another weight is not
-/// handed it: the slot goes back, the give-back notifies the scheduler, and the tick it brings
-/// hands the waiter the slot, with no group, since nothing else waits.
+/// handed it as it is: the slot goes back, and is taken again for the waiter, at the waiter's
+/// weight, by whoever gave it back. Nothing else waits, so there is nothing to order, and no tick.
 #[test]
-fn a_waiter_of_another_weight_is_handed_the_slot_by_the_tick_the_give_back_brings() {
-    let (pool, mut scheduler) = pool(1);
+fn a_waiter_of_another_weight_is_handed_the_slot_taken_afresh() {
+    let (pool, _scheduler) = pool(1);
     let held = fast(&pool, Profile::write());
     let mut heavy = pool.acquire_weighted(Profile::write(), 3);
     assert!(heavy.poll(&mut cx()).is_pending());
     assert_eq!(sole_waiter(&pool), heavy.index());
     drop(held);
-    assert_eq!(pool.status().busy(), 0, "not handed: given back");
-    assert_eq!(sole_waiter(&pool), heavy.index(), "still there");
-    assert!(pool.park_state().is_notified(), "so the scheduler is told");
-    tick(&mut scheduler);
     assert_eq!(sole_waiter(&pool), 0);
-    assert_eq!(scheduler.waiting(), 0, "never attached");
+    assert!(!pool.park_state().is_notified(), "nothing to decide");
     let Poll::Ready(Ok(permit)) = heavy.poll(&mut cx()) else {
         panic!("handed the slot")
     };
-    assert!(!permit.queued(), "by the scheduler, and with no group");
+    assert!(!permit.queued(), "with no group");
     assert_eq!(pool.status().weight(), 3);
     drop(permit);
     assert_eq!(pool.status(), crate::status::PoolStatus::new(1));
@@ -337,16 +337,11 @@ fn a_waiter_the_slot_would_not_let_through_is_not_handed_it() {
     assert_eq!(scheduler.waiting(), 0);
     assert!(third.poll(&mut cx()).is_pending());
     drop(second);
-    assert_eq!(
-        pool.status().busy(),
-        0,
-        "of another weight: given back again"
-    );
-    tick(&mut scheduler);
+    assert_eq!(pool.status().weight(), 3, "taken afresh, at its own weight");
     let Poll::Ready(Ok(permit)) = third.poll(&mut cx()) else {
         panic!("under the weight limit again")
     };
-    assert!(!permit.queued(), "handed the slot by the tick");
+    assert!(!permit.queued(), "handed the slot with no tick");
     drop(permit);
     assert_eq!(pool.status(), crate::status::PoolStatus::new(3));
     assert!(nothing_claimed(&pool));
@@ -708,7 +703,7 @@ fn an_acquire_pushed_behind_a_sole_waiter_does_not_pass_it() {
     let Poll::Ready(Ok(permit)) = heavy.poll(&mut cx()) else {
         panic!("granted")
     };
-    assert!(permit.queued(), "attached, one of two");
+    assert!(!permit.queued(), "attached, one of two, and handed it bare");
     drop(permit);
     tick(&mut scheduler);
     let Poll::Ready(Ok(permit)) = light.poll(&mut cx()) else {
@@ -749,7 +744,7 @@ fn an_acquire_that_is_all_that_waits_under_a_raised_floor_is_attached() {
     let Poll::Ready(Ok(permit)) = acquire.poll(&mut cx()) else {
         panic!("the floor is down")
     };
-    assert!(permit.queued(), "a group, as it was attached");
+    assert!(!permit.queued(), "bare, though it was attached");
     drop(permit);
     tick(&mut scheduler);
     assert_eq!(pool.status(), crate::status::PoolStatus::new(2));
@@ -757,9 +752,9 @@ fn an_acquire_that_is_all_that_waits_under_a_raised_floor_is_attached() {
 }
 
 /// A pool with one waiter at a time comes to rest on slots handed from hand to hand, whatever
-/// went before. Two wait at once and the scheduler attaches both, in groups; when one is left,
-/// it is granted its group; and the next acquire the scheduler has to itself gets a slot with
-/// no group, after which nothing notifies the scheduler.
+/// went before. Two wait at once and the scheduler attaches both, and puts them in line; once
+/// they have been served and a tick has cleared their rank's mark, the next to wait is the sole
+/// waiter, and nothing notifies the scheduler.
 #[test]
 fn one_waiter_at_a_time_comes_to_rest_on_slots_handed_on() {
     let (pool, mut scheduler) = pool(1);
@@ -769,33 +764,19 @@ fn one_waiter_at_a_time_comes_to_rest_on_slots_handed_on() {
     tick(&mut scheduler);
     assert_eq!(scheduler.waiting(), 2, "two at once: attached");
     drop(held);
-    tick(&mut scheduler);
     let Poll::Ready(Ok(permit)) = first.poll(&mut cx()) else {
-        panic!("granted")
-    };
-    assert!(permit.queued(), "a group");
-    drop(permit);
-    tick(&mut scheduler);
-    let Poll::Ready(Ok(group)) = second.poll(&mut cx()) else {
-        panic!("granted")
-    };
-    assert!(group.queued(), "a group");
-    assert_eq!(scheduler.waiting(), 0, "and nothing waits");
-
-    // One waiter from here on. It waits as the sole waiter, behind a slot held in a group.
-    let mut third = waiting(&pool, Profile::write());
-    assert_eq!(sole_waiter(&pool), third.index());
-    drop(group);
-    assert!(
-        pool.park_state().is_notified(),
-        "a group is the scheduler's to retire"
-    );
-    tick(&mut scheduler);
-    let Poll::Ready(Ok(mut permit)) = third.poll(&mut cx()) else {
         panic!("handed the slot")
     };
-    assert!(!permit.queued(), "with no group: the only thing waiting");
-    assert_eq!(scheduler.waiting(), 0);
+    drop(permit);
+    let Poll::Ready(Ok(permit)) = second.poll(&mut cx()) else {
+        panic!("handed the slot")
+    };
+    drop(permit);
+    assert!(!pool.park_state().is_notified(), "nobody waits");
+    assert_eq!(pool.status().queued(), 0, "nor is anything marked");
+    let Poll::Ready(Ok(mut permit)) = pool.acquire(Profile::write()).poll(&mut cx()) else {
+        panic!("room")
+    };
 
     // And from then on the slot goes from hand to hand, and the scheduler sleeps.
     for _ in 0..4 {
@@ -929,10 +910,10 @@ fn an_acquire_that_has_queued_is_not_passed_by_one_that_comes_after_it() {
     assert!(nothing_claimed(&pool));
 }
 
-/// Two acquires that both wait with the scheduler do not keep each other there. Whoever gives
-/// the slot up and asks again queues behind the one that waits, and the tick that follows
-/// settles that one first: the newcomer is then all that waits, and is left in the sole
-/// waiter's place, where slots are handed on with no tick.
+/// Two acquires that both wait with the scheduler do not keep each other there. They stand in
+/// line, and whoever gives the slot up hands it along. Whoever asks again queues behind the one
+/// that waits, which has the slot by then; the tick that follows finds the newcomer all that
+/// waits, and leaves it in the sole waiter's place, where slots are handed on with no tick.
 #[test]
 fn two_acquires_with_the_scheduler_come_back_to_slots_handed_on() {
     let (pool, mut scheduler) = pool(1);
@@ -948,15 +929,15 @@ fn two_acquires_with_the_scheduler_come_back_to_slots_handed_on() {
     let Poll::Ready(Ok(permit)) = first.poll(&mut cx()) else {
         panic!("granted")
     };
-    assert!(permit.queued(), "through a group");
+    assert!(!permit.queued(), "along the line, with no group");
     assert_eq!(
         scheduler.waiting(),
         1,
         "and the second waits, with the scheduler"
     );
 
-    // The first gives the slot up and asks again at once: the second's rank is marked, so it
-    // queues behind, before any tick.
+    // The first gives the slot up, which goes along the line to the second, and asks again at
+    // once: the second's rank is marked, so it queues behind, before any tick.
     drop(permit);
     let mut again = waiting(&pool, Profile::write());
     assert_eq!(pool.shared().queue.len(), 1, "pushed");
@@ -964,7 +945,10 @@ fn two_acquires_with_the_scheduler_come_back_to_slots_handed_on() {
         panic!("{dispatch:?}: acquires are not dispatched")
     });
     scheduler.try_park();
-    assert_eq!(ticked.dispatched, 1, "the one that waited, counted");
+    assert_eq!(
+        ticked.dispatched, 0,
+        "the one that waited had the slot already, from whoever gave it up"
+    );
     let Poll::Ready(Ok(permit)) = second.poll(&mut cx()) else {
         panic!("granted, ahead of the one that came after it")
     };
@@ -1145,7 +1129,7 @@ fn a_batch_that_lingers_is_not_sent_off_for_an_acquire_popped_behind_it() {
     let Poll::Ready(Ok(permit)) = acquire.poll(&mut cx()) else {
         panic!("granted: the batch lingers")
     };
-    assert!(permit.queued(), "attached, one of two");
+    assert!(!permit.queued(), "attached, one of two, and handed it bare");
     assert!(batch.poll(&mut cx()).is_pending(), "still open, to grow");
     assert_eq!(scheduler.waiting(), 1);
 }

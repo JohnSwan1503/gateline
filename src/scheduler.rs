@@ -140,6 +140,10 @@ use crate::{
         PoolStatus,
         queued_bit,
     },
+    sync::{
+        Ordering,
+        fence,
+    },
 };
 
 /// How many times a tick looks for a slot for an acquire that is all that waits, before it
@@ -292,6 +296,9 @@ struct GroupInfo {
     exclusive: bool,
     /// The leader's caller runs the group: its dispatch is granted to it, not dispatched.
     caller_runs: bool,
+    /// The leader is an acquire: it wants a slot and nothing more, and nobody joins it. Under a
+    /// driver the group is only its place in the queue, and is forgotten as it has its slot.
+    bare: bool,
     /// The dispatch as it was sent, for a group that is retried or ended after its leader went
     /// away.
     sent: Option<Dispatch>,
@@ -331,6 +338,9 @@ enum RunBy {
 enum Attempt {
     /// It started: hand it over, to whoever runs it.
     Dispatched(Dispatch, RunBy),
+    /// It was the place of an acquire, and is forgotten: hand the request at `index` this slot,
+    /// taken with this weight.
+    Handed { index: u16, slot: u16, weight: u16 },
     /// It cannot take a slot now, and waits.
     Blocked,
     /// Best-effort work with no room: reject it.
@@ -439,6 +449,17 @@ pub struct Scheduler<Req, Res> {
     /// `follow_flight`. Read only for a promotion of such a request, which only a request the
     /// scheduler attached can have.
     following: Vec<u16>,
+    /// The rank whose first groups are in [the line](crate::acquire#the-line), while this
+    /// scheduler has it open.
+    lined: Option<Priority>,
+    /// How many times this scheduler has opened the line.
+    openings: u64,
+    /// Which ranks' rings are open, while this scheduler does not pop them; see
+    /// [the line](crate::acquire#the-line).
+    opened: u8,
+    /// How many of the line's groups are forgotten already, since their acquires were handed
+    /// their slots.
+    settled: usize,
 }
 
 impl<Req, Res> Scheduler<Req, Res> {
@@ -491,6 +512,10 @@ impl<Req, Res> Scheduler<Req, Res> {
             adopted: vec![0; requests + 1],
             leading: vec![0; requests + 1],
             following: vec![0; requests + 1],
+            lined: None,
+            openings: 0,
+            settled: 0,
+            opened: 0,
             policy,
         }
     }
@@ -544,10 +569,19 @@ impl<Req, Res> Scheduler<Req, Res> {
         let before = did();
         self.shared.park_state.begin_tick();
         (self.held, self.served) = (0, 0);
+        if !self.close_rings() {
+            // Pairs with the fence of an acquire that waits by its rank's mark; see
+            // `acquire::rests_on_mark`. The closing has one of its own.
+            fence(Ordering::SeqCst);
+        }
+        self.look_along_line();
         self.close_batches();
         self.publish_policy();
         self.retire();
+        // The line stays open until here, so that slots go on from hand to hand while the
+        // scheduler attaches whoever goes in it next.
         self.attach_queued(&mut now);
+        self.close_line();
         let (dispatched, next) = self.dispatch_waiting(&mut now, dispatch);
         let dispatched = dispatched + core::mem::take(&mut self.early);
         self.publish_tight();
@@ -773,7 +807,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             if done.key != 0 && self.open.remove(done.key, group) {
                 self.shared.flights.unreserve(done.key);
             }
-            self.shared.groups.release(group);
+            self.shared.groups.release_alone(group);
         }
         ended
     }
@@ -791,10 +825,10 @@ impl<Req, Res> Scheduler<Req, Res> {
     #[inline(never)]
     fn adopt(&mut self, leader: u16) -> u16 {
         probe!(Adopted);
+        // Every group has a leader, and no request leads two, so there is one for this leader.
+        let group = self.claim_group().expect("a group for every leader");
         let shared = &self.shared;
         let node = shared.requests.get(leader);
-        // Every group has a leader, and no request leads two, so there is one for this leader.
-        let group = shared.groups.claim().expect("a group for every leader");
         let (slot, runner) = node.grant().adopted_slot();
         let profile = reattach(node, group);
         shared
@@ -823,6 +857,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             started_at: Some(shared.epoch),
             exclusive: false,
             caller_runs: !runner,
+            bare: false,
             sent: Some(dispatch),
             flight: false,
             runs: false,
@@ -850,9 +885,9 @@ impl<Req, Res> Scheduler<Req, Res> {
     #[inline(never)]
     fn adopt_lost(&mut self, leader: u16) -> u16 {
         probe!(Adopted);
+        let group = self.claim_group().expect("a group for every leader");
         let shared = &self.shared;
         let node = shared.requests.get(leader);
-        let group = shared.groups.claim().expect("a group for every leader");
         let (slot, bypass) = node.grant().flight_lost();
         let (key, weight) = (node.key(), node.weight());
         let profile = reattach(node, group);
@@ -901,6 +936,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             started_at: Some(shared.at(left).unwrap_or(shared.epoch)),
             exclusive: false,
             caller_runs: true,
+            bare: false,
             sent: Some(Dispatch {
                 group,
                 slot,
@@ -1159,6 +1195,10 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// pass. And every tick takes the waiter, so nothing is attached in a tick before the one
     /// that attaches it.
     fn put_first(&mut self, priority: Priority, index: u16) {
+        if self.lined.is_some() {
+            // It wrote itself in and has yet to find its rank marked, behind whoever is in line.
+            return;
+        }
         let queue = &mut self.waiting[priority.index()];
         if let Some(&group) = queue.back()
             && self.groups[group as usize]
@@ -1175,7 +1215,174 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// clear.
     #[inline]
     fn quiet(&self) -> bool {
-        self.exclusive.is_none() && self.queued == 0 && self.waiting.iter().all(VecDeque::is_empty)
+        self.queued == 0 && self.nothing_waits()
+    }
+
+    /// Does nothing wait for a slot, and no exclusive job hold exclusive? Ranks may stand marked
+    /// all the same, for what waited until a moment ago.
+    #[inline]
+    fn nothing_waits(&self) -> bool {
+        self.exclusive.is_none() && self.waiting.iter().all(VecDeque::is_empty)
+    }
+
+    /// Nothing waits with this scheduler, and ranks stand marked: clear them. `true` if nothing was
+    /// pushed meanwhile that rests on one of those marks; see [`acquire::unmark`].
+    #[cold]
+    #[inline(never)]
+    fn clear_marks(&mut self) -> bool {
+        let stale = self.queued | self.shared.status.load().queued();
+        self.queued = 0;
+        stale == 0
+            || !acquire::unmark(&self.shared.status, stale, |priority| {
+                self.consumer.peek_from(priority).is_some()
+            })
+    }
+
+    /// Close the line, if it is open, before a slot is given to anybody here: the groups of the
+    /// acquires that were handed their slots are forgotten, from the front of their rank's
+    /// queue, and the rest wait there as they did. One swap.
+    #[inline]
+    fn close_line(&mut self) {
+        if self.lined.is_some() {
+            let claimed = self.shared.line.close();
+            self.settle_line(claimed);
+            self.lined = None;
+            self.settled = 0;
+        }
+    }
+
+    /// Close the rings that are open, before anything is popped, and look at the marks again: while
+    /// a ring was open, whoever gave a slot back to nobody cleared them. One `fetch_and` each, a
+    /// fence and a load. `true` if any was open.
+    ///
+    /// The fence pairs with that of whoever clears them, `acquire::give_back_unmarked`: either
+    /// this finds them gone, or that finds the ring closed, and puts them back.
+    #[inline]
+    fn close_rings(&mut self) -> bool {
+        if self.opened == 0 {
+            return false;
+        }
+        for priority in [Priority::Critical, Priority::Interactive] {
+            if self.opened & queued_bit(priority) != 0 {
+                self.consumer.close(priority);
+            }
+        }
+        self.opened = 0;
+        fence(Ordering::SeqCst);
+        self.queued = self.shared.status.load().queued();
+        true
+    }
+
+    /// As a tick begins: forget whoever has been handed a slot along the line since the last, and
+    /// close it if that was everyone. One load.
+    #[inline]
+    fn look_along_line(&mut self) {
+        let Some(priority) = self.lined else {
+            return;
+        };
+        let claimed = self.shared.line.claimed();
+        self.settle_line(claimed);
+        if self.waiting[priority.index()].is_empty() {
+            self.close_line();
+        }
+    }
+
+    /// `claimed` of the line's acquires have been handed their slots by now: forget the groups of
+    /// those not forgotten yet.
+    #[inline]
+    fn settle_line(&mut self, claimed: usize) {
+        let Some(priority) = self.lined else {
+            return;
+        };
+        for _ in self.settled..claimed {
+            let group = self.waiting[priority.index()]
+                .pop_front()
+                .expect("the line is the front of its rank's queue");
+            self.forget(group);
+        }
+        self.settled = claimed;
+    }
+
+    /// Claim a group. There is one for every request, and an acquire handed its slot along the line
+    /// may have asked again already, while the group that kept its place still stands: so if none
+    /// is free, those are forgotten first.
+    #[inline]
+    fn claim_group(&mut self) -> Option<u16> {
+        if let Some(group) = self.shared.groups.claim_alone() {
+            return Some(group);
+        }
+        let claimed = self.shared.line.claimed();
+        self.settle_line(claimed);
+        self.shared.groups.claim_alone()
+    }
+
+    /// Forget `group`, the place an acquire kept in the queue: its request is somebody else's to
+    /// see through, or has been. Nobody else ever knew of the group.
+    #[inline]
+    fn forget(&mut self, group: u16) {
+        let gone = self.groups[usize::from(group)]
+            .take()
+            .expect("a waiting group stands");
+        debug_assert!(gone.bare && gone.started_at.is_none());
+        self.counters.waits_no_longer(gone.priority);
+        self.shared.groups.release_alone(group);
+    }
+
+    /// Open the line, as a tick ends with work left waiting: the acquires at the front of the most
+    /// urgent rank that waits, in order, for whoever gives a slot back to hand it to. As far as
+    /// they go: up to the first group that is anything but an acquire of the same weight.
+    ///
+    /// `overdue` says that background work goes before interactive work for now, and waits: then
+    /// the next slot is not the line's. Nor is there a line while an exclusive job drains or
+    /// runs.
+    #[inline]
+    fn open_line(&mut self, overdue: bool) {
+        if overdue || self.exclusive.is_some() || self.shared.clock.get().is_none() {
+            return;
+        }
+        let Some(priority) = [Priority::Critical, Priority::Interactive]
+            .into_iter()
+            .find(|priority| !self.waiting[priority.index()].is_empty())
+        else {
+            return;
+        };
+        let line = &self.shared.line;
+        let (mut end, mut weight) = (0, 0);
+        for &group in self.waiting[priority.index()].iter().take(line.capacity()) {
+            let Some(info) = self.live(group, priority).filter(|info| info.bare) else {
+                break;
+            };
+            let weighs = self.shared.requests.get(info.leader).weight();
+            if end == 0 {
+                weight = weighs;
+            } else if weighs != weight {
+                break;
+            }
+            line.put(end, info.leader);
+            end += 1;
+        }
+        if end == 0 {
+            return;
+        }
+        // Whoever is handed a slot in line has nobody of its rank before it, and the ring behind
+        // the line holds whoever comes next: as long as the line takes in all that wait here.
+        let goes_on = end == self.waiting[priority.index()].len();
+        self.openings += 1;
+        line.open(end, priority, weight, goes_on, self.openings);
+        self.lined = Some(priority);
+        for rank in [Priority::Critical, Priority::Interactive] {
+            if self.waiting[rank.index()].is_empty() || rank == priority && goes_on {
+                self.consumer.open(rank);
+                self.opened |= queued_bit(rank);
+            }
+        }
+        // What was pushed since this tick looked may come before the line. Then there is
+        // another tick to come at once, and that one opens it; see `Shared::notify_pushed`.
+        fence(Ordering::SeqCst);
+        if self.shared.park_state.is_notified() {
+            self.close_rings();
+            self.close_line();
+        }
     }
 
     /// Is the request `entry` names, popped or adopted at `priority`, an acquire or the leader
@@ -1217,9 +1424,15 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// `behind` to be attached in its turn. With more to attach the acquire would not be left
     /// in the place, and the pass sends the group as soon.
     ///
-    /// The rank that group was marked at stays marked until the pass ends, with nothing
-    /// waiting there any more: `served` says so, to `settle_sole`, which asks this of an
-    /// acquire popped while something waits. Out of line.
+    /// The rank that group was marked at stays marked, with nothing waiting there any more:
+    /// `served` says so, to `settle_sole`, which asks this of an acquire popped while something
+    /// waits, and clears the marks before it looks for a slot.
+    ///
+    /// Not while [the line](crate::acquire#the-line) is open: the one group that waits is in
+    /// it then, and whoever gives a slot back may be handing it that slot at this instant. A
+    /// tick gives nobody in line a slot before it has closed the line, and this is before
+    /// that; the acquire is attached behind the group, and goes into the line the tick opens
+    /// next. Out of line.
     #[cold]
     #[inline(never)]
     fn serve_one_ahead(
@@ -1229,7 +1442,10 @@ impl<Req, Res> Scheduler<Req, Res> {
         behind: &mut Option<(Priority, Entry)>,
         now: &mut Now<'_>,
     ) -> bool {
-        if self.exclusive.is_some() || self.waiting() != 1 || self.shared.sole_waiter.waiter() != 0
+        if self.exclusive.is_some()
+            || self.lined.is_some()
+            || self.waiting() != 1
+            || self.shared.sole_waiter.waiter() != 0
         {
             return false;
         }
@@ -1268,6 +1484,20 @@ impl<Req, Res> Scheduler<Req, Res> {
                     unreachable!("{work:?}: its caller runs it")
                 });
             }
+            // An acquire's own place in the queue, forgotten as it has its slot.
+            Attempt::Handed {
+                index,
+                slot,
+                weight,
+            } => {
+                probe!(Dispatched);
+                if !hand_slot(&self.shared, index, slot) {
+                    // Its caller gave up first, and it is finished: the slot goes back, for
+                    // the acquire behind it to take.
+                    self.shared.slots.release(slot);
+                    self.shared.status.release(weight);
+                }
+            }
             Attempt::Reject | Attempt::Blocked => {
                 self.waiting[ahead.index()].push_front(group);
                 return false;
@@ -1287,8 +1517,10 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// its slot back, or on, without the scheduler. So a pool with one waiter at a time comes
     /// to rest there whatever went before, and the scheduler sleeps.
     ///
-    /// Only if nothing waits with the scheduler ([`quiet`](Scheduler::quiet)), or one group
-    /// did that has just gone ([`serve_one_ahead`](Scheduler::serve_one_ahead)). That is asked
+    /// Only if nothing waits with the scheduler ([`nothing_waits`](Scheduler::nothing_waits)),
+    /// or one group did that has just gone ([`serve_one_ahead`](Scheduler::serve_one_ahead)).
+    /// Ranks may stand marked all the same, for whoever waited until a moment ago, in line or
+    /// in a group: those marks are cleared here, before the look for a slot. That is asked
     /// here and not where the entry is popped, so the loop that attaches is as it would be
     /// without it. And only if nothing else is to be attached in this tick: one more entry is
     /// popped to see, and waits in `behind` while the acquire is attached first, in the order
@@ -1324,7 +1556,8 @@ impl<Req, Res> Scheduler<Req, Res> {
     ) -> bool {
         // Alone, or behind one group that goes now. That is not asked of the waiter adopted
         // from the sole waiter's place, which came before whatever waits.
-        if !self.quiet() && (adopted || !self.serve_one_ahead(priority, left, behind, now)) {
+        if !self.nothing_waits() && (adopted || !self.serve_one_ahead(priority, left, behind, now))
+        {
             return false;
         }
         if behind.is_none() {
@@ -1347,7 +1580,12 @@ impl<Req, Res> Scheduler<Req, Res> {
         {
             return false;
         }
-        let weight = node.weight();
+        // The marks of whoever waited before would keep it out of the place, and whoever gives a
+        // slot back from handing it on.
+        if !self.clear_marks() {
+            return false;
+        }
+        let weight = self.shared.requests.get(entry.index).weight();
         let limit = self.policy.limit(priority);
         for _ in 0..LOOKS {
             let rejected = match self.shared.status.take(priority, weight, limit) {
@@ -1563,7 +1801,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                 }
             }
         }
-        let Some(group) = self.shared.groups.claim() else {
+        let Some(group) = self.claim_group() else {
             if reserved {
                 self.shared.flights.unreserve(key);
             }
@@ -1578,10 +1816,16 @@ impl<Req, Res> Scheduler<Req, Res> {
             if reserved {
                 self.shared.flights.unreserve(key);
             }
-            self.shared.groups.release(group);
+            self.shared.groups.release_alone(group);
             reject(&self.shared, index);
             return;
         }
+        // Under a driver, as for every dispatch made without the scheduler: one ticked by hand
+        // decides everything itself, and hands every acquire a group.
+        let bare = caller_runs
+            && !matches!(profile.access(), Access::Exclusive)
+            && self.shared.requests.get(index).grant().bare()
+            && self.shared.clock.get().is_some();
         let timed = profile.priority() == Priority::Background
             || (self.policy.batch_linger != Duration::ZERO && open.batches());
         self.groups[group as usize] = Some(GroupInfo {
@@ -1595,6 +1839,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             started_at: None,
             exclusive: matches!(profile.access(), Access::Exclusive),
             caller_runs,
+            bare,
             sent: None,
             flight: false,
             runs: false,
@@ -1646,16 +1891,16 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// [`hand_flight`]: Scheduler::hand_flight
     #[inline(never)]
     fn lead_flight(&mut self, index: u16, word: Request) {
+        let group = self.claim_group().expect("a group for every leader");
         let shared = &self.shared;
         let node = shared.requests.get(index);
-        let group = shared.groups.claim().expect("a group for every leader");
         shared
             .groups
             .get(group)
             .reset(Group::new(Sharing::Unshared, node.weight()));
         if !attach_word(shared, index, word, Role::Leader, group) {
             // Cancelled at this instant.
-            shared.groups.release(group);
+            shared.groups.release_alone(group);
             self.abandon(index);
             reject(&self.shared, index);
             return;
@@ -1680,6 +1925,7 @@ impl<Req, Res> Scheduler<Req, Res> {
             started_at: None,
             exclusive: false,
             caller_runs: true,
+            bare: false,
             sent: None,
             flight: true,
             runs: false,
@@ -1833,7 +2079,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         self.leading[usize::from(leader)] = 0;
         let shared = &self.shared;
         let weight = shared.groups.get(group).finish().weight();
-        shared.groups.release(group);
+        shared.groups.release_alone(group);
         let node = shared.requests.get(leader);
         let key = node.key();
         // The leader of no group again, as a caller that leads at once is.
@@ -2174,7 +2420,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                     // rejecting the work. An acquirer stopped between its add and its undo for
                     // longer still rejects it.
                     Attempt::Reject => true,
-                    Attempt::Dispatched(..) => false,
+                    Attempt::Dispatched(..) | Attempt::Handed { .. } => false,
                 };
                 if again {
                     attempt = self.attempt(group, priority, exclusive_active, now);
@@ -2190,6 +2436,24 @@ impl<Req, Res> Scheduler<Req, Res> {
                         // Overdue background work that goes while interactive work waits
                         // went ahead of it. Not asked of a flight above: none waits as
                         // background work ([`leads_flights`](Scheduler::leads_flights)).
+                        if overdue_here {
+                            self.counters.overdue_went();
+                        }
+                    }
+                    Attempt::Handed {
+                        index,
+                        slot,
+                        weight,
+                    } => {
+                        probe!(Dispatched);
+                        if !hand_slot(&self.shared, index, slot) {
+                            // Its caller gave up first, and it is finished: the slot goes back,
+                            // and a group passed over in this tick may want it.
+                            self.shared.slots.release(slot);
+                            self.shared.status.release(weight);
+                            self.shared.park_state.notify();
+                        }
+                        dispatched += 1;
                         if overdue_here {
                             self.counters.overdue_went();
                         }
@@ -2230,6 +2494,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                 sooner(&mut next, self.shared.at(deadline));
             }
         }
+        self.open_line(overdue && !self.waiting[Priority::Background.index()].is_empty());
         (dispatched, next)
     }
 
@@ -2501,6 +2766,24 @@ impl<Req, Res> Scheduler<Req, Res> {
             }
         };
         match taken {
+            // An acquire leads no group anybody joins, so its slot is handed to it bare, and it
+            // gives the slot back, or on, without the scheduler.
+            Ok(false)
+                if self.groups[group as usize]
+                    .as_ref()
+                    .is_some_and(|info| info.bare) =>
+            {
+                let Some(slot) = self.shared.slots.claim() else {
+                    self.shared.status.release(weight);
+                    return Attempt::Blocked;
+                };
+                self.forget(group);
+                Attempt::Handed {
+                    index: leader,
+                    slot,
+                    weight,
+                }
+            }
             Ok(bypass) => match self.start_group(group, now, false, bypass) {
                 Some((dispatch, runs)) => Attempt::Dispatched(dispatch, runs),
                 None => {
@@ -2670,7 +2953,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         if gone.key != 0 && self.open.remove(gone.key, group) {
             self.shared.flights.unreserve(gone.key);
         }
-        self.shared.groups.release(group);
+        self.shared.groups.release_alone(group);
     }
 }
 
@@ -2692,9 +2975,17 @@ fn hand_over<Req, Res>(
     // The leader is in the group and not finished, so its index is claimed and its grant word
     // is this claim's.
     let node = shared.requests.get(work.leader);
-    if node.grant().grant(&work) {
+    let there = if node.grant().bare() {
+        node.grant().grant_bare(node.waker(), &work)
+    } else {
+        let there = node.grant().grant(&work);
+        if there {
+            node.wake();
+        }
+        there
+    };
+    if there {
         probe!(WakeGrant);
-        node.wake();
     } else {
         complete(shared, &work, Notifier::Waits);
     }

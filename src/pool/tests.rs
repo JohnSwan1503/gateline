@@ -3499,11 +3499,9 @@ fn a_permit_given_back_notifies_the_scheduler_for_a_submission_that_marked_its_r
     let mut behind = pool.acquire(Profile::write());
     assert!(Pin::new(&mut behind).poll(&mut cx).is_pending());
     assert!(
-        scheduler.notified(),
-        "an acquire behind a marked rank is the scheduler's"
+        !scheduler.notified(),
+        "nor is there anything to decide for it until a slot is back"
     );
-    assert!(tick(&mut scheduler, Instant::now()).is_empty());
-    assert!(scheduler.try_park());
 
     drop(permit);
     assert!(scheduler.notified(), "the give-back finds the mark");

@@ -4694,9 +4694,16 @@ mod loom_tests {
     /// it, or is granted it; or the scheduler holds it and a release notifies the scheduler for it;
     /// or the scheduler is told of it and does not sleep. Never asleep beside a waiter and a
     /// free slot.
+    ///
+    /// Bounded at seven preemptions. Three threads, and since the line an acquire may cross the
+    /// sole waiter's place more than once and looks before it takes: unbounded, this model ran
+    /// for over 70 minutes of one core without an end, where it took six before the line. One
+    /// second at three preemptions, 41 at five, 145 at six, 430 at seven.
     #[test]
     fn loom_a_waiter_of_one_a_give_back_and_a_tick_strand_nobody() {
-        loom::model(|| {
+        let mut model = loom::model::Builder::new();
+        model.preemption_bound = model.preemption_bound.or(Some(7));
+        model.check(|| {
             let words = Words::new();
             let holder = {
                 let words = Arc::clone(&words);

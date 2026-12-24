@@ -610,3 +610,77 @@ fn a_caller_looks_before_it_takes_only_while_the_pool_has_just_been_full() {
     assert!(!line.was_full());
     at_rest(&pool, 3);
 }
+
+/// There is a group for every request, and one more for every slot. But the group that keeps an
+/// acquire's place in line stands until the scheduler next looks along the line, and by then the
+/// acquire may have had its slot, given it up and asked again, with a request that is counted
+/// once and a second group to find. A tick that finds none free forgets the groups of those
+/// who have been handed their slots first (`Scheduler::claim_group`), and rejects nobody.
+///
+/// The tick is made to meet that as it stands: background work is timed, so the tick that
+/// attaches it reads its clock, once, after its look along the line and before it pops whatever
+/// comes next; and here the clock is where both in line have the slot in turn and two more ask.
+#[test]
+fn who_asks_again_finds_a_group_though_the_one_that_kept_its_place_in_line_still_stands() {
+    use core::cell::{
+        Cell,
+        RefCell,
+    };
+
+    // One slot and three requests: four groups.
+    let (pool, mut scheduler) = pool_with(Policy::for_slots(1), 1, 3);
+    let held = permit(&mut pool.acquire(Profile::write()));
+    let first = waiting(&pool, Profile::write());
+    let second = waiting(&pool, Profile::write());
+    tick(&mut scheduler);
+    assert_eq!(in_line(&pool), 2);
+    let mut background = waiting(&pool, Profile::background());
+
+    let held = RefCell::new(Some(held));
+    let line = RefCell::new((first, second));
+    let again = RefCell::new(Vec::new());
+    let read = Cell::new(false);
+    scheduler.tick(
+        || {
+            if !read.replace(true) {
+                // The background work has the third group. Both in line are handed the slot,
+                // one from the other, and their two groups stand; two more ask, with the two
+                // requests that freed, and all three are claimed again.
+                drop(held.borrow_mut().take());
+                let (first, second) = &mut *line.borrow_mut();
+                drop(permit(first));
+                *held.borrow_mut() = Some(permit(second));
+                let mut again = again.borrow_mut();
+                again.push(waiting(&pool, Profile::write()));
+                again.push(waiting(&pool, Profile::write()));
+            }
+            Instant::now()
+        },
+        &mut |dispatch| panic!("{dispatch:?}: acquires are not dispatched"),
+    );
+    scheduler.try_park();
+    assert!(read.get(), "the tick read its clock");
+    let mut again = again.into_inner();
+    for (nth, acquire) in again.iter_mut().enumerate() {
+        assert!(
+            acquire.poll(&mut cx()).is_pending(),
+            "attached, and not rejected for want of a group: {nth}"
+        );
+    }
+    assert_eq!(
+        scheduler.waiting(),
+        3,
+        "the two that asked again, and the background work"
+    );
+
+    // And each has its turn.
+    drop(held.into_inner());
+    for acquire in &mut again {
+        drop(permit(acquire));
+    }
+    tick(&mut scheduler);
+    drop(permit(&mut background));
+    tick(&mut scheduler);
+    assert_eq!(scheduler.waiting(), 0);
+    at_rest(&pool, 1);
+}

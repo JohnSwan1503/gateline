@@ -20,8 +20,8 @@ Everything a caller holds (a permit, a ticket, a group leader) is a pointer plus
 
 ## Invariants
 
-- **Lock-free.** Neither the pool nor the scheduler takes a lock. The one exception is the optional `driver::tokio::spawn_combining` driver, which puts the scheduler behind a mutex so callers can run it themselves.
-- **Zero allocations after build.** Every table is sized by `Pool::new`. Tests count allocations and expect zero. A `DynamicPool` boxes a value only if it is larger than three words or aligned more strictly than a word.
+- **Lock-free.** Neither the pool nor the scheduler takes a lock while the pool is open. The one exception is the optional `driver::tokio::spawn_combining` driver, which puts the scheduler behind a mutex so callers can run it themselves. A closed pool keeps what is left of its scheduler behind a mutex too, which only a caller that notifies a closed pool takes.
+- **Zero allocations after build.** Every table is sized by `Pool::new`. Tests count allocations and expect zero. A `DynamicPool` boxes a value only if it is larger than three words or aligned more strictly than a word. Closing the pool boxes the scheduler's state, once.
 - **Runtime-agnostic core.** The core never sleeps, spawns, or reads a clock it was not handed. `Scheduler::tick` does one bounded round of work and returns when it next needs to run. A driver is the loop around it: `driver::spawn` on a thread, `driver::tokio::spawn` on a task. Tests call `tick` directly with a frozen clock.
 - **Zero dependencies** unless a feature is enabled.
 - **Responses are read in place.** Callers that share a run all read the same response, so it does not need to be `Clone`.
@@ -35,11 +35,12 @@ Everything a caller holds (a permit, a ticket, a group leader) is a pointer plus
 - **Runner work (`submit`):** the scheduler forms groups and passes each to a dispatch closure, which the driver calls.
 - **Exclusive job:** the scheduler stops admitting, drains what is running, runs the job alone, then reopens. The policy can let short critical work (a health check) bypass the drain.
 - **Shedding:** raising the floor holds lower priorities in the queue. In shedding mode the pool rejects them up front instead, without queueing.
+- **Closing:** dropping the `Scheduler` closes the pool for good. A driver drops it when it is stopped, when its runtime shuts down, or when its dispatch panics. Everything that waits is told `Closed`, and so is everything that asks afterwards, even if a slot is free. Work that already holds a slot finishes normally: the scheduler's state stays with the pool, and whoever notifies the closed pool (a runner completing, a permit coming back, a late request) runs one closed tick over it, which retires what has ended and rejects what has arrived. A closed pool costs an open one nothing on the fast path: the closed flag shares the byte that shedding already reads, and only paths that are about to wait look at it.
 - **Headroom:** lower priorities can use only part of the request table, so high-priority work always has room to queue.
 
 ## Testing
 
-- **loom** runs 64 models of how the atomic words can interleave.
+- **loom** runs 81 models of how the atomic words can interleave.
 - **Miri** runs the unit tests to cover the `unsafe` code: the payload and response cells (`src/handoff.rs`), the waker slots (`src/waker.rs`), and the type-erased values a `DynamicPool` carries (`src/erased.rs`). Every `unsafe` block documents what it relies on.
 - **Tests** drive the scheduler tick by tick, and run the drivers on real threads and a real runtime.
 - [`benches/study/README.md`](benches/study/README.md) lists what is not covered yet.

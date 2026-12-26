@@ -98,6 +98,8 @@ fn main() {
 
 All four share the same 8 slots and one queue order: priority first, then FIFO. Background work cannot starve: after a timeout it is promoted. Under overload, `pool.shed_below(Priority::Interactive)` rejects lower-priority work immediately instead of queueing it.
 
+Stopping the scheduler closes the pool. Whoever is waiting is told so (`Error::Closed`), and so is whoever asks afterwards; work that already holds a slot finishes as usual. The same happens if the scheduler's runtime shuts down or its dispatch panics, so no caller is left waiting on a scheduler that is gone.
+
 In a tower stack, `AdmitLayer` replaces `ConcurrencyLimitLayer`:
 
 ```rust

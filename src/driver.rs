@@ -12,6 +12,10 @@
 //! see [`spawn`]. The `tokio` module is the task one, behind the `tokio` feature: it never spins,
 //! and yields to the runtime by its cooperative budget.
 //!
+//! A driver owns the scheduler, and the scheduler goes when the driver does: stopped by its
+//! handle, dropped with the runtime its task ran on, or unwound by a dispatch that panicked.
+//! Then the pool is closed, and nobody is left waiting on it; see [`Scheduler`].
+//!
 //! The dispatch closure runs on the scheduler thread, inside `tick`. It must be cheap: hand
 //! the dispatch to a runner (a channel send, a task spawn) and return. A group performed
 //! there would stall every other caller's admission. The runner performs it, responds to its
@@ -301,8 +305,10 @@ fn nanos(duration: Duration) -> u64 {
 
 impl Handle {
     /// Ask the thread to stop. It returns at the end of the first tick after this that sends
-    /// nothing. Requests still waiting stay waiting. One store and one unpark; call it from
-    /// anywhere.
+    /// nothing, and the scheduler goes with it, which closes the pool: requests still waiting
+    /// are told so, and so is whoever asks after, [`Error::Closed`](crate::Error::Closed);
+    /// what holds a slot keeps it, and ends as ever. See [`Scheduler`]. One store and one
+    /// unpark; call it from anywhere.
     pub fn stop(&self) {
         self.control.stop.store(true, Ordering::Release);
         self.thread.thread().unpark();

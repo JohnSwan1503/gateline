@@ -167,6 +167,7 @@ fn held(name: &'static str, about: &'static str, count: u64, permits: usize) -> 
                                         // The request table is briefly full: retry.
                                         Err(Error::Full) => yield_now().await,
                                         Err(Error::Rejected) => panic!("nothing is shed"),
+                                        Err(Error::Closed) => panic!("the scheduler runs"),
                                     }
                                 };
                                 yield_now().await;

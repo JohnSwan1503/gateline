@@ -291,6 +291,8 @@ enum EnteredOwned<Res> {
     /// Whoever led gave no response: its service failed it, or it went away.
     NoResponse,
     Rejected,
+    /// The pool is closed.
+    Closed,
     /// The pool had no room for the request.
     Full,
 }
@@ -332,6 +334,7 @@ impl<Carried, Kept> ShareGuard<Carried, Kept> {
             }),
             Poll::Ready(Entered::NoResponse) => Poll::Ready(EnteredOwned::NoResponse),
             Poll::Ready(Entered::Rejected) => Poll::Ready(EnteredOwned::Rejected),
+            Poll::Ready(Entered::Closed) => Poll::Ready(EnteredOwned::Closed),
             Poll::Ready(Entered::Full) => Poll::Ready(EnteredOwned::Full),
         }
     }
@@ -453,6 +456,10 @@ where
                     EnteredOwned::Rejected => {
                         this.state.set(State::Done);
                         return Poll::Ready(Err(Error::Rejected));
+                    }
+                    EnteredOwned::Closed => {
+                        this.state.set(State::Done);
+                        return Poll::Ready(Err(Error::Closed));
                     }
                     EnteredOwned::Full => {
                         this.state.set(State::Done);

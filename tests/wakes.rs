@@ -132,6 +132,7 @@ fn park_caller(
                 }
                 Poll::Ready(Outcome::NoResponse) => panic!("no response"),
                 Poll::Ready(Outcome::Rejected) => panic!("rejected"),
+                Poll::Ready(Outcome::Closed) => panic!("the scheduler has not gone"),
                 Poll::Ready(Outcome::Full) => panic!("the pool had room"),
                 Poll::Pending => {
                     let start = Instant::now();

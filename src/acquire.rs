@@ -1881,7 +1881,14 @@ fn write_in<Req, Res>(
             word,
             0,
         ) {
-            Settled::SoleWaiter => return Wait::SoleWaiter,
+            Settled::SoleWaiter => {
+                // A pool closed as this wrote itself in has nobody to adopt it but the tick
+                // this brings: asked after the look `settle` made; see `Shared::close`.
+                if shared.is_closed() {
+                    shared.notify();
+                }
+                return Wait::SoleWaiter;
+            }
             // Taken back out, so the request is this caller's alone again, to free or to push.
             Settled::Room => match take(shared, profile, weight) {
                 Ok(slot) => return Wait::Took(slot),
@@ -3352,7 +3359,7 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
         }
         debug_assert!(word & REFUSED != 0, "nothing else resolves an acquire");
         free(shared, index);
-        Polled::Failed(Error::Rejected)
+        Polled::Failed(shared.refusal())
     }
 
     /// Polled with no slot taken and no request waiting: the pool was full when the permit was
@@ -3365,7 +3372,7 @@ impl<'a, Req, Res> Acquire<'a, Req, Res> {
     fn unqueued(&mut self) -> Polled {
         match core::mem::replace(&mut self.state, RawAcquire::RESOLVED).unqueued() {
             Unqueued::Full => Polled::Failed(Error::Full),
-            Unqueued::Rejected => Polled::Failed(Error::Rejected),
+            Unqueued::Rejected => Polled::Failed(self.pool.shared().refusal()),
             Unqueued::None => panic!("polled after it resolved"),
         }
     }
@@ -4479,6 +4486,153 @@ mod loom_tests {
     #[test]
     fn loom_marks_cleared_as_an_acquire_comes_and_the_scheduler_ticks_strand_nobody() {
         marks_cleared_as_an_acquire_comes(true);
+    }
+
+    /// The scheduler goes, and the pool closes, as an acquire that read it open comes to wait
+    /// for its one slot, which is held and does not come back: by the sole waiter's place
+    /// (`marked` and `occupied` both down), by its rank's mark (`marked`), or by a mark it
+    /// makes itself, the place being somebody else's (`occupied`). However the two cross,
+    /// the acquire is refused, once, and so is whoever stood in the place: by the tick the
+    /// scheduler makes as it goes, or by one the acquire makes in its place, having found
+    /// the pool closed once it waited and nobody to wake.
+    fn a_pool_closes_as_an_acquire_comes_to_wait(marked: bool, occupied: bool) {
+        /// `Shared::shed_floor`'s bit for a closed pool.
+        const SHUT: u8 = 1 << 7;
+        /// Somebody else's request, in the sole waiter's place.
+        const OTHER: u64 = 7 | 1 << 16 | 2 << 32 | 3 << 48;
+        loom::model(move || {
+            let limit = Limit::slots(1);
+            let held = PoolStatus::new(1).taken(1);
+            let words = Arc::new((
+                AtomicPoolStatus::new(if marked {
+                    held.with_queued(queued_bit(I))
+                } else {
+                    held
+                }),
+                crate::queue::AtomicParkState::new(),
+                PublishedPolicy::new([limit; 4], |_| true),
+                SoleWaiter::new(),
+                crate::sync::AtomicU8::new(0),
+                // How many requests were refused.
+                AtomicUsize::new(0),
+            ));
+            let (queue, consumer) = crate::queue::Queue::new(2);
+            let queue = Arc::new(queue);
+            let consumer = Arc::new(loom::sync::Mutex::new(consumer));
+            if occupied {
+                assert!(words.3.publish(OTHER));
+            }
+            // As under a driver that sleeps.
+            assert!(words.1.park());
+            // `Shared::tick_closed`, and `Core::tick_closed` for what there is here: whatever
+            // was pushed is refused, and whoever waits in the sole waiter's place; then the
+            // marks are cleared, and the ring looked at again.
+            let tick_closed = {
+                let (words, consumer) = (Arc::clone(&words), Arc::clone(&consumer));
+                move || {
+                    let (status, park_state, _, sole_waiter, _, refused) = &*words;
+                    let mut consumer = consumer.lock().unwrap();
+                    loop {
+                        park_state.begin_closed();
+                        fence(Ordering::SeqCst);
+                        while consumer.pop_from(I).is_some() {
+                            refused.fetch_add(1, Ordering::AcqRel);
+                        }
+                        if adopt(sole_waiter).is_some() {
+                            refused.fetch_add(1, Ordering::AcqRel);
+                        }
+                        let stale = status.load().queued();
+                        if stale != 0 && unmark(status, stale, |_| consumer.peek_from(I).is_some())
+                        {
+                            park_state.notify();
+                        }
+                        if park_state.park_closed() {
+                            return;
+                        }
+                    }
+                }
+            };
+            let comer = {
+                let (words, queue) = (Arc::clone(&words), Arc::clone(&queue));
+                let tick_closed = tick_closed.clone();
+                thread::spawn(move || {
+                    let (status, park_state, published, sole_waiter, shut, _) = &*words;
+                    let is_closed = || shut.load(Ordering::Relaxed) & SHUT != 0;
+                    let notify = || {
+                        if park_state.notify_closed() == Some(true) {
+                            tick_closed();
+                        }
+                    };
+                    // `wait_as_sole_waiter` and `write_in`, by a caller that read the pool
+                    // open: the policy takes its work, and the pool sheds nothing.
+                    if !status.load().awaited()
+                        && park_state.is_asleep()
+                        && settle(sole_waiter, status, published, WAITER, 0) == Settled::SoleWaiter
+                    {
+                        if is_closed() {
+                            notify();
+                        }
+                        return;
+                    }
+                    // `Shared::push_acquire`.
+                    let entry = Entry {
+                        index: 5,
+                        generation: 9,
+                    };
+                    let quiet = push_marked(
+                        Inbox {
+                            queue: &queue,
+                            park_state,
+                            status,
+                        },
+                        I,
+                        entry,
+                        true,
+                        || {
+                            rests_on_mark(status, I, limit)
+                                || (marks_quietly(park_state, status, I, limit) && !is_closed())
+                        },
+                    );
+                    if !quiet {
+                        notify();
+                    }
+                })
+            };
+            // `Shared::close`, and the tick the scheduler makes as it goes.
+            {
+                let (status, park_state, _, _, shut, _) = &*words;
+                shut.fetch_or(SHUT, Ordering::AcqRel);
+                park_state.close();
+                status.look();
+            }
+            tick_closed();
+            comer.join().unwrap();
+            let (status, park_state, _, sole_waiter, _, refused) = &*words;
+            assert_eq!(
+                refused.load(Ordering::Acquire),
+                1 + usize::from(occupied),
+                "whoever came to wait is refused, once"
+            );
+            assert_eq!(sole_waiter.waiter(), 0, "nobody waits in the place");
+            assert!(consumer.lock().unwrap().peek_from(I).is_none());
+            assert_eq!(status.load().queued(), 0, "no rank is left marked");
+            assert!(park_state.is_closed() && !park_state.is_asleep());
+        });
+    }
+
+    #[test]
+    fn loom_a_pool_that_closes_as_an_acquire_writes_itself_in_refuses_it() {
+        a_pool_closes_as_an_acquire_comes_to_wait(false, false);
+    }
+
+    #[test]
+    fn loom_a_pool_that_closes_as_an_acquire_rests_on_a_mark_refuses_it() {
+        a_pool_closes_as_an_acquire_comes_to_wait(true, false);
+    }
+
+    #[test]
+    fn loom_a_pool_that_closes_as_an_acquire_marks_its_rank_refuses_it() {
+        a_pool_closes_as_an_acquire_comes_to_wait(false, true);
     }
 
     /// The words a sole waiter, a give-back and the scheduler move between them, for a pool

@@ -115,6 +115,10 @@ const _: () = {
 /// ```
 pub struct AtomicParkState(AtomicU8);
 
+/// Above the state's two bits: the scheduler has gone, and the pool is closed; see
+/// [`AtomicParkState::close`]. Set once, and never cleared.
+const CLOSED: u8 = 0b100;
+
 impl AtomicParkState {
     pub fn new() -> AtomicParkState {
         AtomicParkState(AtomicU8::new(ParkState::Idle.discriminant()))
@@ -128,11 +132,59 @@ impl AtomicParkState {
     /// and nobody had notified it since: the caller wakes it.
     #[inline]
     pub fn notify(&self) -> bool {
-        let prior = ParkState::from_bits(
-            self.0
-                .fetch_or(ParkState::Notified.discriminant(), Ordering::AcqRel),
-        );
-        prior == ParkState::Parked
+        self.notify_closed().is_some()
+    }
+
+    /// [`notify`](AtomicParkState::notify), saying too whose wake it is. `None` if nobody is
+    /// to be woken. `Some(false)` if the scheduler was parked: the caller wakes it. And
+    /// `Some(true)` if the scheduler has gone, and nobody ticks in its place at this moment:
+    /// the caller does ([`close`](AtomicParkState::close)). The same one `fetch_or`, and one
+    /// test more of the word it returned, by a caller that has somebody to wake.
+    #[inline]
+    pub(crate) fn notify_closed(&self) -> Option<bool> {
+        let prior = self
+            .0
+            .fetch_or(ParkState::Notified.discriminant(), Ordering::AcqRel);
+        (ParkState::from_bits(prior) == ParkState::Parked).then_some(prior & CLOSED != 0)
+    }
+
+    /// The scheduler goes, and leaves the pool closed: one swap, to a state that is awake,
+    /// with nothing notified, and closed for good. From here the state is moved by
+    /// [`begin_closed`](AtomicParkState::begin_closed) and
+    /// [`park_closed`](AtomicParkState::park_closed) alone, which keep it closed, and by
+    /// whoever notifies.
+    ///
+    /// A closed pool has no scheduler to wake. Whoever notifies and finds the state parked
+    /// ticks in the scheduler's place, as [`notify_closed`](AtomicParkState::notify_closed)
+    /// tells it to, and parks the state again when it is done: so one caller ticks at a
+    /// time, and a notification that comes while it does brings it round again.
+    #[inline]
+    pub(crate) fn close(&self) {
+        self.0.swap(CLOSED, Ordering::AcqRel);
+    }
+
+    /// [`begin_tick`](AtomicParkState::begin_tick), for a tick made in the place of a
+    /// scheduler that has gone.
+    #[inline]
+    pub(crate) fn begin_closed(&self) {
+        self.0.swap(CLOSED, Ordering::AcqRel);
+    }
+
+    /// [`park`](AtomicParkState::park), after a tick made in the place of a scheduler that
+    /// has gone: `false` means a producer notified since the tick looked, and whoever ticked
+    /// ticks again.
+    #[inline]
+    pub(crate) fn park_closed(&self) -> bool {
+        let prior = self
+            .0
+            .fetch_or(ParkState::Parked.discriminant(), Ordering::AcqRel);
+        !ParkState::from_bits(prior).notified()
+    }
+
+    /// Has the scheduler gone? One load.
+    #[cfg(test)]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.load(Ordering::Acquire) & CLOSED != 0
     }
 
     /// The scheduler, having drained everything since its last look, is about to sleep. One
@@ -171,9 +223,12 @@ impl AtomicParkState {
     /// load and no write. Then no tick is under way, and every push that notified it before this
     /// was there for a tick that is over: the rings hold only what is being pushed now, or
     /// what stands behind a push not yet finished.
+    ///
+    /// Never of a pool whose scheduler has gone ([`close`](AtomicParkState::close)): nobody
+    /// waits unseen beside that.
     #[inline]
     pub fn is_asleep(&self) -> bool {
-        self.load() == ParkState::Parked
+        self.0.load(Ordering::Acquire) == ParkState::Parked.discriminant()
     }
 
     pub fn is_notified(&self) -> bool {

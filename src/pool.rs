@@ -96,6 +96,8 @@
 #[cfg(test)]
 mod alloc_tests;
 #[cfg(all(test, not(loom)))]
+mod closed_tests;
+#[cfg(all(test, not(loom)))]
 mod dynamic_tests;
 #[cfg(all(test, not(loom)))]
 mod headroom_tests;
@@ -125,7 +127,9 @@ use core::{
 use std::{
     sync::{
         Arc,
+        Mutex,
         OnceLock,
+        PoisonError,
     },
     time::{
         Duration,
@@ -168,6 +172,7 @@ use crate::{
     record::Records,
     request::State,
     scheduler::{
+        Core,
         Dispatch,
         Scheduler,
     },
@@ -244,7 +249,14 @@ pub struct Shared<Req, Res> {
     direct: OnceLock<Box<dyn Fn(Dispatch) + Send + Sync>>,
     /// The clock the driver ticks by, once it has handed it over; see [`Pool::hand_clock`].
     pub(crate) clock: OnceLock<fn() -> Instant>,
+    /// What the scheduler left as it went, once the pool is closed; see [`Shared::bury`].
+    /// Empty, and never locked, while there is a scheduler.
+    tomb: Mutex<Option<Box<Core<Req, Res>>>>,
 }
+
+/// In [`Shared::shed_floor`], above a priority's bits: the pool is closed, and sheds work of
+/// every priority, critical work too; see [`Shared::close`].
+const CLOSED: u8 = 1 << 7;
 
 /// What a submission asked for, less its payload, which is in its cell by the time the
 /// request is pushed.
@@ -404,7 +416,8 @@ impl<Req, Res> Shared<Req, Res> {
             |seen| self.waits_unseen(seen, profile, key),
             || batches && self.joined_open_batch(asked),
         );
-        if !quiet {
+        // A pool closed as this came to wait unseen has nobody to see it: see `close`.
+        if !quiet || self.is_closed() {
             self.notify_pushed(priority);
         }
     }
@@ -440,7 +453,14 @@ impl<Req, Res> Shared<Req, Res> {
                 !owed
                     && self.may_wait_unseen(profile)
                     && (acquire::rests_on_mark(&self.status, priority, limit)
-                        || acquire::marks_quietly(&self.park_state, &self.status, priority, limit))
+                        // A pool closed as this marked its rank has nobody to see it: asked
+                        // after the mark; see `close`.
+                        || (acquire::marks_quietly(
+                            &self.park_state,
+                            &self.status,
+                            priority,
+                            limit,
+                        ) && !self.is_closed()))
             },
         );
         if !quiet {
@@ -545,7 +565,96 @@ impl<Req, Res> Shared<Req, Res> {
     #[cold]
     #[inline(never)]
     fn below_floor(&self, priority: Priority) -> bool {
-        priority < self.status.load().floor()
+        self.is_closed() || priority < self.status.load().floor()
+    }
+
+    /// Has the scheduler gone, and left the pool closed? One load, of the byte that says
+    /// what the pool sheds, which a closed pool reads as everything: so a caller that finds
+    /// the pool sheds nothing has asked this already, and nobody asks it before a take.
+    #[inline]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.shed_floor.load(core::sync::atomic::Ordering::Relaxed) & CLOSED != 0
+    }
+
+    /// Why the pool refused a request, as its caller is told: [`Error::Closed`] of a pool
+    /// whose scheduler has gone, and [`Error::Rejected`] of any other. By whoever has a
+    /// refusal in hand already.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn refusal(&self) -> Error {
+        if self.is_closed() {
+            Error::Closed
+        } else {
+            Error::Rejected
+        }
+    }
+
+    /// The scheduler goes: close the pool to its callers, before the last look at what
+    /// waits. The byte that says everything is shed, so that whoever asks from here is
+    /// refused where it asks ([`Shared::is_shed`]); the park state, so that nobody waits
+    /// unseen beside a scheduler that sleeps, and whoever notifies ticks in its place
+    /// ([`Shared::tick_closed`]); and then a move on the pool status.
+    ///
+    /// That move is for a caller that was on its way to wait unseen as this came, by what
+    /// it had read before: one that marks its rank for itself, or one that writes itself in
+    /// as the sole waiter. Each makes a move on the pool status once it has pushed or
+    /// written, asks [`is_closed`](Shared::is_closed) after it, and notifies if the pool
+    /// is. Of two moves on one word one comes first: if the caller's, what it pushed or
+    /// wrote before it is there for the tick that follows this one; if this, the caller
+    /// finds the byte, which was written before it.
+    ///
+    /// A caller that rests on a mark somebody else made asks nothing more. It pushed, and
+    /// read the mark after a fence, and the tick that follows this clears every mark and
+    /// looks at the rings again after a fence of its own, as any tick does
+    /// ([`acquire::rests_on_mark`]): it finds the push, or the caller found the mark gone.
+    /// And a mark made after that is made by somebody who notifies, and so brings another
+    /// such tick.
+    pub(crate) fn close(&self) {
+        self.shed_floor
+            .fetch_or(CLOSED, core::sync::atomic::Ordering::AcqRel);
+        self.park_state.close();
+        self.status.look();
+    }
+
+    /// Leave `core`, what a scheduler was, with the pool it has just closed: whoever
+    /// notifies the pool from here ticks it ([`Shared::tick_closed`]).
+    ///
+    /// The core holds the pool, as every scheduler does, and a pool that held its own
+    /// count would never be dropped. So the count the core held is given back here, and its
+    /// handle stays as one that holds none: read only by a tick, whose caller holds the pool
+    /// by a count of its own, and never dropped ([`Core::exhume`]), by the pool's own drop.
+    pub(crate) fn bury(&self, core: Core<Req, Res>) {
+        let core = Box::new(core);
+        let held = core.shared();
+        debug_assert!(core::ptr::eq(held, self), "buried with its own pool");
+        *self.tomb.lock().unwrap_or_else(PoisonError::into_inner) = Some(core);
+        // SAFETY: `held` is what `Arc::as_ptr` gives for the core's handle, an `Arc` that is
+        // alive, and whoever calls holds another, so the count does not come to nothing
+        // here. The one given back is the core's own, which from here is never given back
+        // again: the handle is forgotten when the pool is dropped, and not before.
+        unsafe { Arc::decrement_strong_count(held) };
+    }
+
+    /// Tick in the place of the scheduler that left this pool closed: by whoever notified it
+    /// and found nobody at it, and by the scheduler itself as it goes. Until a tick ends
+    /// with nothing notified since it looked, as a driver ticks.
+    ///
+    /// One caller at a time, by the park state: nobody else is told to come here until this
+    /// one has parked it again. The lock is for the tick that panicked and left it so.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn tick_closed(&self) {
+        let mut tomb = self.tomb.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(core) = tomb.as_mut() else {
+            return;
+        };
+        loop {
+            self.park_state.begin_closed();
+            core.tick_closed();
+            if self.park_state.park_closed() {
+                return;
+            }
+        }
     }
 
     /// Notify the scheduler, and wake it if this notification is the one that should: the one that
@@ -556,14 +665,31 @@ impl<Req, Res> Shared<Req, Res> {
     }
 
     /// [`notify`](Shared::notify), saying what the notifier does next.
+    ///
+    /// A closed pool has no scheduler to wake, and whoever would have woken one ticks in its
+    /// place ([`Shared::tick_closed`]): one test more, of the word the notification
+    /// returned, for the notifier that finds the scheduler parked.
     #[inline]
     pub(crate) fn notify_as(&self, notifier: Notifier) {
         probe!(Notify);
-        if self.park_state.notify()
-            && let Some(wake) = self.wake.get()
-        {
-            probe!(NotifyParked);
-            wake(notifier);
+        if let Some(closed) = self.park_state.notify_closed() {
+            if closed {
+                self.tick_closed();
+            } else if let Some(wake) = self.wake.get() {
+                probe!(NotifyParked);
+                wake(notifier);
+            }
+        }
+    }
+}
+
+impl<Req, Res> Drop for Shared<Req, Res> {
+    /// A closed pool drops what its scheduler left with it, which holds no count on the
+    /// pool to give back; see [`Shared::bury`].
+    fn drop(&mut self) {
+        let tomb = self.tomb.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if let Some(core) = tomb.take() {
+            core.exhume();
         }
     }
 }
@@ -771,6 +897,10 @@ pub enum Error {
     /// ([`Policy::accepts`](crate::Policy::accepts)); or work below a floor that sheds
     /// ([`Pool::shed_below`]).
     Rejected,
+    /// The pool is closed: its [`Scheduler`] has gone, stopped with its driver or dropped,
+    /// and a pool gives nothing out without one. Said to whoever was waiting as it went,
+    /// and to whoever asks after, whether or not a slot is free. A closed pool stays closed.
+    Closed,
 }
 
 impl fmt::Display for Error {
@@ -778,6 +908,7 @@ impl fmt::Display for Error {
         f.write_str(match self {
             Error::Full => "no slot free, and no room to wait for one",
             Error::Rejected => "rejected by the pool",
+            Error::Closed => "the pool is closed",
         })
     }
 }
@@ -795,6 +926,9 @@ pub enum TryAcquireError {
     /// Refused by the pool: the priority is below a shedding floor ([`Pool::shed_below`]) or
     /// [`Policy::accepts`] returns `false`.
     Rejected,
+    /// The pool is closed, since its [`Scheduler`] has gone: [`Error::Closed`]. No slot is
+    /// taken from a closed pool, free or not.
+    Closed,
 }
 
 impl fmt::Display for TryAcquireError {
@@ -802,6 +936,7 @@ impl fmt::Display for TryAcquireError {
         f.write_str(match self {
             TryAcquireError::Busy => "no slot available immediately",
             TryAcquireError::Rejected => "rejected by the pool",
+            TryAcquireError::Closed => "the pool is closed",
         })
     }
 }
@@ -818,9 +953,24 @@ pub enum Outcome<'a, Req, Res> {
     /// shedding work of its priority ([`Pool::shed_below`]). Then the pool never took it, and
     /// its payload was dropped there.
     Rejected,
+    /// The pool is closed, since its [`Scheduler`] has gone: the request waited for a group
+    /// as it went, or was submitted after. [`Error::Closed`], for a ticket.
+    Closed,
     /// The pool had no room for another request in flight, and never took this one: its
     /// payload was dropped as it was submitted. Said by the ticket's first poll.
     Full,
+}
+
+impl<Req, Res> Outcome<'_, Req, Res> {
+    /// What a request the pool refused resolves to: [`Outcome::Closed`] of a pool whose
+    /// scheduler has gone, and [`Outcome::Rejected`] of any other; see [`Shared::refusal`].
+    #[cold]
+    pub(crate) fn refused(shared: &Shared<Req, Res>) -> Self {
+        match shared.refusal() {
+            Error::Closed => Outcome::Closed,
+            _ => Outcome::Rejected,
+        }
+    }
 }
 
 impl<'a, Req, Res> Clone for Outcome<'a, Req, Res> {
@@ -835,6 +985,7 @@ impl<'a, Req, Res> Clone for Outcome<'a, Req, Res> {
             Outcome::Done(response) => Outcome::Done(response.clone()),
             Outcome::NoResponse => Outcome::NoResponse,
             Outcome::Rejected => Outcome::Rejected,
+            Outcome::Closed => Outcome::Closed,
             Outcome::Full => Outcome::Full,
         }
     }
@@ -847,6 +998,7 @@ impl<Req, Res: fmt::Debug> fmt::Debug for Outcome<'_, Req, Res> {
             Outcome::Done(response) => f.debug_tuple("Done").field(response).finish(),
             Outcome::NoResponse => f.write_str("NoResponse"),
             Outcome::Rejected => f.write_str("Rejected"),
+            Outcome::Closed => f.write_str("Closed"),
             Outcome::Full => f.write_str("Full"),
         }
     }
@@ -858,6 +1010,7 @@ impl<Req, Res: PartialEq> PartialEq for Outcome<'_, Req, Res> {
             (Outcome::Done(a), Outcome::Done(b)) => a == b,
             (Outcome::NoResponse, Outcome::NoResponse) => true,
             (Outcome::Rejected, Outcome::Rejected) => true,
+            (Outcome::Closed, Outcome::Closed) => true,
             (Outcome::Full, Outcome::Full) => true,
             _ => false,
         }
@@ -1120,6 +1273,7 @@ impl<Req, Res> Pool<Req, Res> {
             wake: OnceLock::new(),
             direct: OnceLock::new(),
             clock: OnceLock::new(),
+            tomb: Mutex::new(None),
         });
         shared
             .published
@@ -1382,7 +1536,9 @@ impl<Req, Res> Pool<Req, Res> {
     /// first time it is polled. If the pool is shedding work of this priority
     /// ([`shed_below`](Pool::shed_below)), it holds nothing either, takes no request index
     /// and goes nowhere near the scheduler, and says
-    /// [`Error::Rejected`](crate::Error::Rejected).
+    /// [`Error::Rejected`](crate::Error::Rejected). And a pool whose [`Scheduler`] has gone
+    /// gives no slot at all, free or not: [`Error::Closed`](crate::Error::Closed), to an
+    /// acquire that waited as it went and to every one after.
     ///
     /// One request that waits is not the scheduler's to attach. Under a driver whose scheduler
     /// sleeps with nothing to order, interactive or critical work that finds no room waits
@@ -1633,7 +1789,8 @@ impl<Req, Res> Pool<Req, Res> {
     /// [`TryAcquireError::Busy`] when no slot can be taken immediately — because slot or weight
     /// limits are reached, waiters are queued at or above this priority, a non-shedding floor is
     /// raised, an exclusive drain is active, or `profile` requires the scheduler (such as
-    /// [`Access::Exclusive`] or a drain bypass).
+    /// [`Access::Exclusive`] or a drain bypass). Returns [`TryAcquireError::Closed`] once the
+    /// pool's [`Scheduler`] has gone, whether or not a slot is free.
     ///
     /// For the queueing counterpart, see [`Pool::acquire`].
     ///
@@ -1732,7 +1889,11 @@ impl<Req, Res> Pool<Req, Res> {
         }
         if failed.rejected || !self.shared.published.accepts(profile) {
             self.shared.metrics.rejected();
-            TryAcquireError::Rejected
+            if self.shared.is_closed() {
+                TryAcquireError::Closed
+            } else {
+                TryAcquireError::Rejected
+            }
         } else {
             TryAcquireError::Busy
         }
@@ -1987,9 +2148,10 @@ impl<Req, Res> Pool<Req, Res> {
         // `shed_below` writes the byte first: so the byte is never left up over a floor that
         // came down, to turn the next floor raised into one that sheds.
         let prior = self.shared.status.lower_floor(floor);
-        self.shared
-            .shed_floor
-            .fetch_and(floor.discriminant(), core::sync::atomic::Ordering::Release);
+        self.shared.shed_floor.fetch_and(
+            floor.discriminant() | CLOSED,
+            core::sync::atomic::Ordering::Release,
+        );
         self.shared.notify();
         prior
     }
@@ -2386,7 +2548,7 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
     {
         if self.index() == 0 {
             return Poll::Ready(if self.is_rejected() {
-                Outcome::Rejected
+                Outcome::refused(self.shared())
             } else {
                 Outcome::Full
             });
@@ -2424,7 +2586,7 @@ impl<'a, Req, Res> Ticket<'a, Req, Res> {
             }
             State::Rejected => {
                 self.held.0 |= RawTicket::FINISHED;
-                Poll::Ready(Outcome::Rejected)
+                Poll::Ready(Outcome::refused(shared))
             }
             State::Queued | State::Scheduled => Poll::Pending,
         }

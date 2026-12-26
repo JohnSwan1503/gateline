@@ -77,6 +77,7 @@ async fn caller(pool: Pool<(), ()>, seen: Arc<Seen>, seed: u64) {
                 continue;
             }
             Err(Error::Rejected) => panic!("nothing is shed"),
+            Err(Error::Closed) => panic!("the scheduler has not gone"),
         };
         let slot = usize::from(permit.slot());
         assert!(!seen.held[slot].swap(true, Ordering::AcqRel), "held twice");

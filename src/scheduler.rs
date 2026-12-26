@@ -80,6 +80,7 @@
 
 mod keys;
 
+use core::mem::ManuallyDrop;
 use std::{
     collections::VecDeque,
     sync::Arc,
@@ -379,7 +380,29 @@ type Published = (
 /// Owned by the one scheduler thread. Drive it with [`Scheduler::tick`], and between ticks
 /// [`Scheduler::try_park`] says whether it may sleep. [`driver`](crate::driver) has that loop
 /// ready made, for a thread and for a tokio task.
-pub struct Scheduler<Req, Res> {
+///
+/// ## Dropping it closes the pool
+///
+/// A pool gives nothing out without its scheduler, so the scheduler does not go quietly:
+/// when it is dropped the pool is closed, for good. That is what a driver's `stop` comes to,
+/// and what is left of a driver whose runtime shut down under it, or whose dispatch
+/// panicked.
+///
+/// Whoever waited for a slot, for a group to run in, or for a flight to lead is told so at
+/// once, and whoever asks from then on is told as it asks, whether or not a slot is free:
+/// [`Error::Closed`](crate::Error::Closed), [`Outcome::Closed`](crate::Outcome::Closed),
+/// [`Entered::Closed`](crate::Entered::Closed). Nobody is left waiting.
+///
+/// What already had a slot keeps it. A permit is given back as ever; a group a runner was
+/// handed is completed as ever, and its members read their responses; a caller that leads a
+/// flight finishes it for whoever had joined. A scheduler that goes with a panic closes the
+/// pool too, as far as the tick that panicked left it able to: see [`Scheduler::tick`].
+pub struct Scheduler<Req, Res>(ManuallyDrop<Core<Req, Res>>);
+
+/// What a [`Scheduler`] is: every word of it. Apart from the type callers hold so that a
+/// scheduler that is dropped can leave it with the pool, to be ticked by whoever still has
+/// something to say to it; see [`Core::close`].
+pub(crate) struct Core<Req, Res> {
     shared: Arc<Shared<Req, Res>>,
     policy: Policy,
     consumer: Consumer,
@@ -469,6 +492,131 @@ impl<Req, Res> Scheduler<Req, Res> {
         consumer: Consumer,
         retired: StackConsumer,
     ) -> Scheduler<Req, Res> {
+        Scheduler(ManuallyDrop::new(Core::new(
+            shared, policy, consumer, retired,
+        )))
+    }
+
+    /// The policy the scheduler decides by.
+    pub fn policy(&self) -> &Policy {
+        self.0.policy()
+    }
+
+    /// The policy, to change between ticks. The next tick decides by it, and stores its limits
+    /// and `accepts` for [permits taken without the scheduler](crate::pool::Pool::acquire),
+    /// which go by the old ones until then.
+    pub fn policy_mut(&mut self) -> &mut Policy {
+        self.0.policy_mut()
+    }
+
+    /// One tick: look, retire, attach, dispatch. `wake_at` is the soonest moment something
+    /// changes with no notification to say so: a batch linger expiring, background work's
+    /// starvation timeout running out, an exclusive job's drain timeout running out.
+    ///
+    /// The time comes from `clock`: an [`Instant`], or a function such as `Instant::now` that
+    /// the tick reads only if it has something timed to decide; see [`Clock`].
+    ///
+    /// A tick is bounded. It takes at most a ring's capacity from each priority's ring, which
+    /// is all a ring can hold, so it sweeps everything that was waiting when it began, stale
+    /// entries included, and only entries pushed while it runs can reach the bound: a flood of
+    /// requests submitted and dropped as fast as the tick frees their indices. Then it leaves
+    /// the rest for the next tick and notifies the scheduler, so
+    /// [`try_park`](Scheduler::try_park) says to tick again, and dispatches and the driver's
+    /// turn to yield are not held up. And it retires what had ended when it came to that: a
+    /// group that ends later in the tick is the next tick's, which whoever ended it notifies
+    /// the scheduler for.
+    ///
+    /// The clock, like `dispatch`, is the caller's code running inside the tick. If either
+    /// panics, the tick unwinds part-way through, and what it had begun stays half done: a
+    /// group taken from its queue and not put back, say. No later tick repairs that.
+    /// `Instant::now` does not panic. A scheduler dropped by such a panic still closes the
+    /// pool, and whoever waits is told, but for the members of a group the tick had started
+    /// and not handed over: their dispatch went with the panic.
+    #[inline]
+    pub fn tick(&mut self, clock: impl Clock, dispatch: &mut dyn FnMut(Dispatch)) -> Tick {
+        self.0.tick(clock, dispatch)
+    }
+
+    /// After a tick that found nothing more to do: may the thread sleep? `true` if nothing has
+    /// notified the scheduler since the tick looked, and from then on the next notification
+    /// calls what [`Pool::on_notify`](crate::pool::Pool::on_notify) set, once. `false` if
+    /// something notified it meanwhile: tick again. One `fetch_or`.
+    #[inline]
+    pub fn try_park(&self) -> bool {
+        self.0.try_park()
+    }
+
+    /// Has anything notified the scheduler since the last tick looked? One load and no write,
+    /// so a driver that spins before it parks can watch it without taking the park state's line
+    /// from producers, and without telling them it sleeps: a notification while it spins costs
+    /// the producer no wake.
+    #[inline]
+    pub(crate) fn notified(&self) -> bool {
+        self.0.notified()
+    }
+
+    /// Notify the scheduler, as a producer does, with nobody to wake: for whoever ticked in the
+    /// driver's place and now wakes it, so that its park fails and it ticks for itself.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn notify(&self) {
+        self.0.notify();
+    }
+
+    /// Could a tick ever name a time to tick again? Only if the policy times something: a batch
+    /// linger, background work's starvation timeout, or the drain timeout, short enough to name
+    /// a moment; a linger or a timeout as long as `Duration::MAX` never runs out. A driver with
+    /// no timer of its own may ask before it relies on not needing one.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn times_anything(&self) -> bool {
+        self.0.times_anything()
+    }
+
+    /// Groups waiting for a slot, stale entries included.
+    pub fn waiting(&self) -> usize {
+        self.0.waiting()
+    }
+
+    /// Room in the waiting queues and the scratch together, to see that a warm scheduler
+    /// allocates nothing.
+    #[cfg(test)]
+    pub(crate) fn waiting_capacity(&self) -> usize {
+        self.0.waiting_capacity()
+    }
+
+    /// For tests: `Core::follow_under`.
+    #[cfg(test)]
+    pub(crate) fn follow_under(
+        &mut self,
+        seen: FlightView,
+        key: u64,
+        index: u16,
+        clock: impl Clock,
+    ) -> bool {
+        self.0.follow_under(seen, key, index, clock)
+    }
+}
+
+impl<Req, Res> Drop for Scheduler<Req, Res> {
+    /// The scheduler goes, and the pool is closed; see [`Scheduler`].
+    fn drop(&mut self) {
+        // SAFETY: taken once, here, where nothing reads `self.0` again.
+        let core = unsafe { ManuallyDrop::take(&mut self.0) };
+        core.close();
+    }
+}
+
+/// What a closed pool's policy takes: nothing.
+fn nothing(_: crate::profile::Profile) -> bool {
+    false
+}
+
+impl<Req, Res> Core<Req, Res> {
+    fn new(
+        shared: Arc<Shared<Req, Res>>,
+        policy: Policy,
+        consumer: Consumer,
+        retired: StackConsumer,
+    ) -> Core<Req, Res> {
         let capacity = shared.groups.capacity();
         let groups = (0..=capacity).map(|_| None).collect();
         let queue = || VecDeque::with_capacity(capacity as usize);
@@ -479,7 +627,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         for priority in Priority::ALL {
             shares[priority.index()] = shared.queue.ring(priority).capacity();
         }
-        Scheduler {
+        Core {
             shared,
             consumer,
             retired,
@@ -520,41 +668,19 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
-    /// The policy the scheduler decides by.
-    pub fn policy(&self) -> &Policy {
+    /// [`Scheduler::policy`].
+    fn policy(&self) -> &Policy {
         &self.policy
     }
 
-    /// The policy, to change between ticks. The next tick decides by it, and stores its limits
-    /// and `accepts` for [permits taken without the scheduler](crate::pool::Pool::acquire),
-    /// which go by the old ones until then.
-    pub fn policy_mut(&mut self) -> &mut Policy {
+    /// [`Scheduler::policy_mut`].
+    fn policy_mut(&mut self) -> &mut Policy {
         self.policy_lent = true;
         &mut self.policy
     }
 
-    /// One tick: look, retire, attach, dispatch. `wake_at` is the soonest moment something
-    /// changes with no notification to say so: a batch linger expiring, background work's
-    /// starvation timeout running out, an exclusive job's drain timeout running out.
-    ///
-    /// The time comes from `clock`: an [`Instant`], or a function such as `Instant::now` that
-    /// the tick reads only if it has something timed to decide; see [`Clock`].
-    ///
-    /// A tick is bounded. It takes at most a ring's capacity from each priority's ring, which
-    /// is all a ring can hold, so it sweeps everything that was waiting when it began, stale
-    /// entries included, and only entries pushed while it runs can reach the bound: a flood of
-    /// requests submitted and dropped as fast as the tick frees their indices. Then it leaves
-    /// the rest for the next tick and notifies the scheduler, so
-    /// [`try_park`](Scheduler::try_park) says to tick again, and dispatches and the driver's
-    /// turn to yield are not held up. And it retires what had ended when it came to that: a
-    /// group that ends later in the tick is the next tick's, which whoever ended it notifies
-    /// the scheduler for.
-    ///
-    /// The clock, like `dispatch`, is the caller's code running inside the tick. If either
-    /// panics, the tick unwinds part-way through, and what it had begun stays half done: a
-    /// group taken from its queue and not put back, say. No later tick repairs that.
-    /// `Instant::now` does not panic.
-    pub fn tick(&mut self, mut clock: impl Clock, dispatch: &mut dyn FnMut(Dispatch)) -> Tick {
+    /// [`Scheduler::tick`].
+    fn tick(&mut self, mut clock: impl Clock, dispatch: &mut dyn FnMut(Dispatch)) -> Tick {
         let mut now = Now::new(&mut clock);
         probe!(Tick);
         #[cfg(gateline_probe)]
@@ -622,36 +748,27 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
-    /// After a tick that found nothing more to do: may the thread sleep? `true` if nothing has
-    /// notified the scheduler since the tick looked, and from then on the next notification
-    /// calls what [`Pool::on_notify`](crate::pool::Pool::on_notify) set, once. `false` if
-    /// something notified it meanwhile: tick again. One `fetch_or`.
-    pub fn try_park(&self) -> bool {
+    /// [`Scheduler::try_park`].
+    #[inline]
+    fn try_park(&self) -> bool {
         self.shared.park_state.park()
     }
 
-    /// Has anything notified the scheduler since the last tick looked? One load and no write,
-    /// so a driver that spins before it parks can watch it without taking the park state's line
-    /// from producers, and without telling them it sleeps: a notification while it spins costs
-    /// the producer no wake.
+    /// [`Scheduler::notified`].
     #[inline]
-    pub(crate) fn notified(&self) -> bool {
+    fn notified(&self) -> bool {
         self.shared.park_state.is_notified()
     }
 
-    /// Notify the scheduler, as a producer does, with nobody to wake: for whoever ticked in the
-    /// driver's place and now wakes it, so that its park fails and it ticks for itself.
+    /// [`Scheduler::notify`].
     #[cfg(feature = "tokio")]
-    pub(crate) fn notify(&self) {
+    fn notify(&self) {
         self.shared.park_state.notify();
     }
 
-    /// Could a tick ever name a time to tick again? Only if the policy times something: a batch
-    /// linger, background work's starvation timeout, or the drain timeout, short enough to name
-    /// a moment; a linger or a timeout as long as `Duration::MAX` never runs out. A driver with
-    /// no timer of its own may ask before it relies on not needing one.
+    /// [`Scheduler::times_anything`].
     #[cfg(feature = "tokio")]
-    pub(crate) fn times_anything(&self) -> bool {
+    fn times_anything(&self) -> bool {
         let policy = &self.policy;
         let ends = |duration: Duration| nanos(duration) != u64::MAX;
         (policy.batch_linger != Duration::ZERO && ends(policy.batch_linger))
@@ -659,15 +776,15 @@ impl<Req, Res> Scheduler<Req, Res> {
             || policy.drain_timeout != Duration::MAX
     }
 
-    /// Groups waiting for a slot, stale entries included.
-    pub fn waiting(&self) -> usize {
+    /// [`Scheduler::waiting`].
+    #[inline]
+    fn waiting(&self) -> usize {
         self.waiting.iter().map(VecDeque::len).sum()
     }
 
-    /// Room in the waiting queues and the scratch together, to see that a warm scheduler
-    /// allocates nothing.
+    /// [`Scheduler::waiting_capacity`].
     #[cfg(test)]
-    pub(crate) fn waiting_capacity(&self) -> usize {
+    fn waiting_capacity(&self) -> usize {
         self.waiting.iter().map(VecDeque::capacity).sum::<usize>() + self.scratch.capacity()
     }
 
@@ -682,7 +799,7 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
-    /// [`publish_policy`](Scheduler::publish_policy), once the policy has been lent out: what
+    /// [`publish_policy`](Core::publish_policy), once the policy has been lent out: what
     /// callers go by is worked out again, and stored if it is not what was stored last.
     ///
     /// A give-back decides whether to notify the scheduler by the limits, read after the pool
@@ -976,7 +1093,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// A swap that fails found the flight gone: it left at that instant, on a slot somebody
     /// gave back, or ended, and has nothing to move up.
     ///
-    /// [`lead_flight`]: Scheduler::lead_flight
+    /// [`lead_flight`]: Core::lead_flight
     fn raise_flight(&mut self, key: u64, seen: FlightView, priority: Priority, now: &mut Now<'_>) {
         let rank = priority.index() as u8;
         if rank <= seen.waits() || !self.shared.flights.raise(key, seen, rank) {
@@ -989,12 +1106,12 @@ impl<Req, Res> Scheduler<Req, Res> {
     }
 
     /// The request at `index`, which the scheduler joined to a flight
-    /// ([`follow_flight`](Scheduler::follow_flight)) and which is in no group, was promoted to
+    /// ([`follow_flight`](Core::follow_flight)) and which is in no group, was promoted to
     /// `priority`: the flight moves up, if it still waits. Which flight, the scheduler noted
     /// as it joined the request, by its leader; the note may be of a flight that is over,
     /// so the list of the flight the reservation shows is walked for the request first, and the
     /// move is a swap from the word the reservation returned, as for a follower put beside it
-    /// ([`follow_beside`](Scheduler::follow_beside)).
+    /// ([`follow_beside`](Core::follow_beside)).
     #[cold]
     #[inline(never)]
     fn raise_joined(&mut self, index: u16, priority: Priority, now: &mut Now<'_>) {
@@ -1012,7 +1129,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     }
 
     /// `index` is an explicit follower of `target`, a request the scheduler joined to the
-    /// flight in its key's slot ([`follow_flight`](Scheduler::follow_flight)), which is still
+    /// flight in its key's slot ([`follow_flight`](Core::follow_flight)), which is still
     /// on that flight's list: it will read its leader's response, and nothing says whose yet.
     /// The follower is joined to the same flight, beside it, as one more request on the list
     /// for whoever ends the flight to respond to and wake; with no window, as a follower of a
@@ -1517,8 +1634,8 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// its slot back, or on, without the scheduler. So a pool with one waiter at a time comes
     /// to rest there whatever went before, and the scheduler sleeps.
     ///
-    /// Only if nothing waits with the scheduler ([`nothing_waits`](Scheduler::nothing_waits)),
-    /// or one group did that has just gone ([`serve_one_ahead`](Scheduler::serve_one_ahead)).
+    /// Only if nothing waits with the scheduler ([`nothing_waits`](Core::nothing_waits)),
+    /// or one group did that has just gone ([`serve_one_ahead`](Core::serve_one_ahead)).
     /// Ranks may stand marked all the same, for whoever waited until a moment ago, in line or
     /// in a group: those marks are cleared here, before the look for a slot. That is asked
     /// here and not where the entry is popped, so the loop that attaches is as it would be
@@ -1885,10 +2002,10 @@ impl<Req, Res> Scheduler<Req, Res> {
     ///
     /// Queued at the priority the flight's word says it waits at: the leader's, or that of
     /// the most urgent request the scheduler joined to the flight before the leader came
-    /// round ([`raise_flight`](Scheduler::raise_flight)).
+    /// round ([`raise_flight`](Core::raise_flight)).
     ///
-    /// [`follow_flight`]: Scheduler::follow_flight
-    /// [`hand_flight`]: Scheduler::hand_flight
+    /// [`follow_flight`]: Core::follow_flight
+    /// [`hand_flight`]: Core::hand_flight
     #[inline(never)]
     fn lead_flight(&mut self, index: u16, word: Request) {
         let group = self.claim_group().expect("a group for every leader");
@@ -1960,7 +2077,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// capped; and the coalesce window of the request's own priority, from the moment the
     /// flight left. A flight whose leader still waits for a slot is joined whatever the window,
     /// as a group that waits is, and moves up to the request's priority if that is higher
-    /// ([`raise_flight`](Scheduler::raise_flight)).
+    /// ([`raise_flight`](Core::raise_flight)).
     ///
     /// The swap is from a word read under the reservation, and no caller joins a reserved slot,
     /// so it fails only if the flight moved on: its leader came to wait, which is looked for
@@ -2045,12 +2162,12 @@ impl<Req, Res> Scheduler<Req, Res> {
         }
     }
 
-    /// For tests: [`follow_flight`](Scheduler::follow_flight) for the request at `index`, by
+    /// For tests: [`follow_flight`](Core::follow_flight) for the request at `index`, by
     /// `seen`, the word a reservation the test took returned. A reservation's word goes stale
     /// when whoever gives a slot back sends the flight off between the reservation and the
     /// join, which no tick by hand can stage.
     #[cfg(test)]
-    pub(crate) fn follow_under(
+    fn follow_under(
         &mut self,
         seen: FlightView,
         key: u64,
@@ -2435,7 +2552,7 @@ impl<Req, Res> Scheduler<Req, Res> {
                         dispatched += 1;
                         // Overdue background work that goes while interactive work waits
                         // went ahead of it. Not asked of a flight above: none waits as
-                        // background work ([`leads_flights`](Scheduler::leads_flights)).
+                        // background work ([`leads_flights`](Core::leads_flights)).
                         if overdue_here {
                             self.counters.overdue_went();
                         }
@@ -2720,7 +2837,7 @@ impl<Req, Res> Scheduler<Req, Res> {
     /// Try to send `group`, waiting at `priority`: take an ordinary slot, with the weight the
     /// group has gathered, or a bypass one past the exclusive state if the policy lets the
     /// leader's profile past, then a slot index. An ordinary slot that is owed to work ahead of
-    /// this is not taken; see [`owed_ahead`](Scheduler::owed_ahead).
+    /// this is not taken; see [`owed_ahead`](Core::owed_ahead).
     fn attempt(
         &mut self,
         group: u16,
@@ -2954,6 +3071,143 @@ impl<Req, Res> Scheduler<Req, Res> {
             self.shared.flights.unreserve(gone.key);
         }
         self.shared.groups.release_alone(group);
+    }
+
+    /// The scheduler goes, and the pool is closed for good: what [`Scheduler`]'s drop comes
+    /// to.
+    ///
+    /// The policy takes nothing from here, and callers are told so where they ask
+    /// ([`Shared::close`]). Then the core is left with the pool ([`Shared::bury`]), and
+    /// ticked there once more, in the way it is ticked from now on
+    /// ([`tick_closed`](Core::tick_closed)): everything that waits is rejected, and reads
+    /// closed.
+    ///
+    /// It stays because the pool still needs what it knows. A group that is running when the
+    /// scheduler goes ends later, and somebody has to retire it, and finish whoever joined
+    /// it after it left; a request that was on its way in as the pool closed is in a ring,
+    /// or in the sole waiter's place, and somebody has to tell it. Whoever notifies a closed
+    /// pool does that, by a tick of this core ([`Shared::tick_closed`]).
+    ///
+    /// A scheduler dropped by a panic, of the clock or of a dispatch, may have left a tick
+    /// half done, and the tick here may find that and panic in its turn. A panic out of a
+    /// drop that a panic began is an abort, so that one is caught, and what it left is left:
+    /// the pool is closed, and takes nothing more, whatever else.
+    fn close(mut self) {
+        let shared = Arc::clone(&self.shared);
+        self.policy.accepts = nothing;
+        shared
+            .published
+            .publish(self.policy.every_limit(), self.policy.accepts);
+        shared.close();
+        shared.bury(self);
+        if std::thread::panicking() {
+            let tick = core::panic::AssertUnwindSafe(|| shared.tick_closed());
+            drop(std::panic::catch_unwind(tick));
+        } else {
+            shared.tick_closed();
+        }
+    }
+
+    /// The pool this core holds, as [`Arc::as_ptr`] gives it.
+    pub(crate) fn shared(&self) -> *const Shared<Req, Res> {
+        Arc::as_ptr(&self.shared)
+    }
+
+    /// The core leaves the pool it was buried with, as that pool is dropped: everything of
+    /// it is dropped here but its handle on the pool, which holds no count
+    /// ([`Shared::bury`]) and so gives none back.
+    pub(crate) fn exhume(self) {
+        let Core { shared, .. } = self;
+        core::mem::forget(shared);
+    }
+
+    /// A tick in the place of a scheduler that has gone, by whoever notified the closed pool
+    /// and found nobody at it ([`Shared::tick_closed`]). What a tick does, for a policy that
+    /// takes nothing and a pool that holds nothing back: whatever has ended is retired, and
+    /// its late followers finished; whatever was pushed, or waits in the sole waiter's place,
+    /// is rejected as it is attached; whatever waits for a slot is rejected; and no rank is
+    /// left marked. Nothing is sent, the line and the rings stay closed, no batch is left
+    /// open, and nothing is timed.
+    ///
+    /// In a tick's order, for a tick's reasons: the rings are closed and the batches' words
+    /// taken back before anything is popped, so whoever went by either is in a ring by the
+    /// pop; and the line is closed after the attaching and before anybody in it is rejected,
+    /// so a slot that came back meanwhile went to whoever was first in it.
+    pub(crate) fn tick_closed(&mut self) {
+        let mut clock = Instant::now;
+        let mut now = Now::new(&mut clock);
+        (self.held, self.served) = (0, 0);
+        if !self.close_rings() {
+            // As a tick's: see `acquire::rests_on_mark`.
+            fence(Ordering::SeqCst);
+        }
+        self.look_along_line();
+        self.close_batches();
+        if self.had_open_batches {
+            self.had_open_batches = false;
+            self.shared.published.publish_open_batches(false);
+        }
+        self.retire();
+        self.attach_closed(&mut now);
+        self.close_line();
+        self.reject_waiting();
+        if !self.clear_marks() {
+            // Pushed by a mark that is gone now: tick again for it.
+            self.shared.park_state.notify();
+        }
+        self.shared.metrics.flush(&mut self.counters);
+        #[cfg(all(test, feature = "metrics"))]
+        self.check_waiting();
+    }
+
+    /// [`attach_queued`](Core::attach_queued), for a closed pool: every entry is attached
+    /// out of hand, which for anything that still waits is a rejection, the policy taking
+    /// nothing; and so is whoever waits in the sole waiter's place, which nobody is left in.
+    fn attach_closed(&mut self, now: &mut Now<'_>) {
+        let mut left = self.shares;
+        while let Some((priority, entry)) =
+            pop(&mut self.consumer, &mut left).or_else(|| adopt_sole_waiter(&self.shared))
+        {
+            self.attach_entry(priority, entry, now);
+        }
+        if Priority::ALL.into_iter().any(|priority| {
+            left[priority.index()] == 0 && self.consumer.peek_from(priority).is_some()
+        }) {
+            self.shared.park_state.notify();
+        }
+    }
+
+    /// Reject every group that waits for a slot, as the pool closes: what
+    /// `dispatch_waiting` does to a group the pool sheds, for all of them, whatever their
+    /// rank. An exclusive job that had begun its drain and not started is one of them, and
+    /// its drain is over.
+    ///
+    /// By the groups themselves and not by the queues, so that a group a tick left out of
+    /// its queue as it panicked is found too. Whoever had joined a flight that waited is
+    /// rejected with its leader, or sent on if it is critical, to be rejected by the tick its
+    /// push brings.
+    fn reject_waiting(&mut self) {
+        if self.nothing_waits() && self.scratch.is_empty() {
+            return;
+        }
+        for group in 1..self.groups.len() {
+            if self.groups[group]
+                .as_ref()
+                .is_some_and(|info| info.started_at.is_none())
+            {
+                self.reject_group(group as u16, Priority::Critical);
+            }
+        }
+        for queue in &mut self.waiting {
+            queue.clear();
+        }
+        self.scratch.clear();
+        if let Some((group, _)) = self.exclusive
+            && self.groups[usize::from(group)].is_none()
+        {
+            self.exclusive = None;
+            self.shared.status.end_exclusive();
+        }
     }
 }
 

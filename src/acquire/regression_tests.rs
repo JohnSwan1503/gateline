@@ -270,6 +270,7 @@ fn stress(slots: u16, threads: usize, iters: usize, seed: u64) -> Arc<Stats> {
                                 stats.rejected.fetch_add(1, SeqCst);
                             }
                             Outcome::NoResponse => panic!("each dispatched member has a response"),
+                            Outcome::Closed => panic!("the scheduler has not gone"),
                             Outcome::Full => panic!("the pool had room"),
                         }
                         continue;

@@ -602,15 +602,16 @@ mod tests {
         assert_eq!(pool.status().slots(), 8);
         // Room for 256, all of it for critical work, and less of it the less urgent the work:
         // what is kept back is room a flood of lesser work cannot take.
-        let build = || Pool::<(), ()>::builder(8).build().0;
+        // Each with its scheduler, for as long as it is asked: a pool without one is closed.
+        let build = || Pool::<(), ()>::builder(8).build();
         assert_eq!(room(&pool, Priority::Critical), 256);
-        assert_eq!(room(&build(), Priority::Interactive), 240);
-        assert_eq!(room(&build(), Priority::Background), 192);
-        assert_eq!(room(&build(), Priority::BestEffort), 128);
+        assert_eq!(room(&build().0, Priority::Interactive), 240);
+        assert_eq!(room(&build().0, Priority::Background), 192);
+        assert_eq!(room(&build().0, Priority::BestEffort), 128);
         // Never too little to be useful, and never past what an index can name.
-        let least = || Pool::<(), ()>::builder(1).build().0;
-        assert_eq!(room(&least(), Priority::Critical), 64);
-        assert_eq!(room(&least(), Priority::Interactive), 60);
+        let least = || Pool::<(), ()>::builder(1).build();
+        assert_eq!(room(&least().0, Priority::Critical), 64);
+        assert_eq!(room(&least().0, Priority::Interactive), 60);
         // Not under Miri, where filling a pool takes time by the square of its size: forty
         // seconds for 2,048 requests, and so half a day for these 65,535.
         if !cfg!(miri) {

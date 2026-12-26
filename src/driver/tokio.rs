@@ -260,11 +260,16 @@ const COMBINE: usize = 4;
 /// the last two the ticks here have looked at the park state, so the scheduler is notified again
 /// first: a task woken to an idle park state would park at once and not tick.
 ///
+/// And a tick that panics here, by its dispatch, wakes the task as it unwinds
+/// ([`WakeIfUnwound`]): the scheduler is the task's to drop, and the pool closes when it does.
+///
 /// Once the task has ended there is no scheduler to tick with, and nobody to wake.
 fn combine<Req, Res, D>(access: &Mutex<Option<Own<Req, Res, D>>>, waker: &SharedWaker)
 where
     D: FnMut(Dispatch),
 {
+    // Before the lock, so that it goes after it: the task finds the lock poisoned.
+    let _unwound = WakeIfUnwound(waker);
     let Ok(mut held) = access.try_lock() else {
         probe!(CombineBusy);
         wake_driver(waker);
@@ -292,6 +297,21 @@ where
 }
 
 /// The scheduler and its dispatch: what a tick needs.
+/// Wakes the task if a caller's tick unwinds, by a dispatch that panicked. The scheduler is
+/// left as one that is in a tick, so no later notification would wake the task, which may
+/// be asleep; and the scheduler is the task's to drop, which is what closes the pool. Woken,
+/// the task finds the lock poisoned and ends, as [`Shared`]'s `with` says.
+struct WakeIfUnwound<'a>(&'a SharedWaker);
+
+impl Drop for WakeIfUnwound<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.wake();
+        }
+    }
+}
+
 struct Own<Req, Res, D> {
     scheduler: Scheduler<Req, Res>,
     dispatch: D,
@@ -418,8 +438,13 @@ async fn serve<Req, Res>(
 
 impl Handle {
     /// Ask the task to stop. It returns at the end of the first tick after this that sends
-    /// nothing. Requests still waiting stay waiting. One store and one wake; call it from
-    /// anywhere.
+    /// nothing, and the scheduler goes with it, which closes the pool: requests still waiting
+    /// are told so, and so is whoever asks after, [`Error::Closed`](crate::Error::Closed);
+    /// what holds a slot keeps it, and ends as ever. See [`Scheduler`]. One store and one
+    /// wake; call it from anywhere.
+    ///
+    /// A task that never hears this, because its runtime shut down first, closes the pool
+    /// as it is dropped.
     pub fn stop(&self) {
         self.wake.stop.store(true, Ordering::Release);
         self.wake.waker.wake();

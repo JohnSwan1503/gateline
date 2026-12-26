@@ -113,6 +113,7 @@ fn threaded_keyed_followers_read_in_place() {
                             }
                             Outcome::NoResponse => panic!("no response"),
                             Outcome::Rejected => panic!("rejected"),
+                            Outcome::Closed => panic!("the scheduler has not gone"),
                             Outcome::Full => panic!("the pool had room"),
                         }
                     }
@@ -173,6 +174,7 @@ fn threaded_follows_of_requests_being_promoted_are_never_rejected() {
                     Outcome::Done(response) => assert_eq!(**response, i + 1),
                     Outcome::NoResponse => panic!("no response"),
                     Outcome::Rejected => panic!("rejected"),
+                    Outcome::Closed => panic!("the scheduler has not gone"),
                     Outcome::Full => panic!("the pool had room"),
                 }
             }

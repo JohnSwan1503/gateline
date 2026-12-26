@@ -99,6 +99,9 @@ pub enum Entered<'a, Req, Res> {
     /// shedding work of its priority ([`Pool::shed_below`]). Then the pool never took it, and
     /// its payload was dropped there.
     Rejected,
+    /// The pool is closed, since its [`Scheduler`](crate::Scheduler) has gone: the request
+    /// waited as it went, or was entered after. [`Error::Closed`], for an entry.
+    Closed,
     /// The pool had no room for another request in flight, and never took this one: its
     /// payload was dropped as it was entered. Said by the first poll.
     Full,
@@ -112,6 +115,7 @@ impl<Req, Res: fmt::Debug> fmt::Debug for Entered<'_, Req, Res> {
             Entered::Done(response) => f.debug_tuple("Done").field(response).finish(),
             Entered::NoResponse => f.write_str("NoResponse"),
             Entered::Rejected => f.write_str("Rejected"),
+            Entered::Closed => f.write_str("Closed"),
             Entered::Full => f.write_str("Full"),
         }
     }
@@ -437,6 +441,8 @@ pub enum WorkError<E> {
     Full,
     /// The pool rejected the request: [`Error::Rejected`].
     Rejected,
+    /// The pool is closed: [`Error::Closed`].
+    Closed,
     /// The work failed, with this. Only the caller that ran it is told: whoever else it ran
     /// for reads no response, asks again, and one of them runs it.
     Work(E),
@@ -462,6 +468,7 @@ impl<E> WorkError<E> {
         match self {
             WorkError::Full => Err(Error::Full),
             WorkError::Rejected => Err(Error::Rejected),
+            WorkError::Closed => Err(Error::Closed),
             WorkError::Work(error) => Ok(error),
         }
     }
@@ -471,6 +478,7 @@ impl<E> WorkError<E> {
         match self {
             WorkError::Full => WorkError::Full,
             WorkError::Rejected => WorkError::Rejected,
+            WorkError::Closed => WorkError::Closed,
             WorkError::Work(error) => WorkError::Work(map(error)),
         }
     }
@@ -482,6 +490,7 @@ impl<E> From<Error> for WorkError<E> {
         match error {
             Error::Full => WorkError::Full,
             Error::Rejected => WorkError::Rejected,
+            Error::Closed => WorkError::Closed,
         }
     }
 }
@@ -491,6 +500,7 @@ impl<E: fmt::Display> fmt::Display for WorkError<E> {
         match self {
             WorkError::Full => fmt::Display::fmt(&Error::Full, f),
             WorkError::Rejected => fmt::Display::fmt(&Error::Rejected, f),
+            WorkError::Closed => fmt::Display::fmt(&Error::Closed, f),
             WorkError::Work(error) => error.fmt(f),
         }
     }
@@ -499,7 +509,7 @@ impl<E: fmt::Display> fmt::Display for WorkError<E> {
 impl<E: core::error::Error + 'static> core::error::Error for WorkError<E> {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            WorkError::Full | WorkError::Rejected => None,
+            WorkError::Full | WorkError::Rejected | WorkError::Closed => None,
             WorkError::Work(error) => Some(error),
         }
     }
@@ -584,7 +594,7 @@ impl<Req, Res> Pool<Req, Res> {
     ///
     /// The future resolves to the response, or to why the pool gave none: [`Error::Full`] if it
     /// had no room for another request in flight, [`Error::Rejected`] if it rejected the
-    /// caller.
+    /// caller, [`Error::Closed`] if its scheduler has gone.
     ///
     /// ```
     /// use std::sync::atomic::{
@@ -669,6 +679,7 @@ impl<Req, Res> Pool<Req, Res> {
                     // work there: ask again, and perhaps run it.
                     Entered::NoResponse => enter = self.enter(asked.clone()),
                     Entered::Rejected => return Err(Error::Rejected),
+                    Entered::Closed => return Err(Error::Closed),
                     Entered::Full => return Err(Error::Full),
                 }
             }
@@ -933,6 +944,7 @@ where
             // run it.
             Entered::NoResponse => enter = pool.enter(asked()),
             Entered::Rejected => return Err(WorkError::Rejected),
+            Entered::Closed => return Err(WorkError::Closed),
             Entered::Full => return Err(WorkError::Full),
         }
     }
@@ -987,6 +999,7 @@ where
             // perhaps run the next.
             Entered::NoResponse => enter = pool.enter(asked()),
             Entered::Rejected => return Err(WorkError::Rejected),
+            Entered::Closed => return Err(WorkError::Closed),
             Entered::Full => return Err(WorkError::Full),
         }
     }
@@ -997,6 +1010,7 @@ fn pool_error(error: WorkError<Infallible>) -> Error {
     match error {
         WorkError::Full => Error::Full,
         WorkError::Rejected => Error::Rejected,
+        WorkError::Closed => Error::Closed,
         WorkError::Work(never) => match never {},
     }
 }
@@ -1327,6 +1341,18 @@ impl DynamicPool {
 struct Polled(Found, u64);
 
 /// What a poll found of a request that did not lead as it entered.
+impl Found {
+    /// What a request the pool refused found: closed, of a pool whose scheduler has gone,
+    /// and rejected of any other.
+    #[cold]
+    fn refused<Req, Res>(shared: &crate::pool::Shared<Req, Res>) -> Found {
+        match shared.refusal() {
+            Error::Closed => Found::Closed,
+            _ => Found::Rejected,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Found {
     /// Nothing yet.
@@ -1337,6 +1363,7 @@ enum Found {
     Done,
     NoResponse,
     Rejected,
+    Closed,
     Full,
 }
 
@@ -1408,6 +1435,7 @@ impl<'a, Req, Res> Enter<'a, Req, Res> {
             Found::Done => Entered::Done(unsafe { Response::claimed(pool.shared(), word as u16) }),
             Found::NoResponse => Entered::NoResponse,
             Found::Rejected => Entered::Rejected,
+            Found::Closed => Entered::Closed,
             Found::Full => Entered::Full,
         })
     }
@@ -1430,7 +1458,7 @@ impl<'a, Req, Res> Enter<'a, Req, Res> {
             self.ticket = None;
             return Polled(
                 if rejected {
-                    Found::Rejected
+                    Found::refused(pool.shared())
                 } else {
                     Found::Full
                 },
@@ -1459,7 +1487,7 @@ impl<'a, Req, Res> Enter<'a, Req, Res> {
         let shared = pool.shared();
         let found = match node.state() {
             State::Queued | State::Scheduled => return Polled(Found::Pending, 0),
-            State::Rejected => Found::Rejected,
+            State::Rejected => Found::refused(shared),
             State::Done => {
                 let leader = node.leader();
                 let at = if leader == 0 { index } else { leader };
@@ -2608,6 +2636,7 @@ mod tests {
                                 // Every leader of its group went away.
                                 Entered::NoResponse => {}
                                 Entered::Rejected => panic!("nothing rejects a read with room"),
+                                Entered::Closed => panic!("the scheduler has not gone"),
                                 Entered::Full => panic!("the pool had room"),
                             }
                         }
@@ -2807,6 +2836,7 @@ mod tests {
                                     }
                                     Outcome::NoResponse => {}
                                     Outcome::Rejected => panic!("nothing rejects a read"),
+                                    Outcome::Closed => panic!("the scheduler has not gone"),
                                     Outcome::Full => panic!("the pool had room"),
                                 }
                                 if let Some(mut follower) = follower {
@@ -2816,6 +2846,7 @@ mod tests {
                                         }
                                         Outcome::NoResponse => {}
                                         Outcome::Rejected => panic!("nothing rejects a read"),
+                                        Outcome::Closed => panic!("the scheduler has not gone"),
                                         Outcome::Full => panic!("the pool had room"),
                                     }
                                 }
@@ -2861,6 +2892,7 @@ mod tests {
                                 // Every leader of its flight went away.
                                 Entered::NoResponse => {}
                                 Entered::Rejected => panic!("nothing rejects a read"),
+                                Entered::Closed => panic!("the scheduler has not gone"),
                                 Entered::Full => panic!("the pool had room"),
                             }
                         }
@@ -2996,6 +3028,7 @@ mod tests {
                                 }
                                 Err(Error::Full) => tokio::task::yield_now().await,
                                 Err(Error::Rejected) => panic!("a read is not rejected"),
+                                Err(Error::Closed) => panic!("the scheduler has not gone"),
                             }
                         }
                     })

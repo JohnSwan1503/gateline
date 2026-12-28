@@ -12,6 +12,7 @@ What changed in each published version of `gateline`. Versions follow [semantic 
 
 - **`Builder::unstarted` and `DynamicBuilder::unstarted`**: the pool and its scheduler with nothing driving it, for a `driver` function or for ticks by hand.
 - **`#[must_use]` on `Scheduler`, `driver::Handle`, and `driver::tokio::Handle`**, so one that is discarded as a statement is a warning. A `let _ =` or a `_` in a pattern is not caught.
+- **The `recipes` and `performance` pages** of the docs: a short program for each thing a pool is reached for, run as doctests, and what a profile or a dashboard shows with what to change. The front page says when to reach for a pool and when not.
 
 ### Changed
 

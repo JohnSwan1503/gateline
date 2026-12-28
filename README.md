@@ -35,6 +35,29 @@ From one run of `cargo run --release --example overload --features tokio,tower`.
 
 The FIFO row is what a plain `ConcurrencyLimit` does. The second row gives each request a priority. The third also sheds background work instead of queueing it.
 
+## When to reach for it
+
+When different kinds of work share one bounded resource, and the rules about who gets it next would otherwise live in separate pieces that know nothing of each other.
+
+| When | Use | |
+|---|---|---|
+| Health checks and user requests must not wait behind background work | a `Profile` for each kind of work | [recipe](https://docs.rs/gateline/latest/gateline/recipes/index.html#priorities-in-a-tower-stack) |
+| The service gets more load than it can serve | `Pool::shed_below` | [recipe](https://docs.rs/gateline/latest/gateline/recipes/index.html#priorities-in-a-tower-stack) |
+| Many callers ask for the same thing at once, as after a cache miss | `Pool::share` | [recipe](https://docs.rs/gateline/latest/gateline/recipes/index.html#single-flight) |
+| A request makes many single lookups | `Pool::batch` | [recipe](https://docs.rs/gateline/latest/gateline/recipes/index.html#batching) |
+| A migration or a rebuild needs the resource to itself, and health checks must pass | `Profile::exclusive` | [recipe](https://docs.rs/gateline/latest/gateline/recipes/index.html#an-exclusive-job) |
+| Some requests cost far more than others | `Pool::acquire_weighted` | [recipe](https://docs.rs/gateline/latest/gateline/recipes/index.html#weights) |
+| A semaphore or a concurrency limit shows in a profile | `Pool::acquire` | [recipe](https://docs.rs/gateline/latest/gateline/recipes/index.html#a-limit) |
+
+Reach for something else when:
+
+- **The limit is a rate**, so many a second: a pool bounds how much runs at once. A rate limiter, such as `governor`, does the other.
+- **A result should outlive its run.** Sharing covers the callers that ask while a run is in flight. A cache, such as `moka`, covers the ones that ask later, and the two go together.
+- **The resource needs looking after**: opened, checked, recycled. A pool counts slots and holds nothing, so it goes in front of a connection pool and does not replace one.
+- **One caller needs several permits at once**, as of `acquire_many`. A caller takes one slot; a weight says what its work costs, and does not take more slots.
+- **Nothing may run in the background.** A pool gives out slots while its scheduler runs, on a thread or a task.
+- **The limit spans processes**, or is past 65,535: a pool is in one process, and counts in sixteen bits.
+
 ## Install
 
 ```toml
@@ -217,6 +240,8 @@ Run one with `cargo run --example <name> --features tokio,tower`.
 
 ## Docs
 
+- [Recipes](https://docs.rs/gateline/latest/gateline/recipes/index.html): a short program for each thing a pool is reached for.
+- [Performance](https://docs.rs/gateline/latest/gateline/performance/index.html): what a profile or a dashboard shows, why, and what to change.
 - [ARCHITECTURE.md](ARCHITECTURE.md): how it is built and tested.
 - [CHANGELOG.md](CHANGELOG.md): what changed in each version.
 - [benches/README.md](benches/README.md): running the benchmarks and reading their output.

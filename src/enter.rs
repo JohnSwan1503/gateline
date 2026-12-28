@@ -3369,6 +3369,89 @@ mod direct_tests {
         at_rest(&pool);
     }
 
+    /// How often the clock of the two tests below was read, each its own.
+    static READS: AtomicU64 = AtomicU64::new(0);
+    static READS_AS_A_WINDOW_CLOSES: AtomicU64 = AtomicU64::new(0);
+
+    /// A day after [`still`], counted.
+    fn a_day_later() -> Instant {
+        READS.fetch_add(1, Ordering::Relaxed);
+        still() + Duration::from_secs(86_400)
+    }
+
+    fn a_day_later_as_a_window_closes() -> Instant {
+        READS_AS_A_WINDOW_CLOSES.fetch_add(1, Ordering::Relaxed);
+        still() + Duration::from_secs(86_400)
+    }
+
+    #[test]
+    fn under_a_window_that_never_closes_a_flight_reads_no_clock() {
+        let mut policy = Policy::for_slots(2);
+        policy.coalesce_window = [Duration::MAX; 4];
+        let (pool, _scheduler) = Pool::<u64, u64>::new(2, 8, policy);
+        pool.hand_clock(a_day_later);
+        let mut a = pool.enter(read());
+        let first = lead(&mut a);
+        let mut b = pool.enter(read());
+        assert_eq!(slot(&pool, 7), (true, true, 0), "joined in flight");
+        assert_eq!(first.respond(5), Ok(()));
+        first.finish();
+        assert_eq!(responded(&mut b), 5);
+        drop(b);
+        at_rest(&pool);
+        assert_eq!(
+            READS.load(Ordering::Relaxed),
+            0,
+            "neither to say when it left, nor to ask whether the other was in time"
+        );
+        // A window that closes is counted from the moment the flight left.
+        let (pool, _scheduler) = Pool::<u64, u64>::new(2, 8, Policy::for_slots(2));
+        pool.hand_clock(a_day_later);
+        let mut c = pool.enter(read());
+        let second = lead(&mut c);
+        assert_eq!(READS.load(Ordering::Relaxed), 1, "when it left");
+        let mut d = pool.enter(read());
+        assert_eq!(slot(&pool, 7), (true, true, 0), "joined in flight");
+        assert_eq!(
+            READS.load(Ordering::Relaxed),
+            2,
+            "and whether the other was in time"
+        );
+        assert_eq!(second.respond(6), Ok(()));
+        second.finish();
+        assert_eq!(responded(&mut d), 6);
+    }
+
+    #[test]
+    fn a_flight_that_left_under_no_window_is_not_joined_once_one_closes() {
+        let mut policy = Policy::for_slots(2);
+        policy.coalesce_window = [Duration::MAX; 4];
+        let (pool, mut scheduler) = Pool::<u64, u64>::new(2, 8, policy);
+        pool.hand_clock(a_day_later_as_a_window_closes);
+        let mut a = pool.enter(read());
+        let first = lead(&mut a);
+        assert_eq!(READS_AS_A_WINDOW_CLOSES.load(Ordering::Relaxed), 0);
+        // The policy closes the window, and a tick publishes it.
+        scheduler.policy_mut().coalesce_window = [Duration::from_millis(1); 4];
+        tick_at(&mut scheduler, a_day_later_as_a_window_closes());
+        // The flight is taken to have left as the pool began: older than it is, and past any
+        // window that closes.
+        let mut b = pool.enter(read());
+        assert!(
+            poll(&mut b).is_pending(),
+            "not its to join: the scheduler's"
+        );
+        assert_eq!(slot(&pool, 7), (true, false, 0), "and on no list");
+        tick_at(&mut scheduler, a_day_later_as_a_window_closes());
+        let second = lead(&mut b);
+        assert_ne!(second.slot(), first.slot(), "a group of its own");
+        first.finish();
+        assert_eq!(second.respond(5), Ok(()));
+        second.finish();
+        tick_at(&mut scheduler, a_day_later_as_a_window_closes());
+        at_rest(&pool);
+    }
+
     /// How far the clock of the test below has moved on, in nanoseconds.
     static LATER: AtomicU64 = AtomicU64::new(0);
 

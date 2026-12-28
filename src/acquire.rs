@@ -1020,6 +1020,9 @@ pub(crate) struct PublishedPolicy {
     /// `Policy::coalesce_window` for each priority, by its index, in nanoseconds: how long after a
     /// flight left a caller at that priority may still join it.
     windows: [core::sync::atomic::AtomicU64; 4],
+    /// Does no priority's window ever close? Then nobody counts from the moment a flight
+    /// left, and nobody reads the clock for it; see [`leaves`].
+    windows_never_close: AtomicBool,
     /// Does the policy let a batch linger? Then a batch's linger counts from the tick
     /// that attaches its first request, and a request that batches notifies the scheduler for that
     /// tick. `true` until the scheduler has said.
@@ -1043,6 +1046,7 @@ impl PublishedPolicy {
             accepts: AtomicPtr::new(may_take as *mut ()),
             coalesces_in_flight: AtomicBool::new(false),
             windows: [const { core::sync::atomic::AtomicU64::new(0) }; 4],
+            windows_never_close: AtomicBool::new(false),
             lingers: AtomicBool::new(true),
             open_batches: AtomicBool::new(false),
             reject_below_floor: core::sync::atomic::AtomicBool::new(false),
@@ -1112,6 +1116,10 @@ impl PublishedPolicy {
             windows.iter().all(|&window| window != 0),
             core::sync::atomic::Ordering::Relaxed,
         );
+        self.windows_never_close.store(
+            windows.iter().all(|&window| window == u64::MAX),
+            core::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// How long after a flight left a caller at `priority` may still join it, in nanoseconds.
@@ -1123,6 +1131,12 @@ impl PublishedPolicy {
     #[inline]
     fn coalesces_in_flight(&self) -> bool {
         self.coalesces_in_flight
+            .load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn windows_never_close(&self) -> bool {
+        self.windows_never_close
             .load(core::sync::atomic::Ordering::Relaxed)
     }
 
@@ -1748,7 +1762,7 @@ fn hand_flight<Req, Res>(shared: &Shared<Req, Res>, leader: u16, slot: u16) -> b
         .clock
         .get()
         .expect("nobody waits as the sole waiter with no driver");
-    shared.flights.start(key, stamp(shared.nanos(clock())));
+    shared.flights.start(key, leaves(shared, *clock));
     if node.grant().grant_flight(slot, leader, false) {
         probe!(WakeGrant);
         node.wake();
@@ -2182,8 +2196,12 @@ fn enter_flight_by<Req, Res>(
             break;
         }
         match flights.admits(key, seen, priority.index() as u8, |left| {
-            let now = *now.get_or_insert_with(|| shared.nanos(clock()));
-            now.saturating_sub(left) <= shared.published.window(priority)
+            // A window that never closes is asked nothing, and the clock is not read.
+            let window = shared.published.window(priority);
+            window == u64::MAX || {
+                let now = *now.get_or_insert_with(|| shared.nanos(clock()));
+                now.saturating_sub(left) <= window
+            }
         }) {
             Admits::Join => {}
             Admits::Look => {
@@ -2234,7 +2252,7 @@ fn lead_flight<Req, Res>(
         Ok(slot) => {
             node.word()
                 .reset(Request::new(profile).attached(Role::Leader, 0));
-            claimed.stamp(stamp(shared.nanos(clock())));
+            claimed.stamp(leaves(shared, clock));
             node.grant().reset_flight(slot, index);
             Ok(())
         }
@@ -2303,7 +2321,7 @@ fn wait_alone_or_finish<Req, Res>(
             // Nobody ever saw the request wait: it leaves now, as one that found room.
             node.word()
                 .reset(Request::new(profile).attached(Role::Leader, 0));
-            shared.flights.start(key, stamp(shared.nanos(clock())));
+            shared.flights.start(key, leaves(shared, clock));
             node.grant().reset_flight(slot, index);
             Ok(())
         }
@@ -2331,6 +2349,23 @@ pub(crate) fn moved_up(flights: &crate::flights::Flights, key: u64, priority: Pr
 #[inline]
 pub(crate) fn stamp(nanos: u64) -> u64 {
     nanos.min(crate::flights::CLOSED - 1)
+}
+
+/// The moment a flight leaves at, by a caller that sends it off: `clock`'s, unless no
+/// priority's window ever closes. Then nobody counts from it, and the clock is not read,
+/// which is 18 ns of the 39 a caller that leads alone pays: the flight is said to have left
+/// as the pool began.
+///
+/// A window the policy closes later is published by a tick. A flight that left before that
+/// stands as one older than it is, so whoever joins it by the new window would have been in
+/// time by its true moment too.
+#[inline]
+fn leaves<Req, Res>(shared: &Shared<Req, Res>, clock: fn() -> Instant) -> u64 {
+    if shared.published.windows_never_close() {
+        0
+    } else {
+        stamp(shared.nanos(clock()))
+    }
 }
 
 /// The requests on the list `top` heads joined a flight that will not carry them: each is

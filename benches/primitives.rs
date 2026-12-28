@@ -969,10 +969,24 @@ fn enters_directly(
 /// row is what a path that makes no tick costs, with nobody else on its lines.
 fn measure_direct() -> Vec<Row> {
     const BATCHES: usize = 200;
-    let rows: [(&'static str, bool, bool); 3] = [
-        ("Pool: enter, lead, finish (a driver, no tick)", true, false),
+    // The last says whether the policy's coalesce window never closes: then a flight that
+    // leaves reads no clock.
+    let rows: [(&'static str, bool, bool, bool); 4] = [
+        (
+            "Pool: enter, lead, finish (a driver, no tick)",
+            true,
+            false,
+            false,
+        ),
+        (
+            "Pool: enter, lead, finish (a driver, a window that never closes)",
+            true,
+            false,
+            true,
+        ),
         (
             "Pool: enter with no key, lead, finish (a driver, no tick)",
+            false,
             false,
             false,
         ),
@@ -980,15 +994,20 @@ fn measure_direct() -> Vec<Row> {
             "Pool: enter, lead, another joins, finish (a driver)",
             true,
             true,
+            false,
         ),
     ];
     rows.into_iter()
         .filter(|(name, ..)| picked(name))
-        .map(|(name, keyed, joined)| {
+        .map(|(name, keyed, joined, never_closes)| {
             let mut rounds = Vec::with_capacity(ROUNDS);
             let mut ops = 0;
             for _ in 0..ROUNDS {
-                let (pool, scheduler) = Pool::<u64, u64>::new(4, 4096, Policy::for_slots(4));
+                let mut policy = Policy::for_slots(4);
+                if never_closes {
+                    policy.coalesce_window = [Duration::MAX; 4];
+                }
+                let (pool, scheduler) = Pool::<u64, u64>::new(4, 4096, policy);
                 let handle = gateline::driver::spawn(pool.clone(), scheduler, |_| {
                     unreachable!("callers run their own work")
                 });

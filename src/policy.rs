@@ -46,6 +46,10 @@ pub struct Policy {
     pub starvation_timeout: Duration,
     /// How long after a group starts a follower may still join it, by the follower's priority. Its
     /// response may then predate its arrival by this much.
+    ///
+    /// `Duration::MAX` never closes: a follower joins for as long as the work is in flight. Where
+    /// every priority's is that, a caller that starts shared work reads no clock for it, which
+    /// is about half of what the call costs it when nobody else asks.
     pub coalesce_window: [Duration; 4],
     /// How long a batch that still has room lingers to grow. It counts from the scheduler's tick
     /// that attaches the batch's first request, as `starvation_timeout` does; a batch whose first

@@ -50,6 +50,12 @@ reads that one result, inside the same limit as everything else:
 and 3 missing pages make 3 fetches. As a tower layer, the sharing adds 73 ns to a call:
 sixteen tasks on sixteen slots.
 
+Whoever asks up to a millisecond after the work began shares it, by default. If the result
+is as good whenever in the run it is asked for, set
+[`coalesce_window`](crate::Builder::coalesce_window) to `Duration::MAX`: callers share for
+as long as the work runs, and the caller that starts it reads no clock, which is about half
+of what the call costs when nobody else asks.
+
 ## One query for each row
 
 A request that looks up many rows one at a time, each lookup a round trip of its own. With

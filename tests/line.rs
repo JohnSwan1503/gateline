@@ -76,8 +76,7 @@ async fn caller(pool: Pool<(), ()>, seen: Arc<Seen>, seed: u64) {
                 tokio::task::yield_now().await;
                 continue;
             }
-            Err(Error::Rejected) => panic!("nothing is shed"),
-            Err(Error::Closed) => panic!("the scheduler has not gone"),
+            Err(other) => panic!("nothing is shed, and the scheduler has not gone: {other}"),
         };
         let slot = usize::from(permit.slot());
         assert!(!seen.held[slot].swap(true, Ordering::AcqRel), "held twice");

@@ -1,4 +1,6 @@
-//! A pool of slots and the scheduler that hands them out, built from lock-free words.
+//! Unified concurrency control for Rust services: priority and weighted admission,
+//! single-flight coalescing, request batching, exclusive drains, and load shedding, in one pool
+//! of slots built from lock-free words.
 //!
 //! A pool has a fixed number of *slots*: connections, workers, permits, whatever bounds how much
 //! runs at once. A caller says how its work behaves, in a [`Profile`](profile::Profile), and the
@@ -31,6 +33,7 @@
 //!   instructions inlined into the caller, and it never reaches the scheduler.
 //!   [`Pool::acquire_owned`] is the same with an owned permit, which borrows nothing and can
 //!   move into a spawned task.
+//!   [`Pool::try_acquire`] takes a slot only if one is free now, and never waits.
 //! - [`Pool::enter`] is keyed work that callers run themselves: the first caller for a key
 //!   leads and runs it once for everyone waiting on that key, and the rest read its response.
 //!   Uncontended and with no group open for its key, the caller leads immediately, like an
@@ -112,7 +115,9 @@
 //!   takes every setting explicitly.
 //! - [`driver`] runs the scheduler: on a thread, or on a task with the `tokio` feature. The
 //!   core itself never sleeps, spawns, or reads a clock it was not handed; see
-//!   [`Scheduler::tick`].
+//!   [`Scheduler::tick`]. When the scheduler goes, stopped with its driver or dropped, the
+//!   pool is closed: whoever is waiting is told [`Error::Closed`], and so is whoever asks
+//!   afterwards.
 //! - [`profile`] is the vocabulary for describing work, and [`Policy`] holds the scheduler's
 //!   knobs: slots and weight per priority, the starvation timeout, the coalesce window, the
 //!   batch linger, the exclusive state.

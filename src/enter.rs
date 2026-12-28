@@ -435,7 +435,11 @@ impl<Req, Res> fmt::Debug for Member<'_, Req, Res> {
 /// Why work that may fail gave a caller nothing: the pool's reasons, as [`Error`] has them, or
 /// the work's own. What [`Pool::try_share`] and [`Pool::try_batch`] resolve to in place of a
 /// response.
+///
+/// More reasons may be added without a breaking release, so a `match` on this needs a wildcard
+/// arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WorkError<E> {
     /// The pool had no room for another request in flight: [`Error::Full`].
     Full,

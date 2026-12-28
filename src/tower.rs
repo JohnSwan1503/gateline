@@ -211,7 +211,11 @@ pub use self::{
     },
 };
 /// Why a request behind [`Admit`] got no response.
+///
+/// More reasons may be added without a breaking release, so a `match` on this needs a wildcard
+/// arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error<E> {
     /// The pool has no room for another request in flight: [`Error::Full`](crate::Error::Full),
     /// as an acquire that has to wait is told. A request's place in the pool's table is its own

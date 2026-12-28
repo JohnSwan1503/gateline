@@ -1,0 +1,26 @@
+# Changelog
+
+What changed in each published version of `gateline`. Versions follow [semantic versioning](https://semver.org); before 1.0, a new minor version may break the API.
+
+## 0.2.0
+
+### Breaking
+
+- **A pool whose scheduler has gone is closed.** Dropping the `Scheduler` closes the pool for good: a driver's `stop`, a runtime that shuts down under the scheduler's task, and a dispatch closure that panics all come to that. Whoever is waiting is told so at once, and so is whoever asks afterwards, whether or not a slot is free. Work that already holds a slot finishes as usual. In 0.1.0 those callers waited forever.
+- **`Closed` is a new variant** of `Error`, `Outcome`, `Entered`, `WorkError`, and `tower::Error`. A `match` on any of them needs an arm for it.
+- **`Error`, `TryAcquireError`, `WorkError`, and `tower::Error` are `#[non_exhaustive]`.** A `match` on one needs a wildcard arm, and a reason added later is not a breaking change.
+- **`PoolStatus::with_queued` is no longer public.**
+
+### Added
+
+- **`try_acquire`, `try_acquire_weighted`, `try_acquire_owned`, and `try_acquire_owned_weighted`** on `Pool` and `DynamicPool`: a slot if one is free right now, and `TryAcquireError` if not. They never wait, never reach the scheduler, and claim no request record.
+
+### Performance
+
+- **A contended `acquire` no longer costs a scheduler tick for each handoff.** With several acquires waiting, whoever gives a slot back hands it to the next in line, and the scheduler ticks once for a thousand or so. With 16 tasks on 4 permits, an acquire and release cost 142 ns over the bare loop, where 0.1.0's cost 281. The README has the tables.
+- **Not everything is faster.** An uncontended acquire and release cost 4.5 ns, where 0.1.0's cost 3.7, and with barely more tasks than slots a contended one is slower than it was. Both are in the [TODO list](benches/study/README.md).
+
+### Fixed
+
+- **A queued `acquire` holds its place from the moment it queues.** It marks its priority as waiting when it queues, where 0.1.0 waited for the scheduler's next tick. Until that tick a caller on the fast path could take a free slot past it.
+- **A batch that lost its key to a newer group could end the scheduler in a debug build**, when the newer group was then rejected in the same pass. Every caller was left waiting.

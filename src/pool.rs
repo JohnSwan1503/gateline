@@ -886,7 +886,11 @@ impl DynamicPool {
 
 /// Why the pool gave a caller nothing: what an acquire resolves to in place of a slot
 /// ([`Pool::acquire`]), and shared work in place of its response ([`Pool::share`]).
+///
+/// More reasons may be added without a breaking release, so a `match` on this needs a wildcard
+/// arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// No slot was free, and the pool had no room for another request to wait for one: the moment
     /// to shed load, or to ask again later. [`Builder::max_requests`](crate::Builder::max_requests)
@@ -916,7 +920,11 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// Why [`Pool::try_acquire`] or [`Pool::try_acquire_owned`] did not immediately return a slot.
+///
+/// More reasons may be added without a breaking release, so a `match` on this needs a wildcard
+/// arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TryAcquireError {
     /// No slot could be taken immediately on the fast path: the pool is at its slot or weight
     /// limit for this priority, waiters are queued at or above this priority, a non-shedding

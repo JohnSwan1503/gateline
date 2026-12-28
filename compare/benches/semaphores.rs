@@ -166,8 +166,8 @@ fn held(name: &'static str, about: &'static str, count: u64, permits: usize) -> 
                                         Ok(permit) => break permit,
                                         // The request table is briefly full: retry.
                                         Err(Error::Full) => yield_now().await,
-                                        Err(Error::Rejected) => panic!("nothing is shed"),
-                                        Err(Error::Closed) => panic!("the scheduler runs"),
+                                        // Nothing is shed, and the scheduler runs.
+                                        Err(other) => panic!("no slot: {other}"),
                                     }
                                 };
                                 yield_now().await;

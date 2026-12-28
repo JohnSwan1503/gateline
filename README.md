@@ -10,7 +10,7 @@
 
 Unified concurrency control for Rust services: priority & weighted admission, single-flight coalescing, request batching, exclusive drains, and load shedding. These features and more interoperate with a zero-allocation scheduler that's faster than `tokio::sync::Semaphore`
 
-> **Status:** version 0.1.0. Pre-1.0, so the API may still change.
+> **Status:** version 0.2.0. Pre-1.0, so the API may still change. [CHANGELOG.md](CHANGELOG.md) says what changed since 0.1.0.
 
 ## Why one pool instead of four crates?
 
@@ -39,7 +39,7 @@ The FIFO row is what a plain `ConcurrencyLimit` does. The second row gives each 
 
 ```toml
 [dependencies]
-gateline = { version = "0.1", features = ["tokio"] }
+gateline = { version = "0.2", features = ["tokio"] }
 ```
 
 | Feature | Adds |
@@ -133,9 +133,11 @@ fn main() {
 
 ## Benchmarks
 
-`gateline` vs the crates it replaces, from the benches in [`compare/`](compare). Each row is one workload, run the same way for every crate. Numbers are ns/op, median of 7 rounds, lower is better. Fastest in each row is in bold.
+`gateline` vs the crates it replaces, from the benches in [`compare/`](compare). Each row is one workload, run the same way for every crate. Numbers are ns/op, lower is better: a run of a bench reports the median of 7 rounds, and each number here is the median of three runs. Fastest in each row is in bold.
 
-Measured on one 8-core Arm laptop. Absolute numbers will vary by machine, so compare the ratios.
+Measured in an 8-core Linux VM on one Arm laptop. Absolute numbers will vary by machine, so compare the ratios.
+
+The numbers are built with `-C target-feature=+lse`, which this repository's `.cargo/config.toml` sets on Arm Linux. A crate that depends on `gateline` does not inherit that file. Without the flag every atomic operation there is a function call: the 1-thread row reads 4.8 for `gateline`, and the other semaphore rows stay within run-to-run noise.
 
 ### Semaphores
 
@@ -143,18 +145,18 @@ Measured on one 8-core Arm laptop. Absolute numbers will vary by machine, so com
 
 | | gateline | tokio | async-lock | asyncband | saa |
 |---|---|---|---|---|---|
-| 1 thread | **3.7** | 8.8 | 7.7 | 7.2 | 19.1 |
-| 4 threads, uncontended | **95** | 388 | 210 | 201 | 250 |
-| 8 threads, uncontended | **195** | 734 | 587 | 454 | 567 |
-| 16 tasks, 16 permits | **12** | 153 | 168 | 140 | 59 |
-| 16 tasks, 4 permits | 281 | 488 | **153** | 549 | 8,566 |
-| 2 tasks, 1 permit | 193 | 196 | 202 | 195 | 39,497 |
+| 1 thread | **4.5** | 8.9 | 7.9 | 7.3 | 19.4 |
+| 4 threads, uncontended | **97** | 187 | 201 | 194 | 250 |
+| 8 threads, uncontended | **200** | 463 | 557 | 391 | 557 |
+| 16 tasks, 16 permits | **14** | 145 | 153 | 135 | 56 |
+| 16 tasks, 4 permits | **142** | 475 | 161 | 529 | 8,705 |
+| 2 tasks, 1 permit | 168 | 185 | 177 | 180 | 37,955 |
 
 The task rows hold the permit across one yield and show overhead vs the same loop with no semaphore.
 
-`gateline` is not ahead in two of them:
+Two of them are close:
 
-- **16 tasks, 4 permits:** async-lock is 1.8x faster. With more than one waiter, every slot handoff goes through the scheduler. That is the top performance item in the [TODO list](benches/study/README.md).
+- **16 tasks, 4 permits:** async-lock is 13% behind, and in some runs the two rows' ranges overlap. Whoever gives a slot back hands it to the next waiter in line, with no scheduler tick in between.
 - **2 tasks, 1 permit:** `gateline`, tokio, async-lock, and asyncband are tied. The cost is the task wake-up, not the semaphore.
 
 ### Tower layers
@@ -163,27 +165,27 @@ Overhead per call vs the bare service.
 
 | Concurrency limit | gateline `Admit` | tower `ConcurrencyLimit` | tower-resilience `Bulkhead` |
 |---|---|---|---|
-| 1 caller | **5.4** | 6.8 | 89 |
-| 16 tasks, 16 slots | **30** | 193 | 232 |
-| 16 tasks, 4 slots | **317** | 568 | 718 |
+| 1 caller | **5.7** | 7.1 | 95 |
+| 16 tasks, 16 slots | **34** | 168 | 202 |
+| 16 tasks, 4 slots | **151** | 516 | 686 |
 
 | Single-flight | gateline `Share` | tower-resilience `Bulkhead` + `Coalesce` |
 |---|---|---|
-| 1 caller | **40** | 133 |
-| 16 tasks, 16 slots | **71** | 758 |
-| 16 tasks, 4 slots | **383** | 846 |
+| 1 caller | **42** | 142 |
+| 16 tasks, 16 slots | **73** | 761 |
+| 16 tasks, 4 slots | **372** | 869 |
 
 A whole tower-resilience stack vs the same stack with gateline's layer where the bulkhead was. The last row puts `Share` in place of both the bulkhead and the coalescing. 16 tasks, 16 slots:
 
 | Stack | tower-resilience | gateline |
 |---|---|---|
-| Bulkhead | 212 | **34** |
-| and a circuit breaker | 618 | **344** |
-| and a time limiter | 976 | **643** |
-| and a rate limiter | 1,255 | **856** |
-| and coalescing | 1,587 | **975** |
+| Bulkhead | 215 | **37** |
+| and a circuit breaker | 582 | **322** |
+| and a time limiter | 910 | **611** |
+| and a rate limiter | 1,145 | **805** |
+| and coalescing | 1,480 | **925** |
 
-With 1 caller, the same five stacks add 90 to 519 ns vs 5.5 to 300. With 16 tasks on 4 slots most calls wait: the bulkhead alone adds 720 ns vs 324, the stacks with a circuit breaker are tied (790 vs 786), and with coalescing `gateline` is ahead again (1,676 vs 1,324).
+With 1 caller, the same five stacks add 95 to 513 ns vs 5.8 to 322. With 16 tasks on 4 slots most calls wait: the bulkhead alone adds 680 ns vs 153, with a circuit breaker it is 774 vs 461, and with all five layers 1,599 vs 1,306.
 
 ### DataLoader
 
@@ -191,11 +193,11 @@ With 1 caller, the same five stacks add 90 to 519 ns vs 5.5 to 300. With 16 task
 
 | | gateline `Pool::batch` | `dataloader::Loader` |
 |---|---|---|
-| 1 task | **507** (1.0) | 3,482 (1.0) |
-| 16 tasks, default | **253** (8.0) | 1,008 (15.2) |
-| 64 tasks, default | **289** (28.9) | 1,066 (54.2) |
-| 16 tasks, full batches | **387** (16.0) | 1,064 (13.9) |
-| 64 tasks, full batches | **359** (64.0) | 1,080 (44.5) |
+| 1 task | **536** (1.0) | 3,200 (1.0) |
+| 16 tasks, default | **258** (8.0) | 1,017 (15.2) |
+| 64 tasks, default | **288** (28.9) | 1,042 (54.1) |
+| 16 tasks, full batches | **385** (16.0) | 1,037 (13.8) |
+| 64 tasks, full batches | **359** (64.0) | 1,090 (44.6) |
 
 With default settings the loader's batches are about 2x the size of `gateline`'s: it waits 10 yields for more lookups before running a query, while `gateline` runs one as soon as its slot is free. If the query is the expensive part, batch size matters more than these timings. A max batch size and `batch_linger` make `gateline` wait too, which is the two full-batch rows.
 
@@ -216,6 +218,7 @@ Run one with `cargo run --example <name> --features tokio,tower`.
 ## Docs
 
 - [ARCHITECTURE.md](ARCHITECTURE.md): how it is built and tested.
+- [CHANGELOG.md](CHANGELOG.md): what changed in each version.
 - [benches/README.md](benches/README.md): running the benchmarks and reading their output.
 - [benches/study/README.md](benches/study/README.md): known gaps and TODOs.
 

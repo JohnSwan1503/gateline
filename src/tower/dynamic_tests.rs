@@ -51,7 +51,7 @@ fn pool(slots: u16) -> (DynamicPool, Scheduler<Erased, Erased>) {
     DynamicPool::builder(slots)
         .max_requests(16)
         .coalesce_window(Duration::from_secs(3_600))
-        .build()
+        .unstarted()
 }
 
 fn tick(scheduler: &mut Scheduler<Erased, Erased>) {
@@ -347,7 +347,7 @@ fn a_request_admitted_and_a_call_shared_take_slots_of_the_one_pool() {
 
 #[test]
 fn a_pool_with_no_room_or_one_that_sheds_says_so() {
-    let (pool, mut scheduler) = DynamicPool::builder(1).max_requests(1).build();
+    let (pool, mut scheduler) = DynamicPool::builder(1).max_requests(1).unstarted();
     let (mut numbers, doubled) = doubling(&pool);
     doubled.held.store(true, Ordering::SeqCst);
     let mut first = call(&mut numbers, 42);

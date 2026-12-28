@@ -397,6 +397,7 @@ type Published = (
 /// handed is completed as ever, and its members read their responses; a caller that leads a
 /// flight finishes it for whoever had joined. A scheduler that goes with a panic closes the
 /// pool too, as far as the tick that panicked left it able to: see [`Scheduler::tick`].
+#[must_use = "dropping the scheduler closes the pool"]
 pub struct Scheduler<Req, Res>(ManuallyDrop<Core<Req, Res>>);
 
 /// What a [`Scheduler`] is: every word of it. Apart from the type callers hold so that a

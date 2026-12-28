@@ -39,7 +39,7 @@ use crate::{
 };
 
 fn dynamic(slots: u16) -> (DynamicPool, Scheduler<Erased, Erased>) {
-    DynamicPool::builder(slots).max_requests(16).build()
+    DynamicPool::builder(slots).max_requests(16).unstarted()
 }
 
 fn tick(scheduler: &mut Scheduler<Erased, Erased>) {
@@ -205,7 +205,7 @@ fn shared_work_that_fails_is_told_only_to_the_caller_that_ran_it() {
 #[test]
 fn shared_work_says_why_the_pool_gave_no_response() {
     // One slot, and at most one request.
-    let (pool, mut scheduler) = DynamicPool::builder(1).max_requests(1).build();
+    let (pool, mut scheduler) = DynamicPool::builder(1).max_requests(1).unstarted();
     let work = |_| async { 1u64 };
     let mut first = pin!(pool.share(read(7), work));
     let mut full = pin!(pool.share(read(7), work));

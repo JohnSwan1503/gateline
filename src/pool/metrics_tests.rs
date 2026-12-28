@@ -368,7 +368,7 @@ fn requests_told_the_pool_was_full_are_counted() {
     let (pool, _scheduler) = Pool::<u64, u64>::builder(1)
         .max_requests(16)
         .request_limit(Priority::Background, 2)
-        .build();
+        .unstarted();
     let held: Vec<_> = (0..3)
         .map(|_| pool.submit(at(Priority::Background)))
         .collect();
@@ -471,7 +471,7 @@ fn drains_are_counted_as_they_begin_and_as_they_time_out() {
 
 #[test]
 fn a_pool_that_erases_its_types_counts_as_the_pool_it_is() {
-    let (pool, mut scheduler) = crate::DynamicPool::builder(1).max_requests(8).build();
+    let (pool, mut scheduler) = crate::DynamicPool::builder(1).max_requests(8).unstarted();
     let inner: Pool<crate::Erased, crate::Erased> = pool.clone().into();
     pool.shed_below(Priority::Critical);
     let mut shed = pool.acquire(Profile::write());

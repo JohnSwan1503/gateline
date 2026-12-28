@@ -238,7 +238,9 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
         match self {
             Error::Full => f.write_str("no room for another request in flight"),
             Error::Rejected => f.write_str("rejected by the pool"),
-            Error::Closed => f.write_str("the pool is closed"),
+            Error::Closed => {
+                f.write_str("the pool is closed: its scheduler was stopped or dropped")
+            }
             Error::Service(error) => error.fmt(f),
         }
     }

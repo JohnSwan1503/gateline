@@ -116,6 +116,7 @@ impl Drop for Unregister<'_> {
 ///
 /// [`stop`]: Handle::stop
 /// [`join`]: Handle::join
+#[must_use = "the handle is what stops the scheduler: dropped, the scheduler runs on"]
 pub struct Handle {
     wake: Arc<Wake>,
     task: JoinHandle<()>,

@@ -329,7 +329,7 @@ fn ready<F: Future>(future: Pin<&mut F>) -> F::Output {
 fn dynamic_scenario<Res: MakeResp + Clone>() {
     let c = Arc::new(Counts::default());
     {
-        let (pool, mut scheduler) = DynamicPool::builder(2).max_requests(16).build();
+        let (pool, mut scheduler) = DynamicPool::builder(2).max_requests(16).unstarted();
         let now = Instant::now();
         let tick = |scheduler: &mut Scheduler<Erased, Erased>| {
             scheduler.tick(now, &mut |_| unreachable!("callers run their own work"));
@@ -502,7 +502,7 @@ impl Drop for ZResponse {
 #[test]
 fn drops_erased_zst() {
     {
-        let (pool, mut scheduler) = DynamicPool::builder(1).max_requests(4).build();
+        let (pool, mut scheduler) = DynamicPool::builder(1).max_requests(4).unstarted();
         let now = Instant::now();
         let asked = || Submission::new(Profile::read_batched(), ZQuestion::new()).with_key(1);
         let work = async |_slot: u16, batch: &DynamicBatch<'_, ZQuestion, ZResponse>| {

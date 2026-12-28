@@ -91,7 +91,7 @@ fn uncontended(name: &'static str, about: &'static str, count: usize) -> Compari
         also: None,
         rows: vec![
             gateline("gateline: Pool::acquire", move || {
-                let (pool, _scheduler) = Pool::slots(permits as u16).build();
+                let (pool, _scheduler) = Pool::slots(permits as u16).unstarted();
                 let pool = &pool;
                 threads(count, move |each| async move {
                     for _ in 0..each {

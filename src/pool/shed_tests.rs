@@ -568,7 +568,7 @@ fn the_fast_path_says_whether_the_pool_sheds_what_it_refused() {
 fn a_policy_may_have_every_raised_floor_shed() {
     let (pool, mut scheduler) = Pool::<u64, u64>::builder(2)
         .reject_below_floor(true)
-        .build();
+        .unstarted();
     assert!(scheduler.policy().reject_below_floor);
     pool.raise_floor(Priority::Critical);
     assert_eq!(shed_byte(&pool), Priority::Critical.discriminant());
@@ -589,7 +589,7 @@ fn a_policy_may_have_every_raised_floor_shed() {
     assert!(held_back.poll(&mut cx()).is_pending());
 
     // And by default it holds work back.
-    let (pool, scheduler) = Pool::<u64, u64>::builder(2).build();
+    let (pool, scheduler) = Pool::<u64, u64>::builder(2).unstarted();
     assert!(!scheduler.policy().reject_below_floor);
     pool.raise_floor(Priority::Critical);
     assert_eq!(shed_byte(&pool), 0);
@@ -633,7 +633,7 @@ fn shared_and_batched_work_and_owned_permits_say_they_were_shed() {
     assert!(nothing_claimed(&pool));
 
     // A pool that erases its types is the same pool underneath.
-    let (dynamic, mut scheduler) = crate::DynamicPool::builder(2).build();
+    let (dynamic, mut scheduler) = crate::DynamicPool::builder(2).unstarted();
     let prior = dynamic.shed_below(Priority::Interactive);
     assert_eq!(prior.floor(), Priority::BestEffort);
     assert_eq!(dynamic.status().floor(), Priority::Interactive);

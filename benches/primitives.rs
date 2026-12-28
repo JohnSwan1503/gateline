@@ -1081,7 +1081,7 @@ fn measure_shared() -> Vec<Row> {
                     });
                 };
                 let handle = if erased {
-                    let (pool, scheduler) = DynamicPool::builder(4).max_requests(4096).build();
+                    let (pool, scheduler) = DynamicPool::builder(4).max_requests(4096).unstarted();
                     let handle =
                         gateline::driver::spawn(Pool::from(pool.clone()), scheduler, |_| {
                             unreachable!("callers run their own work")

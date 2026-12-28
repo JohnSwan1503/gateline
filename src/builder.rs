@@ -78,12 +78,14 @@ use crate::{
 ///     .batch_linger(Duration::from_millis(1))
 ///     // Two slots, not one, for urgent work while an exclusive job has the pool.
 ///     .policy(|policy| policy.bypass_slots = 2)
-///     .build();
+///     .unstarted();
 /// assert_eq!(scheduler.policy().slot_limits, [4, 6, 8, 8]);
 /// assert_eq!(pool.status().slots(), 8);
 /// ```
 ///
 /// ## Finishing
+///
+/// A pool gives out slots only while its scheduler runs, so most pools finish with a `spawn`:
 ///
 /// - [`spawn`](Builder::spawn) and [`spawn_tokio`](Builder::spawn_tokio) start the scheduler,
 ///   on a thread or a tokio task, for a pool whose callers do their own work under
@@ -91,9 +93,11 @@ use crate::{
 /// - [`spawn_with`](Builder::spawn_with) and [`spawn_tokio_with`](Builder::spawn_tokio_with)
 ///   do the same for a pool that work is [submitted](Pool::submit) to, and take the function
 ///   that hands each piece of work to whatever performs it.
-/// - [`build`](Builder::build) starts nothing, and returns the scheduler to drive by hand or
-///   to give to a [`driver`].
-#[must_use = "a builder makes nothing until `build` or one of the `spawn` methods is called"]
+/// - [`unstarted`](Builder::unstarted) starts nothing, and returns the scheduler to drive by
+///   hand or to give to a [`driver`]. Whoever takes it has to keep it and tick it: a pool
+///   whose scheduler is dropped is closed, and one whose scheduler nobody ticks never serves
+///   a caller that has to wait.
+#[must_use = "a builder makes nothing until one of the `spawn` methods or `unstarted` is called"]
 pub struct Builder<Req = (), Res = ()> {
     slots: u16,
     /// `None` until set: the default is worked out from the slots.
@@ -131,8 +135,12 @@ impl Pool<(), ()> {
     /// ```
     /// use gateline::Pool;
     ///
-    /// let (pool, _scheduler) = Pool::slots(8).max_requests(1_000).build();
+    /// // The scheduler runs on a thread of its own until the handle stops it.
+    /// let (pool, scheduler) = Pool::slots(8).max_requests(1_000).spawn();
     /// assert_eq!(pool.status().slots(), 8);
+    ///
+    /// scheduler.stop();
+    /// scheduler.join().unwrap();
     /// ```
     pub fn slots(slots: u16) -> Builder<(), ()> {
         Pool::builder(slots)
@@ -227,13 +235,50 @@ impl<Req, Res> Builder<Req, Res> {
 
     /// The pool, and its scheduler with nothing driving it: for a
     /// [`driver`] function, or to call [`Scheduler::tick`] by hand, as a test does.
-    pub fn build(self) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
+    ///
+    /// The scheduler is the caller's to keep and to tick. Dropping it closes the pool, and
+    /// every acquire from then on is told [`Error::Closed`](crate::Error::Closed). While
+    /// nobody ticks it, a caller that finds a slot free takes it, and one that has to wait
+    /// waits for a tick that does not come. For a pool that runs by itself, finish with
+    /// [`spawn`](Builder::spawn) or [`spawn_tokio`](Builder::spawn_tokio).
+    ///
+    /// ```
+    /// use std::time::Instant;
+    ///
+    /// use gateline::{
+    ///     Pool,
+    ///     profile::Profile,
+    /// };
+    ///
+    /// let (pool, mut scheduler) = Pool::slots(1).unstarted();
+    /// let held = pool
+    ///     .try_acquire(Profile::interactive())
+    ///     .expect("the slot is free");
+    ///
+    /// // Nothing is waiting, so this tick sends nothing.
+    /// scheduler.tick(Instant::now(), &mut |_| {
+    ///     unreachable!("nothing is submitted")
+    /// });
+    /// drop(held);
+    /// ```
+    #[must_use = "dropping the scheduler closes the pool"]
+    pub fn unstarted(self) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
         let max_requests = self.max_requests.unwrap_or_else(|| {
             self.slots
                 .saturating_mul(REQUESTS_PER_SLOT)
                 .max(MIN_REQUESTS)
         });
         Pool::new(self.slots, max_requests, self.policy)
+    }
+
+    /// [`unstarted`](Builder::unstarted), under its first name.
+    #[deprecated(
+        note = "`build` starts nothing, and a pool whose scheduler is dropped or never ticked \
+                serves nobody: finish with `spawn` or `spawn_tokio` for a pool that runs by \
+                itself, or with `unstarted` to drive the scheduler yourself"
+    )]
+    pub fn build(self) -> (Pool<Req, Res>, Scheduler<Req, Res>) {
+        self.unstarted()
     }
 }
 
@@ -266,7 +311,7 @@ where
         self,
         mut dispatch: impl FnMut(&Pool<Req, Res>, Dispatch) + Send + 'static,
     ) -> (Pool<Req, Res>, driver::Handle) {
-        let (pool, scheduler) = self.build();
+        let (pool, scheduler) = self.unstarted();
         let handed = pool.clone();
         let handle = driver::spawn(pool.clone(), scheduler, move |work| {
             dispatch(&handed, work);
@@ -339,7 +384,7 @@ where
         self,
         mut dispatch: impl FnMut(&Pool<Req, Res>, Dispatch) + Send + 'static,
     ) -> (Pool<Req, Res>, driver::tokio::Handle) {
-        let (pool, scheduler) = self.build();
+        let (pool, scheduler) = self.unstarted();
         let handed = pool.clone();
         let handle = driver::tokio::spawn(pool.clone(), scheduler, move |work| {
             dispatch(&handed, work);
@@ -402,7 +447,7 @@ where
         self,
         dispatch: impl Fn(&Pool<Req, Res>, Dispatch) + Send + Sync + 'static,
     ) -> (Pool<Req, Res>, driver::tokio::Handle) {
-        let (pool, scheduler) = self.build();
+        let (pool, scheduler) = self.unstarted();
         let lent = pool.lend();
         let handle = driver::tokio::spawn_combining(pool.clone(), scheduler, move |work| {
             // SAFETY: whoever calls this holds the pool for the length of the call. The
@@ -420,11 +465,12 @@ where
 /// A [`DynamicPool`] being set up, from [`DynamicPool::builder`]. It is a [`Builder`], with
 /// the same settings and the same defaults; see each there.
 ///
-/// It finishes by [`build`](DynamicBuilder::build), [`spawn`](DynamicBuilder::spawn) or
-/// [`spawn_tokio`](DynamicBuilder::spawn_tokio): a dynamic pool's callers run their own work,
-/// under [`DynamicPool::share`], [`DynamicPool::batch`] and [`DynamicPool::acquire`], so
-/// there is no dispatch to hand it.
-#[must_use = "a builder makes nothing until `build` or one of the `spawn` methods is called"]
+/// It finishes by [`spawn`](DynamicBuilder::spawn) or
+/// [`spawn_tokio`](DynamicBuilder::spawn_tokio), or by
+/// [`unstarted`](DynamicBuilder::unstarted) for a scheduler to drive by hand: a dynamic pool's
+/// callers run their own work, under [`DynamicPool::share`], [`DynamicPool::batch`] and
+/// [`DynamicPool::acquire`], so there is no dispatch to hand it.
+#[must_use = "a builder makes nothing until one of the `spawn` methods or `unstarted` is called"]
 pub struct DynamicBuilder {
     inner: Builder<Erased, Erased>,
 }
@@ -501,10 +547,22 @@ impl DynamicBuilder {
         self.with(|builder| builder.policy(change))
     }
 
-    /// The pool, and its scheduler with nothing driving it; see [`Builder::build`].
-    pub fn build(self) -> (DynamicPool, Scheduler<Erased, Erased>) {
-        let (pool, scheduler) = self.inner.build();
+    /// The pool, and its scheduler with nothing driving it, to keep and to tick; see
+    /// [`Builder::unstarted`].
+    #[must_use = "dropping the scheduler closes the pool"]
+    pub fn unstarted(self) -> (DynamicPool, Scheduler<Erased, Erased>) {
+        let (pool, scheduler) = self.inner.unstarted();
         (DynamicPool::from_pool(pool), scheduler)
+    }
+
+    /// [`unstarted`](DynamicBuilder::unstarted), under its first name.
+    #[deprecated(
+        note = "`build` starts nothing, and a pool whose scheduler is dropped or never ticked \
+                serves nobody: finish with `spawn` or `spawn_tokio` for a pool that runs by \
+                itself, or with `unstarted` to drive the scheduler yourself"
+    )]
+    pub fn build(self) -> (DynamicPool, Scheduler<Erased, Erased>) {
+        self.unstarted()
     }
 
     /// The pool, with its scheduler running on a thread of its own; see [`Builder::spawn`].
@@ -587,9 +645,48 @@ mod tests {
         }
     }
 
+    /// `build` is `unstarted` under its first name, for as long as it is kept.
+    #[test]
+    #[allow(deprecated)]
+    fn build_still_gives_the_pool_and_its_scheduler() {
+        let (pool, mut scheduler) = Pool::<(), ()>::builder(3).max_requests(70).build();
+        assert_eq!(pool.status().slots(), 3);
+        let held = pool
+            .try_acquire(Profile::interactive())
+            .expect("a free slot");
+        scheduler.tick(std::time::Instant::now(), &mut |_| {
+            unreachable!("nothing is submitted")
+        });
+        drop(held);
+
+        let (dynamic, _scheduler) = DynamicPool::builder(3).build();
+        assert!(dynamic.try_acquire(Profile::interactive()).is_ok());
+    }
+
+    /// The scheduler discarded where the pool is made: the pool is closed, and says why.
+    #[test]
+    fn a_pool_whose_scheduler_was_dropped_says_so() {
+        let (pool, _) = Pool::slots(2).unstarted();
+        let Err(refused) = pool.try_acquire(Profile::interactive()) else {
+            panic!("a closed pool gives no slot");
+        };
+        assert!(matches!(refused, crate::TryAcquireError::Closed));
+        assert_eq!(
+            refused.to_string(),
+            "the pool is closed: its scheduler was stopped or dropped"
+        );
+        let Err(refused) = block_on(pool.acquire(Profile::interactive())) else {
+            panic!("a closed pool gives no slot");
+        };
+        assert_eq!(
+            refused.to_string(),
+            "the pool is closed: its scheduler was stopped or dropped"
+        );
+    }
+
     #[test]
     fn the_defaults_are_the_policy_for_its_slots_and_max_requests_by_the_slot() {
-        let (pool, scheduler) = Pool::<(), ()>::builder(8).build();
+        let (pool, scheduler) = Pool::<(), ()>::builder(8).unstarted();
         let policy = scheduler.policy();
         let default = Policy::for_slots(8);
         assert_eq!(policy.slot_limits, default.slot_limits);
@@ -603,13 +700,13 @@ mod tests {
         // Room for 256, all of it for critical work, and less of it the less urgent the work:
         // what is kept back is room a flood of lesser work cannot take.
         // Each with its scheduler, for as long as it is asked: a pool without one is closed.
-        let build = || Pool::<(), ()>::builder(8).build();
+        let build = || Pool::<(), ()>::builder(8).unstarted();
         assert_eq!(room(&pool, Priority::Critical), 256);
         assert_eq!(room(&build().0, Priority::Interactive), 240);
         assert_eq!(room(&build().0, Priority::Background), 192);
         assert_eq!(room(&build().0, Priority::BestEffort), 128);
         // Never too little to be useful, and never past what an index can name.
-        let least = || Pool::<(), ()>::builder(1).build();
+        let least = || Pool::<(), ()>::builder(1).unstarted();
         assert_eq!(room(&least().0, Priority::Critical), 64);
         assert_eq!(room(&least().0, Priority::Interactive), 60);
         // Not under Miri, where filling a pool takes time by the square of its size: forty
@@ -617,7 +714,7 @@ mod tests {
         if !cfg!(miri) {
             assert_eq!(
                 room(
-                    &Pool::<(), ()>::builder(4_000).build().0,
+                    &Pool::<(), ()>::builder(4_000).unstarted().0,
                     Priority::Critical
                 ),
                 u16::MAX
@@ -627,7 +724,7 @@ mod tests {
         for priority in Priority::ALL {
             assert_eq!(
                 room(
-                    &Pool::<(), ()>::builder(8).max_requests(3).build().0,
+                    &Pool::<(), ()>::builder(8).max_requests(3).unstarted().0,
                     priority
                 ),
                 3
@@ -643,7 +740,7 @@ mod tests {
                 .request_limit(Priority::Interactive, 10)
                 .request_limit(Priority::Background, 1_000)
                 .request_limit(Priority::BestEffort, 0)
-                .build()
+                .unstarted()
         };
         let (pool, scheduler) = build();
         assert_eq!(
@@ -662,7 +759,7 @@ mod tests {
         // A pool that erases its types takes the setting too.
         let (dynamic, scheduler) = DynamicPool::builder(8)
             .request_limit(Priority::Interactive, 10)
-            .build();
+            .unstarted();
         assert_eq!(scheduler.policy().request_limits[2], Some(10));
         let held: Vec<_> = (0..11)
             .map(|_| dynamic.acquire_weighted(Profile::write(), 1))
@@ -688,7 +785,7 @@ mod tests {
 
     #[test]
     fn a_pool_made_by_its_slots_carries_nothing_and_needs_no_type_named() {
-        let (pool, scheduler) = Pool::slots(3).build();
+        let (pool, scheduler) = Pool::slots(3).unstarted();
         let _: &Pool<(), ()> = &pool;
         assert_eq!(pool.status().slots(), 3);
         assert_eq!(
@@ -715,7 +812,7 @@ mod tests {
                 policy.bypass_slots = 2;
                 policy.on_leader_lost = |_| LeaderLost::Abort;
             })
-            .build();
+            .unstarted();
         let policy = scheduler.policy();
         assert_eq!(policy.slot_limits, [4, 2, 6, 8]);
         assert_eq!(policy.weight_limits, [10, u32::MAX, u32::MAX, u32::MAX]);

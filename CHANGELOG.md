@@ -2,6 +2,21 @@
 
 What changed in each published version of `gateline`. Versions follow [semantic versioning](https://semver.org); before 1.0, a new minor version may break the API.
 
+## Unreleased
+
+### Deprecated
+
+- **`Builder::build` and `DynamicBuilder::build`**, for `unstarted`, which is the same finisher under a name that says what it leaves undone. `build` reads as the usual way to finish a builder, and it is the one way that starts nothing: a pool whose scheduler is dropped is closed, `let (pool, _) = ...` included, and one whose scheduler nobody ticks never serves a caller that has to wait. A pool that runs by itself finishes with `spawn` or `spawn_tokio`.
+
+### Added
+
+- **`Builder::unstarted` and `DynamicBuilder::unstarted`**: the pool and its scheduler with nothing driving it, for a `driver` function or for ticks by hand.
+- **`#[must_use]` on `Scheduler`, `driver::Handle`, and `driver::tokio::Handle`**, so one that is discarded as a statement is a warning. A `let _ =` or a `_` in a pattern is not caught.
+
+### Changed
+
+- **`Closed` says why**: "the pool is closed: its scheduler was stopped or dropped".
+
 ## 0.2.0
 
 ### Breaking

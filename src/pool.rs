@@ -912,7 +912,7 @@ impl fmt::Display for Error {
         f.write_str(match self {
             Error::Full => "no slot free, and no room to wait for one",
             Error::Rejected => "rejected by the pool",
-            Error::Closed => "the pool is closed",
+            Error::Closed => "the pool is closed: its scheduler was stopped or dropped",
         })
     }
 }
@@ -944,7 +944,7 @@ impl fmt::Display for TryAcquireError {
         f.write_str(match self {
             TryAcquireError::Busy => "no slot available immediately",
             TryAcquireError::Rejected => "rejected by the pool",
-            TryAcquireError::Closed => "the pool is closed",
+            TryAcquireError::Closed => "the pool is closed: its scheduler was stopped or dropped",
         })
     }
 }
@@ -1240,6 +1240,10 @@ impl<Req, Res> LentPool<Req, Res> {
 impl<Req, Res> Pool<Req, Res> {
     /// A pool of `slots` slots with at most `requests` requests in flight at once, and the
     /// scheduler to drive it.
+    ///
+    /// Nothing drives the scheduler yet, and it is the caller's to keep and to tick, as after
+    /// [`Builder::unstarted`](crate::Builder::unstarted): dropping it closes the pool. For a
+    /// pool that runs by itself, start from [`Pool::builder`] and finish with a `spawn`.
     ///
     /// Everything the pool will ever use is allocated here. A request is in flight from its
     /// submission until it is finished and its ticket and every response read from it are dropped;
@@ -1761,7 +1765,7 @@ impl<Req, Res> Pool<Req, Res> {
     ///     profile::Profile,
     /// };
     ///
-    /// let (pool, _scheduler) = Pool::slots(2).build();
+    /// let (pool, _scheduler) = Pool::slots(2).unstarted();
     /// let mut cx = Context::from_waker(Waker::noop());
     ///
     /// let Poll::Ready(Ok(permit)) = pool.acquire_owned(Profile::write()).poll(&mut cx) else {
@@ -1812,7 +1816,7 @@ impl<Req, Res> Pool<Req, Res> {
     ///     },
     /// };
     ///
-    /// let (pool, _scheduler) = Pool::slots(1).build();
+    /// let (pool, _scheduler) = Pool::slots(1).unstarted();
     ///
     /// let permit = pool.try_acquire(Profile::interactive()).expect("slot free");
     /// assert_eq!(permit.slot(), 1);
@@ -2062,7 +2066,7 @@ impl<Req, Res> Pool<Req, Res> {
     /// # use std::task::{Context, Waker};
     /// # let mut cx = Context::from_waker(Waker::noop());
     ///
-    /// let (pool, mut scheduler) = Pool::slots(1).build();
+    /// let (pool, mut scheduler) = Pool::slots(1).unstarted();
     /// let held = pool.acquire(Profile::interactive());
     /// // No room: this one waits, and a tick sees it wait.
     /// let mut waiting = pool.acquire(Profile::background());

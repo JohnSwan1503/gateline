@@ -335,7 +335,7 @@ where
 /// sight would be the pool's.
 #[test]
 fn a_warm_dynamic_pool_allocates_nothing_for_what_lies_inline_and_once_for_what_is_boxed() {
-    let (pool, mut scheduler) = DynamicPool::builder(4).max_requests(64).build();
+    let (pool, mut scheduler) = DynamicPool::builder(4).max_requests(64).unstarted();
     let now = Instant::now();
     for _ in 0..4 {
         shared_erased(&pool, &mut scheduler, now, || 7u64);

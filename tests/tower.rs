@@ -401,7 +401,9 @@ fn aborted_shared_requests_give_everything_back_combining() {
 /// one pool has slots.
 fn two_services_share_a_dynamic_pool(combining: bool) {
     runtime().block_on(async {
-        let (pool, scheduler) = DynamicPool::builder(SLOTS).max_requests(REQUESTS).build();
+        let (pool, scheduler) = DynamicPool::builder(SLOTS)
+            .max_requests(REQUESTS)
+            .unstarted();
         let inside: Pool<_, _> = pool.clone().into();
         let handle = drive(combining, inside.clone(), scheduler);
         let (in_flight, calls) = (Arc::new(InFlight::default()), Arc::new(AtomicUsize::new(0)));

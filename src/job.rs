@@ -34,7 +34,7 @@ impl<Req, Res> Pool<Req, Res> {
     /// };
     ///
     /// // The scheduler is ticked by hand here, and hands the one dispatch to this thread.
-    /// let (pool, mut scheduler) = Pool::<String, usize>::builder(8).build();
+    /// let (pool, mut scheduler) = Pool::<String, usize>::builder(8).unstarted();
     /// let mut ticket = pool.submit(Submission::new(Profile::write(), "hello".to_string()));
     /// let mut dispatches = Vec::new();
     /// scheduler.tick(Instant::now(), &mut |dispatch| dispatches.push(dispatch));

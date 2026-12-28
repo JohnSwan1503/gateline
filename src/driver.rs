@@ -61,6 +61,7 @@ use crate::{
 /// [`stop`]: Handle::stop
 /// [`join`]: Handle::join
 /// [`spin_up_to`]: Handle::spin_up_to
+#[must_use = "the handle is what stops the scheduler: dropped, the scheduler runs on"]
 pub struct Handle {
     control: Arc<Control>,
     thread: JoinHandle<()>,

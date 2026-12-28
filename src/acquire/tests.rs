@@ -1093,7 +1093,7 @@ fn try_acquire_returns_busy_for_exclusive_and_during_exclusive_drain() {
 
 #[test]
 fn try_acquire_owned_and_dynamic_pool_work_without_cloning_on_failure() {
-    let (pool, _scheduler) = Pool::slots(1).build();
+    let (pool, _scheduler) = Pool::slots(1).unstarted();
     let baseline_holders = pool.holders();
 
     let owned = pool
@@ -1121,7 +1121,7 @@ fn try_acquire_owned_and_dynamic_pool_work_without_cloning_on_failure() {
     assert_eq!((pool.status().busy(), pool.status().weight()), (0, 0));
 
     // DynamicPool mirrors all four try_acquire methods.
-    let (dyn_pool, _dyn_scheduler) = crate::DynamicPool::builder(2).build();
+    let (dyn_pool, _dyn_scheduler) = crate::DynamicPool::builder(2).unstarted();
     let p1 = dyn_pool
         .try_acquire(Profile::interactive())
         .expect("slot 1");

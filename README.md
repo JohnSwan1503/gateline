@@ -10,7 +10,7 @@
 
 Unified concurrency control for Rust services: priority & weighted admission, single-flight coalescing, request batching, exclusive drains, and load shedding. These features and more interoperate with a zero-allocation scheduler that's faster than `tokio::sync::Semaphore`
 
-> **Status:** version 0.2.0. Pre-1.0, so the API may still change. [CHANGELOG.md](CHANGELOG.md) says what changed since 0.1.0.
+> **Status:** version 0.2.1. Pre-1.0, so the API may still change. [CHANGELOG.md](CHANGELOG.md) says what changed in each version.
 
 ## Why one pool instead of four crates?
 

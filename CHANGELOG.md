@@ -2,7 +2,7 @@
 
 What changed in each published version of `gateline`. Versions follow [semantic versioning](https://semver.org); before 1.0, a new minor version may break the API.
 
-## Unreleased
+## 0.2.1
 
 ### Deprecated
 

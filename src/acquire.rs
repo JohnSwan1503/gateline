@@ -1202,7 +1202,8 @@ pub(crate) fn take<Req, Res>(
         return Err(TakeFailed {
             // Nothing was undone; but a second waiter is the scheduler's to order.
             owed: shared.sole_waiter.waiter() != 0,
-            rejected: shared.is_shed(priority),
+            // The word that says the pool is full says where its floor is, too.
+            rejected: shared.is_shed_by(priority, full),
             mark: unmarked(full, priority),
         });
     }

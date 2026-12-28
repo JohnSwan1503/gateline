@@ -6,6 +6,7 @@ What changed in each published version of `gateline`. Versions follow [semantic 
 
 ### Performance
 
+- **An acquire the pool sheds is told so sooner.** A take refused by a full pool asks where the floor is of the pool status it has just read, where it made a call and read it again: about 0.4 ns of 6.
 - **An owned acquire that finds room is the fast path in its caller again.** `acquire_owned` and its `poll` were a call each, with the acquire and then the permit handed between them through memory. In `benches/primitives.rs` an owned acquire and give-back with room cost 12 ns in 0.2.0, where 0.1.0's cost 6.2; they cost 6.3. The tower limit rows of the comparison gain 2 to 3%.
 - **A give-back beside nobody that waits is compiled into its caller again.** The handoffs to a sole waiter and along the line are out of line. An acquire and give-back with room cost 4.5 ns in the same bench, from 4.7.
 

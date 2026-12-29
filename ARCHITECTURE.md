@@ -49,11 +49,11 @@ Everything a caller holds (a permit, a ticket, a group leader) is a pointer plus
 
 | File | Contents |
 |---|---|
-| `src/pool.rs` | `Pool`, `DynamicPool`, state shared by callers and the scheduler |
+| `src/pool.rs`, `src/pool/` | `Pool`, `DynamicPool`, state shared by callers and the scheduler |
 | `src/status.rs`, `src/slab.rs` | status word and bitmaps |
 | `src/acquire.rs`, `src/acquire/` | permits, and the direct handoff to a single waiter |
 | `src/enter.rs`, `src/flights.rs` | shared and batched work, and the per-key word |
-| `src/scheduler.rs` | the scheduler |
+| `src/scheduler.rs`, `src/scheduler/` | the scheduler |
 | `src/driver.rs`, `src/driver/` | the loops that run it |
 | `src/tower.rs`, `src/tower/` | tower layers |
 | `src/handoff.rs`, `src/waker.rs`, `src/erased.rs` | the `unsafe` code |

@@ -20,6 +20,7 @@ use crate::{
     Policy,
     Scheduler,
     Submission,
+    pool::Pool,
     profile::{
         Access,
         Hold,

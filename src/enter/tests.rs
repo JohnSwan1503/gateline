@@ -1,3 +1,4 @@
+use core::fmt;
 use std::{
     cell::Cell,
     pin::pin,
@@ -15,6 +16,10 @@ use crate::{
     Scheduler,
     Submission,
     policy::LeaderLost,
+    pool::{
+        Error,
+        Pool,
+    },
     profile::{
         Access,
         Hold,
@@ -22,6 +27,7 @@ use crate::{
         Profile,
         Sharing,
     },
+    scheduler::Dispatch,
 };
 
 fn tick<Req, Res>(scheduler: &mut Scheduler<Req, Res>) {

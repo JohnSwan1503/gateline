@@ -3,12 +3,19 @@
 //! ends as ever. Tick by tick, with the scheduler dropped by hand: what a driver's `stop`
 //! comes to.
 
+use core::task::{
+    Context,
+    Poll,
+};
 use std::{
     panic::{
         AssertUnwindSafe,
         catch_unwind,
     },
-    sync::atomic::AtomicUsize,
+    sync::{
+        Arc,
+        atomic::AtomicUsize,
+    },
     task::{
         Wake,
         Waker,
@@ -19,11 +26,23 @@ use std::{
 use super::*;
 use crate::{
     Entered,
+    acquire,
+    acquire::Acquire,
+    node::Submission,
+    policy::Policy,
     profile::{
         Priority,
         Profile,
     },
-    scheduler::still,
+    scheduler::{
+        Dispatch,
+        Scheduler,
+        still,
+    },
+    status::{
+        ExclusiveState,
+        PoolStatus,
+    },
 };
 
 type Pooled = Pool<u64, u64>;

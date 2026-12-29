@@ -3,16 +3,26 @@
 //! request claimed and nothing sent to the scheduler; what waits already is rejected by the
 //! tick the shedding brings.
 
+use core::task::{
+    Context,
+    Poll,
+};
 use std::{
     pin::pin,
-    sync::atomic::{
-        AtomicBool,
-        AtomicUsize,
-        Ordering,
+    sync::{
+        Arc,
+        atomic::{
+            AtomicBool,
+            AtomicUsize,
+            Ordering,
+        },
     },
     task::Waker,
     thread,
-    time::Duration,
+    time::{
+        Duration,
+        Instant,
+    },
 };
 
 use super::*;
@@ -20,6 +30,9 @@ use crate::{
     Batch,
     Entered,
     WorkError,
+    acquire,
+    node::Submission,
+    policy::Policy,
     profile::{
         Access,
         Hold,
@@ -27,8 +40,16 @@ use crate::{
         Profile,
         Sharing,
     },
-    scheduler::still,
-    status::ExclusiveState,
+    request::State,
+    scheduler::{
+        Dispatch,
+        Scheduler,
+        still,
+    },
+    status::{
+        ExclusiveState,
+        PoolStatus,
+    },
 };
 
 type Pooled = Pool<u64, u64>;

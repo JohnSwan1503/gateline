@@ -3,6 +3,13 @@
 //! test in the lib, but it counts per thread: the harness runs tests side by side, and this
 //! one drives the scheduler on its own thread, so its own thread's count is the whole story.
 
+use core::{
+    fmt,
+    task::{
+        Context,
+        Poll,
+    },
+};
 use std::{
     alloc::{
         GlobalAlloc,
@@ -15,7 +22,17 @@ use std::{
 };
 
 use super::*;
-use crate::profile::Profile;
+use crate::{
+    node::Submission,
+    policy::Policy,
+    profile::{
+        Priority,
+        Profile,
+    },
+    request::State,
+    scheduler::Scheduler,
+    status::PoolStatus,
+};
 
 /// The system allocator, counting on the calling thread. A `realloc` is one allocation, of
 /// the new size, and one deallocation.

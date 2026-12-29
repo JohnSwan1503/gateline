@@ -210,7 +210,7 @@ const fn at_least_one(slots: u16) -> u16 {
     if slots == 0 { 1 } else { slots }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
     use crate::profile::Sharing;

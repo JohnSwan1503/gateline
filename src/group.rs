@@ -82,7 +82,7 @@
 
 pub mod progress;
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests;
 
 use core::{

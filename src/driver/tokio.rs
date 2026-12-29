@@ -43,7 +43,7 @@
 //! millisecond late. If that matters, the `tokio-hrtime` crate's sleep can stand in for [`Sleep`];
 //! the loop does not care what it awaits.
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests;
 
 use std::{

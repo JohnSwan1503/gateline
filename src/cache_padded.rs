@@ -65,7 +65,7 @@ impl<T> CachePadded<T> {
     pub(crate) const SIZE: usize = align_of::<CachePadded<()>>();
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
 

@@ -84,7 +84,7 @@ pub mod history;
 pub mod role;
 pub mod state;
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests;
 
 use core::hint::cold_path;

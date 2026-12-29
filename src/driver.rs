@@ -21,7 +21,7 @@
 //! there would stall every other caller's admission. The runner performs it, responds to its
 //! members, and calls [`Pool::complete`].
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests;
 #[cfg(feature = "tokio")]
 pub mod tokio;

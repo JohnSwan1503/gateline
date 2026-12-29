@@ -107,7 +107,7 @@ mod shared;
 mod submit;
 mod ticket;
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod alloc_tests;
 #[cfg(all(test, not(loom)))]
 mod closed_tests;
@@ -119,9 +119,9 @@ mod headroom_tests;
 mod metrics_tests;
 #[cfg(all(test, not(loom)))]
 mod shed_tests;
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests;
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod weight_tests;
 
 use std::{

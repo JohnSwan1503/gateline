@@ -43,7 +43,7 @@ mod hold;
 mod priority;
 mod sharing;
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests;
 
 use core::hint::cold_path;

@@ -31,7 +31,7 @@
 //! groups.release(index);
 //! ```
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests;
 
 use core::{

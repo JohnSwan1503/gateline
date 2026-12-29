@@ -2,6 +2,10 @@
 //! do, by way of them, so what is tested here is their own: the handle they carry and where it
 //! goes, and that whatever they hold is given back once, wherever they are dropped.
 
+use core::task::{
+    Context,
+    Poll,
+};
 use std::{
     panic::{
         AssertUnwindSafe,
@@ -31,6 +35,14 @@ use std::{
 use super::*;
 use crate::{
     Policy,
+    pool::{
+        Error,
+        Pool,
+    },
+    profile::{
+        Priority,
+        Profile,
+    },
     scheduler::{
         Scheduler,
         still,

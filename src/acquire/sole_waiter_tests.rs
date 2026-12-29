@@ -3,6 +3,10 @@
 //! pool here has been handed a clock, as a driver hands one, and its scheduler has parked, as a
 //! driver parks one that finds nothing to do: without either nothing waits as the sole waiter.
 
+use core::task::{
+    Context,
+    Poll,
+};
 use std::{
     sync::{
         Arc,
@@ -21,13 +25,26 @@ use std::{
     },
 };
 
-use super::*;
+use super::{
+    flight::*,
+    sole_waiter::*,
+    *,
+};
 use crate::{
     Policy,
     Submission,
     enter::Entered,
+    pool::{
+        Notifier,
+        Pool,
+        finish,
+        leave,
+    },
     profile::{
+        Access,
         Hold,
+        Priority,
+        Profile,
         Sharing,
     },
     scheduler::Scheduler,

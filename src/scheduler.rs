@@ -473,13 +473,13 @@ pub(crate) struct Core<Req, Res> {
     /// `follow_flight`. Read only for a promotion of such a request, which only a request the
     /// scheduler attached can have.
     following: Vec<u16>,
-    /// The rank whose first groups are in [the line](crate::acquire#the-line), while this
+    /// The rank whose first groups are in [the line](crate::acquire::Line), while this
     /// scheduler has it open.
     lined: Option<Priority>,
     /// How many times this scheduler has opened the line.
     openings: u64,
     /// Which ranks' rings are open, while this scheduler does not pop them; see
-    /// [the line](crate::acquire#the-line).
+    /// [the line](crate::acquire::Line).
     opened: u8,
     /// How many of the line's groups are forgotten already, since their acquires were handed
     /// their slots.
@@ -1546,7 +1546,7 @@ impl<Req, Res> Core<Req, Res> {
     /// `served` says so, to `settle_sole`, which asks this of an acquire popped while something
     /// waits, and clears the marks before it looks for a slot.
     ///
-    /// Not while [the line](crate::acquire#the-line) is open: the one group that waits is in
+    /// Not while [the line](crate::acquire::Line) is open: the one group that waits is in
     /// it then, and whoever gives a slot back may be handing it that slot at this instant. A
     /// tick gives nobody in line a slot before it has closed the line, and this is before
     /// that; the acquire is attached behind the group, and goes into the line the tick opens

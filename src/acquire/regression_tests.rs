@@ -2,6 +2,10 @@
 //! led to, or a behaviour at an edge that review found surprising and that is kept on purpose.
 //! Stress tests on real threads among them; `GATELINE_ROUNDS` raises the ignored ones' rounds.
 
+use core::task::{
+    Context,
+    Poll,
+};
 use std::{
     sync::{
         Arc,
@@ -27,11 +31,18 @@ use crate::{
     Outcome,
     Policy,
     Submission,
+    pool::Pool,
     profile::{
+        Access,
         Hold,
+        Priority,
+        Profile,
         Sharing,
     },
-    scheduler::Scheduler,
+    scheduler::{
+        Dispatch,
+        Scheduler,
+    },
     status::{
         ExclusiveState,
         PoolStatus,

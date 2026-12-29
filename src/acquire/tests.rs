@@ -1,3 +1,10 @@
+use core::{
+    pin::Pin,
+    task::{
+        Context,
+        Poll,
+    },
+};
 use std::{
     sync::{
         Arc,
@@ -18,16 +25,31 @@ use std::{
     },
 };
 
-use super::*;
+use super::{
+    future::{
+        RawAcquire,
+        Unqueued,
+    },
+    permit::RawPermit,
+    *,
+};
 use crate::{
     Outcome,
     Policy,
     Submission,
+    pool::{
+        Error,
+        Pool,
+    },
     profile::{
+        Access,
         Hold,
+        Priority,
+        Profile,
         Sharing,
     },
     scheduler::{
+        Dispatch,
         Scheduler,
         still,
     },

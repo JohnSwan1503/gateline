@@ -345,7 +345,7 @@ impl<Req, Res> Shared<Req, Res> {
     }
 
     /// Notify the scheduler of what was just pushed at `priority`; and if the
-    /// [line](acquire#the-line) stands at a rank below, mark this one, so that no slot goes along
+    /// [line](acquire::Line) stands at a rank below, mark this one, so that no slot goes along
     /// the line from here until the scheduler has ordered the two.
     ///
     /// Only critical work has a rank below it that a line may stand at. The fence makes the look

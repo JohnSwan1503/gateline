@@ -2,6 +2,10 @@
 //! when a slot given back is not the line's after all. Every pool here has been handed a clock
 //! and its scheduler has parked, as under a driver: without a driver there is no line.
 
+use core::task::{
+    Context,
+    Poll,
+};
 use std::{
     task::Waker,
     time::{
@@ -14,9 +18,24 @@ use super::*;
 use crate::{
     Policy,
     Submission,
-    pool::Outcome,
-    scheduler::Scheduler,
-    status::queued_bit,
+    pool::{
+        Error,
+        Outcome,
+        Pool,
+    },
+    profile::{
+        Priority,
+        Profile,
+    },
+    scheduler::{
+        Dispatch,
+        Scheduler,
+    },
+    status::{
+        PoolStatus,
+        queued_bit,
+    },
+    sync::Ordering,
 };
 
 type Req = &'static str;
